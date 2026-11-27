@@ -3135,6 +3135,28 @@ static bool parse_file_into(UComp *c, const char *path) {
     src[nr] = '\0';
     fclose(f);
 
+    /* Unified .lats S-expression frontend: supports Plane 0 + Plane 1/2 + Plane 3 Graph DB in ONE file! */
+    size_t plen = strlen(path);
+    if (plen >= 5 && strcmp(path + plen - 5, ".lats") == 0) {
+        char *lat_src = NULL, *grp_src = NULL;
+        if (!lat_lower_lats_source(src, path, &lat_src, &grp_src)) {
+            free(src);
+            return false;
+        }
+        free(src);
+        src = lat_src;
+        if (grp_src) {
+            char tmp_grp[128];
+            snprintf(tmp_grp, sizeof(tmp_grp), "/tmp/lat_inline_grp_%d.lats", (int)getpid());
+            FILE *gf = fopen(tmp_grp, "wb");
+            if (gf) { fwrite(grp_src, 1, strlen(grp_src), gf); fclose(gf); }
+            free(grp_src);
+            bool gok = import_graph_into(c, tmp_grp);
+            unlink(tmp_grp);
+            if (!gok) { free(src); return false; }
+        }
+    }
+
     /* Save outer parser state for nested imports */
     const char *prev_src = c->src;
     size_t prev_pos = c->pos;
@@ -3169,10 +3191,9 @@ static bool parse_file_into(UComp *c, const char *path) {
             char full[768];
             snprintf(full, sizeof(full), "%s/%s", dir, rel);
             size_t flen = strlen(full);
-            bool is_graph = (flen >= 5 && (strcmp(full + flen - 5, ".lats") == 0 ||
-                                           strcmp(full + flen - 5, ".latb") == 0 ||
-                                           strcmp(full + flen - 5, ".latg") == 0));
-            if (is_graph) {
+            bool is_graph_bin = (flen >= 5 && (strcmp(full + flen - 5, ".latb") == 0 ||
+                                               strcmp(full + flen - 5, ".latg") == 0));
+            if (is_graph_bin) {
                 if (!import_graph_into(c, full)) { c->err = true; break; }
             } else {
                 if (!parse_file_into(c, full)) { c->err = true; break; }

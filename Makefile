@@ -2,13 +2,22 @@ CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -g
 LDFLAGS = -lm -lpthread
 
-SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/graph_db.c src/synth_x64.c src/ssa_opt.c src/cbindgen.c
+SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/lats_frontend.c src/graph_db.c src/synth_x64.c src/ssa_opt.c src/cbindgen.c
 OBJS = $(SRCS:.c=.o)
 TARGET = lattice
 
-.PHONY: all clean test bootstrap
+.PHONY: all clean test bootstrap bootstrap-lats
 
 all: $(TARGET)
+
+bootstrap-lats: $(TARGET)
+	./$(TARGET) compile bootstrap/compiler.lats -o /tmp/lats-stage1
+	/tmp/lats-stage1 bootstrap/compiler.lats -o /tmp/lats_s2.o
+	$(CC) -no-pie /tmp/lats_s2.o -o /tmp/lats-stage2
+	/tmp/lats-stage2 bootstrap/compiler.lats -o /tmp/lats_s3.o
+	cmp /tmp/lats_s2.o /tmp/lats_s3.o
+	sha256sum /tmp/lats_s2.o /tmp/lats_s3.o
+	rm -f /tmp/lats-stage1 /tmp/lats-stage2 /tmp/lats_s2.o /tmp/lats_s3.o
 
 bootstrap: $(TARGET)
 	./$(TARGET) build-sys bootstrap/compiler.lat -o /tmp/stage1.o

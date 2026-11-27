@@ -71,6 +71,10 @@ typedef struct {
     char ldflags[512];
 } LatCompileOpts;
 
+/* lats_frontend.c (unified .lats S-expression canonical frontend) */
+bool lat_lower_lats_source(const char *lats_src, const char *path,
+                           char **out_lat_src, char **out_graph_src);
+
 /* unified_compiler.c (unified Plane 0 + Plane 1/2 optimizing compiler) */
 bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                               const LatCompileOpts *opts);

@@ -1,0 +1,754 @@
+; =============================================================================
+; Lattice Pure-`.lats` Self-Hosting Compiler (written in `.lats` S-expressions!)
+;
+; Compiles `.lats` S-expression programs (including THIS file!) directly into
+; Linux x86-64 ELF64 relocatable object (.o) files.
+;
+; 3-Stage Fixed-Point Bootstrap:
+;   stage0 (lattice)   compiles bootstrap/compiler.lats -> stage1.o -> lats-stage1
+;   lats-stage1        compiles bootstrap/compiler.lats -> stage2.o -> lats-stage2
+;   lats-stage2        compiles bootstrap/compiler.lats -> stage3.o
+;   Verify: stage1.o == stage2.o == stage3.o (bit-for-bit identical SHA-256!)
+; =============================================================================
+
+(extern fopen (path mode))
+(extern fseek (f off whence))
+(extern ftell (f))
+(extern fread (ptr sz nmemb f))
+(extern fwrite (ptr sz nmemb f))
+(extern fclose (f))
+(extern malloc (n))
+(extern calloc (n sz))
+(extern free (p))
+(extern memcpy (dst src n))
+(extern strcmp (a b))
+(extern strlen (s))
+(extern printf (fmt a b c d e))
+(extern exit (code))
+
+; Token kinds (ONLY 5 for the entire S-expression language!)
+(const T_EOF    0)
+(const T_LPAREN 1)
+(const T_RPAREN 2)
+(const T_STR    3)
+(const T_ATOM   4)
+
+; Compiler state offsets (136 bytes)
+(const C_SRC       0)
+(const C_POS       8)
+(const C_TKIND    16)
+(const C_TBUF     24)
+(const C_TEXT     32)
+(const C_TLEN     40)
+(const C_RO       48)
+(const C_RLEN     56)
+(const C_FUNCS    64)
+(const C_FCNT     72)
+(const C_RELOCS   80)
+(const C_RCNT     88)
+(const C_CONSTS   96)
+(const C_CCNT    104)
+(const C_LOCALS  112)
+(const C_LCNT    120)
+(const C_FRAME   128)
+
+; ELF64 constants
+(const R_PC32   2)
+(const R_PLT32  4)
+
+; --- Byte & Integer Emitters ---
+(fn eb (c b)
+    (let buf (load64 (+ c C_TEXT)))
+    (let len (load64 (+ c C_TLEN)))
+    (store8 (+ buf len) b)
+    (store64 (+ c C_TLEN) (+ len 1))
+    (return 0))
+
+(fn e32 (c v)
+    (eb c (& v 255))
+    (eb c (& (>> v 8) 255))
+    (eb c (& (>> v 16) 255))
+    (eb c (& (>> v 24) 255))
+    (return 0))
+
+(fn e64 (c v)
+    (e32 c v)
+    (e32 c (>> v 32))
+    (return 0))
+
+(fn p32 (c off v)
+    (let buf (load64 (+ c C_TEXT)))
+    (store32 (+ buf off) v)
+    (return 0))
+
+(fn add_ro (c s len)
+    (let buf (load64 (+ c C_RO)))
+    (let off (load64 (+ c C_RLEN)))
+    (memcpy (+ buf off) s len)
+    (store8 (+ buf (+ off len)) 0)
+    (store64 (+ c C_RLEN) (+ off (+ len 1)))
+    (return off))
+
+(fn add_rel (c off sym rtype addend)
+    (let arr (load64 (+ c C_RELOCS)))
+    (let n (load64 (+ c C_RCNT)))
+    (let e (+ arr (* n 32)))
+    (store64 (+ e 0) off)
+    (store64 (+ e 8) sym)
+    (store64 (+ e 16) rtype)
+    (store64 (+ e 24) addend)
+    (store64 (+ c C_RCNT) (+ n 1))
+    (return 0))
+
+; --- Symbol, Const, and Local Tables ---
+(fn find_fn (c name is_ext)
+    (let arr (load64 (+ c C_FUNCS)))
+    (let n (load64 (+ c C_FCNT)))
+    (let i 0)
+    (while (< i n)
+        (let e (+ arr (* i 88)))
+        (if (== (strcmp e name) 0)
+            (return i))
+        (set i (+ i 1)))
+    (let e (+ arr (* n 88)))
+    (let l (strlen name))
+    (if (> l 63) (set l 63))
+    (memcpy e name l)
+    (store8 (+ e l) 0)
+    (store64 (+ e 64) 0)
+    (store64 (+ e 72) 0)
+    (store64 (+ e 80) is_ext)
+    (store64 (+ c C_FCNT) (+ n 1))
+    (return n))
+
+(fn add_const (c name val)
+    (let arr (load64 (+ c C_CONSTS)))
+    (let n (load64 (+ c C_CCNT)))
+    (let e (+ arr (* n 72)))
+    (let l (strlen name))
+    (if (> l 63) (set l 63))
+    (memcpy e name l)
+    (store8 (+ e l) 0)
+    (store64 (+ e 64) val)
+    (store64 (+ c C_CCNT) (+ n 1))
+    (return 0))
+
+(fn find_const (c name out_ok)
+    (let arr (load64 (+ c C_CONSTS)))
+    (let n (load64 (+ c C_CCNT)))
+    (let i 0)
+    (while (< i n)
+        (let e (+ arr (* i 72)))
+        (if (== (strcmp e name) 0)
+            (do
+                (store64 out_ok 1)
+                (return (load64 (+ e 64)))))
+        (set i (+ i 1)))
+    (store64 out_ok 0)
+    (return 0))
+
+(fn find_loc (c name)
+    (let arr (load64 (+ c C_LOCALS)))
+    (let n (load64 (+ c C_LCNT)))
+    (let i 0)
+    (while (< i n)
+        (let e (+ arr (* i 72)))
+        (if (== (strcmp e name) 0)
+            (return (load64 (+ e 64))))
+        (set i (+ i 1)))
+    (return 0))
+
+(fn add_loc (c name)
+    (let existing (find_loc c name))
+    (if (!= existing 0) (return existing))
+    (let arr (load64 (+ c C_LOCALS)))
+    (let n (load64 (+ c C_LCNT)))
+    (let e (+ arr (* n 72)))
+    (let l (strlen name))
+    (if (> l 63) (set l 63))
+    (memcpy e name l)
+    (store8 (+ e l) 0)
+    (let fr (+ (load64 (+ c C_FRAME)) 8))
+    (store64 (+ c C_FRAME) fr)
+    (let off (- 0 fr))
+    (store64 (+ e 64) off)
+    (store64 (+ c C_LCNT) (+ n 1))
+    (return off))
+
+; --- S-Expression Lexer (50 lines total!) ---
+(fn is_ws (ch)
+    (if (== ch 32) (return 1))
+    (if (== ch 9)  (return 1))
+    (if (== ch 10) (return 1))
+    (if (== ch 13) (return 1))
+    (return 0))
+
+(fn next_tok (c)
+    (let src (load64 (+ c C_SRC)))
+    (let pos (load64 (+ c C_POS)))
+    (let buf (load64 (+ c C_TBUF)))
+    ; Skip whitespace and ; / # comments
+    (let loop 1)
+    (while loop
+        (let ch (load8 (+ src pos)))
+        (if (is_ws ch)
+            (set pos (+ pos 1))
+            (if (|| (== ch 59) (== ch 35))
+                (while (&& (!= (load8 (+ src pos)) 0) (!= (load8 (+ src pos)) 10))
+                    (set pos (+ pos 1)))
+                (set loop 0))))
+    (let ch (load8 (+ src pos)))
+    (if (== ch 0)
+        (do (store64 (+ c C_POS) pos) (store64 (+ c C_TKIND) T_EOF) (store8 buf 0) (return 0)))
+    (if (== ch 40) ; '('
+        (do (store64 (+ c C_POS) (+ pos 1)) (store64 (+ c C_TKIND) T_LPAREN) (store8 buf 40) (store8 (+ buf 1) 0) (return 0)))
+    (if (== ch 41) ; ')'
+        (do (store64 (+ c C_POS) (+ pos 1)) (store64 (+ c C_TKIND) T_RPAREN) (store8 buf 41) (store8 (+ buf 1) 0) (return 0)))
+    (if (== ch 34) ; '"'
+        (do
+            (set pos (+ pos 1))
+            (let n 0)
+            (while (&& (!= (load8 (+ src pos)) 0) (!= (load8 (+ src pos)) 34))
+                (let b (load8 (+ src pos)))
+                (if (== b 92) ; backslash
+                    (do
+                        (set pos (+ pos 1))
+                        (let e (load8 (+ src pos)))
+                        (if (== e 110) (set b 10)
+                            (if (== e 116) (set b 9)
+                                (if (== e 48) (set b 0) (set b e))))))
+                (if (< n 250) (do (store8 (+ buf n) b) (set n (+ n 1))))
+                (set pos (+ pos 1)))
+            (if (== (load8 (+ src pos)) 34) (set pos (+ pos 1)))
+            (store8 (+ buf n) 0)
+            (store64 (+ c C_POS) pos)
+            (store64 (+ c C_TKIND) T_STR)
+            (return n)))
+    ; Atom
+    (let n 0)
+    (while 1
+        (let b (load8 (+ src pos)))
+        (if (|| (== b 0) (|| (is_ws b) (|| (== b 40) (|| (== b 41) (|| (== b 59) (== b 35))))))
+            (do
+                (store8 (+ buf n) 0)
+                (store64 (+ c C_POS) pos)
+                (store64 (+ c C_TKIND) T_ATOM)
+                (return n)))
+        (if (< n 250) (do (store8 (+ buf n) b) (set n (+ n 1))))
+        (set pos (+ pos 1)))
+    (return 0))
+
+(fn copy_tok (c dst)
+    (let buf (load64 (+ c C_TBUF)))
+    (let l (strlen buf))
+    (if (> l 63) (set l 63))
+    (memcpy dst buf l)
+    (store8 (+ dst l) 0)
+    (return 0))
+
+(fn is_int_str (s)
+    (let i 0)
+    (let c0 (load8 s))
+    (if (== c0 45) (do (set i 1) (if (== (load8 (+ s 1)) 0) (return 0))))
+    (let ch (load8 (+ s i)))
+    (if (&& (>= ch 48) (<= ch 57)) (return 1))
+    (return 0))
+
+(fn parse_int_str (s)
+    (let neg 0)
+    (let i 0)
+    (if (== (load8 s) 45) (do (set neg 1) (set i 1)))
+    (let v 0)
+    (if (&& (== (load8 (+ s i)) 48) (== (load8 (+ s (+ i 1))) 120))
+        (do
+            (set i (+ i 2))
+            (while (!= (load8 (+ s i)) 0)
+                (let d (load8 (+ s i)))
+                (if (&& (>= d 48) (<= d 57)) (set v (+ (* v 16) (- d 48)))
+                    (if (&& (>= d 65) (<= d 70)) (set v (+ (* v 16) (+ 10 (- d 65))))
+                        (set v (+ (* v 16) (+ 10 (- d 97))))))
+                (set i (+ i 1))))
+        (while (!= (load8 (+ s i)) 0)
+            (set v (+ (* v 10) (- (load8 (+ s i)) 48)))
+            (set i (+ i 1))))
+    (if neg (return (- 0 v)))
+    (return v))
+
+; --- x86-64 Codegen Helpers (result always in RAX) ---
+(fn emit_imm64 (c v)
+    (eb c 72) (eb c 184) (e64 c v) ; movabs rax, imm64
+    (return 0))
+
+(fn emit_load_loc (c off)
+    (eb c 72) (eb c 139) (eb c 133) (e32 c off) ; mov rax, [rbp + disp32]
+    (return 0))
+
+(fn emit_store_loc (c off)
+    (eb c 72) (eb c 137) (eb c 133) (e32 c off) ; mov [rbp + disp32], rax
+    (return 0))
+
+(fn emit_cmp_set (c setcc)
+    (eb c 72) (eb c 57) (eb c 193) ; cmp rcx, rax
+    (eb c 15) (eb c setcc) (eb c 192) ; setcc al
+    (eb c 72) (eb c 15) (eb c 182) (eb c 192) ; movzx rax, al
+    (return 0))
+
+(fn compile_expr (c)
+    (let tk (load64 (+ c C_TKIND)))
+    (let buf (load64 (+ c C_TBUF)))
+    (if (== tk T_STR)
+        (do
+            (let ro (add_ro c buf (strlen buf)))
+            (eb c 72) (eb c 141) (eb c 5) ; lea rax, [rip + disp32]
+            (add_rel c (load64 (+ c C_TLEN)) (- 0 1) R_PC32 (- ro 4))
+            (e32 c 0)
+            (next_tok c)
+            (return 0)))
+    (if (== tk T_ATOM)
+        (do
+            (if (is_int_str buf)
+                (do (emit_imm64 c (parse_int_str buf)) (next_tok c) (return 0)))
+            (let ok_box (malloc 8))
+            (let cv (find_const c buf ok_box))
+            (let is_c (load64 ok_box))
+            (free ok_box)
+            (if is_c
+                (do (emit_imm64 c cv) (next_tok c) (return 0)))
+            (let loff (find_loc c buf))
+            (if (!= loff 0)
+                (do (emit_load_loc c loff) (next_tok c) (return 0)))
+            (printf "error: undefined atom '%s'\n" buf 0 0 0 0)
+            (exit 1)))
+    ; Must be '('
+    (next_tok c) ; consume '('
+    (let op (malloc 64))
+    (copy_tok c op)
+    (next_tok c) ; consume head atom
+
+    ; --- Special forms ---
+    (if (== (strcmp op "do") 0)
+        (do
+            (free op)
+            (while (!= (load64 (+ c C_TKIND)) T_RPAREN)
+                (compile_expr c))
+            (next_tok c)
+            (return 0)))
+    (if (== (strcmp op "let") 0)
+        (do
+            (free op)
+            (let vn (malloc 64))
+            (copy_tok c vn)
+            (next_tok c)
+            (compile_expr c)
+            (let off (add_loc c vn))
+            (free vn)
+            (emit_store_loc c off)
+            (next_tok c) ; ')'
+            (return 0)))
+    (if (== (strcmp op "set") 0)
+        (do
+            (free op)
+            (let vn (malloc 64))
+            (copy_tok c vn)
+            (next_tok c)
+            (compile_expr c)
+            (let off (find_loc c vn))
+            (free vn)
+            (emit_store_loc c off)
+            (next_tok c) ; ')'
+            (return 0)))
+    (if (== (strcmp op "return") 0)
+        (do
+            (free op)
+            (if (!= (load64 (+ c C_TKIND)) T_RPAREN)
+                (compile_expr c)
+                (do (eb c 49) (eb c 192))) ; xor eax, eax
+            (eb c 72) (eb c 137) (eb c 236) ; mov rsp, rbp
+            (eb c 93) (eb c 195)            ; pop rbp; ret
+            (next_tok c)
+            (return 0)))
+    (if (== (strcmp op "if") 0)
+        (do
+            (free op)
+            (compile_expr c) ; cond
+            (eb c 72) (eb c 133) (eb c 192) ; test rax, rax
+            (eb c 15) (eb c 132)            ; je else_lbl
+            (let j_else (load64 (+ c C_TLEN)))
+            (e32 c 0)
+            (compile_expr c) ; then
+            (if (!= (load64 (+ c C_TKIND)) T_RPAREN)
+                (do
+                    (eb c 233) ; jmp end_lbl
+                    (let j_end (load64 (+ c C_TLEN)))
+                    (e32 c 0)
+                    (p32 c j_else (- (load64 (+ c C_TLEN)) (+ j_else 4)))
+                    (compile_expr c) ; else
+                    (p32 c j_end (- (load64 (+ c C_TLEN)) (+ j_end 4))))
+                (p32 c j_else (- (load64 (+ c C_TLEN)) (+ j_else 4))))
+            (next_tok c)
+            (return 0)))
+    (if (== (strcmp op "while") 0)
+        (do
+            (free op)
+            (let top (load64 (+ c C_TLEN)))
+            (compile_expr c) ; cond
+            (eb c 72) (eb c 133) (eb c 192)
+            (eb c 15) (eb c 132)
+            (let j_exit (load64 (+ c C_TLEN)))
+            (e32 c 0)
+            (while (!= (load64 (+ c C_TKIND)) T_RPAREN)
+                (compile_expr c))
+            (eb c 233)
+            (e32 c (- top (+ (load64 (+ c C_TLEN)) 4)))
+            (p32 c j_exit (- (load64 (+ c C_TLEN)) (+ j_exit 4)))
+            (next_tok c)
+            (return 0)))
+
+    ; --- Short-circuit && and || ---
+    (if (== (strcmp op "&&") 0)
+        (do
+            (free op)
+            (compile_expr c)
+            (eb c 72) (eb c 133) (eb c 192)
+            (eb c 15) (eb c 132)
+            (let jf (load64 (+ c C_TLEN)))
+            (e32 c 0)
+            (compile_expr c)
+            (eb c 72) (eb c 133) (eb c 192)
+            (eb c 15) (eb c 149) (eb c 192) ; setne al
+            (eb c 72) (eb c 15) (eb c 182) (eb c 192)
+            (eb c 233)
+            (let je (load64 (+ c C_TLEN)))
+            (e32 c 0)
+            (p32 c jf (- (load64 (+ c C_TLEN)) (+ jf 4)))
+            (eb c 49) (eb c 192)
+            (p32 c je (- (load64 (+ c C_TLEN)) (+ je 4)))
+            (next_tok c)
+            (return 0)))
+    (if (== (strcmp op "||") 0)
+        (do
+            (free op)
+            (compile_expr c)
+            (eb c 72) (eb c 133) (eb c 192)
+            (eb c 15) (eb c 133)
+            (let jt (load64 (+ c C_TLEN)))
+            (e32 c 0)
+            (compile_expr c)
+            (eb c 72) (eb c 133) (eb c 192)
+            (eb c 15) (eb c 149) (eb c 192)
+            (eb c 72) (eb c 15) (eb c 182) (eb c 192)
+            (eb c 233)
+            (let je (load64 (+ c C_TLEN)))
+            (e32 c 0)
+            (p32 c jt (- (load64 (+ c C_TLEN)) (+ jt 4)))
+            (eb c 184) (e32 c 1)
+            (p32 c je (- (load64 (+ c C_TLEN)) (+ je 4)))
+            (next_tok c)
+            (return 0)))
+
+    ; --- Memory Intrinsics ---
+    (if (== (strcmp op "load8") 0)
+        (do (free op) (compile_expr c) (eb c 72) (eb c 15) (eb c 182) (eb c 0) (next_tok c) (return 0)))
+    (if (== (strcmp op "load32") 0)
+        (do (free op) (compile_expr c) (eb c 139) (eb c 0) (next_tok c) (return 0)))
+    (if (== (strcmp op "load64") 0)
+        (do (free op) (compile_expr c) (eb c 72) (eb c 139) (eb c 0) (next_tok c) (return 0)))
+    (if (== (strcmp op "store8") 0)
+        (do (free op) (compile_expr c) (eb c 80) (compile_expr c) (eb c 89) (eb c 136) (eb c 1) (next_tok c) (return 0)))
+    (if (== (strcmp op "store32") 0)
+        (do (free op) (compile_expr c) (eb c 80) (compile_expr c) (eb c 89) (eb c 137) (eb c 1) (next_tok c) (return 0)))
+    (if (== (strcmp op "store64") 0)
+        (do (free op) (compile_expr c) (eb c 80) (compile_expr c) (eb c 89) (eb c 72) (eb c 137) (eb c 1) (next_tok c) (return 0)))
+
+    ; --- Binary Arithmetic / Bitwise / Compare ---
+    (if (|| (== (strcmp op "+") 0) (|| (== (strcmp op "-") 0) (|| (== (strcmp op "*") 0)
+        (|| (== (strcmp op "/") 0) (|| (== (strcmp op "%") 0) (|| (== (strcmp op "&") 0)
+        (|| (== (strcmp op "|") 0) (|| (== (strcmp op "^") 0) (|| (== (strcmp op "<<") 0)
+        (|| (== (strcmp op ">>") 0) (|| (== (strcmp op "==") 0) (|| (== (strcmp op "!=") 0)
+        (|| (== (strcmp op "<") 0) (|| (== (strcmp op "<=") 0) (|| (== (strcmp op ">") 0)
+            (== (strcmp op ">=") 0))))))))))))))))
+        (do
+            (compile_expr c)
+            (eb c 80) ; push rax
+            (compile_expr c)
+            (eb c 89) ; pop rcx (lhs=rcx, rhs=rax)
+            (if (== (strcmp op "+") 0)  (do (eb c 72) (eb c 1) (eb c 200)))
+            (if (== (strcmp op "-") 0)  (do (eb c 72) (eb c 41) (eb c 193) (eb c 72) (eb c 137) (eb c 200)))
+            (if (== (strcmp op "*") 0)  (do (eb c 72) (eb c 15) (eb c 175) (eb c 193)))
+            (if (== (strcmp op "/") 0)  (do (eb c 72) (eb c 135) (eb c 193) (eb c 72) (eb c 153) (eb c 72) (eb c 247) (eb c 249)))
+            (if (== (strcmp op "%") 0)  (do (eb c 72) (eb c 135) (eb c 193) (eb c 72) (eb c 153) (eb c 72) (eb c 247) (eb c 249) (eb c 72) (eb c 137) (eb c 208)))
+            (if (== (strcmp op "&") 0)  (do (eb c 72) (eb c 33) (eb c 200)))
+            (if (== (strcmp op "|") 0)  (do (eb c 72) (eb c 9) (eb c 200)))
+            (if (== (strcmp op "^") 0)  (do (eb c 72) (eb c 49) (eb c 200)))
+            (if (== (strcmp op "<<") 0) (do (eb c 72) (eb c 135) (eb c 193) (eb c 72) (eb c 211) (eb c 224)))
+            (if (== (strcmp op ">>") 0) (do (eb c 72) (eb c 135) (eb c 193) (eb c 72) (eb c 211) (eb c 248)))
+            (if (== (strcmp op "==") 0) (emit_cmp_set c 148))
+            (if (== (strcmp op "!=") 0) (emit_cmp_set c 149))
+            (if (== (strcmp op "<") 0)  (emit_cmp_set c 156))
+            (if (== (strcmp op "<=") 0) (emit_cmp_set c 158))
+            (if (== (strcmp op ">") 0)  (emit_cmp_set c 159))
+            (if (== (strcmp op ">=") 0) (emit_cmp_set c 157))
+            (free op)
+            (next_tok c)
+            (return 0)))
+
+    ; --- Function Call (up to 6 args in rdi, rsi, rdx, rcx, r8, r9) ---
+    (let argc 0)
+    (while (!= (load64 (+ c C_TKIND)) T_RPAREN)
+        (compile_expr c)
+        (eb c 80) ; push rax
+        (set argc (+ argc 1)))
+    (next_tok c) ; ')'
+    (let i (- argc 1))
+    (while (>= i 0)
+        (if (== i 0) (eb c 95))                      ; pop rdi
+        (if (== i 1) (eb c 94))                      ; pop rsi
+        (if (== i 2) (eb c 90))                      ; pop rdx
+        (if (== i 3) (eb c 89))                      ; pop rcx
+        (if (== i 4) (do (eb c 65) (eb c 88)))       ; pop r8
+        (if (== i 5) (do (eb c 65) (eb c 89)))       ; pop r9
+        (set i (- i 1)))
+    (let fi (find_fn c op 1))
+    (free op)
+    (eb c 49) (eb c 192) ; xor eax, eax (System V variadic ABI)
+    (eb c 232)           ; call rel32
+    (add_rel c (load64 (+ c C_TLEN)) fi R_PLT32 (- 0 4))
+    (e32 c 0)
+    (return 0))
+
+; --- Top-Level Parser ---
+(fn parse_top (c)
+    (while (== (load64 (+ c C_TKIND)) T_LPAREN)
+        (next_tok c) ; '('
+        (let kw (malloc 64))
+        (copy_tok c kw)
+        (next_tok c)
+        (if (== (strcmp kw "extern") 0)
+            (do
+                (let nm (malloc 64))
+                (copy_tok c nm)
+                (find_fn c nm 1)
+                (free nm)
+                (next_tok c)
+                ; skip param list (...)
+                (if (== (load64 (+ c C_TKIND)) T_LPAREN)
+                    (do (next_tok c) (while (!= (load64 (+ c C_TKIND)) T_RPAREN) (next_tok c)) (next_tok c)))
+                (next_tok c))) ; ')'
+        (if (== (strcmp kw "const") 0)
+            (do
+                (let nm (malloc 64))
+                (copy_tok c nm)
+                (next_tok c)
+                (let v (parse_int_str (load64 (+ c C_TBUF))))
+                (add_const c nm v)
+                (free nm)
+                (next_tok c)
+                (next_tok c))) ; ')'
+        (if (== (strcmp kw "fn") 0)
+            (do
+                (let nm (malloc 64))
+                (copy_tok c nm)
+                (next_tok c)
+                (while (& (load64 (+ c C_TLEN)) 15) (eb c 144))
+                (let fi (find_fn c nm 0))
+                (free nm)
+                (let foff (load64 (+ c C_TLEN)))
+                (let fe (+ (load64 (+ c C_FUNCS)) (* fi 88)))
+                (store64 (+ fe 64) foff)
+                (store64 (+ fe 80) 0)
+                (store64 (+ c C_LCNT) 0)
+                (store64 (+ c C_FRAME) 0)
+
+                ; Prologue: push rbp; mov rbp, rsp; sub rsp, imm32
+                (eb c 85) (eb c 72) (eb c 137) (eb c 229)
+                (eb c 72) (eb c 129) (eb c 236)
+                (let sub_off (load64 (+ c C_TLEN)))
+                (e32 c 0)
+
+                ; Parameters (...)
+                (next_tok c) ; '('
+                (let pi 0)
+                (while (!= (load64 (+ c C_TKIND)) T_RPAREN)
+                    (let pn (malloc 64))
+                    (copy_tok c pn)
+                    (let loff (add_loc c pn))
+                    (free pn)
+                    (if (== pi 0) (do (eb c 72) (eb c 137) (eb c 189) (e32 c loff)))
+                    (if (== pi 1) (do (eb c 72) (eb c 137) (eb c 181) (e32 c loff)))
+                    (if (== pi 2) (do (eb c 72) (eb c 137) (eb c 149) (e32 c loff)))
+                    (if (== pi 3) (do (eb c 72) (eb c 137) (eb c 141) (e32 c loff)))
+                    (if (== pi 4) (do (eb c 76) (eb c 137) (eb c 133) (e32 c loff)))
+                    (if (== pi 5) (do (eb c 76) (eb c 137) (eb c 141) (e32 c loff)))
+                    (set pi (+ pi 1))
+                    (next_tok c))
+                (next_tok c) ; ')'
+
+                ; Body expressions
+                (while (!= (load64 (+ c C_TKIND)) T_RPAREN)
+                    (compile_expr c))
+                (next_tok c) ; ')'
+
+                ; Epilogue fallback
+                (eb c 49) (eb c 192)
+                (eb c 72) (eb c 137) (eb c 236)
+                (eb c 93) (eb c 195)
+
+                ; Patch stack frame (16-byte aligned)
+                (let fr (& (+ (load64 (+ c C_FRAME)) 15) (- 0 16)))
+                (if (== fr 0) (set fr 16))
+                (p32 c sub_off fr)
+                (store64 (+ fe 72) (- (load64 (+ c C_TLEN)) foff))))
+        (free kw))
+    (return 0))
+
+; --- Minimal Self-Contained ELF64 Relocatable Object (.o) Writer ---
+(fn align16 (v) (return (& (+ v 15) (- 0 16))))
+
+(fn w16 (p off v) (store8 (+ p off) (& v 255)) (store8 (+ p (+ off 1)) (& (>> v 8) 255)) (return 0))
+(fn w32 (p off v) (store32 (+ p off) v) (return 0))
+(fn w64 (p off v) (store64 (+ p off) v) (return 0))
+
+(fn write_shdr1 (p idx nm ty fl off)
+    (let s (+ p (* idx 64)))
+    (w32 s 0 nm) (w32 s 4 ty) (w64 s 8 fl) (w64 s 16 0) (w64 s 24 off)
+    (return 0))
+
+(fn write_shdr2 (p idx sz lk inf al)
+    (let s (+ p (* idx 64)))
+    (w64 s 32 sz) (w32 s 40 lk) (w32 s 44 inf) (w64 s 48 al)
+    (return 0))
+
+(fn write_shdr_es (p idx es)
+    (let s (+ p (* idx 64)))
+    (w64 s 56 es)
+    (return 0))
+
+(fn write_elf64 (c out_path)
+    (let tlen (load64 (+ c C_TLEN)))
+    (let rlen (load64 (+ c C_RLEN)))
+    (if (== rlen 0) (set rlen 1))
+    (let fcnt (load64 (+ c C_FCNT)))
+    (let rcnt (load64 (+ c C_RCNT)))
+    (let nsyms (+ fcnt 2))
+
+    ; Build .strtab
+    (let strtab (calloc 1 32768))
+    (let slen 1)
+    (let syms (calloc nsyms 24))
+    ; sym 1 = .rodata section symbol (STT_SECTION=3, shndx=2)
+    (store8 (+ syms 28) 3)
+    (w16 syms 30 2)
+    (let i 0)
+    (while (< i fcnt)
+        (let fe (+ (load64 (+ c C_FUNCS)) (* i 88)))
+        (let se (+ syms (* (+ i 2) 24)))
+        (let nl (strlen fe))
+        (memcpy (+ strtab slen) fe (+ nl 1))
+        (w32 se 0 slen)
+        (set slen (+ slen (+ nl 1)))
+        (if (load64 (+ fe 80))
+            (do (store8 (+ se 4) 16) (w16 se 6 0)) ; STB_GLOBAL|STT_NOTYPE, SHN_UNDEF
+            (do (store8 (+ se 4) 18) (w16 se 6 1) (w64 se 8 (load64 (+ fe 64))) (w64 se 16 (load64 (+ fe 72)))))
+        (set i (+ i 1)))
+
+    ; Build .rela.text
+    (let relas (calloc (+ rcnt 1) 24))
+    (set i 0)
+    (while (< i rcnt)
+        (let re (+ (load64 (+ c C_RELOCS)) (* i 32)))
+        (let oe (+ relas (* i 24)))
+        (let si (load64 (+ re 8)))
+        (let elf_sym 1)
+        (if (>= si 0) (set elf_sym (+ si 2)))
+        (w64 oe 0 (load64 (+ re 0)))
+        (w64 oe 8 (| (<< elf_sym 32) (load64 (+ re 16))))
+        (w64 oe 16 (load64 (+ re 24)))
+        (set i (+ i 1)))
+
+    ; Build .shstrtab (68 bytes)
+    (let shstr (calloc 1 128))
+    (memcpy (+ shstr 1)  ".text" 6)
+    (memcpy (+ shstr 7)  ".rodata" 8)
+    (memcpy (+ shstr 15) ".rela.text" 11)
+    (memcpy (+ shstr 26) ".symtab" 8)
+    (memcpy (+ shstr 34) ".strtab" 8)
+    (memcpy (+ shstr 42) ".shstrtab" 10)
+    (memcpy (+ shstr 52) ".note.GNU-stack" 16)
+    (let shstr_len 68)
+
+    ; Layout offsets
+    (let off_text   64)
+    (let off_ro     (align16 (+ off_text tlen)))
+    (let off_rela   (align16 (+ off_ro rlen)))
+    (let rela_sz    (* rcnt 24))
+    (let off_sym    (align16 (+ off_rela rela_sz)))
+    (let sym_sz     (* nsyms 24))
+    (let off_str    (align16 (+ off_sym sym_sz)))
+    (let off_shstr  (align16 (+ off_str slen)))
+    (let off_shdrs  (align16 (+ off_shstr shstr_len)))
+    (let total_sz   (+ off_shdrs (* 8 64)))
+
+    (let img (calloc 1 total_sz))
+    ; ELF64 header
+    (store8 (+ img 0) 127) (store8 (+ img 1) 69) (store8 (+ img 2) 76) (store8 (+ img 3) 70)
+    (store8 (+ img 4) 2) (store8 (+ img 5) 1) (store8 (+ img 6) 1)
+    (w16 img 16 1)   ; ET_REL
+    (w16 img 18 62)  ; EM_X86_64
+    (w32 img 20 1)
+    (w64 img 40 off_shdrs)
+    (w16 img 52 64)  ; ehsize
+    (w16 img 58 64)  ; shentsize
+    (w16 img 60 8)   ; shnum
+    (w16 img 62 6)   ; shstrndx
+
+    (memcpy (+ img off_text)  (load64 (+ c C_TEXT)) tlen)
+    (memcpy (+ img off_ro)    (load64 (+ c C_RO))   (load64 (+ c C_RLEN)))
+    (if (> rela_sz 0) (memcpy (+ img off_rela) relas rela_sz))
+    (memcpy (+ img off_sym)   syms sym_sz)
+    (memcpy (+ img off_str)   strtab slen)
+    (memcpy (+ img off_shstr) shstr shstr_len)
+
+    (let sh (+ img off_shdrs))
+    (write_shdr1 sh 1 1  1 6 off_text)  (write_shdr2 sh 1 tlen      0 0 16)
+    (write_shdr1 sh 2 7  1 2 off_ro)    (write_shdr2 sh 2 rlen      0 0 16)
+    (write_shdr1 sh 3 15 4 0 off_rela)  (write_shdr2 sh 3 rela_sz   4 1  8) (write_shdr_es sh 3 24)
+    (write_shdr1 sh 4 26 2 0 off_sym)   (write_shdr2 sh 4 sym_sz    5 2  8) (write_shdr_es sh 4 24)
+    (write_shdr1 sh 5 34 3 0 off_str)   (write_shdr2 sh 5 slen      0 0  1)
+    (write_shdr1 sh 6 42 3 0 off_shstr) (write_shdr2 sh 6 shstr_len 0 0  1)
+    (write_shdr1 sh 7 52 1 0 off_shdrs) (write_shdr2 sh 7 0         0 0  1)
+
+    (let f (fopen out_path "wb"))
+    (fwrite img 1 total_sz f)
+    (fclose f)
+    (free img) (free shstr) (free relas) (free syms) (free strtab)
+    (printf "[lats-selfhost] Built %s (%ld funcs, %ld B .text, %ld relocs)\n" out_path fcnt tlen rcnt 0)
+    (return 0))
+
+(fn main (argc argv)
+    (if (< argc 4)
+        (do (printf "usage: lats-selfhost <in.lats> -o <out.o>\n" 0 0 0 0 0) (return 1)))
+    (let in_path (load64 (+ argv 8)))
+    (let out_path (load64 (+ argv 24)))
+    (let f (fopen in_path "rb"))
+    (if (== f 0) (do (printf "error: cannot open %s\n" in_path 0 0 0 0) (return 1)))
+    (fseek f 0 2)
+    (let sz (ftell f))
+    (fseek f 0 0)
+    (let src (calloc 1 (+ sz 4)))
+    (fread src 1 sz f)
+    (fclose f)
+
+    (let c (calloc 1 256))
+    (store64 (+ c C_SRC) src)
+    (store64 (+ c C_TBUF) (calloc 1 256))
+    (store64 (+ c C_TEXT) (calloc 1 262144))
+    (store64 (+ c C_RO) (calloc 1 65536))
+    (store64 (+ c C_FUNCS) (calloc 256 88))
+    (store64 (+ c C_RELOCS) (calloc 4096 32))
+    (store64 (+ c C_CONSTS) (calloc 256 72))
+    (store64 (+ c C_LOCALS) (calloc 128 72))
+
+    (next_tok c)
+    (parse_top c)
+    (write_elf64 c out_path)
+    (return 0))

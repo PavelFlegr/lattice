@@ -1,0 +1,69 @@
+; Unified `.lats`-Only Program: ALL THREE PLANES in ONE single `.lats` file!
+;   Plane 3 (Semantic Graph DB): (entity ...) + (index ...) -> synthesized x86-64 CRC32C hash index
+;   Plane 1/2 (Dataflow):        (table ...) + (kernel ...) + (plan ... avx2) + (plan ... ptx)
+;   Plane 0 (Systems Native):    (fn main () ...) calling AVX2, RTX 5070 Ti GPU, and Graph DB!
+
+(rel  Items     (id:i64 score:i64) (inv (unique id)))
+(idx  ItemsById Items id -> score  (eff (reads Items) no_alloc))
+(phys items_hash -> ItemsById robin_hood_hash (cap 1024))
+
+(table Vec
+    (a f32)
+    (b f32)
+    (c f32))
+
+(kernel axpy ((v table Vec) (k f32))
+    (set (field v c) (+ (* (field v a) k) (field v b))))
+
+(plan cpu_axpy axpy (layout v soa) (vectorize avx2) (fma on))
+(plan gpu_axpy axpy (layout v soa) (target ptx) (workgroup 256) (fma on))
+
+(extern printf (fmt))
+
+(global DB_STATE 128 (align 32))
+(global DB_KEYS 16384 (align 32))
+(global DB_VALS 16384 (align 32))
+(global DB_FLAGS 16384 (align 32))
+(global V_A 16384 (align 32))
+(global V_B 16384 (align 32))
+(global V_C 16384 (align 32))
+(global V_G 16384 (align 32))
+
+(fn main ()
+    ; 1. Plane 3: Synthesized x86-64 Graph DB index (robin_hood_hash)
+    (store64 (+ DB_STATE 0)  DB_KEYS)
+    (store64 (+ DB_STATE 8)  DB_VALS)
+    (store64 (+ DB_STATE 16) DB_FLAGS)
+    (store64 (+ DB_STATE 24) 0)
+    (store64 (+ DB_STATE 32) 1024)
+    (store64 (+ DB_STATE 40) 1023)
+    (items_hash_upsert DB_STATE 42 9001)
+    (let found (items_hash_lookup DB_STATE 42))
+    (assert (== found 9001))
+
+    ; 2. Plane 1/2: CPU AVX2 FMA kernel
+    (let i 0)
+    (while (< i 1024)
+        (store32 (+ V_A (* i 4)) (f32_from_int i))
+        (store32 (+ V_B (* i 4)) 10.0)
+        (set i (+ i 1)))
+    (let st_cpu (array 3 i64))
+    (set (idx st_cpu 0) V_A)
+    (set (idx st_cpu 1) V_B)
+    (set (idx st_cpu 2) V_C)
+    (let sc (array 1 u32))
+    (store32 sc 2.0)
+    (cpu_axpy st_cpu sc 0 1024)
+    (assert (== (f32_to_int (load32 (+ V_C (* 100 4)))) 210))
+
+    ; 3. Plane 1/2: Live RTX 5070 Ti GPU PTX kernel
+    (let st_gpu (array 3 i64))
+    (set (idx st_gpu 0) V_A)
+    (set (idx st_gpu 1) V_B)
+    (set (idx st_gpu 2) V_G)
+    (gpu_axpy st_gpu sc 0 1024)
+    (assert (== (f32_to_int (load32 (+ V_G (* 100 4)))) 210))
+    (assert (== (f32_to_int (load32 (+ V_G (* 1023 4)))) 2056))
+
+    (printf "[Unified .lats-ONLY: Plane 0 + AVX2 + RTX 5070 Ti GPU + Graph DB] PASS!\n")
+    (return 0))
