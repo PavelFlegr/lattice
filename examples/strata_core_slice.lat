@@ -19,7 +19,7 @@ global POOL_LOCK[8]
 
 struct StrataPage {
     lsn: i64
-    crc32: i32
+    crc32: u32
     flags: u8
     payload: [4080]u8
 }

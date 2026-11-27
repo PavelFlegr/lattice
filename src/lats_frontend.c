@@ -150,11 +150,53 @@ static bool sx_is_atom(const SxNode *n, const char *s) {
     return n && n->kind == SX_ATOM && strcmp(n->text, s) == 0;
 }
 
-static bool is_graph_head(const char *h) {
-    return strcmp(h, "rel") == 0      || strcmp(h, "idx") == 0  ||
-           strcmp(h, "phys") == 0     || strcmp(h, "join") == 0 ||
-           strcmp(h, "view") == 0     || strcmp(h, "tx") == 0   ||
-           strcmp(h, "workload") == 0;
+typedef struct {
+    char name[64];
+    char params[16][64];
+    int param_count;
+    SxNode *body;
+} SxMacro;
+
+static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc) {
+    if (!n) return NULL;
+    if (n->kind == SX_ATOM) {
+        for (int i = 0; i < m->param_count && i < argc; i++) {
+            if (strcmp(n->text, m->params[i]) == 0) {
+                /* Deep clone arg */
+                SxMacro empty;
+                memset(&empty, 0, sizeof(empty));
+                return sx_clone_subst(args[i], &empty, NULL, 0);
+            }
+        }
+    }
+    SxNode *c = sx_new(n->kind, n->line);
+    if (n->text) {
+        size_t l = strlen(n->text);
+        c->text = (char *)malloc(l + 1);
+        memcpy(c->text, n->text, l + 1);
+    }
+    for (int i = 0; i < n->count; i++) {
+        sx_push(c, sx_clone_subst(n->items[i], m, args, argc));
+    }
+    return c;
+}
+
+static SxNode *sx_expand_macros(SxNode *n, SxMacro *macros, int mcnt, int depth) {
+    if (!n || n->kind != SX_LIST || n->count == 0 || depth > 32) return n;
+    for (int i = 0; i < n->count; i++) {
+        n->items[i] = sx_expand_macros(n->items[i], macros, mcnt, depth + 1);
+    }
+    if (n->items[0]->kind == SX_ATOM) {
+        const char *hd = n->items[0]->text;
+        for (int i = mcnt - 1; i >= 0; i--) {
+            if (strcmp(macros[i].name, hd) == 0) {
+                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1);
+                sx_free(n);
+                return sx_expand_macros(exp, macros, mcnt, depth + 1);
+            }
+        }
+    }
+    return n;
 }
 
 static bool is_binop(const char *op) {
@@ -376,49 +418,60 @@ static void emit_kernel_params(FILE *out, const SxNode *plist) {
     }
 }
 
-bool lat_lower_lats_source(const char *lats_src, const char *path,
-                           char **out_lat_src, char **out_graph_src) {
+bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_lat_src) {
     *out_lat_src = NULL;
-    *out_graph_src = NULL;
 
     SxParser p;
     memset(&p, 0, sizeof(p));
     p.src = lats_src;
     p.line = 1;
 
-    size_t lat_len = 0, grp_len = 0;
+    size_t lat_len = 0;
     FILE *flat = open_memstream(out_lat_src, &lat_len);
-    FILE *fgrp = open_memstream(out_graph_src, &grp_len);
-    if (!flat || !fgrp) {
-        if (flat) fclose(flat);
-        if (fgrp) fclose(fgrp);
-        return false;
-    }
+    if (!flat) return false;
 
-    int graph_nodes = 0;
+    SxMacro macros[64];
+    int mcnt = 0;
+
     for (;;) {
         SxNode *top = sx_parse_one(&p);
         if (!top) break;
         if (p.err) {
             fprintf(stderr, "%s: .lats parse error: %s\n", path, p.err_msg);
             sx_free(top);
-            fclose(flat); fclose(fgrp);
-            free(*out_lat_src); free(*out_graph_src);
-            *out_lat_src = NULL; *out_graph_src = NULL;
+            for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
+            fclose(flat);
+            free(*out_lat_src);
+            *out_lat_src = NULL;
             return false;
         }
         if (top->kind != SX_LIST || top->count == 0 || top->items[0]->kind != SX_ATOM) {
             sx_free(top);
             continue;
         }
+        if (strcmp(top->items[0]->text, "defmacro") == 0 && top->count == 4 &&
+            top->items[1]->kind == SX_ATOM && top->items[2]->kind == SX_LIST) {
+            if (mcnt < 64) {
+                SxMacro *m = &macros[mcnt++];
+                memset(m, 0, sizeof(*m));
+                snprintf(m->name, sizeof(m->name), "%s", top->items[1]->text);
+                for (int i = 0; i < top->items[2]->count && i < 16; i++) {
+                    snprintf(m->params[m->param_count++], 64, "%s", top->items[2]->items[i]->text);
+                }
+                m->body = top->items[3];
+                top->items[3] = NULL;
+            }
+            sx_free(top);
+            continue;
+        }
+        top = sx_expand_macros(top, macros, mcnt, 0);
+        if (!top || top->kind != SX_LIST || top->count == 0 || top->items[0]->kind != SX_ATOM) {
+            sx_free(top);
+            continue;
+        }
         const char *hd = top->items[0]->text;
 
-        if (is_graph_head(hd)) {
-            /* Preserve exact S-expression slice for the Graph DB synthesizer */
-            fwrite(lats_src + top->src_start, 1, top->src_end - top->src_start, fgrp);
-            fputc('\n', fgrp);
-            graph_nodes++;
-        } else if (strcmp(hd, "import") == 0 && top->count == 2) {
+        if (strcmp(hd, "import") == 0 && top->count == 2) {
             fprintf(flat, "import \"%s\"\n", top->items[1]->text);
         } else if (strcmp(hd, "const") == 0 && top->count == 3) {
             fprintf(flat, "const %s = ", top->items[1]->text);
@@ -553,11 +606,7 @@ bool lat_lower_lats_source(const char *lats_src, const char *path,
         sx_free(top);
     }
 
+    for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
     fclose(flat);
-    fclose(fgrp);
-    if (graph_nodes == 0) {
-        free(*out_graph_src);
-        *out_graph_src = NULL;
-    }
     return true;
 }

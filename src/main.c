@@ -1,6 +1,5 @@
 #include "lattice.h"
 #include "lattice_sys.h"
-#include "lattice_graph.h"
 #include "ssa_opt.h"
 
 #include <inttypes.h>
@@ -410,9 +409,6 @@ int main(int argc, char **argv) {
     }
 
     const char *cmd = argv[1];
-    if (strcmp(cmd, "graph") == 0) {
-        return lg_cli_dispatch(argc, argv);
-    }
     if (strcmp(cmd, "spirv-dis") == 0) {
         if (argc < 3) { print_usage(); return 1; }
         return lat_spirv_disassemble_and_validate(argv[2]);

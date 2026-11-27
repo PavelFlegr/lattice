@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "lattice.h"
 #include "lattice_sys.h"
-#include "lattice_graph.h"
 
 #include <ctype.h>
 #include <elf.h>
@@ -1854,6 +1853,43 @@ static void parse_primary(UComp *c) {
                 }
                 return;
             }
+            if (strcmp(name, "cas64") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* ptr */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* expected */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* desired in rax */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC2); /* mov rdx, rax (desired) */
+                emit_pop_reg(c, REG_RAX);                          /* expected in rax */
+                emit_pop_reg(c, REG_RCX);                          /* ptr in rcx */
+                emit_b(c, 0xF0); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB1); emit_b(c, 0x11); /* lock cmpxchg [rcx], rdx */
+                return;
+            }
+            if (strcmp(name, "crc32q") == 0) {
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* acc */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* val in rax */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC1); /* mov rcx, rax (val) */
+                emit_pop_reg(c, REG_RAX);                          /* acc in rax */
+                emit_b(c, 0xF2); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x38); emit_b(c, 0xF1); emit_b(c, 0xC1); /* crc32 rax, rcx */
+                return;
+            }
+            if (strcmp(name, "prefetch") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x0F); emit_b(c, 0x18); emit_b(c, 0x08); /* prefetcht0 [rax] */
+                return;
+            }
+            if (strcmp(name, "mfence") == 0) {
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x0F); emit_b(c, 0xAE); emit_b(c, 0xF0); /* mfence */
+                return;
+            }
+            if (strcmp(name, "pause") == 0) {
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0xF3); emit_b(c, 0x90); /* pause */
+                return;
+            }
 
             int nargs = 0;
             while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !c->err) {
@@ -2749,6 +2785,8 @@ static bool is_pure_leaf_builtin(const char *name) {
            strcmp(name, "sub32") == 0 || strcmp(name, "not32") == 0 ||
            strcmp(name, "bswap16") == 0 || strcmp(name, "bswap32") == 0 || strcmp(name, "bswap64") == 0 ||
            strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 || strcmp(name, "popcnt64") == 0 ||
+           strcmp(name, "crc32q") == 0 || strcmp(name, "cas64") == 0 || strcmp(name, "prefetch") == 0 ||
+           strcmp(name, "mfence") == 0 || strcmp(name, "pause") == 0 ||
            strcmp(name, "pext64") == 0 || strcmp(name, "bzhi64") == 0 ||
            strcmp(name, "f32_neg") == 0 ||
            strcmp(name, "f32_from_int") == 0 || strcmp(name, "f32_to_int") == 0 ||
@@ -2960,153 +2998,6 @@ static void capture_plane12_item(UComp *c, size_t kw_start) {
     append_plane12(c, c->src + kw_start, end - kw_start);
 }
 
-static LgPhysStrategy find_index_strategy(const LgGraph *g, const char *idx_name, bool *out_wal) {
-    LgPhysStrategy strat = LG_PHYS_ROBIN_HOOD_HASH;
-    if (out_wal) *out_wal = false;
-    for (int j = 0; j < g->node_count; j++) {
-        if (g->nodes[j].kind == LG_NODE_PHYSICAL &&
-            strcmp(g->nodes[j].target, idx_name) == 0) {
-            strat = g->nodes[j].strategy;
-            if (out_wal && g->nodes[j].wal_enabled) *out_wal = true;
-        }
-    }
-    return strat;
-}
-
-static void collect_index_guards(const LgGraph *g, const char *idx_name, LgGuardSpec *out) {
-    memset(out, 0, sizeof(*out));
-    int iidx = lg_find_node(g, idx_name);
-    if (iidx < 0 || g->nodes[iidx].kind != LG_NODE_INDEX) return;
-    int ridx = lg_find_node(g, g->nodes[iidx].relation);
-    if (ridx < 0 || g->nodes[ridx].kind != LG_NODE_RELATION) return;
-    const LgNode *rel = &g->nodes[ridx];
-    for (int k = 0; k < rel->check_count && out->check_count < LG_MAX_CHECKS; k++) {
-        out->checks[out->check_count++] = rel->checks[k];
-    }
-}
-
-static void emit_synth_ret_relocs(UComp *c, size_t base, const LgSynthIndex *s) {
-    if (!c->return_thunk || s->ret_reloc_count <= 0) return;
-    int tidx = find_or_add_func(c, "__x86_return_thunk", true);
-    for (int r = 0; r < s->ret_reloc_count; r++) {
-        add_reloc(c, base + s->ret_relocs[r], tidx, R_X86_64_PLT32, -4);
-    }
-}
-
-/* Synthesize all (phys ...), (tx ...), (join ...), and (view ...) nodes from an imported
- * .lats/.latb graph directly into UComp's .text section as native callable functions! */
-static bool import_graph_into(UComp *c, const char *path) {
-    LgGraph *g = (LgGraph *)calloc(1, sizeof(LgGraph));
-    if (!g) return false;
-    if (!lg_load_graph(path, g) || !lg_verify_graph(g, false)) {
-        fprintf(stderr, "error: failed to load/verify imported semantic graph '%s'\n", path);
-        free(g);
-        return false;
-    }
-    lg_synth_set_return_thunk(c->return_thunk);
-
-    for (int i = 0; i < g->node_count; i++) {
-        const LgNode *n = &g->nodes[i];
-        if (n->kind == LG_NODE_PHYSICAL) {
-            LgGuardSpec guards;
-            collect_index_guards(g, n->target, &guards);
-            LgSynthIndex s;
-            if (!lg_synth_index_full_x64(n->strategy, &guards, n->wal_enabled, &s)) { lg_synth_set_return_thunk(false); free(g); return false; }
-            while (c->text_len & 15) emit_b(c, 0x90);
-            size_t base = c->text_len;
-            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
-            emit_synth_ret_relocs(c, base, &s);
-
-            struct { const char *suf; size_t off; size_t sz; } syms[10] = {
-                { "lookup",          s.lookup_off,      s.lookup_size },
-                { "lookup_aux",      s.lookup_aux_off,  s.lookup_aux_size },
-                { "upsert",          s.upsert_off,      s.upsert_size },
-                { "delete",          s.delete_off,      s.delete_size },
-                { "range_scan",      s.range_off,       s.range_size },
-                { "upsert_blob",     s.upsert_blob_off, s.upsert_blob_size },
-                { "lookup_blob",     s.lookup_blob_off, s.lookup_blob_size },
-                { "lookup_at",       s.lookup_at_off,   s.lookup_at_size },
-                { "recover",         s.recover_off,     s.recover_size },
-                { "upsert_batch_be", s.batch_be_off,    s.batch_be_size },
-            };
-            for (int k = 0; k < 10; k++) {
-                char sym[128];
-                snprintf(sym, sizeof(sym), "%s_%s", n->name, syms[k].suf);
-                int fk = find_or_add_func(c, sym, false);
-                c->funcs[fk].is_extern = false;
-                c->funcs[fk].offset = base + syms[k].off;
-                c->funcs[fk].size = syms[k].sz;
-            }
-            lg_free_synth(&s);
-        } else if (n->kind == LG_NODE_TX) {
-            bool wal1 = false;
-            LgPhysStrategy strat1 = find_index_strategy(g, n->tx_target, &wal1);
-            bool has2 = (n->tx_target2[0] != '\0');
-            LgPhysStrategy strat2 = has2 ? find_index_strategy(g, n->tx_target2, NULL) : strat1;
-            bool has_fk = (n->tx_fk_target[0] != '\0');
-            LgPhysStrategy fk_strat = has_fk ? find_index_strategy(g, n->tx_fk_target, NULL) : LG_PHYS_ROBIN_HOOD_HASH;
-            LgGuardSpec guards;
-            collect_index_guards(g, n->tx_target, &guards);
-
-            LgSynthIndex s;
-            if (n->tx_updates_view[0] != '\0') {
-                LgAggOp vagg = LG_AGG_SUM;
-                int vidx = lg_find_node(g, n->tx_updates_view);
-                if (vidx >= 0 && g->nodes[vidx].kind == LG_NODE_VIEW) vagg = g->nodes[vidx].view_agg;
-                if (!lg_synth_tx_delta_x64(strat1, &guards, vagg, wal1, &s)) { free(g); return false; }
-            } else {
-                if (!lg_synth_tx_x64(strat1, strat2, has2, fk_strat, has_fk,
-                                     &guards, n->tx_snapshot, wal1, &s)) { free(g); return false; }
-            }
-            while (c->text_len & 15) emit_b(c, 0x90);
-            size_t base = c->text_len;
-            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
-            emit_synth_ret_relocs(c, base, &s);
-            int fi = find_or_add_func(c, n->name, false);
-            c->funcs[fi].is_extern = false; c->funcs[fi].offset = base; c->funcs[fi].size = s.code_size;
-            lg_free_synth(&s);
-        } else if (n->kind == LG_NODE_JOIN) {
-            LgPhysStrategy rstrat = find_index_strategy(g, n->right_index, NULL);
-            LgSynthIndex s;
-            if (!lg_synth_join_pred_x64(rstrat, n->join_op, n->join_on_aux,
-                                        n->join_has_where, n->join_where_col, n->join_where_op,
-                                        n->join_where_imm, &s)) { lg_synth_set_return_thunk(false); free(g); return false; }
-            while (c->text_len & 15) emit_b(c, 0x90);
-            size_t base = c->text_len;
-            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
-            emit_synth_ret_relocs(c, base, &s);
-            int fi = find_or_add_func(c, n->name, false);
-            c->funcs[fi].is_extern = false; c->funcs[fi].offset = base; c->funcs[fi].size = s.code_size;
-            lg_free_synth(&s);
-        } else if (n->kind == LG_NODE_VIEW) {
-            LgPhysStrategy sstrat = find_index_strategy(g, n->view_source, NULL);
-            LgSynthIndex s;
-            if (!lg_synth_view_x64(n, sstrat, &s)) { lg_synth_set_return_thunk(false); free(g); return false; }
-            while (c->text_len & 15) emit_b(c, 0x90);
-            size_t base = c->text_len;
-            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
-            emit_synth_ret_relocs(c, base, &s);
-            int fi = find_or_add_func(c, n->name, false);
-            c->funcs[fi].is_extern = false;
-            c->funcs[fi].offset = base;
-            c->funcs[fi].size = (s.delta_size > 0) ? s.delta_off : s.code_size;
-            if (s.delta_size > 0) {
-                char dsym[128];
-                snprintf(dsym, sizeof(dsym), "%s_delta", n->name);
-                int fd = find_or_add_func(c, dsym, false);
-                c->funcs[fd].is_extern = false;
-                c->funcs[fd].offset = base + s.delta_off;
-                c->funcs[fd].size = s.delta_size;
-            }
-            lg_free_synth(&s);
-        }
-    }
-
-    lg_synth_set_return_thunk(false);
-    free(g);
-    return true;
-}
-
 static bool parse_file_into(UComp *c, const char *path) {
     char resolved[512];
     if (!realpath(path, resolved)) {
@@ -3135,26 +3026,16 @@ static bool parse_file_into(UComp *c, const char *path) {
     src[nr] = '\0';
     fclose(f);
 
-    /* Unified .lats S-expression frontend: supports Plane 0 + Plane 1/2 + Plane 3 Graph DB in ONE file! */
+    /* Unified .lats S-expression frontend (Plane 0 + Plane 1/2 + compile-time defmacro) */
     size_t plen = strlen(path);
     if (plen >= 5 && strcmp(path + plen - 5, ".lats") == 0) {
-        char *lat_src = NULL, *grp_src = NULL;
-        if (!lat_lower_lats_source(src, path, &lat_src, &grp_src)) {
+        char *lat_src = NULL;
+        if (!lat_lower_lats_source(src, path, &lat_src)) {
             free(src);
             return false;
         }
         free(src);
         src = lat_src;
-        if (grp_src) {
-            char tmp_grp[128];
-            snprintf(tmp_grp, sizeof(tmp_grp), "/tmp/lat_inline_grp_%d.lats", (int)getpid());
-            FILE *gf = fopen(tmp_grp, "wb");
-            if (gf) { fwrite(grp_src, 1, strlen(grp_src), gf); fclose(gf); }
-            free(grp_src);
-            bool gok = import_graph_into(c, tmp_grp);
-            unlink(tmp_grp);
-            if (!gok) { free(src); return false; }
-        }
     }
 
     /* Save outer parser state for nested imports */
@@ -3190,14 +3071,7 @@ static bool parse_file_into(UComp *c, const char *path) {
             char *dir = dirname(dir_copy);
             char full[768];
             snprintf(full, sizeof(full), "%s/%s", dir, rel);
-            size_t flen = strlen(full);
-            bool is_graph_bin = (flen >= 5 && (strcmp(full + flen - 5, ".latb") == 0 ||
-                                               strcmp(full + flen - 5, ".latg") == 0));
-            if (is_graph_bin) {
-                if (!import_graph_into(c, full)) { c->err = true; break; }
-            } else {
-                if (!parse_file_into(c, full)) { c->err = true; break; }
-            }
+            if (!parse_file_into(c, full)) { c->err = true; break; }
         } else if (accept_kw(c, "const")) {
             char cname[64];
             copy_str64(cname, c->cur.text);

@@ -1,6 +1,0 @@
-{"kind":"relation","name":"Pages","fields":["page_id:i64","lsn:i64","crc32:i32"],"invariants":["unique(page_id)"]}
-{"kind":"index","name":"PagesById","relation":"Pages","key":"page_id","val":"lsn","effects":["reads(Pages)","no_alloc"]}
-{"kind":"physical","name":"pages_linear","target":"PagesById","strategy":"linear_scan","capacity":16384}
-{"kind":"physical","name":"pages_bsearch","target":"PagesById","strategy":"sorted_array","capacity":16384}
-{"kind":"physical","name":"pages_btree","target":"PagesById","strategy":"btree_branchless","capacity":16384}
-{"kind":"physical","name":"pages_hash","target":"PagesById","strategy":"robin_hood_hash","capacity":16384}

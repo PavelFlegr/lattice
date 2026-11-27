@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -g
 LDFLAGS = -lm -lpthread
 
-SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/lats_frontend.c src/graph_db.c src/synth_x64.c src/ssa_opt.c src/cbindgen.c
+SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/lats_frontend.c src/ssa_opt.c src/cbindgen.c
 OBJS = $(SRCS:.c=.o)
 TARGET = lattice
 
@@ -33,7 +33,7 @@ bootstrap: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-src/%.o: src/%.c src/lattice.h src/lattice_sys.h src/lattice_graph.h src/ssa_opt.h
+src/%.o: src/%.c src/lattice.h src/lattice_sys.h src/ssa_opt.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
@@ -58,19 +58,11 @@ test: $(TARGET)
 	test -z "$$(nm -u /tmp/strata_core.o)"
 	./$(TARGET) compile examples/strata_core_test.lat -o /tmp/strata_core_test
 	/tmp/strata_core_test
-	./$(TARGET) graph pack examples/pages_index.lats -o /tmp/pages.latb
-	./$(TARGET) graph check /tmp/pages.latb
-	./$(TARGET) graph query /tmp/pages.latb
-	./$(TARGET) graph diff-test /tmp/pages.latb PagesById
-	./$(TARGET) graph bench /tmp/pages.latb PagesById --items 4096 --ops 200000
-	rm -f /tmp/pages.latb
+	./$(TARGET) compile examples/unified_all.lats -o /tmp/unified_all
+	/tmp/unified_all
 	./$(TARGET) compile examples/game_abi_test.lat -o /tmp/game_abi.o
 	$(CC) -no-pie /tmp/game_abi.o examples/game_abi_c_lib.c -o /tmp/game_abi_test -lm
 	/tmp/game_abi_test
-	./$(TARGET) compile examples/posts_app.lat -o /tmp/posts_app --direct-elf
-	/tmp/posts_app
-	./$(TARGET) compile examples/strata_full_app.lat -o /tmp/strata_full_app --direct-elf
-	/tmp/strata_full_app
 	./$(TARGET) compile examples/strata_core_slice.lat -o /tmp/strata_win64.obj --target=win64 --freestanding
 	objdump -h /tmp/strata_win64.obj >/dev/null
-	rm -f /tmp/lat_filtered.o /tmp/c_host_demo /tmp/unified_app /tmp/strata_core.o /tmp/strata_core_test /tmp/game_abi.o /tmp/game_abi_test /tmp/posts_app /tmp/strata_full_app /tmp/strata_win64.obj
+	rm -f /tmp/lat_filtered.o /tmp/c_host_demo /tmp/unified_app /tmp/strata_core.o /tmp/strata_core_test /tmp/unified_all /tmp/game_abi.o /tmp/game_abi_test /tmp/strata_win64.obj

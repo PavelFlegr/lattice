@@ -1,20 +1,17 @@
 # Lattice
 
-A **zero-dependency, AI-native, self-hosting systems, SIMD, GPU, and semantic-graph compiler** — with **`.lats`** S-expressions as its canonical unified format (zero LLVM, zero external assemblers, zero SDK headers).
+A **zero-dependency, AI-native, self-hosting systems, SIMD, and GPU compiler** — with **`.lats`** S-expressions as its canonical unified format (zero LLVM, zero external assemblers, zero SDK headers).
 
-Lattice compiles a single `.lats` source file directly into native **x86-64 (AVX2/FMA)**, **AArch64 (ARM NEON)**, **Ring-0 bare-metal kernels**, **Windows PE/COFF**, **direct Linux `ET_EXEC` binaries**, **6 GPU compute/graphics shader targets**, and **synthesized relational database indexes** — in milliseconds.
+Lattice stays focused on **composable low-level hardware primitives** (raw syscalls/I/O, atomics, `cas64`, `crc32q`, BMI2 bitops, `@align`, compile-time `defmacro`, and two-plane SIMD/GPU dataflow) so applications — databases, OS kernels, codecs, and game engines — can build domain-specific abstractions in user space with zero runtime overhead.
 
 ---
 
-## One Unified Format: `.lats`
-
-A single `.lats` file can mix all three planes freely:
+## Unified `.lats` Format
 
 ```lisp
-; Plane 3: Semantic Graph DB -> synthesized native x86-64 Robin Hood hash index
-(rel  Items     (id:i64 score:i64) (inv (unique id)))
-(idx  ItemsById Items id -> score  (eff (reads Items) no_alloc))
-(phys items_hash -> ItemsById robin_hood_hash (cap 1024))
+; Compile-time S-expression macros + hardware intrinsics (crc32q, cas64, prefetch, mfence)
+(defmacro hash_slot (key mask)
+    (& (crc32q 0 key) mask))
 
 ; Plane 1/2: Pure SSA Dataflow -> CPU AVX2, ARM NEON, or NVIDIA/Vulkan/WebGPU/Metal/DX12
 (table Vec (a f32) (b f32) (c f32))
@@ -24,24 +21,24 @@ A single `.lats` file can mix all three planes freely:
 (plan cpu_axpy axpy (layout v soa) (vectorize avx2) (fma on) (parallel 8))
 (plan gpu_axpy axpy (layout v soa) (target ptx) (workgroup 256) (fma on) (stream_store on))
 
-; Plane 0: Native Systems Code calling all planes directly
+; Plane 0: Native Systems Code calling CPU SIMD, GPU, and hardware primitives directly
 (fn main ()
-    (items_hash_upsert DB_STATE 42 9001)
+    (let slot (hash_slot 42 1023))
     (cpu_axpy st_cpu sc 0 1024)
     (gpu_axpy st_gpu sc 0 1024)
     (return 0))
 ```
 
-See [examples/unified_all.lats](examples/unified_all.lats) for a complete runnable 3-plane program.
+See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to-end program.
 
 ---
 
 ## Capabilities
 
-### 1. Plane 0 — Native Systems & Ring-0 Compiler
+### 1. Plane 0 — Native Systems, Ring-0 & Hardware Primitives
 - **Direct x86-64 machine code + ELF64/DWARF v4**, **direct `ET_EXEC` linker** (`--direct-elf`, zero `gcc`/`ld`/`libc`), and **Windows x64 PE/COFF** (`--target=win64`).
-- **Ring-0 / OS kernel mode**: `--mcmodel=kernel`, `--no-red-zone`, `--no-sse`, `--return-thunk` (retpoline + return thunks), `--safe-default`, `@align(N)`, `extern global`, `@safe`/`@trusted`/`@system`, and bare-metal CPU intrinsics (`rdmsr`/`wrmsr`, `cr0`–`cr4`, `invlpg`, `lgdt`/`lidt`/`ltr`, `swapgs`, `vmrun`, atomics).
-- **Codec bit-manipulation intrinsics**: `clz64` (`lzcnt`), `ctz64` (`tzcnt`), `popcnt64`, `bswap16`/`32`/`64`, `pext64` (BMI2), `bzhi64` (BMI2).
+- **Low-level hardware & I/O primitives**: raw syscalls (`syscall0`–`syscall6`), `crc32q` (SSE4.2), `cas64` (`lock cmpxchg`), `atomic_add64`, `atomic_xchg64`, `prefetch`, `mfence`, `pause`, `clz64`/`ctz64`/`popcnt64`, `bswap16`/`32`/`64`, `pext64`/`bzhi64` (BMI2), and compile-time `(defmacro ...)` in `.lats`.
+- **Ring-0 / OS kernel mode**: `--mcmodel=kernel`, `--no-red-zone`, `--no-sse`, `--return-thunk` (retpoline + return thunks), `--safe-default`, `@align(N)`, `extern global`, `@safe`/`@trusted`/`@system`, and bare-metal CPU intrinsics (`rdmsr`/`wrmsr`, `cr0`–`cr4`, `invlpg`, `lgdt`/`lidt`/`ltr`, `swapgs`, `vmrun`).
 
 ### 2. Plane 1/2 — High-Performance CPU SIMD (x86-64 AVX2/FMA & AArch64 NEON)
 - **Packed pixel & integer types**: `f32`, `u8`, `u16`, `i16`, `i32` with AVX2 widening loads (`vpmovzxbd`/`vpmovzxwd`/`vpmovsxwd`) and saturating pack stores (`vpackusdw`/`vpackuswb`/`vpackssdw`), plus NEON equivalents (`ushll`/`fcvtnu`/`uqxtn`).
@@ -58,10 +55,7 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a complete runnab
 - **SPIR-V 1.0 (`spirv_compute`, `spirv_vertex`, `spirv_fragment`)** with built-in validator/disassembler (`lattice spirv-dis`) and `NonWritable`/`NonReadable` decorations.
 - **WGSL**, **GLSL 450**, **Apple Metal MSL**, and **DirectX 12 HLSL** (compute, vertex, and fragment stages with read-only / SRV `t#` / `readonly restrict` / `device const` qualifiers).
 
-### 4. Plane 3 — Semantic Graph Database Synthesis
-- Declarative `(rel ...)`, `(idx ...)`, `(phys ...)`, `(join ...)`, `(view ...)`, `(tx ...)`, and `(workload ...)` nodes synthesized directly to x86-64 machine code (linear scan, sorted binary search, branchless B-tree, Robin Hood hash with hardware `crc32q`, cost-based `auto` selection, incremental delta views, MVCC snapshots, CRC32C WAL + recovery, and `--return-thunk` support for Ring-0).
-
-### 5. Verified Bit-Identical Self-Hosting Bootstrap
+### 4. Verified Bit-Identical Self-Hosting Bootstrap
 - [bootstrap/compiler.lats](bootstrap/compiler.lats) is a **470-line self-hosting `.lats` → x86-64 ELF64 compiler** written in pure `.lats`.
 - `make bootstrap-lats` compiles it across 3 stages and verifies **bit-for-bit identical SHA-256** (`stage2.o == stage3.o`).
 
@@ -72,7 +66,7 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a complete runnab
 ```bash
 make -j4
 
-# Compile and run a 3-plane .lats program (Graph DB + AVX2 + RTX GPU)
+# Compile and run a unified .lats program (defmacro + crc32q/cas64 + AVX2 + RTX GPU)
 ./lattice compile examples/unified_all.lats -o /tmp/unified_all
 /tmp/unified_all
 
@@ -97,12 +91,11 @@ make test
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/lats_frontend.c` | Unified `.lats` S-expression parser and canonical frontend (Planes 0, 1/2, and 3) |
-| `src/unified_compiler.c` | Plane-0 x86-64 optimizing compiler, Ring-0 flags, persistent futex pool, and `libcuda.so.1` PTX/pinned/async runtime |
+| `src/lats_frontend.c` | Unified `.lats` S-expression parser, compile-time `defmacro` expander, and frontend |
+| `src/unified_compiler.c` | Plane-0 x86-64 optimizing compiler, hardware/Ring-0 intrinsics, persistent futex pool, and `libcuda.so.1` PTX/pinned/async runtime |
 | `src/parser.c` / `src/sema.c` | Plane 1/2 IR parser, verifier, content hashing, pipeline fusion, algebraic rewrites, LICM, regalloc |
 | `src/codegen_x64.c` | Direct x86-64 AVX2/FMA emitter (SoA, vectorized AoS, `u8`/`u16`/`i16`/`i32`, 2D stencils, `4x4`/`8x8` blocks + transpose, `vmovntps`) |
 | `src/codegen_arm64.c` | Direct AArch64 + ARM NEON 128-bit SIMD machine code emitter |
 | `src/gpu_emit.c` | Direct zero-dependency SPIR-V 1.0, CUDA PTX 7.0 (`v4.f32`), WGSL, GLSL 450, Metal MSL, and DirectX 12 HLSL emitter |
-| `src/graph_db.c` / `src/synth_x64.c` | Semantic Graph DB packer, cost-based optimizer, and x86-64 index/join/view/TX/WAL synthesizer |
 | `src/elf_emit.c` / `src/coff_emit.c` | Direct ELF64 (`EM_X86_64` & `EM_AARCH64`) + DWARF v4 + direct `ET_EXEC` linker + Win64 PE/COFF writer |
 | `bootstrap/compiler.lats` | 470-line self-hosting `.lats` → x86-64 ELF64 compiler (`make bootstrap-lats`) |
