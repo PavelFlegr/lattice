@@ -1,0 +1,84 @@
+# =============================================================================
+# Thin Plane-0 App Directly Importing `.lats` Semantic Graph!
+# Zero hand-written B-Tree, Hash, Join, or Spinlock code.
+# =============================================================================
+
+import "posts_strata.lats"
+
+struct IndexState {
+    keys: ptr
+    vals: ptr
+    len: i64
+    capacity: i64
+    mask: i64
+    lock: i64
+    aux: ptr
+    arena: ptr
+    arena_len: i64
+    arena_cap: i64
+    vers: ptr
+    tx_seq: i64
+    wal_buf: ptr
+    wal_len: i64
+    wal_cap: i64
+}
+
+global P_KEYS[8192]
+global P_VALS[8192]
+global P_AUX[8192]
+global C_KEYS[8192]
+global C_VALS[8192]
+global POSTS: IndexState
+global CATS: IndexState
+
+fn main() {
+    POSTS->keys = P_KEYS   POSTS->vals = P_VALS   POSTS->aux = P_AUX
+    POSTS->len = 0         POSTS->capacity = 1024 POSTS->mask = 1023 POSTS->lock = 0
+
+    CATS->keys = C_KEYS    CATS->vals = C_VALS    CATS->aux = 0
+    CATS->len = 0          CATS->capacity = 1024  CATS->mask = 1023  CATS->lock = 0
+
+    # Insert Categories: cat 1 -> weight 10, cat 2 -> weight 5, cat 3 -> weight 2
+    cats_hash_upsert(CATS, 1, 10, 0)
+    cats_hash_upsert(CATS, 2, 5, 0)
+    cats_hash_upsert(CATS, 3, 2, 0)
+    assert(cats_hash_lookup(CATS, 2) == 5)
+
+    # Insert Posts (post_id, score, cat_id) out-of-order using B-Tree + Atomic TX!
+    posts_btree_upsert(POSTS, 30, 4, 2)  # 4 * 5  = 20
+    posts_btree_upsert(POSTS, 10, 3, 1)  # 3 * 10 = 30
+    UpsertPost(POSTS, 40, 7, 1)          # 7 * 10 = 70 (via atomic spinlock TX!)
+    posts_btree_upsert(POSTS, 20, 6, 3)  # 6 * 2  = 12
+    assert(POSTS->len == 4)
+    assert(posts_btree_lookup(POSTS, 40) == 7)
+
+    # 1. Foreign-key join on Posts.cat_id (aux) == Categories.cat_id: 20 + 30 + 70 + 12 = 132!
+    let total = PostWeightJoin(POSTS, CATS)
+    assert(total == 132)
+
+    # 2. Ordered B-Tree range_scan [15, 35] -> must return keys [20, 30] in sorted order!
+    let out_k: [8]i64
+    let out_v: [8]i64
+    let cnt = posts_btree_range_scan(POSTS, 15, 35, out_k, out_v, 8)
+    assert(cnt == 2)
+    assert(out_k[0] == 20)
+    assert(out_v[0] == 6)
+    assert(out_k[1] == 30)
+    assert(out_v[1] == 4)
+
+    # 3. Native delete on B-Tree (post 30) and Hash (cat 3) + re-join!
+    assert(posts_btree_delete(POSTS, 30) == 1)
+    assert(posts_btree_lookup(POSTS, 30) == -1)
+    assert(POSTS->len == 3)
+
+    assert(cats_hash_delete(CATS, 3) == 1)
+    assert(cats_hash_lookup(CATS, 3) == -1)
+    assert(CATS->len == 2)
+
+    # Remaining matched posts: post 10 (3*10=30) + post 40 (7*10=70) = 100!
+    assert(PostWeightJoin(POSTS, CATS) == 100)
+
+    let msg = "[import .lats -> aux-FK Join + B-Tree range_scan + delete + atomic TX] PASS!\n"
+    syscall3(1, 1, msg, 77)
+    return 0
+}

@@ -1,0 +1,10 @@
+import "strata_core_slice.lat"
+
+extern fn printf(fmt, a, b, c)
+
+fn main(argc, argv) {
+    let crc = strata_freestanding_selftest()
+    printf("[Strata-Capable Freestanding Core] PASS! IEEE-CRC32=0x%08llx sizeof(StrataPage)=%lld\n",
+           crc, sizeof(StrataPage), 0)
+    return 0
+}

@@ -1,0 +1,16 @@
+# Build artifacts
+/lattice
+*.o
+*.obj
+*.bin
+*.spv
+*.ptx
+*.wgsl
+*.comp
+*.vert
+*.frag
+*.metal
+*.hlsl
+*.latb
+*.elf
+*.out

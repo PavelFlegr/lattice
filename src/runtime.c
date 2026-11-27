@@ -1,0 +1,453 @@
+#define _GNU_SOURCE
+#include "lattice.h"
+
+#include <float.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static uint32_t xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static float rand_pos_f32(uint32_t *state) {
+    return 0.25f + (float)(xorshift32(state) & 0xFFFF) * (10.0f / 65535.0f);
+}
+
+static float reduce_identity(LatReduceOp op) {
+    if (op == LAT_RED_MIN) return FLT_MAX;
+    if (op == LAT_RED_MAX) return -FLT_MAX;
+    return 0.0f;
+}
+
+static float reduce_combine(LatReduceOp op, float a, float b) {
+    if (op == LAT_RED_MIN) return fminf(a, b);
+    if (op == LAT_RED_MAX) return fmaxf(a, b);
+    return a + b;
+}
+
+static bool eval_cmp(LatCmpOp op, float a, float b) {
+    switch (op) {
+        case LAT_CMP_LT: return a < b;
+        case LAT_CMP_LE: return a <= b;
+        case LAT_CMP_GT: return a > b;
+        case LAT_CMP_GE: return a >= b;
+    }
+    return false;
+}
+
+/*
+ * Pure logical reference interpreter (operates on canonical SoA streams).
+ * Serves as the ground-truth oracle for differential equivalence testing.
+ */
+void lat_eval_reference(const LatModule *mod, int kernel_idx,
+                        float **soa_streams, const float *scalars,
+                        float *reductions, int64_t count) {
+    const LatKernel *k = &mod->kernels[kernel_idx];
+    int base[LAT_MAX_PARAMS];
+    int s = 0;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE) {
+            base[p] = s;
+            s += mod->tables[k->params[p].table_idx].field_count;
+        } else if (k->params[p].kind == LAT_PARAM_REDUCE && reductions) {
+            reductions[k->params[p].reduce_slot] = reduce_identity(k->params[p].reduce_op);
+        }
+    }
+
+    float vals[LAT_MAX_INSTS];
+    bool masks[LAT_MAX_INSTS];
+
+    for (int64_t idx = 0; idx < count; idx++) {
+        for (int i = 0; i < k->inst_count; i++) {
+            const LatInst *in = &k->insts[i];
+            switch (in->op) {
+                case LAT_OP_CONST_F32:   vals[i] = in->imm_f32; break;
+                case LAT_OP_LOAD_SCALAR: vals[i] = scalars[in->arg0]; break;
+                case LAT_OP_LOAD_FIELD:  vals[i] = soa_streams[base[in->arg0] + in->arg1][idx]; break;
+                case LAT_OP_CMP:         masks[i] = eval_cmp((LatCmpOp)in->arg2, vals[in->arg0], vals[in->arg1]); break;
+                case LAT_OP_MASK_AND:    masks[i] = masks[in->arg0] && masks[in->arg1]; break;
+                case LAT_OP_MASK_OR:     masks[i] = masks[in->arg0] || masks[in->arg1]; break;
+                case LAT_OP_ADD:         vals[i] = vals[in->arg0] + vals[in->arg1]; break;
+                case LAT_OP_SUB:         vals[i] = vals[in->arg0] - vals[in->arg1]; break;
+                case LAT_OP_MUL:         vals[i] = vals[in->arg0] * vals[in->arg1]; break;
+                case LAT_OP_DIV:         vals[i] = vals[in->arg0] / vals[in->arg1]; break;
+                case LAT_OP_MIN:         vals[i] = fminf(vals[in->arg0], vals[in->arg1]); break;
+                case LAT_OP_MAX:         vals[i] = fmaxf(vals[in->arg0], vals[in->arg1]); break;
+                case LAT_OP_NEG:         vals[i] = -vals[in->arg0]; break;
+                case LAT_OP_ABS:         vals[i] = fabsf(vals[in->arg0]); break;
+                case LAT_OP_SQRT:        vals[i] = sqrtf(vals[in->arg0]); break;
+                case LAT_OP_FMA:         vals[i] = fmaf(vals[in->arg0], vals[in->arg1], vals[in->arg2]); break;
+                case LAT_OP_STORE_FIELD:
+                case LAT_OP_EMIT_REDUCE: break;
+            }
+        }
+        bool active = (k->where_inst >= 0) ? masks[k->where_inst] : true;
+        if (!active) continue;
+        for (int i = 0; i < k->inst_count; i++) {
+            const LatInst *in = &k->insts[i];
+            if (in->dead) continue;
+            if (in->op == LAT_OP_STORE_FIELD) {
+                soa_streams[base[in->arg0] + in->arg1][idx] = vals[in->arg2];
+            } else if (in->op == LAT_OP_EMIT_REDUCE && reductions) {
+                reductions[in->arg0] = reduce_combine((LatReduceOp)in->arg1,
+                                                      reductions[in->arg0], vals[in->arg2]);
+            }
+        }
+    }
+}
+
+typedef struct {
+    LatKernelFn fn;
+    float **streams;
+    const float *scalars;
+    float local_red[LAT_MAX_REDUCTIONS];
+    int64_t count;
+} WorkerArgs;
+
+static void *worker_entry(void *arg) {
+    WorkerArgs *w = (WorkerArgs *)arg;
+    w->fn(w->streams, w->scalars, w->local_red, w->count);
+    return NULL;
+}
+
+/* Execute a compiled plan, automatically fanning out across pthreads when plan.parallel > 1 */
+void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompiled *comp,
+                   float **streams, const float *scalars, float *reductions, int64_t count) {
+    const LatKernel *k = &mod->kernels[low->kernel_idx];
+    const LatPlan *pl = &mod->plans[low->plan_idx];
+
+    int nthreads = pl->parallel;
+    if (nthreads <= 1 || count < 1024) {
+        comp->fn(streams, scalars, reductions, count);
+        return;
+    }
+
+    if (nthreads > 64) nthreads = 64;
+    pthread_t tids[64];
+    WorkerArgs wargs[64];
+    float *sliced_streams[64][LAT_MAX_PARAMS * LAT_MAX_FIELDS];
+
+    /* Align chunk boundaries to 8 elements so AVX2 slices stay aligned */
+    int64_t chunk = ((count + nthreads - 1) / nthreads + 7) & ~(int64_t)7;
+    int launched = 0;
+
+    for (int t = 0; t < nthreads; t++) {
+        int64_t start = (int64_t)t * chunk;
+        if (start >= count) break;
+        int64_t len = count - start;
+        if (len > chunk) len = chunk;
+
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+            int nf = mod->tables[k->params[p].table_idx].field_count;
+            int sbase = low->table_stream_base[p];
+            if (pl->layouts[p] == LAT_LAYOUT_SOA) {
+                for (int f = 0; f < nf; f++) {
+                    sliced_streams[t][sbase + f] = streams[sbase + f] + start;
+                }
+            } else {
+                sliced_streams[t][sbase] = streams[sbase] + start * nf;
+            }
+        }
+
+        wargs[t].fn = comp->fn;
+        wargs[t].streams = sliced_streams[t];
+        wargs[t].scalars = scalars;
+        wargs[t].count = len;
+        pthread_create(&tids[t], NULL, worker_entry, &wargs[t]);
+        launched++;
+    }
+
+    for (int t = 0; t < launched; t++) {
+        pthread_join(tids[t], NULL);
+    }
+
+    /* Combine partial reductions from all worker threads */
+    if (reductions && k->reduce_param_count > 0) {
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind != LAT_PARAM_REDUCE) continue;
+            int rslot = k->params[p].reduce_slot;
+            LatReduceOp rop = k->params[p].reduce_op;
+            float acc = reduce_identity(rop);
+            for (int t = 0; t < launched; t++) {
+                acc = reduce_combine(rop, acc, wargs[t].local_red[rslot]);
+            }
+            reductions[rslot] = acc;
+        }
+    }
+}
+
+static float *alloc_f32(size_t n) {
+    size_t bytes = ((n * sizeof(float)) + 31) & ~(size_t)31;
+    if (bytes == 0) bytes = 32;
+    void *p = NULL;
+    if (posix_memalign(&p, 32, bytes) != 0) return NULL;
+    return (float *)p;
+}
+
+bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
+                       LatDiffResult *out) {
+    memset(out, 0, sizeof(*out));
+    const LatKernel *k = &mod->kernels[kernel_idx];
+    const LatPlan *pl = &mod->plans[plan_idx];
+
+    LatLowered low;
+    if (!lat_lower_plan(mod, kernel_idx, plan_idx, &low)) return false;
+
+    LatCompiled comp;
+    if (!lat_compile_x64(&low, &comp)) return false;
+    out->compile_us = comp.compile_us;
+
+    /* Includes >1024 size (4099) so parallel plans are also diff-tested across threads */
+    const int64_t sizes[] = {0, 1, 7, 8, 9, 15, 31, 33, 1029, 4099};
+    const int num_sizes = (int)(sizeof(sizes) / sizeof(sizes[0]));
+
+    int total_soa_cols = 0;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE) {
+            total_soa_cols += mod->tables[k->params[p].table_idx].field_count;
+        }
+    }
+
+    out->passed = true;
+    uint32_t rng = 0x1337BEEFu;
+
+    for (int si = 0; si < num_sizes && out->passed; si++) {
+        int64_t count = sizes[si];
+        out->count += count;
+
+        float scalars[LAT_MAX_PARAMS];
+        for (int s = 0; s < k->scalar_param_count; s++) {
+            scalars[s] = 0.01f + (float)(s + 1) * 0.137f;
+        }
+
+        float **ref_cols = (float **)calloc((size_t)total_soa_cols, sizeof(float *));
+        for (int c = 0; c < total_soa_cols; c++) {
+            ref_cols[c] = alloc_f32((size_t)count);
+            for (int64_t idx = 0; idx < count; idx++) {
+                ref_cols[c][idx] = rand_pos_f32(&rng);
+            }
+        }
+
+        float **plan_streams = (float **)calloc((size_t)low.total_streams, sizeof(float *));
+        int ref_col_off = 0;
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+            int nf = mod->tables[k->params[p].table_idx].field_count;
+            int sbase = low.table_stream_base[p];
+            if (pl->layouts[p] == LAT_LAYOUT_SOA) {
+                for (int f = 0; f < nf; f++) {
+                    plan_streams[sbase + f] = alloc_f32((size_t)count);
+                    memcpy(plan_streams[sbase + f], ref_cols[ref_col_off + f],
+                           (size_t)count * sizeof(float));
+                }
+            } else {
+                float *aos = alloc_f32((size_t)count * (size_t)nf);
+                for (int64_t idx = 0; idx < count; idx++) {
+                    for (int f = 0; f < nf; f++) {
+                        aos[idx * nf + f] = ref_cols[ref_col_off + f][idx];
+                    }
+                }
+                plan_streams[sbase] = aos;
+            }
+            ref_col_off += nf;
+        }
+
+        float ref_red[LAT_MAX_REDUCTIONS] = {0};
+        float plan_red[LAT_MAX_REDUCTIONS] = {0};
+
+        lat_eval_reference(mod, kernel_idx, ref_cols, scalars, ref_red, count);
+        lat_exec_plan(mod, &low, &comp, plan_streams, scalars, plan_red, count);
+
+        /* Verify table outputs */
+        double tol = pl->fma ? 1e-5 : 1e-6;
+        ref_col_off = 0;
+        for (int p = 0; p < k->param_count && out->passed; p++) {
+            if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+            int nf = mod->tables[k->params[p].table_idx].field_count;
+            int sbase = low.table_stream_base[p];
+            for (int f = 0; f < nf && out->passed; f++) {
+                for (int64_t idx = 0; idx < count; idx++) {
+                    float exp = ref_cols[ref_col_off + f][idx];
+                    float act = (pl->layouts[p] == LAT_LAYOUT_SOA)
+                                    ? plan_streams[sbase + f][idx]
+                                    : plan_streams[sbase][idx * nf + f];
+                    double abs_err = fabs((double)exp - (double)act);
+                    double rel_err = abs_err / (fabs((double)exp) + 1e-12);
+                    if (abs_err > out->max_abs_err) out->max_abs_err = abs_err;
+                    if (rel_err > out->max_rel_err) out->max_rel_err = rel_err;
+                    if (isnan(act) || (abs_err > tol && rel_err > tol)) {
+                        out->passed = false;
+                        out->fail_table = p;
+                        out->fail_field = f;
+                        out->fail_index = idx;
+                        out->expected = exp;
+                        out->actual = act;
+                        break;
+                    }
+                }
+            }
+            ref_col_off += nf;
+        }
+
+        /* Verify reduction outputs (summing thousands of f32s in SIMD/parallel order has ~1e-4 rel drift) */
+        for (int r = 0; r < k->reduce_param_count && out->passed; r++) {
+            float exp = ref_red[r];
+            float act = plan_red[r];
+            double abs_err = fabs((double)exp - (double)act);
+            double rel_err = abs_err / (fabs((double)exp) + 1e-12);
+            if (rel_err > out->max_rel_err) out->max_rel_err = rel_err;
+            if (isnan(act) || (abs_err > 1e-4 && rel_err > 1e-4)) {
+                out->passed = false;
+                out->fail_table = -1;
+                out->fail_field = r;
+                out->fail_index = count;
+                out->expected = exp;
+                out->actual = act;
+            }
+        }
+
+        for (int c = 0; c < total_soa_cols; c++) free(ref_cols[c]);
+        free(ref_cols);
+        for (int s = 0; s < low.total_streams; s++) free(plan_streams[s]);
+        free(plan_streams);
+    }
+
+    lat_free_compiled(&comp);
+    return true;
+}
+
+static int count_flops_per_elem(const LatKernel *k) {
+    int flops = 0;
+    for (int i = 0; i < k->inst_count; i++) {
+        switch (k->insts[i].op) {
+            case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL:
+            case LAT_OP_DIV: case LAT_OP_MIN: case LAT_OP_MAX:
+            case LAT_OP_SQRT: case LAT_OP_CMP: case LAT_OP_EMIT_REDUCE:
+                flops += 1;
+                break;
+            case LAT_OP_FMA:
+                flops += 2;
+                break;
+            default:
+                break;
+        }
+    }
+    return flops;
+}
+
+static int count_mem_bytes_per_elem(const LatModule *mod, int kernel_idx, int plan_idx) {
+    const LatKernel *k = &mod->kernels[kernel_idx];
+    const LatPlan *pl = &mod->plans[plan_idx];
+    int bytes = 0;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+        int nf = mod->tables[k->params[p].table_idx].field_count;
+        if (pl->layouts[p] == LAT_LAYOUT_SOA) {
+            for (int f = 0; f < nf; f++) {
+                if (k->reads_mask[p] & (1u << f)) bytes += 4;
+                if (k->writes_mask[p] & (1u << f)) bytes += 4;
+            }
+        } else {
+            bool rd = (k->reads_mask[p] != 0);
+            bool wr = (k->writes_mask[p] != 0);
+            if (rd) bytes += nf * 4;
+            if (wr) bytes += nf * 4;
+        }
+    }
+    return bytes;
+}
+
+bool lat_run_bench(const LatModule *mod, int kernel_idx, int plan_idx,
+                   int64_t count, int iters, LatBenchResult *out) {
+    memset(out, 0, sizeof(*out));
+    out->plan_idx = plan_idx;
+    out->count = count;
+    out->iters = iters;
+
+    const LatKernel *k = &mod->kernels[kernel_idx];
+    const LatPlan *pl = &mod->plans[plan_idx];
+
+    LatLowered low;
+    if (!lat_lower_plan(mod, kernel_idx, plan_idx, &low)) return false;
+
+    LatCompiled comp;
+    if (!lat_compile_x64(&low, &comp)) return false;
+
+    out->compile_us = comp.compile_us;
+    out->code_bytes = comp.code_size;
+    out->threads = pl->parallel;
+    out->hoisted_vals = low.hoisted_reg_count;
+    out->hoisted_ptrs = low.hoisted_stream_count;
+
+    float scalars[LAT_MAX_PARAMS];
+    for (int s = 0; s < k->scalar_param_count; s++) {
+        scalars[s] = 0.016f + (float)s * 0.05f;
+    }
+
+    float **streams = (float **)calloc((size_t)low.total_streams, sizeof(float *));
+    uint32_t rng = 0xCAFEBABEu;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+        int nf = mod->tables[k->params[p].table_idx].field_count;
+        int sbase = low.table_stream_base[p];
+        if (pl->layouts[p] == LAT_LAYOUT_SOA) {
+            for (int f = 0; f < nf; f++) {
+                streams[sbase + f] = alloc_f32((size_t)count);
+                for (int64_t idx = 0; idx < count; idx++) {
+                    streams[sbase + f][idx] = rand_pos_f32(&rng);
+                }
+            }
+        } else {
+            streams[sbase] = alloc_f32((size_t)count * (size_t)nf);
+            for (int64_t idx = 0; idx < count * nf; idx++) {
+                streams[sbase][idx] = rand_pos_f32(&rng);
+            }
+        }
+    }
+
+    float reductions[LAT_MAX_REDUCTIONS] = {0};
+
+    /* Warmup */
+    lat_exec_plan(mod, &low, &comp, streams, scalars, reductions, count);
+
+    double best_ms = 1e30;
+    double sum_ms = 0.0;
+    for (int it = 0; it < iters; it++) {
+        double t0 = now_ms();
+        lat_exec_plan(mod, &low, &comp, streams, scalars, reductions, count);
+        double dt = now_ms() - t0;
+        if (dt < best_ms) best_ms = dt;
+        sum_ms += dt;
+    }
+
+    out->best_ms = best_ms;
+    out->avg_ms = sum_ms / (double)iters;
+    out->ns_per_elem = (best_ms * 1e6) / (double)count;
+
+    int bytes_per_elem = count_mem_bytes_per_elem(mod, kernel_idx, plan_idx);
+    int flops_per_elem = count_flops_per_elem(k);
+    double best_sec = best_ms * 1e-3;
+    out->gb_per_sec = ((double)count * (double)bytes_per_elem) / (best_sec * 1e9);
+    out->gflops = ((double)count * (double)flops_per_elem) / (best_sec * 1e9);
+
+    for (int s = 0; s < low.total_streams; s++) free(streams[s]);
+    free(streams);
+    lat_free_compiled(&comp);
+    return true;
+}

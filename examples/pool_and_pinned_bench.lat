@@ -1,0 +1,154 @@
+# High-ROI Benchmark & Verification:
+#   1. Persistent futex thread pool: 80 per-frame calls of parallel=1 vs parallel=8 (1M floats/frame)
+#   2. Pinned host memory (cuMemHostAlloc) + 2-stream async overlapped PCIe DMA + RTX 5070 Ti compute
+
+extern fn malloc(sz)
+extern fn free(ptr)
+extern fn gpu_alloc(bytes)
+extern fn gpu_free(ptr)
+extern fn gpu_alloc_pinned(bytes)
+extern fn gpu_free_pinned(ptr)
+extern fn gpu_h2d_async(dst, src, bytes, stream)
+extern fn gpu_d2h_async(dst, src, bytes, stream)
+extern fn gpu_stream_create()
+extern fn gpu_stream_destroy(stream)
+extern fn gpu_stream_sync(stream)
+extern fn gpu_set_stream(stream)
+extern fn clock_gettime(clk, ts)
+extern fn printf(fmt)
+
+table FrameBuf {
+    a: f32
+    b: f32
+}
+
+kernel frame_eq(f: table FrameBuf, gain: f32, bias: f32) {
+    f.b = f.a * gain + bias
+}
+
+plan cpu_1t for frame_eq { layout f = soa  vectorize = avx2  fma = on  stream_store = on }
+plan cpu_8t for frame_eq { layout f = soa  vectorize = avx2  fma = on  stream_store = on  parallel = 8 }
+plan gpu_eq for frame_eq { layout f = soa  target = ptx  workgroup = 256  fma = on  stream_store = on }
+
+fn main() {
+    # 1. Persistent Futex Thread Pool: 80 per-frame calls x 1,048,576 floats
+    let n = 1048576
+    let bytes = n * 4
+    let a = malloc(bytes + 64)
+    let b = malloc(bytes + 64)
+    let a_al = (a + 31) & -32
+    let b_al = (b + 31) & -32
+    let i = 0
+    while i < n {
+        store32(a_al + i * 4, f32_from_int(i & 255))
+        i = i + 1
+    }
+    let st: [2]i64
+    st[0] = a_al
+    st[1] = b_al
+    let sc: [2]u32
+    store32(sc + 0, 2.0)
+    store32(sc + 4, 5.0)
+
+    # Warmup both
+    cpu_1t(st, sc, 0, n)
+    cpu_8t(st, sc, 0, n)
+
+    let ts0: [2]i64
+    let ts1: [2]i64
+    clock_gettime(1, ts0)
+    let f = 0
+    while f < 80 {
+        cpu_1t(st, sc, 0, n)
+        f = f + 1
+    }
+    clock_gettime(1, ts1)
+    let us_1t = ((ts1[0] - ts0[0]) * 1000000000 + (ts1[1] - ts0[1])) / 1000
+
+    clock_gettime(1, ts0)
+    f = 0
+    while f < 80 {
+        cpu_8t(st, sc, 0, n)
+        f = f + 1
+    }
+    clock_gettime(1, ts1)
+    let us_8t = ((ts1[0] - ts0[0]) * 1000000000 + (ts1[1] - ts0[1])) / 1000
+
+    assert(f32_to_int(load32(b_al + 0 * 4)) == 5)
+    assert(f32_to_int(load32(b_al + 10 * 4)) == 25)
+    assert(f32_to_int(load32(b_al + (n - 1) * 4)) == 515)
+    printf("[Persistent Futex Pool: 80x 1M-float frames] 1T=%ld us  8T=%ld us  PASS!\n", us_1t, us_8t)
+    free(a)
+    free(b)
+
+    # 2. Pinned Host Memory + 2-Stream Async Overlapped PCIe DMA + RTX 5070 Ti Compute
+    #    16 chunks x 1M floats = 16M floats (64 MiB H2D + compute + 64 MiB D2H = 128 MiB PCIe!)
+    let chunks = 16
+    let c_elems = 1048576
+    let c_bytes = c_elems * 4
+    let h_in  = gpu_alloc_pinned(chunks * c_bytes)
+    let h_out = gpu_alloc_pinned(chunks * c_bytes)
+    i = 0
+    while i < chunks * c_elems {
+        store32(h_in + i * 4, f32_from_int(i & 127))
+        i = i + 1
+    }
+
+    let d_in0  = gpu_alloc(c_bytes)
+    let d_out0 = gpu_alloc(c_bytes)
+    let d_in1  = gpu_alloc(c_bytes)
+    let d_out1 = gpu_alloc(c_bytes)
+    let s0 = gpu_stream_create()
+    let s1 = gpu_stream_create()
+    let dst0: [2]i64
+    dst0[0] = d_in0
+    dst0[1] = d_out0
+    let dst1: [2]i64
+    dst1[0] = d_in1
+    dst1[1] = d_out1
+
+    # Warmup
+    gpu_h2d_async(d_in0, h_in, c_bytes, s0)
+    gpu_set_stream(s0)
+    gpu_eq(dst0, sc, 1, c_elems)
+    gpu_d2h_async(h_out, d_out0, c_bytes, s0)
+    gpu_stream_sync(s0)
+
+    clock_gettime(1, ts0)
+    let ch = 0
+    while ch < chunks {
+        let off = ch * c_bytes
+        if (ch & 1) == 0 {
+            gpu_h2d_async(d_in0, h_in + off, c_bytes, s0)
+            gpu_set_stream(s0)
+            gpu_eq(dst0, sc, 1, c_elems)
+            gpu_d2h_async(h_out + off, d_out0, c_bytes, s0)
+        } else {
+            gpu_h2d_async(d_in1, h_in + off, c_bytes, s1)
+            gpu_set_stream(s1)
+            gpu_eq(dst1, sc, 1, c_elems)
+            gpu_d2h_async(h_out + off, d_out1, c_bytes, s1)
+        }
+        ch = ch + 1
+    }
+    gpu_stream_sync(s0)
+    gpu_stream_sync(s1)
+    clock_gettime(1, ts1)
+    let us_gpu = ((ts1[0] - ts0[0]) * 1000000000 + (ts1[1] - ts0[1])) / 1000
+
+    assert(f32_to_int(load32(h_out + 0 * 4)) == 5)
+    assert(f32_to_int(load32(h_out + 10 * 4)) == 25)
+    assert(f32_to_int(load32(h_out + (chunks * c_elems - 1) * 4)) == 259)
+    printf("[Pinned DMA + 2-Stream Async RTX 5070 Ti: 128 MiB round-trip + compute] %ld us  PASS!\n", us_gpu)
+
+    gpu_set_stream(0)
+    gpu_stream_destroy(s0)
+    gpu_stream_destroy(s1)
+    gpu_free(d_in0)
+    gpu_free(d_out0)
+    gpu_free(d_in1)
+    gpu_free(d_out1)
+    gpu_free_pinned(h_in)
+    gpu_free_pinned(h_out)
+    return 0
+}

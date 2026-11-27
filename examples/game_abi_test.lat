@@ -1,0 +1,85 @@
+# =============================================================================
+# Dawn of Omens / Game-ABI Test:
+#   - XMM C ABI calls to libm (sinf, cosf, atan2f, sqrt)
+#   - Small structs passed BY VALUE to C (Vec2 = 8B, FRect = 16B like SDL_FRect)
+#   - Native f32 & f64 scalar arithmetic + variadic printf with f64
+#   - enum + switch dispatch
+# =============================================================================
+
+extern fn sinf(x: f32) -> f32
+extern fn cosf(x: f32) -> f32
+extern fn atan2f(y: f32, x: f32) -> f32
+extern fn sqrt(x: f64) -> f64
+extern fn c_vec2_dot(a: val_f32x2, b: val_f32x2) -> f32
+extern fn c_rect_area(r: val_f32x4) -> f32
+extern fn printf(fmt: ptr, a: f64, b: f64, c: i64, d: i64, e: i64, ...) -> i32
+
+enum GameState {
+    STATE_MENU = 0,
+    STATE_FIELD,
+    STATE_COMBAT,
+    STATE_PAUSED
+}
+
+struct Vec2 {
+    x: f32
+    y: f32
+}
+
+struct FRect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+fn state_tick_rate(st) {
+    switch st {
+        case STATE_MENU: { return 30 }
+        case STATE_FIELD: { return 60 }
+        case STATE_COMBAT: { return 120 }
+        default: { return 15 }
+    }
+    return 0
+}
+
+fn main(argc, argv) {
+    # 1. Verify enum + switch
+    assert(state_tick_rate(STATE_MENU) == 30)
+    assert(state_tick_rate(STATE_FIELD) == 60)
+    assert(state_tick_rate(STATE_COMBAT) == 120)
+    assert(state_tick_rate(STATE_PAUSED) == 15)
+
+    # 2. Verify XMM C ABI calls to libm: sin^2(1.0) + cos^2(1.0) == 1.0
+    let s = sinf(1.0)
+    let c = cosf(1.0)
+    let pyth = f32_add(f32_mul(s, s), f32_mul(c, c))
+    let pyth_int = f32_to_int(f32_mul(pyth, 1000.0))
+    assert(pyth_int >= 999 && pyth_int <= 1000)
+
+    # 3. Verify f64 sqrt(2.0) ~ 1.4142
+    let two_d = f64_from_int(2)
+    let r2 = sqrt(two_d)
+    let r2_milli = f64_to_int(f64_mul(r2, f64_from_int(1000)))
+    assert(r2_milli == 1414)
+
+    # 4. Verify small structs passed BY VALUE to C (Vec2 8B + FRect 16B)
+    let a_mem: [8]u8
+    let b_mem: [8]u8
+    let a: Vec2 = a_mem
+    let b: Vec2 = b_mem
+    a->x = 3.0  a->y = 4.0
+    b->x = 2.0  b->y = 5.0
+    let dot = c_vec2_dot(a, b)   # 3*2 + 4*5 = 26.0
+    assert(f32_to_int(dot) == 26)
+
+    let r_mem: [16]u8
+    let rect: FRect = r_mem
+    rect->x = 10.0  rect->y = 20.0  rect->w = 12.5  rect->h = 4.0
+    let area = c_rect_area(rect) # 12.5 * 4.0 = 50.0
+    assert(f32_to_int(area) == 50)
+
+    printf("[Game-ABI + XMM + ByVal + Switch] PASS! pyth=%.3f sqrt2=%.4f dot=%lld area=%lld combat_hz=%lld\n",
+           f64_from_f32(pyth), r2, f32_to_int(dot), f32_to_int(area), state_tick_rate(STATE_COMBAT))
+    return 0
+}

@@ -1,0 +1,86 @@
+# =============================================================================
+# Compute-heavy multi-table kernel: exercises sqrt, div, max, min, fma, abs
+# =============================================================================
+
+table OptionInput {
+    spot: f32
+    strike: f32
+    vol: f32
+    rate: f32
+    time: f32
+    pad0: f32
+    pad1: f32
+    pad2: f32
+}
+
+table OptionOutput {
+    intrinsic: f32
+    risk_adj: f32
+}
+
+kernel compute_payoff(in: table OptionInput, out: table OptionOutput, floor_vol: f32) {
+    require no_alias(in, out)
+    require count(in) == count(out)
+    require finite(floor_vol)
+
+    let v = max(in.vol, floor_vol)
+    let root_t = sqrt(in.time)
+    let sigma_t = v * root_t
+    let fwd = in.spot * (1.0 + in.rate * in.time)
+    let intrinsic = max(fwd - in.strike, 0.0)
+    let time_val = 0.39894228 * in.spot * sigma_t
+    let denom = 1.0 + abs(fwd - in.strike) / (in.spot * sigma_t + 0.001)
+
+    out.intrinsic = intrinsic
+    out.risk_adj = intrinsic + time_val / denom
+}
+
+plan scalar_aos for compute_payoff {
+    layout in = aos
+    layout out = aos
+    vectorize = scalar
+    unroll = 1
+    fma = off
+}
+
+plan scalar_soa for compute_payoff {
+    layout in = soa
+    layout out = soa
+    vectorize = scalar
+    unroll = 1
+    fma = off
+}
+
+plan avx2_soa for compute_payoff {
+    layout in = soa
+    layout out = soa
+    vectorize = avx2
+    unroll = 1
+    fma = on
+}
+
+plan avx2_soa_u2 for compute_payoff {
+    layout in = soa
+    layout out = soa
+    vectorize = avx2
+    unroll = 2
+    fma = on
+}
+
+plan avx2_soa_par4 for compute_payoff {
+    layout in = soa
+    layout out = soa
+    vectorize = avx2
+    unroll = 2
+    fma = on
+    parallel = 4
+}
+
+plan avx2_soa_par8 for compute_payoff {
+    layout in = soa
+    layout out = soa
+    vectorize = avx2
+    unroll = 2
+    fma = on
+    parallel = 8
+}

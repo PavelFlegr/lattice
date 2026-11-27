@@ -1,0 +1,15 @@
+; Strata-style Multi-Column Relational Schema + Foreign-Key Join + Atomic TX
+(rel Posts      (post_id:i64 score:i64 cat_id:i64) (inv (unique post_id)))
+(rel Categories (cat_id:i64 weight:i64)            (inv (unique cat_id)))
+
+(idx PostsById Posts      post_id -> score  (eff (reads Posts) no_alloc))
+(idx CatsById  Categories cat_id  -> weight (eff (reads Categories) no_alloc))
+
+; Foreign-key equi-join: sum(Posts.score * Categories.weight) ON Posts.cat_id (aux) == Categories.cat_id!
+(join PostWeightJoin PostsById CatsById mul_sum (on aux) (eff (reads Posts) (reads Categories) no_alloc))
+
+; Compiler-synthesized atomic spinlock upsert on PostsById
+(tx UpsertPost PostsById (eff (writes PostsById) atomic))
+
+(phys posts_btree -> PostsById btree_branchless (cap 1024))
+(phys cats_hash   -> CatsById  robin_hood_hash  (cap 1024))

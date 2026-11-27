@@ -1,0 +1,8 @@
+; Canonical Lattice S-expression Semantic Graph (~45% fewer tokens than JSON)
+(rel  Pages     (page_id:i64 lsn:i64 crc32:i32) (inv (unique page_id)))
+(idx  PagesById Pages page_id -> lsn            (eff (reads Pages) no_alloc))
+
+(phys pages_linear  -> PagesById linear_scan      (cap 16384))
+(phys pages_bsearch -> PagesById sorted_array     (cap 16384))
+(phys pages_btree   -> PagesById btree_branchless (cap 16384))
+(phys pages_hash    -> PagesById robin_hood_hash  (cap 16384))

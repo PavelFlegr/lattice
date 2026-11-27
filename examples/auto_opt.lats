@@ -1,0 +1,22 @@
+; Track B: Higher-Level Relational Optimization in `.lats`
+;   1. Cost-based `auto` physical strategy selection from `(workload ...)`
+;   2. Predicate pushdown on `(join ... (on aux) (where val >= 50))`
+;   3. Auto-wired O(1) incremental view maintenance via `(tx ... (updates CatTotals))`
+
+(rel Posts (post_id:i64 cat_id:i64 score:i64) (inv (unique post_id) (check val >= 0)))
+(rel Categories (cat_id:i64 weight:i64) (inv (unique cat_id)))
+
+(idx PostsById Posts post_id -> score)
+(idx CatsById Categories cat_id -> weight)
+
+; Range-heavy workload (60% range scans) -> auto-selects btree_branchless!
+(phys posts_auto -> PostsById auto (cap 64) (workload (rows 10000) (point_reads 40) (range_scans 60)))
+; Point-heavy workload (95% point reads) -> auto-selects robin_hood_hash!
+(phys cats_auto  -> CatsById  auto (cap 64) (workload (rows 10000) (point_reads 95) (range_scans 5)))
+
+; Predicate pushdown: filters left.val >= 50 BEFORE probing CatsById!
+(join HighWeightJoin PostsById CatsById mul_sum (on aux) (where val >= 50))
+
+; Incremental materialized group-by view automatically maintained by UpsertPostAuto!
+(view CatTotals PostsById (group-by aux) (agg sum) (eff incremental))
+(tx UpsertPostAuto PostsById (updates CatTotals) (eff atomic))

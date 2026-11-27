@@ -1,0 +1,193 @@
+# End-to-End Media / FFmpeg Batch 2 Test:
+#   1. AVX2 Vectorized 2-ch f32 AoS (interleaved stereo PCM)
+#   2. AVX2 Vectorized 4-ch f32 AoS (interleaved RGBA float)
+#   3. AVX2 Vectorized 4-ch u8 AoS (packed RGBA8 pixels)
+#   4. Native `parallel = 4` AVX2 plan lowered directly in unified_compiler.c
+#   5. 2D Strided Stencil Kernel `p.src[dx, dy]` (3x3 box blur with border clamp + AVX2 interior)
+
+table StereoPCM {
+    l: f32
+    r: f32
+}
+
+kernel stereo_gain(s: table StereoPCM, gl: f32, gr: f32) {
+    s.l = s.l * gl
+    s.r = s.r * gr
+}
+
+plan avx2_stereo_aos for stereo_gain { layout s = aos  vectorize = avx2 }
+
+table RgbaF32 {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+kernel rgba_scale(p: table RgbaF32, k: f32) {
+    p.r = p.r * k
+    p.b = p.b + 1.0
+}
+
+plan avx2_rgba_f32 for rgba_scale { layout p = aos  vectorize = avx2 }
+
+table RgbaU8 {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+kernel rgba8_boost(p: table RgbaU8, gain: f32) {
+    p.r = p.r * gain
+    p.g = p.g + 10.0
+}
+
+plan avx2_rgba_u8 for rgba8_boost { layout p = aos  vectorize = avx2 }
+
+table ParBuf {
+    x: f32
+    y: f32
+}
+
+kernel par_axpy(b: table ParBuf, a: f32) {
+    b.y = b.x * a + 1.0
+}
+
+plan avx2_par4 for par_axpy { layout b = soa  vectorize = avx2  fma = on  parallel = 4 }
+
+table Img2D {
+    src: f32
+    dst: f32
+}
+
+kernel blur3x3(img: table Img2D) {
+    let s = img.src[-1, -1] + img.src[0, -1] + img.src[1, -1]
+          + img.src[-1,  0] + img.src[0,  0] + img.src[1,  0]
+          + img.src[-1,  1] + img.src[0,  1] + img.src[1,  1]
+    img.dst = s
+}
+
+plan avx2_blur3x3 for blur3x3 { layout img = soa  vectorize = avx2 }
+
+@align(32) global STEREO_BUF[256]
+@align(32) global RGBA_F32_BUF[256]
+@align(32) global RGBA_U8_BUF[128]
+@align(32) global PAR_X[16448]
+@align(32) global PAR_Y[16448]
+@align(32) global IMG_SRC[1024]
+@align(32) global IMG_DST[1024]
+
+fn main() {
+    # 1. AVX2 2-channel f32 AoS (19 stereo frames = 2x8 AVX2 + 3 scalar tail)
+    let i = 0
+    while i < 19 {
+        store32(STEREO_BUF + i * 8 + 0, f32_from_int(i + 1))
+        store32(STEREO_BUF + i * 8 + 4, f32_from_int((i + 1) * 10))
+        i = i + 1
+    }
+    let s1: [1]i64
+    s1[0] = STEREO_BUF
+    let sc1: [2]u32
+    store32(sc1 + 0, 2.0)
+    store32(sc1 + 4, 3.0)
+    avx2_stereo_aos(s1, sc1, 0, 19)
+    assert(f32_to_int(load32(STEREO_BUF + 0 * 8 + 0)) == 2)
+    assert(f32_to_int(load32(STEREO_BUF + 0 * 8 + 4)) == 30)
+    assert(f32_to_int(load32(STEREO_BUF + 7 * 8 + 0)) == 16)
+    assert(f32_to_int(load32(STEREO_BUF + 7 * 8 + 4)) == 240)
+    assert(f32_to_int(load32(STEREO_BUF + 18 * 8 + 0)) == 38)
+    assert(f32_to_int(load32(STEREO_BUF + 18 * 8 + 4)) == 570)
+
+    # 2. AVX2 4-channel f32 AoS (11 RGBA pixels = 8 AVX2 + 3 scalar tail)
+    i = 0
+    while i < 11 {
+        store32(RGBA_F32_BUF + i * 16 + 0,  f32_from_int(i + 1))
+        store32(RGBA_F32_BUF + i * 16 + 4,  99.0)
+        store32(RGBA_F32_BUF + i * 16 + 8,  f32_from_int(i * 2))
+        store32(RGBA_F32_BUF + i * 16 + 12, 255.0)
+        i = i + 1
+    }
+    let s2: [1]i64
+    s2[0] = RGBA_F32_BUF
+    let sc2: [1]u32
+    store32(sc2, 5.0)
+    avx2_rgba_f32(s2, sc2, 0, 11)
+    assert(f32_to_int(load32(RGBA_F32_BUF + 0 * 16 + 0)) == 5)
+    assert(f32_to_int(load32(RGBA_F32_BUF + 0 * 16 + 4)) == 99)   # untouched G!
+    assert(f32_to_int(load32(RGBA_F32_BUF + 0 * 16 + 8)) == 1)
+    assert(f32_to_int(load32(RGBA_F32_BUF + 0 * 16 + 12)) == 255) # untouched A!
+    assert(f32_to_int(load32(RGBA_F32_BUF + 7 * 16 + 0)) == 40)
+    assert(f32_to_int(load32(RGBA_F32_BUF + 7 * 16 + 8)) == 15)
+    assert(f32_to_int(load32(RGBA_F32_BUF + 10 * 16 + 0)) == 55)
+    assert(f32_to_int(load32(RGBA_F32_BUF + 10 * 16 + 8)) == 21)
+
+    # 3. AVX2 4-channel u8 AoS (11 packed RGBA8 pixels)
+    i = 0
+    while i < 11 {
+        store8(RGBA_U8_BUF + i * 4 + 0, i * 20)
+        store8(RGBA_U8_BUF + i * 4 + 1, i * 10)
+        store8(RGBA_U8_BUF + i * 4 + 2, 77)
+        store8(RGBA_U8_BUF + i * 4 + 3, 255)
+        i = i + 1
+    }
+    let s3: [1]i64
+    s3[0] = RGBA_U8_BUF
+    let sc3: [1]u32
+    store32(sc3, 2.0)
+    avx2_rgba_u8(s3, sc3, 0, 11)
+    assert(load8(RGBA_U8_BUF + 1 * 4 + 0) == 40)   # 20*2
+    assert(load8(RGBA_U8_BUF + 1 * 4 + 1) == 20)   # 10+10
+    assert(load8(RGBA_U8_BUF + 1 * 4 + 2) == 77)   # untouched B!
+    assert(load8(RGBA_U8_BUF + 1 * 4 + 3) == 255)  # untouched A!
+    assert(load8(RGBA_U8_BUF + 7 * 4 + 0) == 255)  # 140*2 = 280 -> clamped 255!
+    assert(load8(RGBA_U8_BUF + 10 * 4 + 0) == 255) # scalar tail clamped 255!
+
+    # 4. Native `parallel = 4` AVX2 plan (4099 elements across 4 pthreads + scalar tail)
+    i = 0
+    while i < 4099 {
+        store32(PAR_X + i * 4, f32_from_int(i))
+        i = i + 1
+    }
+    let s4: [2]i64
+    s4[0] = PAR_X
+    s4[1] = PAR_Y
+    let sc4: [1]u32
+    store32(sc4, 3.0)
+    avx2_par4(s4, sc4, 0, 4099)
+    assert(f32_to_int(load32(PAR_Y + 0 * 4)) == 1)
+    assert(f32_to_int(load32(PAR_Y + 1024 * 4)) == 3073)
+    assert(f32_to_int(load32(PAR_Y + 2048 * 4)) == 6145)
+    assert(f32_to_int(load32(PAR_Y + 4098 * 4)) == 12295)
+
+    # 5. 2D Strided Stencil Kernel (12x6 image, stride=16, constant 2.0 everywhere -> 3x3 sum = 18.0;
+    #    center pixel (5, 2) = 100.0 -> neighbors of (5,2) get 18 + 98 = 116!)
+    let y = 0
+    while y < 6 {
+        let x = 0
+        while x < 16 {
+            store32(IMG_SRC + (y * 16 + x) * 4, 2.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    store32(IMG_SRC + (2 * 16 + 5) * 4, 100.0)
+    let s5: [2]i64
+    s5[0] = IMG_SRC
+    s5[1] = IMG_DST
+    avx2_blur3x3(s5, 0, 12, 6, 16)
+    # Border pixel (0, 0) clamped -> 9 * 2.0 = 18
+    assert(f32_to_int(load32(IMG_DST + (0 * 16 + 0) * 4)) == 18)
+    # Interior AVX2 pixel (5, 2) -> 8*2 + 100 = 116
+    assert(f32_to_int(load32(IMG_DST + (2 * 16 + 5) * 4)) == 116)
+    # Interior AVX2 neighbor (4, 2) -> 8*2 + 100 = 116
+    assert(f32_to_int(load32(IMG_DST + (2 * 16 + 4) * 4)) == 116)
+    # Interior AVX2 pixel (1, 1) far from impulse -> 18
+    assert(f32_to_int(load32(IMG_DST + (1 * 16 + 1) * 4)) == 18)
+    # Right border pixel (11, 5) -> 18
+    assert(f32_to_int(load32(IMG_DST + (5 * 16 + 11) * 4)) == 18)
+
+    let msg = "[FFmpeg Batch 2: AVX2 AoS (2f/4f/RGBA8) + Native parallel=4 + 2D Stencil] PASS!\n"
+    syscall3(1, 1, msg, 80)
+    return 0
+}

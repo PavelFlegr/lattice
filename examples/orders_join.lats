@@ -1,0 +1,22 @@
+; Direction B: Pure Post-C Relational Graph (Zero loops, zero mutexes, zero pointers!)
+; Declares Relations, Indexes, an Equi-Join Aggregation, an Atomic State Transition,
+; and competing Physical Realizations — synthesized directly to native x86-64.
+
+(rel Orders (order_id:i64 price:i64) (inv (unique order_id)))
+(rel Costs  (order_id:i64 cost:i64)  (inv (unique order_id)))
+
+(idx OrdersById Orders order_id -> price (eff (reads Orders) no_alloc))
+(idx CostsById  Costs  order_id -> cost  (eff (reads Costs)  no_alloc))
+
+; Relational Equi-Join: sum(Orders.price - Costs.cost) where Orders.order_id == Costs.order_id
+(join ProfitJoin OrdersById CostsById sub_sum (eff (reads Orders) (reads Costs) no_alloc))
+
+; Atomic State Transition: compiler synthesizes lock cmpxchg + pause + release automatically!
+(tx RecordOrder OrdersById (eff (writes OrdersById) atomic))
+
+; Physical Plane: swapping ONE strategy switches the entire join algorithm
+; (Nested-Loop O(N^2) -> B-Tree Index Join O(N log N) -> Hash Join O(N))!
+(phys costs_linear  -> CostsById linear_scan      (cap 16384))
+(phys costs_bsearch -> CostsById sorted_array     (cap 16384))
+(phys costs_btree   -> CostsById btree_branchless (cap 16384))
+(phys costs_hash    -> CostsById robin_hood_hash  (cap 16384))

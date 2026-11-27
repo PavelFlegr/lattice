@@ -1,0 +1,413 @@
+#define _GNU_SOURCE
+#include "lattice.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/*
+ * Direct Zero-Dependency AArch64 + ARM NEON 128-bit SIMD Machine Code Generator
+ *
+ * Emits raw ARMv8-A / AArch64 machine code (AAPCS64 ABI):
+ *   x0 = float **streams
+ *   x1 = const float *scalars
+ *   x2 = float *reductions
+ *   x3 = int64_t count
+ *
+ * Register plan (100% caller-saved, zero stack spills for <= 14 body regs!):
+ *   x4      = loop index i
+ *   x5      = vec_end = count & ~3
+ *   x6      = constant pool base (via PC-relative ADR)
+ *   x7      = address scratch
+ *   x8..x15 = up to 8 hoisted stream pointers
+ *   v0..v7, v16..v21 = mapped SSA registers 0..13 (all caller-saved!)
+ *   v30, v31 = NEON scratch registers
+ */
+
+typedef struct {
+    uint32_t *words;
+    size_t len;
+    size_t cap;
+    uint32_t consts[512];
+    int const_count;
+    bool oom;
+} ArmBuf;
+
+static void ab_init(ArmBuf *b) {
+    memset(b, 0, sizeof(*b));
+    b->cap = 512;
+    b->words = (uint32_t *)malloc(b->cap * sizeof(uint32_t));
+    if (!b->words) b->oom = true;
+}
+
+static void ab_emit(ArmBuf *b, uint32_t insn) {
+    if (b->oom) return;
+    if (b->len >= b->cap) {
+        size_t nc = b->cap * 2;
+        uint32_t *nw = (uint32_t *)realloc(b->words, nc * sizeof(uint32_t));
+        if (!nw) { b->oom = true; return; }
+        b->words = nw;
+        b->cap = nc;
+    }
+    b->words[b->len++] = insn;
+}
+
+static int ab_add_f32(ArmBuf *b, float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    for (int i = 0; i < b->const_count; i++) {
+        if (b->consts[i] == bits) return i;
+    }
+    if (b->const_count < 512) {
+        b->consts[b->const_count] = bits;
+        return b->const_count++;
+    }
+    return 0;
+}
+
+/* Map sema reg 0..13 -> caller-saved AArch64 NEON reg (v0..v7, v16..v21) */
+static int map_vreg(int r) {
+    if (r < 0) return 30;
+    return (r < 8) ? r : (r + 8);
+}
+
+static double arm_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+/* AArch64 instruction encoders */
+static uint32_t a64_ldr_x_uoff(int rt, int rn, int off_bytes) {
+    return 0xF9400000u | (((uint32_t)(off_bytes / 8) & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
+}
+static uint32_t a64_add_x_imm(int rd, int rn, uint32_t imm12) {
+    return 0x91000000u | ((imm12 & 0xFFFu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t a64_add_x_lsl(int rd, int rn, int rm, int shift) {
+    return 0x8B000000u | ((uint32_t)rm << 16) | (((uint32_t)shift & 0x3Fu) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t a64_cmp_x(int rn, int rm) {
+    return 0xEB00001Fu | ((uint32_t)rm << 16) | ((uint32_t)rn << 5);
+}
+static uint32_t a64_b_cond(int cond, int32_t rel_words) {
+    return 0x54000000u | (((uint32_t)rel_words & 0x7FFFFu) << 5) | ((uint32_t)cond & 0xFu);
+}
+static uint32_t a64_adr(int rd, int32_t byte_off) {
+    uint32_t u = (uint32_t)byte_off;
+    return 0x10000000u | ((u & 3u) << 29) | (((u >> 2) & 0x7FFFFu) << 5) | (uint32_t)rd;
+}
+static uint32_t a64_mov_v16b(int rd, int rn) {
+    return 0x4EA01C00u | ((uint32_t)rn << 16) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t a64_ld1r_4s(int rt, int rn) {
+    return 0x4D40C800u | ((uint32_t)rn << 5) | (uint32_t)rt;
+}
+
+static int get_stream_xreg(ArmBuf *b, int sslot) {
+    if (sslot < 8) return 8 + sslot;
+    ab_emit(b, a64_ldr_x_uoff(7, 0, sslot * 8));
+    return 7;
+}
+
+static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
+    const LatInst *in = &low->insts[i];
+    if (in->dead || in->hoisted) return;
+
+    const LatKernel *k = &low->mod->kernels[low->kernel_idx];
+    int rd = map_vreg(low->reg_of[i]);
+
+    switch (in->op) {
+        case LAT_OP_CONST_F32: {
+            int cidx = ab_add_f32(b, in->imm_f32);
+            ab_emit(b, a64_add_x_imm(7, 6, (uint32_t)(cidx * 4)));
+            if (neon) ab_emit(b, a64_ld1r_4s(rd, 7));
+            else ab_emit(b, 0xBD400000u | (7u << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_LOAD_SCALAR: {
+            ab_emit(b, a64_add_x_imm(7, 1, (uint32_t)(in->arg0 * 4)));
+            if (neon) ab_emit(b, a64_ld1r_4s(rd, 7));
+            else ab_emit(b, 0xBD400000u | (7u << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_LOAD_FIELD: {
+            int pidx = in->arg0, fidx = in->arg1;
+            LatScalarType ft = low->mod->tables[k->params[pidx].table_idx].fields[fidx].type;
+            int sslot = low->table_stream_base[pidx] + fidx;
+            int base = get_stream_xreg(b, sslot);
+            int shift = (ft == LAT_TYPE_U8) ? 0 : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 1 : 2;
+            ab_emit(b, a64_add_x_lsl(7, base, 4, shift));
+            if (ft == LAT_TYPE_U8) {
+                if (neon) {
+                    /* ldr s_rd, [x7]; uxtl v_rd.8h, v_rd.8b; uxtl v_rd.4s, v_rd.4h; ucvtf v_rd.4s, v_rd.4s */
+                    ab_emit(b, 0xBD400000u | (7u << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x2F08A400u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x2F10A400u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x6E21D800u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                } else {
+                    /* ldrb w7, [x7]; ucvtf s_rd, w7 */
+                    ab_emit(b, 0x39400000u | (7u << 5) | 7u);
+                    ab_emit(b, 0x1E230000u | (7u << 5) | (uint32_t)rd);
+                }
+            } else if (ft == LAT_TYPE_U16) {
+                if (neon) {
+                    /* ldr d_rd, [x7]; uxtl v_rd.4s, v_rd.4h; ucvtf v_rd.4s, v_rd.4s */
+                    ab_emit(b, 0xFD400000u | (7u << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x2F10A400u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x6E21D800u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                } else {
+                    ab_emit(b, 0x79400000u | (7u << 5) | 7u);
+                    ab_emit(b, 0x1E230000u | (7u << 5) | (uint32_t)rd);
+                }
+            } else if (ft == LAT_TYPE_I16) {
+                if (neon) {
+                    /* ldr d_rd, [x7]; sxtl v_rd.4s, v_rd.4h; scvtf v_rd.4s, v_rd.4s */
+                    ab_emit(b, 0xFD400000u | (7u << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x0F10A400u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x4E21D800u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                } else {
+                    ab_emit(b, 0x79C00000u | (7u << 5) | 7u); /* ldrsh w7, [x7] */
+                    ab_emit(b, 0x1E220000u | (7u << 5) | (uint32_t)rd); /* scvtf s_rd, w7 */
+                }
+            } else if (ft == LAT_TYPE_I32) {
+                if (neon) {
+                    ab_emit(b, 0x3DC00000u | (7u << 5) | (uint32_t)rd);
+                    ab_emit(b, 0x4E21D800u | ((uint32_t)rd << 5) | (uint32_t)rd);
+                } else {
+                    ab_emit(b, 0xB9400000u | (7u << 5) | 7u);
+                    ab_emit(b, 0x1E220000u | (7u << 5) | (uint32_t)rd);
+                }
+            } else {
+                if (neon) ab_emit(b, 0x3DC00000u | (7u << 5) | (uint32_t)rd); /* ldr q_rd, [x7] */
+                else ab_emit(b, 0xBD400000u | (7u << 5) | (uint32_t)rd);      /* ldr s_rd, [x7] */
+            }
+            break;
+        }
+        case LAT_OP_STORE_FIELD: {
+            int pidx = in->arg0, fidx = in->arg1;
+            LatScalarType ft = low->mod->tables[k->params[pidx].table_idx].fields[fidx].type;
+            int val = map_vreg(low->reg_of[in->arg2]);
+            int sslot = low->table_stream_base[pidx] + fidx;
+            int base = get_stream_xreg(b, sslot);
+            int shift = (ft == LAT_TYPE_U8) ? 0 : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 1 : 2;
+            ab_emit(b, a64_add_x_lsl(7, base, 4, shift));
+
+            if (low->where_inst >= 0 && ft == LAT_TYPE_F32) {
+                int mask = map_vreg(low->reg_of[low->where_inst]);
+                ab_emit(b, a64_mov_v16b(31, mask));
+                if (neon) ab_emit(b, 0x3DC00000u | (7u << 5) | 30u);
+                else ab_emit(b, 0xBD400000u | (7u << 5) | 30u);
+                /* bsl v31.16b, val.16b, v30.16b */
+                ab_emit(b, 0x6E601C00u | (30u << 16) | ((uint32_t)val << 5) | 31u);
+                val = 31;
+            }
+
+            if (ft == LAT_TYPE_U8) {
+                if (neon) {
+                    /* fcvtnu v30.4s, val.4s; uqxtn v30.4h, v30.4s; uqxtn v30.8b, v30.8h; str s30, [x7] */
+                    ab_emit(b, 0x6E21A800u | ((uint32_t)val << 5) | 30u);
+                    ab_emit(b, 0x2E614800u | (30u << 5) | 30u);
+                    ab_emit(b, 0x2E214800u | (30u << 5) | 30u);
+                    ab_emit(b, 0xBD000000u | (7u << 5) | 30u);
+                } else {
+                    /* fcvtnu v30.4s, val.4s; uqxtn v30.4h, v30.4s; uqxtn v30.8b, v30.8h; str b30, [x7] */
+                    ab_emit(b, 0x6E21A800u | ((uint32_t)val << 5) | 30u);
+                    ab_emit(b, 0x2E614800u | (30u << 5) | 30u);
+                    ab_emit(b, 0x2E214800u | (30u << 5) | 30u);
+                    ab_emit(b, 0x3D000000u | (7u << 5) | 30u);
+                }
+            } else if (ft == LAT_TYPE_U16) {
+                ab_emit(b, 0x6E21A800u | ((uint32_t)val << 5) | 30u);
+                ab_emit(b, 0x2E614800u | (30u << 5) | 30u);
+                if (neon) ab_emit(b, 0xFD000000u | (7u << 5) | 30u); /* str d30, [x7] */
+                else ab_emit(b, 0x7D000000u | (7u << 5) | 30u);      /* str h30, [x7] */
+            } else if (ft == LAT_TYPE_I16) {
+                ab_emit(b, 0x4E21A800u | ((uint32_t)val << 5) | 30u); /* fcvtns v30.4s, val.4s */
+                ab_emit(b, 0x0E614800u | (30u << 5) | 30u);           /* sqxtn v30.4h, v30.4s */
+                if (neon) ab_emit(b, 0xFD000000u | (7u << 5) | 30u);
+                else ab_emit(b, 0x7D000000u | (7u << 5) | 30u);
+            } else if (ft == LAT_TYPE_I32) {
+                ab_emit(b, 0x4E21A800u | ((uint32_t)val << 5) | 30u);
+                if (neon) ab_emit(b, 0x3D800000u | (7u << 5) | 30u);
+                else ab_emit(b, 0xBD000000u | (7u << 5) | 30u);
+            } else {
+                if (neon) ab_emit(b, 0x3D800000u | (7u << 5) | (uint32_t)val); /* str q_val, [x7] */
+                else ab_emit(b, 0xBD000000u | (7u << 5) | (uint32_t)val);      /* str s_val, [x7] */
+            }
+            break;
+        }
+        case LAT_OP_ADD:
+        case LAT_OP_SUB:
+        case LAT_OP_MUL:
+        case LAT_OP_DIV:
+        case LAT_OP_MIN:
+        case LAT_OP_MAX: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            int rm = map_vreg(low->reg_of[in->arg1]);
+            uint32_t op = 0;
+            if (neon) {
+                if (in->op == LAT_OP_ADD) op = 0x4E20D400u;
+                else if (in->op == LAT_OP_SUB) op = 0x4EA0D400u;
+                else if (in->op == LAT_OP_MUL) op = 0x6E20DC00u;
+                else if (in->op == LAT_OP_DIV) op = 0x6E20FC00u;
+                else if (in->op == LAT_OP_MIN) op = 0x4EA0F400u;
+                else op = 0x4E20F400u;
+            } else {
+                if (in->op == LAT_OP_ADD) op = 0x1E202800u;
+                else if (in->op == LAT_OP_SUB) op = 0x1E203800u;
+                else if (in->op == LAT_OP_MUL) op = 0x1E200800u;
+                else if (in->op == LAT_OP_DIV) op = 0x1E201800u;
+                else if (in->op == LAT_OP_MIN) op = 0x1E205800u;
+                else op = 0x1E204800u;
+            }
+            ab_emit(b, op | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_NEG: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            ab_emit(b, (neon ? 0x6EA0F800u : 0x1E214000u) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_ABS: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            ab_emit(b, (neon ? 0x4EA0F800u : 0x1E20C000u) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_SQRT: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            ab_emit(b, (neon ? 0x6EA1F800u : 0x1E21C000u) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_FMA: {
+            int ra = map_vreg(low->reg_of[in->arg0]);
+            int rb = map_vreg(low->reg_of[in->arg1]);
+            int rc = map_vreg(low->reg_of[in->arg2]);
+            if (neon) {
+                if (rd != rc) ab_emit(b, a64_mov_v16b(rd, rc));
+                ab_emit(b, 0x4E20CC00u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)rd);
+            } else {
+                /* fmadd sd, sa, sb, sc */
+                ab_emit(b, 0x1F000000u | ((uint32_t)rb << 16) | ((uint32_t)rc << 10) | ((uint32_t)ra << 5) | (uint32_t)rd);
+            }
+            break;
+        }
+        case LAT_OP_CMP: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            int rm = map_vreg(low->reg_of[in->arg1]);
+            /* Use 4S vector compare for both neon and scalar (lane 0 holds 32-bit mask!) */
+            if (in->arg2 == LAT_CMP_GT) {
+                ab_emit(b, 0x6EA0E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            } else if (in->arg2 == LAT_CMP_GE) {
+                ab_emit(b, 0x6E20E400u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            } else if (in->arg2 == LAT_CMP_LT) {
+                ab_emit(b, 0x6EA0E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)rd);
+            } else { /* LE */
+                ab_emit(b, 0x6E20E400u | ((uint32_t)rn << 16) | ((uint32_t)rm << 5) | (uint32_t)rd);
+            }
+            break;
+        }
+        case LAT_OP_MASK_AND: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            int rm = map_vreg(low->reg_of[in->arg1]);
+            ab_emit(b, 0x4E201C00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            break;
+        }
+        case LAT_OP_MASK_OR: {
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            int rm = map_vreg(low->reg_of[in->arg1]);
+            ab_emit(b, 0x4EA01C00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+            break;
+        }
+        default: break;
+    }
+}
+
+bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
+    double t0 = arm_now_us();
+    memset(out, 0, sizeof(*out));
+
+    const LatPlan *pl = &low->mod->plans[low->plan_idx];
+    bool neon = (pl->vec_mode == LAT_VEC_AVX2); /* vectorize = avx2|neon -> 4-wide NEON */
+
+    ArmBuf b;
+    ab_init(&b);
+
+    /* adr x6, cpool (patched at end) */
+    size_t adr_idx = b.len;
+    ab_emit(&b, 0x10000006u);
+
+    /* Hoist up to 8 stream pointers into x8..x15 */
+    int n_hoist = low->total_streams < 8 ? low->total_streams : 8;
+    for (int s = 0; s < n_hoist; s++) {
+        ab_emit(&b, a64_ldr_x_uoff(8 + s, 0, s * 8));
+    }
+
+    /* Hoist loop-invariant scalars & constants (ld1r broadcasts to all 4 lanes -> valid in scalar tail too!) */
+    for (int i = 0; i < low->inst_count; i++) {
+        const LatInst *in = &low->insts[i];
+        if (in->dead || !in->hoisted) continue;
+        int rd = map_vreg(low->reg_of[i]);
+        if (in->op == LAT_OP_LOAD_SCALAR) {
+            ab_emit(&b, a64_add_x_imm(7, 1, (uint32_t)(in->arg0 * 4)));
+            ab_emit(&b, a64_ld1r_4s(rd, 7));
+        } else if (in->op == LAT_OP_CONST_F32) {
+            int cidx = ab_add_f32(&b, in->imm_f32);
+            ab_emit(&b, a64_add_x_imm(7, 6, (uint32_t)(cidx * 4)));
+            ab_emit(&b, a64_ld1r_4s(rd, 7));
+        }
+    }
+
+    /* x4 = 0 (idx) */
+    ab_emit(&b, 0xD2800004u); /* movz x4, #0 */
+
+    if (neon) {
+        /* x5 = x3 & ~3 (and x5, x3, #0xfffffffffffffffc: N=1, immr=62, imms=61) */
+        ab_emit(&b, 0x927EF465u);
+        ab_emit(&b, a64_cmp_x(4, 5));
+        size_t skip_vec = b.len;
+        ab_emit(&b, 0); /* b.ge tail */
+
+        size_t vec_top = b.len;
+        for (int i = 0; i < low->inst_count; i++) emit_arm_inst(&b, low, i, true);
+        ab_emit(&b, a64_add_x_imm(4, 4, 4));
+        ab_emit(&b, a64_cmp_x(4, 5));
+        ab_emit(&b, a64_b_cond(0xB, (int32_t)vec_top - (int32_t)b.len)); /* b.lt vec_top */
+
+        b.words[skip_vec] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_vec); /* b.ge */
+    }
+
+    /* Scalar tail loop: while x4 < x3 */
+    ab_emit(&b, a64_cmp_x(4, 3));
+    size_t skip_tail = b.len;
+    ab_emit(&b, 0); /* b.ge done */
+
+    size_t tail_top = b.len;
+    for (int i = 0; i < low->inst_count; i++) emit_arm_inst(&b, low, i, false);
+    ab_emit(&b, a64_add_x_imm(4, 4, 1));
+    ab_emit(&b, a64_cmp_x(4, 3));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)tail_top - (int32_t)b.len));
+
+    b.words[skip_tail] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_tail);
+
+    /* ret */
+    ab_emit(&b, 0xD65F03C0u);
+
+    /* Constant pool right after ret (4-byte aligned naturally!) */
+    size_t cpool_idx = b.len;
+    b.words[adr_idx] = a64_adr(6, (int32_t)((cpool_idx - adr_idx) * 4));
+    for (int i = 0; i < b.const_count; i++) ab_emit(&b, b.consts[i]);
+
+    if (b.oom) { free(b.words); return false; }
+    out->code_size = b.len * 4;
+    out->code = (uint8_t *)malloc(out->code_size);
+    if (!out->code) { free(b.words); return false; }
+    memcpy(out->code, b.words, out->code_size);
+    out->mmap_size = 0; /* heap-allocated, not mmap'd */
+    out->fn = NULL;
+    out->compile_us = arm_now_us() - t0;
+    free(b.words);
+    return true;
+}

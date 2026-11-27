@@ -1,0 +1,86 @@
+# =============================================================================
+# Predicated Filtering (where) + Reductions (sum, max, min) + Parallel Plans
+# Updates only heavy particles (mass > min_mass) and computes kinetic energy
+# sum and max speed across active particles in a single branchless SIMD pass.
+# =============================================================================
+
+table Body {
+    px: f32
+    py: f32
+    vx: f32
+    vy: f32
+    mass: f32
+    energy: f32
+}
+
+kernel filtered_step(
+    b: table Body,
+    dt: f32,
+    min_mass: f32,
+    total_ke: reduce sum,
+    max_speed: reduce max,
+    min_energy: reduce min
+) {
+    require no_alias(b)
+    require finite(dt)
+    require finite(min_mass)
+    require count(b) >= 0
+
+    where b.mass > min_mass
+
+    let v2 = b.vx * b.vx + b.vy * b.vy
+    let spd = sqrt(v2)
+    let ke = 0.5 * b.mass * v2
+
+    b.px = b.px + b.vx * dt
+    b.py = b.py + b.vy * dt
+    b.energy = ke
+
+    emit total_ke = ke
+    emit max_speed = spd
+    emit min_energy = ke
+}
+
+plan scalar_aos for filtered_step {
+    layout b = aos
+    vectorize = scalar
+    unroll = 1
+    fma = off
+}
+
+plan scalar_soa for filtered_step {
+    layout b = soa
+    vectorize = scalar
+    unroll = 1
+    fma = off
+}
+
+plan avx2_soa for filtered_step {
+    layout b = soa
+    vectorize = avx2
+    unroll = 1
+    fma = on
+}
+
+plan avx2_soa_u2 for filtered_step {
+    layout b = soa
+    vectorize = avx2
+    unroll = 2
+    fma = on
+}
+
+plan avx2_soa_par4 for filtered_step {
+    layout b = soa
+    vectorize = avx2
+    unroll = 2
+    fma = on
+    parallel = 4
+}
+
+plan avx2_soa_par8 for filtered_step {
+    layout b = soa
+    vectorize = avx2
+    unroll = 2
+    fma = on
+    parallel = 8
+}

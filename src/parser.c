@@ -1,0 +1,1120 @@
+#include "lattice.h"
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void lat_add_diag(LatModule *mod, int line, int col, const char *fmt, ...) {
+    if (mod->diag_count >= LAT_MAX_DIAGS) return;
+    LatDiag *d = &mod->diags[mod->diag_count++];
+    d->line = line;
+    d->col = col;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(d->message, sizeof(d->message), fmt, ap);
+    va_end(ap);
+}
+
+typedef enum {
+    TOK_EOF = 0,
+    TOK_IDENT,
+    TOK_NUMBER,
+    TOK_LBRACE,
+    TOK_RBRACE,
+    TOK_LPAREN,
+    TOK_RPAREN,
+    TOK_LBRACK,
+    TOK_RBRACK,
+    TOK_COLON,
+    TOK_COMMA,
+    TOK_DOT,
+    TOK_EQ,
+    TOK_EQEQ,
+    TOK_LT,
+    TOK_LE,
+    TOK_GT,
+    TOK_GE,
+    TOK_PLUS,
+    TOK_MINUS,
+    TOK_STAR,
+    TOK_SLASH,
+    TOK_AMPAMP,
+    TOK_PIPEPIPE,
+} TokKind;
+
+typedef struct {
+    TokKind kind;
+    char text[LAT_MAX_NAME];
+    double num_val;
+    int line;
+    int col;
+} Token;
+
+typedef struct {
+    const char *src;
+    size_t pos;
+    int line;
+    int col;
+    Token cur;
+    LatModule *mod;
+} Parser;
+
+static void copy_name(char dst[LAT_MAX_NAME], const char *src) {
+    size_t len = strlen(src);
+    if (len >= LAT_MAX_NAME) len = LAT_MAX_NAME - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void skip_ws_and_comments(Parser *p) {
+    for (;;) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            p->pos++;
+            p->col++;
+        } else if (c == '\n') {
+            p->pos++;
+            p->line++;
+            p->col = 1;
+        } else if (c == '#' || (c == '/' && p->src[p->pos + 1] == '/')) {
+            while (p->src[p->pos] && p->src[p->pos] != '\n') {
+                p->pos++;
+                p->col++;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+static void next_token(Parser *p) {
+    skip_ws_and_comments(p);
+    Token *t = &p->cur;
+    t->text[0] = '\0';
+    t->num_val = 0.0;
+    t->line = p->line;
+    t->col = p->col;
+
+    char c = p->src[p->pos];
+    if (c == '\0') {
+        t->kind = TOK_EOF;
+        return;
+    }
+
+    if (isalpha((unsigned char)c) || c == '_') {
+        size_t n = 0;
+        while (isalnum((unsigned char)p->src[p->pos]) || p->src[p->pos] == '_') {
+            if (n + 1 < LAT_MAX_NAME) t->text[n++] = p->src[p->pos];
+            p->pos++;
+            p->col++;
+        }
+        t->text[n] = '\0';
+        t->kind = TOK_IDENT;
+        return;
+    }
+
+    if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)p->src[p->pos + 1]))) {
+        const char *start = p->src + p->pos;
+        char *end = NULL;
+        t->num_val = strtod(start, &end);
+        size_t len = (size_t)(end - start);
+        size_t copy = len < LAT_MAX_NAME - 1 ? len : LAT_MAX_NAME - 1;
+        memcpy(t->text, start, copy);
+        t->text[copy] = '\0';
+        p->pos += len;
+        p->col += (int)len;
+        t->kind = TOK_NUMBER;
+        return;
+    }
+
+    p->pos++;
+    p->col++;
+    switch (c) {
+        case '{': t->kind = TOK_LBRACE; strcpy(t->text, "{"); return;
+        case '}': t->kind = TOK_RBRACE; strcpy(t->text, "}"); return;
+        case '(': t->kind = TOK_LPAREN; strcpy(t->text, "("); return;
+        case ')': t->kind = TOK_RPAREN; strcpy(t->text, ")"); return;
+        case '[': t->kind = TOK_LBRACK; strcpy(t->text, "["); return;
+        case ']': t->kind = TOK_RBRACK; strcpy(t->text, "]"); return;
+        case ':': t->kind = TOK_COLON;  strcpy(t->text, ":"); return;
+        case ',': t->kind = TOK_COMMA;  strcpy(t->text, ","); return;
+        case '.': t->kind = TOK_DOT;    strcpy(t->text, "."); return;
+        case '+': t->kind = TOK_PLUS;   strcpy(t->text, "+"); return;
+        case '-': t->kind = TOK_MINUS;  strcpy(t->text, "-"); return;
+        case '*': t->kind = TOK_STAR;   strcpy(t->text, "*"); return;
+        case '/': t->kind = TOK_SLASH;  strcpy(t->text, "/"); return;
+        case '=':
+            if (p->src[p->pos] == '=') {
+                p->pos++; p->col++;
+                t->kind = TOK_EQEQ; strcpy(t->text, "==");
+            } else {
+                t->kind = TOK_EQ; strcpy(t->text, "=");
+            }
+            return;
+        case '<':
+            if (p->src[p->pos] == '=') {
+                p->pos++; p->col++;
+                t->kind = TOK_LE; strcpy(t->text, "<=");
+            } else {
+                t->kind = TOK_LT; strcpy(t->text, "<");
+            }
+            return;
+        case '>':
+            if (p->src[p->pos] == '=') {
+                p->pos++; p->col++;
+                t->kind = TOK_GE; strcpy(t->text, ">=");
+            } else {
+                t->kind = TOK_GT; strcpy(t->text, ">");
+            }
+            return;
+        case '&':
+            if (p->src[p->pos] == '&') {
+                p->pos++; p->col++;
+                t->kind = TOK_AMPAMP; strcpy(t->text, "&&");
+                return;
+            }
+            break;
+        case '|':
+            if (p->src[p->pos] == '|') {
+                p->pos++; p->col++;
+                t->kind = TOK_PIPEPIPE; strcpy(t->text, "||");
+                return;
+            }
+            break;
+        default:
+            break;
+    }
+
+    lat_add_diag(p->mod, t->line, t->col, "unexpected character '%c'", c);
+    t->kind = TOK_EOF;
+}
+
+static bool accept_kw(Parser *p, const char *kw) {
+    if (p->cur.kind == TOK_IDENT && strcmp(p->cur.text, kw) == 0) {
+        next_token(p);
+        return true;
+    }
+    return false;
+}
+
+static bool expect_tok(Parser *p, TokKind kind, const char *what) {
+    if (p->cur.kind != kind) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col,
+                     "expected %s, got '%s'", what,
+                     p->cur.kind == TOK_EOF ? "<eof>" : p->cur.text);
+        return false;
+    }
+    next_token(p);
+    return true;
+}
+
+static bool expect_ident(Parser *p, char out[LAT_MAX_NAME], const char *what) {
+    if (p->cur.kind != TOK_IDENT) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col,
+                     "expected %s, got '%s'", what,
+                     p->cur.kind == TOK_EOF ? "<eof>" : p->cur.text);
+        return false;
+    }
+    copy_name(out, p->cur.text);
+    next_token(p);
+    return true;
+}
+
+typedef struct {
+    char name[LAT_MAX_NAME];
+    int32_t inst_idx;
+} LocalBind;
+
+typedef struct {
+    LocalBind items[LAT_MAX_LOCALS];
+    int count;
+} LocalScope;
+
+static int32_t lookup_local(const LocalScope *s, const char *name) {
+    for (int i = s->count - 1; i >= 0; i--) {
+        if (strcmp(s->items[i].name, name) == 0) return s->items[i].inst_idx;
+    }
+    return -1;
+}
+
+static int find_param(const LatKernel *k, const char *name) {
+    for (int i = 0; i < k->param_count; i++) {
+        if (strcmp(k->params[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_field(const LatTable *t, const char *name) {
+    for (int i = 0; i < t->field_count; i++) {
+        if (strcmp(t->fields[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int32_t emit_inst(Parser *p, LatKernel *k, LatOp op,
+                         int32_t a0, int32_t a1, int32_t a2, float imm, int line) {
+    if (k->inst_count >= LAT_MAX_INSTS) {
+        lat_add_diag(p->mod, line, 1, "kernel '%s' exceeds max instruction limit (%d)",
+                     k->name, LAT_MAX_INSTS);
+        return -1;
+    }
+    int32_t idx = k->inst_count++;
+    LatInst *in = &k->insts[idx];
+    in->op = op;
+    in->arg0 = a0;
+    in->arg1 = a1;
+    in->arg2 = a2;
+    in->imm_f32 = imm;
+    in->line = line;
+    in->dead = false;
+    in->hoisted = false;
+    return idx;
+}
+
+static int32_t parse_expr(Parser *p, LatKernel *k, LocalScope *scope);
+
+static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
+    int line = p->cur.line;
+    if (p->cur.kind == TOK_NUMBER) {
+        float v = (float)p->cur.num_val;
+        next_token(p);
+        return emit_inst(p, k, LAT_OP_CONST_F32, 0, 0, 0, v, line);
+    }
+
+    if (p->cur.kind == TOK_LPAREN) {
+        next_token(p);
+        int32_t v = parse_expr(p, k, scope);
+        if (!expect_tok(p, TOK_RPAREN, "')'")) return -1;
+        return v;
+    }
+
+    if (p->cur.kind == TOK_IDENT) {
+        char name[LAT_MAX_NAME];
+        copy_name(name, p->cur.text);
+        next_token(p);
+
+        if (p->cur.kind == TOK_LPAREN) {
+            next_token(p);
+            if (strcmp(name, "sqrt") == 0 || strcmp(name, "abs") == 0) {
+                int32_t a = parse_expr(p, k, scope);
+                if (a < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                return emit_inst(p, k, strcmp(name, "sqrt") == 0 ? LAT_OP_SQRT : LAT_OP_ABS,
+                                 a, 0, 0, 0.0f, line);
+            }
+            if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0) {
+                int32_t a = parse_expr(p, k, scope);
+                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) return -1;
+                int32_t b = parse_expr(p, k, scope);
+                if (b < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                return emit_inst(p, k, strcmp(name, "min") == 0 ? LAT_OP_MIN : LAT_OP_MAX,
+                                 a, b, 0, 0.0f, line);
+            }
+            if (strcmp(name, "fma") == 0) {
+                int32_t a = parse_expr(p, k, scope);
+                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) return -1;
+                int32_t b = parse_expr(p, k, scope);
+                if (b < 0 || !expect_tok(p, TOK_COMMA, "','")) return -1;
+                int32_t c = parse_expr(p, k, scope);
+                if (c < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                return emit_inst(p, k, LAT_OP_FMA, a, b, c, 0.0f, line);
+            }
+            lat_add_diag(p->mod, line, 1, "unknown intrinsic '%s'", name);
+            return -1;
+        }
+
+        if (p->cur.kind == TOK_DOT) {
+            next_token(p);
+            char field_name[LAT_MAX_NAME];
+            if (!expect_ident(p, field_name, "field name")) return -1;
+            int pidx = find_param(k, name);
+            if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_TABLE) {
+                lat_add_diag(p->mod, line, 1, "'%s' is not a table parameter", name);
+                return -1;
+            }
+            const LatTable *tbl = &p->mod->tables[k->params[pidx].table_idx];
+            int fidx = find_field(tbl, field_name);
+            if (fidx < 0) {
+                lat_add_diag(p->mod, line, 1, "table '%s' has no field '%s'", tbl->name, field_name);
+                return -1;
+            }
+            k->reads_mask[pidx] |= (1u << fidx);
+            int32_t ld = emit_inst(p, k, LAT_OP_LOAD_FIELD, pidx, fidx, 0, 0.0f, line);
+            if (ld >= 0 && p->cur.kind == TOK_LBRACK) {
+                next_token(p);
+                int sign_x = 1;
+                if (p->cur.kind == TOK_MINUS) { sign_x = -1; next_token(p); }
+                else if (p->cur.kind == TOK_PLUS) { next_token(p); }
+                if (p->cur.kind != TOK_NUMBER) {
+                    lat_add_diag(p->mod, line, 1, "expected integer dx offset in 2D stencil [dx, dy]");
+                    return -1;
+                }
+                int dx = sign_x * (int)p->cur.num_val;
+                next_token(p);
+                if (!expect_tok(p, TOK_COMMA, "','")) return -1;
+                int sign_y = 1;
+                if (p->cur.kind == TOK_MINUS) { sign_y = -1; next_token(p); }
+                else if (p->cur.kind == TOK_PLUS) { next_token(p); }
+                if (p->cur.kind != TOK_NUMBER) {
+                    lat_add_diag(p->mod, line, 1, "expected integer dy offset in 2D stencil [dx, dy]");
+                    return -1;
+                }
+                int dy = sign_y * (int)p->cur.num_val;
+                next_token(p);
+                if (!expect_tok(p, TOK_RBRACK, "']'")) return -1;
+                k->insts[ld].off_x = (int16_t)dx;
+                k->insts[ld].off_y = (int16_t)dy;
+                k->is_2d = true;
+            }
+            return ld;
+        }
+
+        int32_t loc = lookup_local(scope, name);
+        if (loc >= 0) return loc;
+
+        int pidx = find_param(k, name);
+        if (pidx >= 0 && k->params[pidx].kind == LAT_PARAM_SCALAR) {
+            return emit_inst(p, k, LAT_OP_LOAD_SCALAR, k->params[pidx].scalar_slot, 0, 0, 0.0f, line);
+        }
+
+        lat_add_diag(p->mod, line, 1, "undefined identifier '%s'", name);
+        return -1;
+    }
+
+    lat_add_diag(p->mod, line, p->cur.col, "expected expression, got '%s'", p->cur.text);
+    return -1;
+}
+
+static int32_t parse_unary(Parser *p, LatKernel *k, LocalScope *scope) {
+    if (p->cur.kind == TOK_MINUS) {
+        int line = p->cur.line;
+        next_token(p);
+        int32_t v = parse_unary(p, k, scope);
+        if (v < 0) return -1;
+        return emit_inst(p, k, LAT_OP_NEG, v, 0, 0, 0.0f, line);
+    }
+    return parse_primary(p, k, scope);
+}
+
+static int32_t parse_mul(Parser *p, LatKernel *k, LocalScope *scope) {
+    int32_t lhs = parse_unary(p, k, scope);
+    if (lhs < 0) return -1;
+    while (p->cur.kind == TOK_STAR || p->cur.kind == TOK_SLASH) {
+        int line = p->cur.line;
+        LatOp op = (p->cur.kind == TOK_STAR) ? LAT_OP_MUL : LAT_OP_DIV;
+        next_token(p);
+        int32_t rhs = parse_unary(p, k, scope);
+        if (rhs < 0) return -1;
+        lhs = emit_inst(p, k, op, lhs, rhs, 0, 0.0f, line);
+        if (lhs < 0) return -1;
+    }
+    return lhs;
+}
+
+static int32_t parse_expr(Parser *p, LatKernel *k, LocalScope *scope) {
+    int32_t lhs = parse_mul(p, k, scope);
+    if (lhs < 0) return -1;
+    while (p->cur.kind == TOK_PLUS || p->cur.kind == TOK_MINUS) {
+        int line = p->cur.line;
+        LatOp op = (p->cur.kind == TOK_PLUS) ? LAT_OP_ADD : LAT_OP_SUB;
+        next_token(p);
+        int32_t rhs = parse_mul(p, k, scope);
+        if (rhs < 0) return -1;
+        lhs = emit_inst(p, k, op, lhs, rhs, 0, 0.0f, line);
+        if (lhs < 0) return -1;
+    }
+    return lhs;
+}
+
+static bool parse_table(Parser *p) {
+    if (p->mod->table_count >= LAT_MAX_TABLES) {
+        lat_add_diag(p->mod, p->cur.line, 1, "too many tables");
+        return false;
+    }
+    LatTable *t = &p->mod->tables[p->mod->table_count++];
+    memset(t, 0, sizeof(*t));
+    t->line = p->cur.line;
+    if (!expect_ident(p, t->name, "table name")) return false;
+    if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
+
+    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+        if (t->field_count >= LAT_MAX_FIELDS) {
+            lat_add_diag(p->mod, p->cur.line, 1, "table '%s' has too many fields", t->name);
+            return false;
+        }
+        LatField *f = &t->fields[t->field_count++];
+        if (!expect_ident(p, f->name, "field name")) return false;
+        if (!expect_tok(p, TOK_COLON, "':'")) return false;
+        char type_name[LAT_MAX_NAME];
+        if (!expect_ident(p, type_name, "field type")) return false;
+        if (strcmp(type_name, "f32") == 0) f->type = LAT_TYPE_F32;
+        else if (strcmp(type_name, "u8") == 0) f->type = LAT_TYPE_U8;
+        else if (strcmp(type_name, "u16") == 0) f->type = LAT_TYPE_U16;
+        else if (strcmp(type_name, "i16") == 0) f->type = LAT_TYPE_I16;
+        else if (strcmp(type_name, "i32") == 0) f->type = LAT_TYPE_I32;
+        else {
+            lat_add_diag(p->mod, p->cur.line, 1, "unsupported field type '%s' (supported: f32, u8, u16, i16, i32)", type_name);
+            return false;
+        }
+        if (p->cur.kind == TOK_COMMA) next_token(p);
+    }
+    return expect_tok(p, TOK_RBRACE, "'}'");
+}
+
+static bool parse_require(Parser *p, LatKernel *k) {
+    int line = p->cur.line;
+    if (k->require_count >= LAT_MAX_REQUIRES) {
+        lat_add_diag(p->mod, line, 1, "too many require contracts");
+        return false;
+    }
+    LatRequire *r = &k->requires[k->require_count++];
+    r->line = line;
+    r->param_a = -1;
+    r->param_b = -1;
+
+    char kw[LAT_MAX_NAME];
+    if (!expect_ident(p, kw, "contract predicate")) return false;
+
+    if (strcmp(kw, "no_alias") == 0) {
+        r->kind = LAT_REQ_NO_ALIAS;
+        if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+        char pname[LAT_MAX_NAME];
+        if (!expect_ident(p, pname, "table param")) return false;
+        r->param_a = find_param(k, pname);
+        if (p->cur.kind == TOK_COMMA) {
+            next_token(p);
+            if (!expect_ident(p, pname, "second table param")) return false;
+            r->param_b = find_param(k, pname);
+        }
+        return expect_tok(p, TOK_RPAREN, "')'");
+    }
+
+    if (strcmp(kw, "finite") == 0) {
+        r->kind = LAT_REQ_FINITE;
+        if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+        char pname[LAT_MAX_NAME];
+        if (!expect_ident(p, pname, "param")) return false;
+        r->param_a = find_param(k, pname);
+        return expect_tok(p, TOK_RPAREN, "')'");
+    }
+
+    if (strcmp(kw, "count") == 0) {
+        if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+        char pa[LAT_MAX_NAME];
+        if (!expect_ident(p, pa, "table param")) return false;
+        r->param_a = find_param(k, pa);
+        if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+
+        if (p->cur.kind == TOK_GE) {
+            next_token(p);
+            if (p->cur.kind != TOK_NUMBER || p->cur.num_val != 0.0) {
+                lat_add_diag(p->mod, line, 1, "expected 0 after count(x) >=");
+                return false;
+            }
+            next_token(p);
+            r->kind = LAT_REQ_COUNT_GE_ZERO;
+            return true;
+        }
+        if (p->cur.kind == TOK_EQEQ) {
+            next_token(p);
+            if (!accept_kw(p, "count")) {
+                lat_add_diag(p->mod, line, 1, "expected count(...) after '=='");
+                return false;
+            }
+            if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+            char pb[LAT_MAX_NAME];
+            if (!expect_ident(p, pb, "table param")) return false;
+            r->param_b = find_param(k, pb);
+            if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+            r->kind = LAT_REQ_COUNT_EQ;
+            return true;
+        }
+    }
+
+    lat_add_diag(p->mod, line, 1, "unsupported require predicate '%s'", kw);
+    return false;
+}
+
+static bool parse_kernel(Parser *p) {
+    if (p->mod->kernel_count >= LAT_MAX_KERNELS) {
+        lat_add_diag(p->mod, p->cur.line, 1, "too many kernels");
+        return false;
+    }
+    LatKernel *k = &p->mod->kernels[p->mod->kernel_count++];
+    memset(k, 0, sizeof(*k));
+    k->line = p->cur.line;
+    k->where_inst = -1;
+    if (!expect_ident(p, k->name, "kernel name")) return false;
+    if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+
+    while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
+        if (k->param_count >= LAT_MAX_PARAMS) {
+            lat_add_diag(p->mod, p->cur.line, 1, "too many kernel params");
+            return false;
+        }
+        LatParam *pm = &k->params[k->param_count++];
+        memset(pm, 0, sizeof(*pm));
+        if (!expect_ident(p, pm->name, "param name")) return false;
+        if (!expect_tok(p, TOK_COLON, "':'")) return false;
+        if (accept_kw(p, "table")) {
+            char tname[LAT_MAX_NAME];
+            if (!expect_ident(p, tname, "table type name")) return false;
+            int tidx = lat_find_table(p->mod, tname);
+            if (tidx < 0) {
+                lat_add_diag(p->mod, p->cur.line, 1, "unknown table '%s'", tname);
+                return false;
+            }
+            pm->kind = LAT_PARAM_TABLE;
+            pm->table_idx = tidx;
+            k->table_param_count++;
+        } else if (accept_kw(p, "reduce")) {
+            char rop[LAT_MAX_NAME];
+            if (!expect_ident(p, rop, "reduce op (sum|min|max)")) return false;
+            if (k->reduce_param_count >= LAT_MAX_REDUCTIONS) {
+                lat_add_diag(p->mod, p->cur.line, 1, "too many reduction outputs");
+                return false;
+            }
+            pm->kind = LAT_PARAM_REDUCE;
+            pm->reduce_slot = k->reduce_param_count++;
+            if (strcmp(rop, "sum") == 0) pm->reduce_op = LAT_RED_SUM;
+            else if (strcmp(rop, "min") == 0) pm->reduce_op = LAT_RED_MIN;
+            else if (strcmp(rop, "max") == 0) pm->reduce_op = LAT_RED_MAX;
+            else {
+                lat_add_diag(p->mod, p->cur.line, 1, "unknown reduce op '%s' (expected sum|min|max)", rop);
+                return false;
+            }
+        } else {
+            char tname[LAT_MAX_NAME];
+            if (!expect_ident(p, tname, "param type")) return false;
+            if (strcmp(tname, "f32") != 0) {
+                lat_add_diag(p->mod, p->cur.line, 1, "unsupported scalar param type '%s'", tname);
+                return false;
+            }
+            pm->kind = LAT_PARAM_SCALAR;
+            pm->scalar_slot = k->scalar_param_count++;
+        }
+        if (p->cur.kind == TOK_COMMA) next_token(p);
+    }
+    if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+    if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
+
+    LocalScope scope;
+    scope.count = 0;
+
+    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+        if (accept_kw(p, "require")) {
+            if (!parse_require(p, k)) return false;
+        } else if (accept_kw(p, "where")) {
+            int line = p->cur.line;
+            if (k->where_inst >= 0) {
+                lat_add_diag(p->mod, line, 1, "kernel '%s' already has a 'where' predicate", k->name);
+                return false;
+            }
+            int32_t lhs = parse_expr(p, k, &scope);
+            if (lhs < 0) return false;
+            LatCmpOp cmp;
+            if (p->cur.kind == TOK_LT) cmp = LAT_CMP_LT;
+            else if (p->cur.kind == TOK_LE) cmp = LAT_CMP_LE;
+            else if (p->cur.kind == TOK_GT) cmp = LAT_CMP_GT;
+            else if (p->cur.kind == TOK_GE) cmp = LAT_CMP_GE;
+            else {
+                lat_add_diag(p->mod, p->cur.line, p->cur.col,
+                             "expected comparison operator (<, <=, >, >=) in where clause");
+                return false;
+            }
+            next_token(p);
+            int32_t rhs = parse_expr(p, k, &scope);
+            if (rhs < 0) return false;
+            int32_t acc = emit_inst(p, k, LAT_OP_CMP, lhs, rhs, (int32_t)cmp, 0.0f, line);
+            if (acc < 0) return false;
+
+            while (p->cur.kind == TOK_AMPAMP || p->cur.kind == TOK_PIPEPIPE) {
+                LatOp mop = (p->cur.kind == TOK_AMPAMP) ? LAT_OP_MASK_AND : LAT_OP_MASK_OR;
+                next_token(p);
+                int32_t l2 = parse_expr(p, k, &scope);
+                if (l2 < 0) return false;
+                LatCmpOp c2;
+                if (p->cur.kind == TOK_LT) c2 = LAT_CMP_LT;
+                else if (p->cur.kind == TOK_LE) c2 = LAT_CMP_LE;
+                else if (p->cur.kind == TOK_GT) c2 = LAT_CMP_GT;
+                else if (p->cur.kind == TOK_GE) c2 = LAT_CMP_GE;
+                else {
+                    lat_add_diag(p->mod, p->cur.line, p->cur.col,
+                                 "expected comparison operator in compound where");
+                    return false;
+                }
+                next_token(p);
+                int32_t r2 = parse_expr(p, k, &scope);
+                if (r2 < 0) return false;
+                int32_t t2 = emit_inst(p, k, LAT_OP_CMP, l2, r2, (int32_t)c2, 0.0f, line);
+                if (t2 < 0) return false;
+                acc = emit_inst(p, k, mop, acc, t2, 0, 0.0f, line);
+                if (acc < 0) return false;
+            }
+            k->where_inst = acc;
+        } else if (accept_kw(p, "let")) {
+            char vname[LAT_MAX_NAME];
+            int line = p->cur.line;
+            if (!expect_ident(p, vname, "local variable name")) return false;
+            if (lookup_local(&scope, vname) >= 0) {
+                lat_add_diag(p->mod, line, 1, "duplicate SSA binding '%s'", vname);
+                return false;
+            }
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            int32_t expr = parse_expr(p, k, &scope);
+            if (expr < 0) return false;
+            if (scope.count >= LAT_MAX_LOCALS) {
+                lat_add_diag(p->mod, line, 1, "too many local bindings");
+                return false;
+            }
+            copy_name(scope.items[scope.count].name, vname);
+            scope.items[scope.count].inst_idx = expr;
+            scope.count++;
+        } else if (accept_kw(p, "emit")) {
+            int line = p->cur.line;
+            char rname[LAT_MAX_NAME];
+            if (!expect_ident(p, rname, "reduction param name")) return false;
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            int pidx = find_param(k, rname);
+            if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_REDUCE) {
+                lat_add_diag(p->mod, line, 1, "'%s' is not a reduce parameter", rname);
+                return false;
+            }
+            int32_t rhs = parse_expr(p, k, &scope);
+            if (rhs < 0) return false;
+            int rslot = k->params[pidx].reduce_slot;
+            if (k->emitted_reduce_mask & (1u << rslot)) {
+                lat_add_diag(p->mod, line, 1, "reduction '%s' emitted more than once", rname);
+                return false;
+            }
+            k->emitted_reduce_mask |= (1u << rslot);
+            if (emit_inst(p, k, LAT_OP_EMIT_REDUCE, rslot, (int32_t)k->params[pidx].reduce_op,
+                          rhs, 0.0f, line) < 0) return false;
+        } else {
+            int line = p->cur.line;
+            char pname[LAT_MAX_NAME], fname[LAT_MAX_NAME];
+            if (!expect_ident(p, pname, "table param")) return false;
+            if (!expect_tok(p, TOK_DOT, "'.'")) return false;
+            if (!expect_ident(p, fname, "field name")) return false;
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+
+            int pidx = find_param(k, pname);
+            if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_TABLE) {
+                lat_add_diag(p->mod, line, 1, "'%s' is not a table parameter", pname);
+                return false;
+            }
+            const LatTable *tbl = &p->mod->tables[k->params[pidx].table_idx];
+            int fidx = find_field(tbl, fname);
+            if (fidx < 0) {
+                lat_add_diag(p->mod, line, 1, "table '%s' has no field '%s'", tbl->name, fname);
+                return false;
+            }
+            int32_t rhs = parse_expr(p, k, &scope);
+            if (rhs < 0) return false;
+            if (k->writes_mask[pidx] & (1u << fidx)) {
+                lat_add_diag(p->mod, line, 1,
+                             "field '%s.%s' written more than once (violates pure dataflow)",
+                             pname, fname);
+                return false;
+            }
+            k->writes_mask[pidx] |= (1u << fidx);
+            if (emit_inst(p, k, LAT_OP_STORE_FIELD, pidx, fidx, rhs, 0.0f, line) < 0) return false;
+        }
+    }
+    return expect_tok(p, TOK_RBRACE, "'}'");
+}
+
+static bool parse_plan(Parser *p) {
+    if (p->mod->plan_count >= LAT_MAX_PLANS) {
+        lat_add_diag(p->mod, p->cur.line, 1, "too many plans");
+        return false;
+    }
+    LatPlan *pl = &p->mod->plans[p->mod->plan_count++];
+    memset(pl, 0, sizeof(*pl));
+    pl->line = p->cur.line;
+    pl->kernel_idx = -1;
+    pl->vec_mode = LAT_VEC_SCALAR;
+    pl->target = LAT_TARGET_CPU_X64;
+    pl->workgroup_size = 64;
+    pl->unroll = 1;
+    pl->fma = false;
+    pl->parallel = 1;
+
+    if (!expect_ident(p, pl->name, "plan name")) return false;
+    if (!accept_kw(p, "for")) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col, "expected 'for' in plan header");
+        return false;
+    }
+    if (!expect_ident(p, pl->kernel_name, "kernel name")) return false;
+    if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
+
+    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+        int line = p->cur.line;
+        if (accept_kw(p, "layout")) {
+            char pname[LAT_MAX_NAME], val[LAT_MAX_NAME];
+            if (!expect_ident(p, pname, "table param name")) return false;
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "layout (aos|soa)")) return false;
+            LatLayout lay;
+            if (strcmp(val, "aos") == 0) lay = LAT_LAYOUT_AOS;
+            else if (strcmp(val, "soa") == 0) lay = LAT_LAYOUT_SOA;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid layout '%s' (expected aos or soa)", val);
+                return false;
+            }
+            if (pl->layout_spec_count < LAT_MAX_PARAMS) {
+                copy_name(pl->layout_param_names[pl->layout_spec_count], pname);
+                pl->layout_param_vals[pl->layout_spec_count] = lay;
+                pl->layout_spec_count++;
+            }
+        } else if (accept_kw(p, "vectorize")) {
+            char val[LAT_MAX_NAME];
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "vectorize mode (scalar|avx2|neon)")) return false;
+            if (strcmp(val, "scalar") == 0) pl->vec_mode = LAT_VEC_SCALAR;
+            else if (strcmp(val, "avx2") == 0 || strcmp(val, "neon") == 0) pl->vec_mode = LAT_VEC_AVX2;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid vectorize mode '%s' (expected scalar, avx2, or neon)", val);
+                return false;
+            }
+        } else if (accept_kw(p, "unroll")) {
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (p->cur.kind != TOK_NUMBER) {
+                lat_add_diag(p->mod, line, 1, "expected integer for unroll");
+                return false;
+            }
+            pl->unroll = (int)p->cur.num_val;
+            next_token(p);
+            if (pl->unroll != 1 && pl->unroll != 2 && pl->unroll != 4) {
+                lat_add_diag(p->mod, line, 1, "unroll must be 1, 2, or 4 (got %d)", pl->unroll);
+                return false;
+            }
+        } else if (accept_kw(p, "fma")) {
+            char val[LAT_MAX_NAME];
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "fma (on|off)")) return false;
+            if (strcmp(val, "on") == 0) pl->fma = true;
+            else if (strcmp(val, "off") == 0) pl->fma = false;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid fma setting '%s' (expected on or off)", val);
+                return false;
+            }
+        } else if (accept_kw(p, "fast_math")) {
+            char val[LAT_MAX_NAME];
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "fast_math (on|off)")) return false;
+            if (strcmp(val, "on") == 0) pl->fast_math = true;
+            else if (strcmp(val, "off") == 0) pl->fast_math = false;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid fast_math setting '%s' (expected on or off)", val);
+                return false;
+            }
+        } else if (accept_kw(p, "stream_store")) {
+            char val[LAT_MAX_NAME];
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "stream_store (on|off)")) return false;
+            if (strcmp(val, "on") == 0) pl->stream_store = true;
+            else if (strcmp(val, "off") == 0) pl->stream_store = false;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid stream_store setting '%s' (expected on or off)", val);
+                return false;
+            }
+        } else if (accept_kw(p, "target")) {
+            char val[LAT_MAX_NAME];
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "target name")) return false;
+            if (strcmp(val, "cpu") == 0 || strcmp(val, "x64") == 0) pl->target = LAT_TARGET_CPU_X64;
+            else if (strcmp(val, "arm64") == 0 || strcmp(val, "aarch64") == 0 || strcmp(val, "neon") == 0) pl->target = LAT_TARGET_CPU_ARM64;
+            else if (strcmp(val, "spirv_compute") == 0 || strcmp(val, "spirv") == 0) pl->target = LAT_TARGET_SPIRV_COMP;
+            else if (strcmp(val, "ptx") == 0 || strcmp(val, "cuda") == 0) pl->target = LAT_TARGET_PTX;
+            else if (strcmp(val, "spirv_vertex") == 0 || strcmp(val, "vertex") == 0) pl->target = LAT_TARGET_SPIRV_VERT;
+            else if (strcmp(val, "spirv_fragment") == 0 || strcmp(val, "fragment") == 0) pl->target = LAT_TARGET_SPIRV_FRAG;
+            else if (strcmp(val, "wgsl_compute") == 0 || strcmp(val, "wgsl") == 0) pl->target = LAT_TARGET_WGSL_COMP;
+            else if (strcmp(val, "wgsl_vertex") == 0) pl->target = LAT_TARGET_WGSL_VERT;
+            else if (strcmp(val, "wgsl_fragment") == 0) pl->target = LAT_TARGET_WGSL_FRAG;
+            else if (strcmp(val, "glsl_compute") == 0 || strcmp(val, "glsl") == 0) pl->target = LAT_TARGET_GLSL_COMP;
+            else if (strcmp(val, "glsl_vertex") == 0) pl->target = LAT_TARGET_GLSL_VERT;
+            else if (strcmp(val, "glsl_fragment") == 0) pl->target = LAT_TARGET_GLSL_FRAG;
+            else if (strcmp(val, "msl_compute") == 0 || strcmp(val, "msl") == 0 || strcmp(val, "metal") == 0) pl->target = LAT_TARGET_MSL_COMP;
+            else if (strcmp(val, "msl_vertex") == 0) pl->target = LAT_TARGET_MSL_VERT;
+            else if (strcmp(val, "msl_fragment") == 0) pl->target = LAT_TARGET_MSL_FRAG;
+            else if (strcmp(val, "hlsl_compute") == 0 || strcmp(val, "hlsl") == 0) pl->target = LAT_TARGET_HLSL_COMP;
+            else if (strcmp(val, "hlsl_vertex") == 0) pl->target = LAT_TARGET_HLSL_VERT;
+            else if (strcmp(val, "hlsl_fragment") == 0) pl->target = LAT_TARGET_HLSL_FRAG;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid target '%s'", val);
+                return false;
+            }
+        } else if (accept_kw(p, "transpose")) {
+            char val[LAT_MAX_NAME];
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (!expect_ident(p, val, "transpose (on|off)")) return false;
+            if (strcmp(val, "on") == 0) pl->transpose = true;
+            else if (strcmp(val, "off") == 0) pl->transpose = false;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid transpose setting '%s' (expected on or off)", val);
+                return false;
+            }
+        } else if (accept_kw(p, "workgroup") || accept_kw(p, "block") || accept_kw(p, "tile")) {
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (p->cur.kind != TOK_NUMBER) {
+                lat_add_diag(p->mod, line, 1, "expected integer or 4x4/8x8 for block/workgroup");
+                return false;
+            }
+            int v = (int)p->cur.num_val;
+            next_token(p);
+            if (p->cur.kind == TOK_IDENT && (strcmp(p->cur.text, "x4") == 0 || strcmp(p->cur.text, "x8") == 0)) {
+                int v2 = (p->cur.text[1] == '4') ? 4 : 8;
+                next_token(p);
+                if (v != v2 || (v != 4 && v != 8)) {
+                    lat_add_diag(p->mod, line, 1, "block tile must be 4x4 or 8x8");
+                    return false;
+                }
+                pl->block_size = v;
+            } else {
+                pl->workgroup_size = v;
+                if (pl->workgroup_size < 1 || pl->workgroup_size > 1024) {
+                    lat_add_diag(p->mod, line, 1, "workgroup size must be 1..1024");
+                    return false;
+                }
+            }
+        } else if (accept_kw(p, "parallel")) {
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            if (p->cur.kind != TOK_NUMBER) {
+                lat_add_diag(p->mod, line, 1, "expected thread count for parallel");
+                return false;
+            }
+            pl->parallel = (int)p->cur.num_val;
+            next_token(p);
+            if (pl->parallel < 1 || pl->parallel > 64) {
+                lat_add_diag(p->mod, line, 1, "parallel threads must be 1..64 (got %d)", pl->parallel);
+                return false;
+            }
+        } else {
+            lat_add_diag(p->mod, line, p->cur.col, "unknown physical directive '%s'", p->cur.text);
+            return false;
+        }
+    }
+    return expect_tok(p, TOK_RBRACE, "'}'");
+}
+
+/*
+ * Multi-Stage Kernel Fusion: `pipeline name(params...) { stage1(...) stage2(...) }`
+ * Fuses all stage kernels into ONE single LatKernel with automatic Store-to-Load
+ * forwarding (intermediates stay in YMM/GPU registers; dead intermediate stores vanish!).
+ */
+static bool parse_pipeline(Parser *p) {
+    if (p->mod->kernel_count >= LAT_MAX_KERNELS) {
+        lat_add_diag(p->mod, p->cur.line, 1, "too many kernels/pipelines");
+        return false;
+    }
+    LatKernel *k = &p->mod->kernels[p->mod->kernel_count++];
+    memset(k, 0, sizeof(*k));
+    k->line = p->cur.line;
+    k->where_inst = -1;
+    if (!expect_ident(p, k->name, "pipeline name")) return false;
+    if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+
+    while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
+        if (k->param_count >= LAT_MAX_PARAMS) {
+            lat_add_diag(p->mod, p->cur.line, 1, "too many pipeline params");
+            return false;
+        }
+        LatParam *pm = &k->params[k->param_count++];
+        memset(pm, 0, sizeof(*pm));
+        if (!expect_ident(p, pm->name, "param name")) return false;
+        if (!expect_tok(p, TOK_COLON, "':'")) return false;
+        if (accept_kw(p, "table")) {
+            char tname[LAT_MAX_NAME];
+            if (!expect_ident(p, tname, "table type name")) return false;
+            int tidx = lat_find_table(p->mod, tname);
+            if (tidx < 0) { lat_add_diag(p->mod, p->cur.line, 1, "unknown table '%s'", tname); return false; }
+            pm->kind = LAT_PARAM_TABLE;
+            pm->table_idx = tidx;
+            k->table_param_count++;
+        } else if (accept_kw(p, "reduce")) {
+            char rop[LAT_MAX_NAME];
+            if (!expect_ident(p, rop, "reduce op")) return false;
+            pm->kind = LAT_PARAM_REDUCE;
+            pm->reduce_slot = k->reduce_param_count++;
+            pm->reduce_op = (strcmp(rop, "min") == 0) ? LAT_RED_MIN :
+                            (strcmp(rop, "max") == 0) ? LAT_RED_MAX : LAT_RED_SUM;
+        } else {
+            char tname[LAT_MAX_NAME];
+            if (!expect_ident(p, tname, "param type")) return false;
+            pm->kind = LAT_PARAM_SCALAR;
+            pm->scalar_slot = k->scalar_param_count++;
+        }
+        if (p->cur.kind == TOK_COMMA) next_token(p);
+    }
+    if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+    if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
+
+    int32_t latest_val[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
+    int32_t latest_store[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
+    for (int i = 0; i < LAT_MAX_PARAMS; i++) {
+        for (int j = 0; j < LAT_MAX_FIELDS; j++) {
+            latest_val[i][j] = -1;
+            latest_store[i][j] = -1;
+        }
+    }
+
+    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+        int line = p->cur.line;
+        char sname[LAT_MAX_NAME];
+        if (!expect_ident(p, sname, "stage kernel name")) return false;
+        int sk_idx = lat_find_kernel(p->mod, sname);
+        if (sk_idx < 0 || sk_idx == p->mod->kernel_count - 1) {
+            lat_add_diag(p->mod, line, 1, "unknown stage kernel '%s' in pipeline '%s'", sname, k->name);
+            return false;
+        }
+        const LatKernel *sk = &p->mod->kernels[sk_idx];
+        if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+        int arg_map[LAT_MAX_PARAMS];
+        int nargs = 0;
+        while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
+            char aname[LAT_MAX_NAME];
+            if (!expect_ident(p, aname, "stage arg")) return false;
+            int pidx = find_param(k, aname);
+            if (pidx < 0) {
+                lat_add_diag(p->mod, line, 1, "unknown pipeline param '%s'", aname);
+                return false;
+            }
+            if (nargs < LAT_MAX_PARAMS) arg_map[nargs++] = pidx;
+            if (p->cur.kind == TOK_COMMA) next_token(p);
+        }
+        if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+        if (nargs != sk->param_count) {
+            lat_add_diag(p->mod, line, 1, "stage '%s' expects %d args, got %d", sname, sk->param_count, nargs);
+            return false;
+        }
+
+        /* Inline & fuse stage instructions with Store-to-Load forwarding! */
+        int32_t imap[LAT_MAX_INSTS];
+        for (int i = 0; i < sk->inst_count; i++) {
+            const LatInst *in = &sk->insts[i];
+            if (in->op == LAT_OP_LOAD_FIELD) {
+                int tp = arg_map[in->arg0];
+                int f = in->arg1;
+                if (latest_val[tp][f] >= 0) {
+                    /* Store-to-Load Forwarding: reuse register value directly! */
+                    imap[i] = latest_val[tp][f];
+                    continue;
+                }
+                k->reads_mask[tp] |= (1u << f);
+                imap[i] = emit_inst(p, k, LAT_OP_LOAD_FIELD, tp, f, 0, 0.0f, line);
+                latest_val[tp][f] = imap[i];
+            } else if (in->op == LAT_OP_STORE_FIELD) {
+                int tp = arg_map[in->arg0];
+                int f = in->arg1;
+                int32_t v = imap[in->arg2];
+                if (latest_store[tp][f] >= 0) {
+                    /* Earlier store to same field is overwritten -> mark dead! */
+                    k->insts[latest_store[tp][f]].dead = true;
+                }
+                k->writes_mask[tp] |= (1u << f);
+                int32_t sid = emit_inst(p, k, LAT_OP_STORE_FIELD, tp, f, v, 0.0f, line);
+                imap[i] = sid;
+                latest_val[tp][f] = v;
+                latest_store[tp][f] = sid;
+            } else if (in->op == LAT_OP_LOAD_SCALAR) {
+                int sp_idx = -1;
+                for (int pp = 0; pp < sk->param_count; pp++) {
+                    if (sk->params[pp].kind == LAT_PARAM_SCALAR && sk->params[pp].scalar_slot == in->arg0) {
+                        sp_idx = arg_map[pp]; break;
+                    }
+                }
+                int slot = (sp_idx >= 0) ? k->params[sp_idx].scalar_slot : in->arg0;
+                imap[i] = emit_inst(p, k, LAT_OP_LOAD_SCALAR, slot, 0, 0, 0.0f, line);
+            } else if (in->op == LAT_OP_EMIT_REDUCE) {
+                int rp_idx = -1;
+                for (int pp = 0; pp < sk->param_count; pp++) {
+                    if (sk->params[pp].kind == LAT_PARAM_REDUCE && sk->params[pp].reduce_slot == in->arg0) {
+                        rp_idx = arg_map[pp]; break;
+                    }
+                }
+                int rslot = (rp_idx >= 0) ? k->params[rp_idx].reduce_slot : in->arg0;
+                k->emitted_reduce_mask |= (1u << rslot);
+                imap[i] = emit_inst(p, k, LAT_OP_EMIT_REDUCE, rslot, in->arg1, imap[in->arg2], 0.0f, line);
+            } else if (in->op == LAT_OP_CONST_F32) {
+                imap[i] = emit_inst(p, k, LAT_OP_CONST_F32, 0, 0, 0, in->imm_f32, line);
+            } else if (in->op == LAT_OP_NEG || in->op == LAT_OP_ABS || in->op == LAT_OP_SQRT) {
+                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], 0, 0, 0.0f, line);
+            } else if (in->op == LAT_OP_FMA) {
+                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
+            } else if (in->op == LAT_OP_CMP) {
+                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);
+            } else {
+                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
+            }
+            if (imap[i] < 0) return false;
+        }
+        if (sk->where_inst >= 0) {
+            int32_t w = imap[sk->where_inst];
+            if (k->where_inst < 0) k->where_inst = w;
+            else k->where_inst = emit_inst(p, k, LAT_OP_MASK_AND, k->where_inst, w, 0, 0.0f, line);
+        }
+    }
+    return expect_tok(p, TOK_RBRACE, "'}'");
+}
+
+bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) {
+    memset(out_mod, 0, sizeof(*out_mod));
+    if (path) {
+        size_t len = strlen(path);
+        if (len >= sizeof(out_mod->source_path)) len = sizeof(out_mod->source_path) - 1;
+        memcpy(out_mod->source_path, path, len);
+        out_mod->source_path[len] = '\0';
+    }
+
+    Parser p;
+    memset(&p, 0, sizeof(p));
+    p.src = source;
+    p.line = 1;
+    p.col = 1;
+    p.mod = out_mod;
+    next_token(&p);
+
+    while (p.cur.kind != TOK_EOF) {
+        if (accept_kw(&p, "table")) {
+            if (!parse_table(&p)) return false;
+        } else if (accept_kw(&p, "kernel")) {
+            if (!parse_kernel(&p)) return false;
+        } else if (accept_kw(&p, "pipeline")) {
+            if (!parse_pipeline(&p)) return false;
+        } else if (accept_kw(&p, "plan")) {
+            if (!parse_plan(&p)) return false;
+        } else {
+            lat_add_diag(out_mod, p.cur.line, p.cur.col,
+                         "expected top-level 'table', 'kernel', or 'plan', got '%s'", p.cur.text);
+            return false;
+        }
+    }
+    return out_mod->diag_count == 0;
+}
+
+bool lat_parse_file(const char *path, LatModule *out_mod) {
+    memset(out_mod, 0, sizeof(*out_mod));
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        lat_add_diag(out_mod, 0, 0, "cannot open file '%s'", path);
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path);
+        return false;
+    }
+    size_t nread = fread(buf, 1, (size_t)sz, f);
+    buf[nread] = '\0';
+    fclose(f);
+
+    bool ok = lat_parse_source(buf, path, out_mod);
+    free(buf);
+    return ok;
+}

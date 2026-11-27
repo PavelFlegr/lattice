@@ -1,0 +1,35 @@
+# Ring-0 Kernel Smoke Test (dkernel-compatible):
+# Compile with:
+#   ./lattice compile examples/ring0_kernel_test.lat -o /tmp/ring0.o \
+#     --mcmodel=kernel --no-red-zone --no-sse --return-thunk --safe-default
+
+const IA32_EFER = 0xC0000080
+
+@safe fn pure_page_align(addr: i64) {
+    return (addr + 4095) & 0xFFFFFFFFFFFFF000
+}
+
+@system fn arch_init_cpu(gdt_ptr: ptr, idt_ptr: ptr, tss_sel: i64, pml4: i64) {
+    cli()
+    lgdt(gdt_ptr)
+    lidt(idt_ptr)
+    ltr(tss_sel)
+    let cr0 = read_cr0()
+    write_cr0(cr0 | 1)
+    let cr4 = read_cr4()
+    write_cr4(cr4 | 0x20)
+    write_cr3(pml4)
+    let efer = rdmsr(IA32_EFER)
+    wrmsr(IA32_EFER, efer | 0x100)
+    invlpg(gdt_ptr)
+    swapgs()
+    sti()
+    return read_cr2()
+}
+
+@trusted fn svm_enter(vmcb_phys: i64, counter_ptr: ptr) {
+    let old = atomic_add64(counter_ptr, 1)
+    let prev = atomic_xchg64(counter_ptr, old + 1)
+    vmrun(vmcb_phys)
+    return prev
+}

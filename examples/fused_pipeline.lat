@@ -1,0 +1,32 @@
+# Track A: Multi-Stage Kernel Fusion (`pipeline`) + Algebraic Rewrites
+#   - Store-to-load forwarding eliminates intermediate RAM stores/loads
+#   - `sqrt(vx*vx + vy*vy) > 0.5` is algebraically rewritten to `vx*vx + vy*vy > 0.25` (zero sqrt!)
+#   - `fast_math = on` rewrites `/ 4.0` to `* 0.25` (replaces 14-cycle vdivps with 4-cycle vmulps!)
+
+table Bodies {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+}
+
+kernel stage_integrate(b: table Bodies, dt: f32) {
+    b.x = b.x + b.vx * dt
+    b.y = b.y + b.vy * dt
+}
+
+kernel stage_drag_cull(b: table Bodies, drag: f32) {
+    where sqrt(b.vx * b.vx + b.vy * b.vy) > 0.5
+    b.vx = b.vx * drag / 4.0
+    b.vy = b.vy * drag / 4.0
+}
+
+pipeline fused_physics(b: table Bodies, dt: f32, drag: f32) {
+    stage_integrate(b, dt)
+    stage_drag_cull(b, drag)
+}
+
+plan scalar_ref for fused_physics { layout b = soa  vectorize = scalar }
+plan avx2_soa   for fused_physics { layout b = soa  vectorize = avx2  fma = on  unroll = 2 }
+plan avx2_fast  for fused_physics { layout b = soa  vectorize = avx2  fma = on  fast_math = on  unroll = 2 }
+plan gpu_wgsl   for fused_physics { target = wgsl_compute  workgroup = 256  fma = on  fast_math = on }

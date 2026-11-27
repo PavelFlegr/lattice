@@ -1,0 +1,175 @@
+import "strata_full_graph.lats"
+
+struct LgIndexState {
+    keys: ptr,
+    vals: ptr,
+    len: i64,
+    capacity: i64,
+    mask: i64,
+    lock: i64,
+    aux: ptr,
+    arena: ptr,
+    arena_len: i64,
+    arena_cap: i64,
+    vers: ptr,
+    tx_seq: i64,
+    wal_buf: ptr,
+    wal_len: i64,
+    wal_cap: i64,
+}
+
+global POSTS: LgIndexState
+global P_KEYS[512]
+global P_VALS[512]
+global P_AUX[512]
+global P_VERS[512]
+global P_WAL[4096]
+
+global CATS: LgIndexState
+global C_KEYS[512]
+global C_VALS[512]
+
+global BLOBS: LgIndexState
+global B_KEYS[512]
+global B_VALS[512]
+global B_ARENA[4096]
+
+global GROUPS: LgIndexState
+global G_KEYS[512]
+global G_VALS[512]
+
+fn print_str(s: ptr, n: i64) {
+    syscall3(1, 1, s, n)
+}
+
+fn fail(code: i64) {
+    print_str("[strata_full_app] FAIL!\n", 24)
+    syscall3(60, code, 0, 0)
+}
+
+fn main() {
+    let p: LgIndexState = POSTS
+    p->keys = P_KEYS
+    p->vals = P_VALS
+    p->len = 0
+    p->capacity = 64
+    p->mask = 63
+    p->lock = 0
+    p->aux = P_AUX
+    p->vers = P_VERS
+    p->tx_seq = 0
+    p->wal_buf = P_WAL
+    p->wal_len = 0
+    p->wal_cap = 4096
+
+    let c: LgIndexState = CATS
+    c->keys = C_KEYS
+    c->vals = C_VALS
+    c->len = 0
+    c->capacity = 64
+    c->mask = 63
+
+    let b: LgIndexState = BLOBS
+    b->keys = B_KEYS
+    b->vals = B_VALS
+    b->len = 0
+    b->capacity = 64
+    b->mask = 63
+    b->arena = B_ARENA
+    b->arena_len = 0
+    b->arena_cap = 4096
+
+    let g: LgIndexState = GROUPS
+    g->keys = G_KEYS
+    g->vals = G_VALS
+    g->len = 0
+    g->capacity = 64
+    g->mask = 63
+
+    // Seed Categories: 10 -> weight 3, 20 -> weight 5
+    cats_hash_upsert(CATS, 10, 3, 0)
+    cats_hash_upsert(CATS, 20, 5, 0)
+
+    // --- Test 1: Invariant write guards & FK check ---
+    // val < 0 and val > 1000 must be rejected with -2 before mutating
+    if posts_durable_upsert(POSTS, 1, -5, 10) != -2 { fail(1) }
+    if posts_durable_upsert(POSTS, 1, 1500, 10) != -2 { fail(2) }
+    // Missing FK category 999 must be rejected with -3
+    if InsertPostChecked(POSTS, 1, 80, 999, CATS) != -3 { fail(3) }
+    // Valid FK inserts (also bumps MVCC tx_seq & appends CRC32C WAL records!)
+    if InsertPostChecked(POSTS, 101, 40, 10, CATS) != 1 { fail(4) }
+    if InsertPostChecked(POSTS, 102, 75, 10, CATS) != 1 { fail(5) }
+    // Snapshot read timestamp right after 2 inserts (tx_seq == 2)
+    let snap_ts = p->tx_seq
+    if snap_ts != 2 { fail(6) }
+
+    if InsertPostChecked(POSTS, 103, 90, 20, CATS) != 1 { fail(7) }
+    if InsertPostChecked(POSTS, 104, 60, 20, CATS) != 1 { fail(8) }
+
+    // --- Test 4a: MVCC Snapshot isolation (lookup_at) ---
+    // At snap_ts=2, post 102 is visible (75), but post 103 (tx_seq=3) is invisible (-1)!
+    if posts_durable_lookup_at(POSTS, 102, snap_ts) != 75 { fail(9) }
+    if posts_durable_lookup_at(POSTS, 103, snap_ts) != -1 { fail(10) }
+    if posts_durable_lookup_at(POSTS, 103, p->tx_seq) != 90 { fail(11) }
+
+    // --- Test 2: Predicated views (`where` + `agg` + `limit` + `group-by` + `delta`) ---
+    // Scores >= 50 are: 75, 90, 60 -> sum = 225
+    if HighScoreSum(POSTS) != 225 { fail(12) }
+    let out_k: [8]i64
+    let out_v: [8]i64
+    let ntop = TopPosts(POSTS, out_k, out_v, 8)
+    if ntop != 2 { fail(13) }
+    if out_v[0] != 75 || out_v[1] != 90 { fail(14) }
+
+    // Group-by aux: cat 10 -> 40+75=115, cat 20 -> 90+60=150
+    let ng = CatTotals(POSTS, GROUPS)
+    if ng != 4 { fail(15) }
+    if cats_hash_lookup(GROUPS, 10) != 115 { fail(16) }
+    if cats_hash_lookup(GROUPS, 20) != 150 { fail(17) }
+    // O(1) incremental delta hook: +25 to cat 10 -> 140
+    if CatTotals_delta(GROUPS, 10, 25) != 140 { fail(18) }
+    if cats_hash_lookup(GROUPS, 10) != 140 { fail(19) }
+
+    // --- Test 3: Variable-length `bytes` payload arena ---
+    let msg = "{\"title\":\"Lattice\"}"
+    if blobs_hash_upsert_blob(BLOBS, 7, msg, 19, 0) != 1 { fail(20) }
+    let blen_buf: [1]i64
+    let bptr = blobs_hash_lookup_blob(BLOBS, 7, blen_buf)
+    if bptr == 0 { fail(21) }
+    if blen_buf[0] != 19 { fail(22) }
+    if load8(bptr) != 123 || load8(bptr + 18) != 125 { fail(23) }
+
+    // --- Test 4b: Multi-relation deadlock-free atomic TX ---
+    if AtomicPair(POSTS, 105, 100, CATS, 30, 9) < 0 { fail(24) }
+    if posts_durable_lookup(POSTS, 105) != 100 { fail(25) }
+    if cats_hash_lookup(CATS, 30) != 9 { fail(26) }
+
+    // --- Test 5: Hardware CRC32C WAL + Crash Recovery ---
+    // Delete post 101 (appends WAL DELETE record), then simulate crash + corrupt tail!
+    if posts_durable_delete(POSTS, 101) != 1 { fail(27) }
+    let saved_wal_len = p->wal_len
+    if saved_wal_len != 160 { fail(28) } // 4 valid upserts + 1 delete = 5 * 32B = 160B
+
+    // Append a torn/corrupted 32B record at the tail of WAL
+    store32(P_WAL + saved_wal_len, 0x57414C01)
+    store32(P_WAL + saved_wal_len + 4, 0xBAD0C0DE)
+    let corrupt_wal_len = saved_wal_len + 32
+
+    // Wipe in-memory index completely (simulate power loss)
+    p->len = 0
+    if posts_durable_lookup(POSTS, 102) != -1 { fail(29) }
+
+    // Recover from WAL: must replay exactly 5 valid records and stop cleanly at corrupt tail!
+    let replayed = posts_durable_recover(POSTS, P_WAL, corrupt_wal_len)
+    if replayed != 5 { fail(30) }
+    if posts_durable_lookup(POSTS, 101) != -1 { fail(31) } // deleted in WAL!
+    if posts_durable_lookup(POSTS, 102) != 75 { fail(32) }
+    if posts_durable_lookup_aux(POSTS, 102) != 10 { fail(35) }
+    if posts_durable_lookup_aux(POSTS, 103) != 20 { fail(36) }
+    if posts_durable_lookup_aux(POSTS, 999) != -1 { fail(37) }
+    if posts_durable_lookup(POSTS, 103) != 90 { fail(33) }
+    if posts_durable_lookup(POSTS, 104) != 60 { fail(34) }
+
+    print_str("[Strata Full .lats: Guards+FK+Views+Delta+Blobs+MultiTX+MVCC+CRC32C-WAL] PASS!\n", 79)
+    return 0
+}

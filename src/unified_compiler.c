@@ -1,0 +1,3907 @@
+#define _GNU_SOURCE
+#include "lattice.h"
+#include "lattice_sys.h"
+#include "lattice_graph.h"
+
+#include <ctype.h>
+#include <elf.h>
+#include <libgen.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+/*
+ * Lattice Unified Compiler (Plane 0 Systems + Plane 1/2 Dataflow & AVX2)
+ *
+ * Upgrades over stage0:
+ *   1. Unified Plane 0 (fn, struct, const, extern fn, import) + Plane 1/2
+ *      (table, kernel, plan) in a single compilation unit and ELF64 output.
+ *   2. Register-allocated Plane 0 codegen:
+ *        - First 5 locals/params pinned to callee-saved GPRs (rbx, r12..r15)
+ *        - Register expression stack (r10, r11, r8, r9) avoids push/pop traffic
+ *   3. Typed structs (u8, i32, f32, i64, ptr), sizeof(T), offsetof(T, f),
+ *      typed p->field loads/stores, arr[i] indexing, and >6 call arguments.
+ *   4. Multi-file `import "rel/path.lat"` with cycle/duplicate deduplication.
+ *   5. Direct standalone executable generation via `lattice compile`.
+ */
+
+#define U_MAX_SFIELDS 128
+#define U_MAX_LOCALS  512
+#define U_MAX_LOOPS   64
+#define U_MAX_BREAKS  256
+
+enum {
+    REG_RAX = 0, REG_RCX = 1, REG_RDX = 2, REG_RBX = 3,
+    REG_RSP = 4, REG_RBP = 5, REG_RSI = 6, REG_RDI = 7,
+    REG_R8  = 8, REG_R9  = 9, REG_R10 = 10, REG_R11 = 11,
+    REG_R12 = 12, REG_R13 = 13, REG_R14 = 14, REG_R15 = 15
+};
+
+/* Callee-saved registers assigned to the first 5 locals/params of every function */
+static const int PINNED_LOCAL_REGS[5] = { REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15 };
+
+typedef enum {
+    UTOK_EOF = 0,
+    UTOK_IDENT,
+    UTOK_INT,
+    UTOK_FLOAT,
+    UTOK_STR,
+    UTOK_LBRACE, UTOK_RBRACE,
+    UTOK_LPAREN, UTOK_RPAREN,
+    UTOK_LBRACK, UTOK_RBRACK,
+    UTOK_COLON, UTOK_COMMA, UTOK_DOT, UTOK_ARROW,
+    UTOK_EQ, UTOK_EQEQ, UTOK_NE,
+    UTOK_LT, UTOK_LE, UTOK_GT, UTOK_GE,
+    UTOK_PLUS, UTOK_MINUS, UTOK_STAR, UTOK_SLASH, UTOK_MOD,
+    UTOK_AMP, UTOK_AMPAMP,
+    UTOK_PIPE, UTOK_PIPEPIPE,
+    UTOK_CARET, UTOK_SHL, UTOK_SHR, UTOK_USHR,
+    UTOK_BANG, UTOK_TILDE, UTOK_AT,
+} UTokKind;
+
+typedef struct {
+    UTokKind kind;
+    char text[256];
+    int64_t ival;
+    float fval;
+    int line;
+} UToken;
+
+typedef struct {
+    char name[64];
+    int size;        /* total byte size (elem_size * count if is_array) */
+    int elem_size;   /* single element byte size (1, 2, 4, 8, or sizeof(struct)) */
+    int elem_struct; /* >= 0 if element type is a struct */
+    int64_t arr_len; /* > 0 if fixed-size array */
+    int offset;
+    bool is_float;
+    bool is_signed;
+    bool is_array;   /* true for fixed-size embedded arrays like data: [4096]u8 or txs: [64]MvccTx */
+} UStructField;
+
+typedef struct {
+    char name[64];
+    size_t offset;
+    size_t size;
+    int elem_size;   /* 1, 4, 8 for rodata_u8/u32 or 0 */
+    int struct_idx;  /* >= 0 if `global NAME: StructName` */
+    int extern_sym;  /* >= 0 if `extern global NAME` (linker script symbol) */
+    int64_t arr_len; /* > 0 element count for @safe automatic bounds checks */
+    bool is_rodata;  /* true = .rodata (-1), false = .bss (-2) */
+} UGlobal;
+
+typedef struct {
+    char name[64];
+    UStructField fields[U_MAX_SFIELDS];
+    int field_count;
+    int total_size;
+} UStruct;
+
+typedef enum {
+    UARG_I64 = 0,
+    UARG_F32 = 1,
+    UARG_F64 = 2,
+    UARG_VAL_F32X2 = 3, /* 8-byte float pair (Vec2) passed by value in 1 XMM */
+    UARG_VAL_F32X4 = 4, /* 16-byte float quad (SDL_FRect) passed by value in 2 XMMs */
+    UARG_VAL_I64X2 = 5, /* 16-byte int pair passed by value in 2 GPRs */
+} UArgKind;
+
+typedef struct {
+    UArgKind param_kinds[16];
+    int param_count;
+    bool has_sig;
+    bool is_variadic;
+    UArgKind ret_kind;
+    bool can_inline;
+    size_t inline_off;
+    size_t inline_len;
+    int inline_nargs;
+} UFuncSig;
+
+typedef struct {
+    char name[64];
+    int64_t val;
+} UConst;
+
+typedef struct {
+    char name[64];
+    int slot;        /* 1-based stack slot if reg < 0 */
+    int reg;         /* callee-saved GPR (0..15) or -1 if stack-allocated */
+    int struct_idx;  /* >= 0 if typed struct pointer */
+    int arr_elem_sz; /* > 0 if typed stack array (1, 4, 8, or sizeof(struct)) */
+    int arr_struct;  /* >= 0 if stack array of structs */
+    int64_t arr_len; /* > 0 element count for @safe automatic bounds checks */
+} ULocal;
+
+typedef struct {
+    size_t continue_target;
+    size_t break_patches[U_MAX_BREAKS];
+    int break_count;
+} ULoop;
+
+typedef struct {
+    const char *src;
+    size_t pos;
+    int line;
+    char cur_file[512];
+    UToken cur;
+    bool err;
+
+    /* Code & rodata buffers */
+    uint8_t *text;
+    size_t text_len;
+    size_t text_cap;
+
+    uint8_t *rodata;
+    size_t rodata_len;
+    size_t rodata_cap;
+
+    /* Dynamically grown compiler tables (no fixed LoC/function ceilings) */
+    LatElfFunc *funcs;
+    UFuncSig *func_sigs;
+    int func_count;
+    int func_cap;
+
+    LatElfReloc *relocs;
+    int reloc_count;
+    int reloc_cap;
+
+    UConst *consts;
+    int const_count;
+    int const_cap;
+
+    UStruct *structs;
+    int struct_count;
+    int struct_cap;
+
+    UGlobal *globals;
+    int global_count;
+    int global_cap;
+    size_t bss_len;
+    size_t bss_align;
+    bool freestanding;
+    bool win64;
+    bool sanitize;
+    bool mcmodel_kernel;
+    bool no_red_zone;
+    bool no_sse;
+    bool return_thunk;
+    bool safe_default;
+    bool fn_is_safe;
+
+    /* DWARF .debug_line table */
+    LatLineEntry *lines;
+    int line_count;
+    int line_cap;
+    int last_recorded_line;
+
+    /* Collected Plane 1/2 source chunks (table/kernel/plan) compiled into the same .o */
+    char *plane12_src;
+    size_t plane12_len;
+    size_t plane12_cap;
+
+    /* Deduplicated imports */
+    char (*imported)[512];
+    int import_count;
+    int import_cap;
+
+    /* Per-function state */
+    ULocal locals[U_MAX_LOCALS];
+    int local_count;
+    int stack_local_count;
+    int push_depth;
+    bool fn_is_leaf;
+    bool fn_no_frame;
+    int  fn_callee_saved;
+    int  fn_return_count;
+    size_t fn_last_ret_off;
+
+    ULoop loops[U_MAX_LOOPS];
+    int loop_depth;
+} UComp;
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static void u_err(UComp *c, const char *msg) {
+    if (!c->err) {
+        fprintf(stderr, "%s:%d: error: %s (near '%s')\n",
+                c->cur_file, c->line, msg, c->cur.text);
+        c->err = true;
+    }
+}
+
+static void emit_b(UComp *c, uint8_t b) {
+    if (c->text_len + 1 > c->text_cap) {
+        c->text_cap = c->text_cap ? c->text_cap * 2 : 16384;
+        c->text = (uint8_t *)realloc(c->text, c->text_cap);
+    }
+    c->text[c->text_len++] = b;
+}
+
+static void emit_u32(UComp *c, uint32_t v) {
+    emit_b(c, (uint8_t)(v & 0xFF));
+    emit_b(c, (uint8_t)((v >> 8) & 0xFF));
+    emit_b(c, (uint8_t)((v >> 16) & 0xFF));
+    emit_b(c, (uint8_t)((v >> 24) & 0xFF));
+}
+
+static void emit_u64(UComp *c, uint64_t v) {
+    emit_u32(c, (uint32_t)(v & 0xFFFFFFFFu));
+    emit_u32(c, (uint32_t)(v >> 32));
+}
+
+static void patch_i32(UComp *c, size_t off, int32_t v) {
+    c->text[off + 0] = (uint8_t)(v & 0xFF);
+    c->text[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+    c->text[off + 2] = (uint8_t)((v >> 16) & 0xFF);
+    c->text[off + 3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static void emit_rex(UComp *c, int w, int r, int x, int b) {
+    uint8_t rex = 0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1);
+    if (rex != 0x40) emit_b(c, rex);
+}
+
+static void emit_mov_rr(UComp *c, int dst, int src) {
+    if (dst == src) return;
+    emit_rex(c, 1, src >> 3, 0, dst >> 3);
+    emit_b(c, 0x89);
+    emit_b(c, (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+
+static void emit_push_reg(UComp *c, int reg) {
+    if (reg >= 8) emit_b(c, 0x41);
+    emit_b(c, (uint8_t)(0x50 + (reg & 7)));
+    c->push_depth++;
+}
+
+static void emit_pop_reg(UComp *c, int reg) {
+    if (reg >= 8) emit_b(c, 0x41);
+    emit_b(c, (uint8_t)(0x58 + (reg & 7)));
+    c->push_depth--;
+}
+
+static size_t add_rodata_str(UComp *c, const char *s, size_t len) {
+    size_t off = c->rodata_len;
+    size_t need = len + 1;
+    if (c->rodata_len + need > c->rodata_cap) {
+        c->rodata_cap = c->rodata_cap ? c->rodata_cap * 2 : 4096;
+        while (c->rodata_cap < c->rodata_len + need) c->rodata_cap *= 2;
+        c->rodata = (uint8_t *)realloc(c->rodata, c->rodata_cap);
+    }
+    memcpy(c->rodata + off, s, len);
+    c->rodata[off + len] = '\0';
+    c->rodata_len += need;
+    return off;
+}
+
+static void add_reloc(UComp *c, size_t text_off, int sym_idx, uint32_t r_type, int64_t addend) {
+    if (c->reloc_count >= c->reloc_cap) {
+        c->reloc_cap = c->reloc_cap ? c->reloc_cap * 2 : 1024;
+        c->relocs = (LatElfReloc *)realloc(c->relocs, (size_t)c->reloc_cap * sizeof(LatElfReloc));
+    }
+    LatElfReloc *r = &c->relocs[c->reloc_count++];
+    r->text_offset = text_off;
+    r->sym_index = sym_idx;
+    r->r_type = r_type;
+    r->addend = addend;
+}
+
+static void copy_str64(char dst[64], const char *src) {
+    size_t n = strlen(src);
+    if (n > 63) n = 63;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
+    for (int i = 0; i < c->func_count; i++) {
+        if (strcmp(c->funcs[i].name, name) == 0) return i;
+    }
+    if (c->func_count >= c->func_cap) {
+        int ncap = c->func_cap ? c->func_cap * 2 : 128;
+        c->funcs = (LatElfFunc *)realloc(c->funcs, (size_t)ncap * sizeof(LatElfFunc));
+        c->func_sigs = (UFuncSig *)realloc(c->func_sigs, (size_t)ncap * sizeof(UFuncSig));
+        memset(c->func_sigs + c->func_cap, 0, (size_t)(ncap - c->func_cap) * sizeof(UFuncSig));
+        c->func_cap = ncap;
+    }
+    int idx = c->func_count++;
+    memset(&c->funcs[idx], 0, sizeof(LatElfFunc));
+    copy_str64(c->funcs[idx].name, name);
+    c->funcs[idx].is_extern = is_extern;
+    return idx;
+}
+
+static void add_const_entry(UComp *c, const char *name, int64_t val) {
+    if (c->const_count >= c->const_cap) {
+        c->const_cap = c->const_cap ? c->const_cap * 2 : 256;
+        c->consts = (UConst *)realloc(c->consts, (size_t)c->const_cap * sizeof(UConst));
+    }
+    copy_str64(c->consts[c->const_count].name, name);
+    c->consts[c->const_count].val = val;
+    c->const_count++;
+}
+
+static void add_global_entry(UComp *c, const char *name, size_t off, size_t sz,
+                             bool is_rodata, int elem_size, int struct_idx) {
+    if (c->global_count >= c->global_cap) {
+        c->global_cap = c->global_cap ? c->global_cap * 2 : 64;
+        c->globals = (UGlobal *)realloc(c->globals, (size_t)c->global_cap * sizeof(UGlobal));
+    }
+    copy_str64(c->globals[c->global_count].name, name);
+    c->globals[c->global_count].offset = off;
+    c->globals[c->global_count].size = sz;
+    c->globals[c->global_count].elem_size = elem_size;
+    c->globals[c->global_count].struct_idx = struct_idx;
+    c->globals[c->global_count].extern_sym = -1;
+    c->globals[c->global_count].arr_len = (elem_size > 0 && struct_idx < 0) ? (int64_t)(sz / (size_t)elem_size) : 0;
+    c->globals[c->global_count].is_rodata = is_rodata;
+    c->global_count++;
+}
+
+static size_t add_rodata_bytes(UComp *c, const void *data, size_t len, size_t align) {
+    size_t off = (c->rodata_len + align - 1) & ~(align - 1);
+    size_t need = off + len;
+    if (need > c->rodata_cap) {
+        c->rodata_cap = c->rodata_cap ? c->rodata_cap * 2 : 4096;
+        while (c->rodata_cap < need) c->rodata_cap *= 2;
+        c->rodata = (uint8_t *)realloc(c->rodata, c->rodata_cap);
+    }
+    if (off > c->rodata_len) memset(c->rodata + c->rodata_len, 0, off - c->rodata_len);
+    memcpy(c->rodata + off, data, len);
+    c->rodata_len = need;
+    return off;
+}
+
+static int find_const(const UComp *c, const char *name) {
+    for (int i = 0; i < c->const_count; i++) {
+        if (strcmp(c->consts[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_global(const UComp *c, const char *name) {
+    for (int i = 0; i < c->global_count; i++) {
+        if (strcmp(c->globals[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_struct(const UComp *c, const char *name) {
+    for (int i = 0; i < c->struct_count; i++) {
+        if (strcmp(c->structs[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_struct_field(const UStruct *s, const char *fname) {
+    for (int i = 0; i < s->field_count; i++) {
+        if (strcmp(s->fields[i].name, fname) == 0) return i;
+    }
+    return -1;
+}
+
+static int find_local_idx(const UComp *c, const char *name) {
+    for (int i = c->local_count - 1; i >= 0; i--) {
+        if (strcmp(c->locals[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static const int LEAF_LOCAL_REGS[11] = {
+    REG_RDI, REG_RSI, REG_R10, REG_R11, REG_R8, REG_R9,
+    REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15
+};
+
+static int32_t local_rbp_offset(const UComp *c, int slot) {
+    return -(c->fn_callee_saved * 8 + slot * 8);
+}
+
+static int add_local(UComp *c, const char *name, int struct_idx) {
+    if (c->local_count >= U_MAX_LOCALS) { u_err(c, "too many locals"); return 0; }
+    int idx = c->local_count++;
+    ULocal *l = &c->locals[idx];
+    copy_str64(l->name, name);
+    l->struct_idx = struct_idx;
+    l->arr_elem_sz = 8;
+    l->arr_struct = -1;
+    if (c->fn_is_leaf) {
+        int max_reg = 6 + c->fn_callee_saved;
+        if (idx < max_reg) {
+            l->reg = LEAF_LOCAL_REGS[idx];
+            l->slot = -1;
+        } else {
+            l->reg = -1;
+            l->slot = ++c->stack_local_count;
+        }
+    } else {
+        if (idx < c->fn_callee_saved) {
+            l->reg = PINNED_LOCAL_REGS[idx];
+            l->slot = -1;
+        } else {
+            l->reg = -1;
+            l->slot = ++c->stack_local_count;
+        }
+    }
+    return idx;
+}
+
+static void next_tok(UComp *c);
+static void expect_tok(UComp *c, UTokKind k, const char *msg);
+
+/* Parse a compile-time size expression: int literal, const name, or sizeof(Struct) */
+static int64_t parse_const_size(UComp *c) {
+    if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "sizeof") == 0) {
+        next_tok(c);
+        expect_tok(c, UTOK_LPAREN, "expected '(' after sizeof");
+        int sidx = find_struct(c, c->cur.text);
+        if (sidx < 0) { u_err(c, "unknown struct in sizeof()"); return 8; }
+        next_tok(c);
+        expect_tok(c, UTOK_RPAREN, "expected ')'");
+        return c->structs[sidx].total_size;
+    }
+    if (c->cur.kind == UTOK_IDENT) {
+        int cidx = find_const(c, c->cur.text);
+        if (cidx < 0) { u_err(c, "unknown constant in size"); return 8; }
+        int64_t v = c->consts[cidx].val;
+        next_tok(c);
+        return v;
+    }
+    int64_t v = c->cur.ival;
+    expect_tok(c, UTOK_INT, "expected integer size");
+    return v;
+}
+
+/* Helper: resolve primitive or struct element type size & struct_idx */
+static void parse_elem_type(UComp *c, int *out_sz, int *out_align, int *out_sidx,
+                            bool *out_flt, bool *out_signed) {
+    *out_sidx = -1;
+    *out_flt = false;
+    if (out_signed) *out_signed = false;
+    if (strcmp(c->cur.text, "u8") == 0) { *out_sz = 1; *out_align = 1; }
+    else if (strcmp(c->cur.text, "u16") == 0) { *out_sz = 2; *out_align = 2; }
+    else if (strcmp(c->cur.text, "i16") == 0) { *out_sz = 2; *out_align = 2; if (out_signed) *out_signed = true; }
+    else if (strcmp(c->cur.text, "u32") == 0) { *out_sz = 4; *out_align = 4; }
+    else if (strcmp(c->cur.text, "i32") == 0) { *out_sz = 4; *out_align = 4; if (out_signed) *out_signed = true; }
+    else if (strcmp(c->cur.text, "f32") == 0) { *out_sz = 4; *out_align = 4; *out_flt = true; }
+    else if (strcmp(c->cur.text, "i64") == 0 || strcmp(c->cur.text, "u64") == 0 ||
+             strcmp(c->cur.text, "ptr") == 0 || strcmp(c->cur.text, "f64") == 0) { *out_sz = 8; *out_align = 8; }
+    else {
+        int sidx = find_struct(c, c->cur.text);
+        if (sidx >= 0) {
+            *out_sidx = sidx;
+            *out_sz = c->structs[sidx].total_size;
+            *out_align = 8;
+        } else {
+            *out_sz = 8; *out_align = 8;
+        }
+    }
+    next_tok(c);
+}
+
+/* Load/store local (from pinned register or [rbp - saved_bytes - slot*8]) */
+static void emit_load_local(UComp *c, int lidx) {
+    const ULocal *l = &c->locals[lidx];
+    if (l->reg >= 0) {
+        emit_mov_rr(c, REG_RAX, l->reg);
+    } else {
+        int32_t off = local_rbp_offset(c, l->slot);
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x85);
+        emit_u32(c, (uint32_t)off);
+    }
+}
+
+static void emit_store_local(UComp *c, int lidx) {
+    const ULocal *l = &c->locals[lidx];
+    if (l->reg >= 0) {
+        emit_mov_rr(c, l->reg, REG_RAX);
+    } else {
+        int32_t off = local_rbp_offset(c, l->slot);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x85);
+        emit_u32(c, (uint32_t)off);
+    }
+}
+
+static void emit_mov_rax_imm64(UComp *c, int64_t val) {
+    if (val == 0) {
+        emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax */
+    } else if (val >= 0 && val <= 0xFFFFFFFFLL) {
+        emit_b(c, 0xB8); emit_u32(c, (uint32_t)val); /* mov eax, imm32 (zero-extends to rax) */
+    } else {
+        emit_b(c, 0x48); emit_b(c, 0xB8); emit_u64(c, (uint64_t)val);
+    }
+}
+
+static void require_unsafe(UComp *c, const char *op) {
+    if (c->fn_is_safe) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "unsafe operation '%s' not allowed in @safe fn", op);
+        u_err(c, msg);
+    }
+}
+
+static void require_sse(UComp *c, const char *op) {
+    if (c->no_sse) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "floating-point/SSE operation '%s' forbidden under --no-sse", op);
+        u_err(c, msg);
+    }
+}
+
+static void emit_ret_or_thunk(UComp *c) {
+    if (c->return_thunk) {
+        int tidx = find_or_add_func(c, "__x86_return_thunk", true);
+        emit_b(c, 0xE9); /* jmp __x86_return_thunk (SRSO / Retbleed Safe RET) */
+        add_reloc(c, c->text_len, tidx, R_X86_64_PLT32, -4);
+        emit_u32(c, 0);
+    } else {
+        emit_b(c, 0xC3); /* ret */
+    }
+}
+
+static void emit_epilogue(UComp *c) {
+    if (c->fn_no_frame) {
+        emit_ret_or_thunk(c);
+        return;
+    }
+    int saved_bytes = c->fn_callee_saved * 8;
+    if (saved_bytes == 0) {
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xEC); /* mov rsp, rbp */
+    } else {
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x65); emit_b(c, (uint8_t)(int8_t)-saved_bytes);
+    }
+    for (int i = c->fn_callee_saved - 1; i >= 0; i--) {
+        int r = PINNED_LOCAL_REGS[i];
+        if (r >= 8) emit_b(c, 0x41);
+        emit_b(c, (uint8_t)(0x58 + (r & 7)));
+    }
+    emit_b(c, 0x5D); /* pop rbp */
+    emit_ret_or_thunk(c);
+}
+
+/* Append Plane 1/2 source chunk (table/kernel/plan) for unified lowering */
+static void append_plane12(UComp *c, const char *start, size_t len) {
+    size_t need = len + 2;
+    if (c->plane12_len + need > c->plane12_cap) {
+        c->plane12_cap = c->plane12_cap ? c->plane12_cap * 2 : 4096;
+        while (c->plane12_cap < c->plane12_len + need) c->plane12_cap *= 2;
+        c->plane12_src = (char *)realloc(c->plane12_src, c->plane12_cap);
+    }
+    memcpy(c->plane12_src + c->plane12_len, start, len);
+    c->plane12_len += len;
+    c->plane12_src[c->plane12_len++] = '\n';
+    c->plane12_src[c->plane12_len] = '\0';
+}
+
+/* Lexer */
+static void skip_ws(UComp *c) {
+    for (;;) {
+        char ch = c->src[c->pos];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == ';') {
+            c->pos++;
+        } else if (ch == '\n') {
+            c->pos++;
+            c->line++;
+        } else if (ch == '#' || (ch == '/' && c->src[c->pos + 1] == '/')) {
+            while (c->src[c->pos] && c->src[c->pos] != '\n') c->pos++;
+        } else {
+            break;
+        }
+    }
+}
+
+static char read_escape(UComp *c) {
+    char ch = c->src[c->pos++];
+    if (ch == 'n') return '\n';
+    if (ch == 't') return '\t';
+    if (ch == 'r') return '\r';
+    if (ch == '0') return '\0';
+    if (ch == '\\') return '\\';
+    if (ch == '\'') return '\'';
+    if (ch == '"') return '"';
+    return ch;
+}
+
+static void next_tok(UComp *c) {
+    skip_ws(c);
+    UToken *t = &c->cur;
+    t->text[0] = '\0';
+    t->ival = 0;
+    t->fval = 0.0f;
+    t->line = c->line;
+
+    char ch = c->src[c->pos];
+    if (ch == '\0') { t->kind = UTOK_EOF; return; }
+
+    if (isalpha((unsigned char)ch) || ch == '_') {
+        size_t n = 0;
+        while (isalnum((unsigned char)c->src[c->pos]) || c->src[c->pos] == '_') {
+            if (n < 255) t->text[n++] = c->src[c->pos];
+            c->pos++;
+        }
+        t->text[n] = '\0';
+        t->kind = UTOK_IDENT;
+        return;
+    }
+
+    if (isdigit((unsigned char)ch)) {
+        if (ch == '0' && (c->src[c->pos + 1] == 'x' || c->src[c->pos + 1] == 'X')) {
+            int64_t val = 0;
+            c->pos += 2;
+            while (isxdigit((unsigned char)c->src[c->pos])) {
+                char d = c->src[c->pos++];
+                int v = (d >= '0' && d <= '9') ? (d - '0') :
+                        (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
+                val = (val << 4) | v;
+            }
+            t->ival = val;
+            t->kind = UTOK_INT;
+            return;
+        }
+        const char *start = c->src + c->pos;
+        size_t p = c->pos;
+        bool is_flt = false;
+        while (isdigit((unsigned char)c->src[p])) p++;
+        if (c->src[p] == '.' && isdigit((unsigned char)c->src[p + 1])) {
+            is_flt = true;
+            p++;
+            while (isdigit((unsigned char)c->src[p])) p++;
+        }
+        if (is_flt) {
+            char *end = NULL;
+            t->fval = strtof(start, &end);
+            uint32_t bits;
+            memcpy(&bits, &t->fval, 4);
+            t->ival = (int64_t)bits;
+            c->pos = (size_t)(end - c->src);
+            t->kind = UTOK_FLOAT;
+            return;
+        }
+        int64_t val = 0;
+        while (isdigit((unsigned char)c->src[c->pos])) {
+            val = val * 10 + (c->src[c->pos++] - '0');
+        }
+        t->ival = val;
+        t->kind = UTOK_INT;
+        return;
+    }
+
+    if (ch == '\'') {
+        c->pos++;
+        char v = (c->src[c->pos] == '\\') ? (c->pos++, read_escape(c)) : c->src[c->pos++];
+        if (c->src[c->pos] == '\'') c->pos++;
+        t->ival = (unsigned char)v;
+        t->kind = UTOK_INT;
+        return;
+    }
+
+    if (ch == '"') {
+        c->pos++;
+        size_t n = 0;
+        while (c->src[c->pos] && c->src[c->pos] != '"') {
+            char v = (c->src[c->pos] == '\\') ? (c->pos++, read_escape(c)) : c->src[c->pos++];
+            if (n < 255) t->text[n++] = v;
+        }
+        if (c->src[c->pos] == '"') c->pos++;
+        t->text[n] = '\0';
+        t->ival = (int64_t)n;
+        t->kind = UTOK_STR;
+        return;
+    }
+
+    c->pos++;
+    char nx = c->src[c->pos];
+    switch (ch) {
+        case '{': t->kind = UTOK_LBRACE; return;
+        case '}': t->kind = UTOK_RBRACE; return;
+        case '(': t->kind = UTOK_LPAREN; return;
+        case ')': t->kind = UTOK_RPAREN; return;
+        case '[': t->kind = UTOK_LBRACK; return;
+        case ']': t->kind = UTOK_RBRACK; return;
+        case ':': t->kind = UTOK_COLON;  return;
+        case ',': t->kind = UTOK_COMMA;  return;
+        case '.': t->kind = UTOK_DOT;    return;
+        case '+': t->kind = UTOK_PLUS;   return;
+        case '*': t->kind = UTOK_STAR;   return;
+        case '/': t->kind = UTOK_SLASH;  return;
+        case '%': t->kind = UTOK_MOD;    return;
+        case '^': t->kind = UTOK_CARET;  return;
+        case '~': t->kind = UTOK_TILDE;  return;
+        case '@': t->kind = UTOK_AT;     return;
+        case '-':
+            if (nx == '>') { c->pos++; t->kind = UTOK_ARROW; }
+            else t->kind = UTOK_MINUS;
+            return;
+        case '=':
+            if (nx == '=') { c->pos++; t->kind = UTOK_EQEQ; }
+            else t->kind = UTOK_EQ;
+            return;
+        case '!':
+            if (nx == '=') { c->pos++; t->kind = UTOK_NE; }
+            else t->kind = UTOK_BANG;
+            return;
+        case '<':
+            if (nx == '=') { c->pos++; t->kind = UTOK_LE; }
+            else if (nx == '<') { c->pos++; t->kind = UTOK_SHL; }
+            else t->kind = UTOK_LT;
+            return;
+        case '>':
+            if (nx == '=') { c->pos++; t->kind = UTOK_GE; }
+            else if (nx == '>') {
+                c->pos++;
+                if (c->src[c->pos] == '>') { c->pos++; t->kind = UTOK_USHR; }
+                else t->kind = UTOK_SHR;
+            }
+            else t->kind = UTOK_GT;
+            return;
+        case '&':
+            if (nx == '&') { c->pos++; t->kind = UTOK_AMPAMP; }
+            else t->kind = UTOK_AMP;
+            return;
+        case '|':
+            if (nx == '|') { c->pos++; t->kind = UTOK_PIPEPIPE; }
+            else t->kind = UTOK_PIPE;
+            return;
+        default:
+            u_err(c, "unexpected character");
+            t->kind = UTOK_EOF;
+            return;
+    }
+}
+
+static bool accept_kw(UComp *c, const char *kw) {
+    if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, kw) == 0) {
+        next_tok(c);
+        return true;
+    }
+    return false;
+}
+
+static void expect_tok(UComp *c, UTokKind k, const char *msg) {
+    if (c->cur.kind != k) u_err(c, msg);
+    else next_tok(c);
+}
+
+/* Emit a call supporting SysV AMD64 (int + XMM floats + small structs by value + >6 args)
+ * AND Win64 ABI (rcx/rdx/r8/r9 + xmm0..xmm3 + 32-byte shadow space). */
+static void emit_call(UComp *c, const char *name, int nargs) {
+    int fidx = find_or_add_func(c, name, true);
+    const UFuncSig *sig = &c->func_sigs[fidx];
+
+    if (sig->has_sig && !sig->is_variadic && nargs != sig->param_count) {
+        u_err(c, "wrong argument count in function call");
+        return;
+    }
+
+    /* Check if this call needs typed float/byval XMM marshaling or Win64 ABI */
+    bool needs_typed = c->win64 || sig->ret_kind != UARG_I64;
+    if (!needs_typed && sig->has_sig) {
+        for (int i = 0; i < nargs && i < sig->param_count; i++) {
+            if (sig->param_kinds[i] != UARG_I64) { needs_typed = true; break; }
+        }
+    }
+
+    if (needs_typed) {
+        /* All `nargs` evaluated args sit on stack: arg_k is at [rsp + (nargs - 1 - k)*8] */
+        int gpr_i = 0;
+        int xmm_i = 0;
+        int overflow_args[32];
+        int overflow_cnt = 0;
+        const int sysv_gprs[6] = { REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9 };
+        const int win_gprs[4]  = { REG_RCX, REG_RDX, REG_R8, REG_R9 };
+
+        for (int k = 0; k < nargs; k++) {
+            UArgKind ak = (sig->has_sig && k < sig->param_count) ? sig->param_kinds[k] : UARG_I64;
+            int32_t disp = (nargs - 1 - k) * 8;
+
+            if (c->win64) {
+                /* Win64: positional slots 0..3 in rcx/rdx/r8/r9 or xmm0..xmm3 */
+                if (k < 4) {
+                    if (ak == UARG_F32 || ak == UARG_F64) {
+                        /* movq xmmK, [rsp + disp32] */
+                        emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x7E);
+                        emit_b(c, (uint8_t)(0x84 | ((k & 7) << 3))); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                        xmm_i++;
+                    } else {
+                        int reg = win_gprs[k];
+                        emit_rex(c, 1, reg >> 3, 0, 0);
+                        emit_b(c, 0x8B);
+                        emit_b(c, (uint8_t)(0x84 | ((reg & 7) << 3))); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                    }
+                } else if (overflow_cnt < 32) {
+                    overflow_args[overflow_cnt++] = k;
+                }
+            } else {
+                /* System V AMD64: separate GPR (rdi..r9) and XMM (xmm0..xmm7) counters + stack overflow */
+                if (ak == UARG_F32 || ak == UARG_F64) {
+                    if (xmm_i < 8) {
+                        /* movq xmmN, [rsp + disp32] */
+                        emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x7E);
+                        emit_b(c, (uint8_t)(0x84 | ((xmm_i & 7) << 3))); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                        xmm_i++;
+                    } else if (overflow_cnt < 32) {
+                        overflow_args[overflow_cnt++] = k;
+                    }
+                } else if (ak == UARG_VAL_F32X2) {
+                    /* Pointer to 8-byte float pair -> mov rax, [rsp+disp]; movq xmmN, [rax] */
+                    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
+                    emit_u32(c, (uint32_t)disp);
+                    emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x7E);
+                    emit_b(c, (uint8_t)((xmm_i & 7) << 3)); /* [rax] */
+                    xmm_i++;
+                } else if (ak == UARG_VAL_F32X4) {
+                    /* Pointer to 16-byte float quad (SDL_FRect) -> xmmN = [rax], xmmN+1 = [rax+8] */
+                    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
+                    emit_u32(c, (uint32_t)disp);
+                    emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x7E);
+                    emit_b(c, (uint8_t)((xmm_i & 7) << 3));
+                    xmm_i++;
+                    emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x7E);
+                    emit_b(c, (uint8_t)(0x40 | ((xmm_i & 7) << 3))); emit_b(c, 0x08);
+                    xmm_i++;
+                } else if (ak == UARG_VAL_I64X2) {
+                    /* Pointer to 16-byte int pair -> 2 GPRs */
+                    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
+                    emit_u32(c, (uint32_t)disp);
+                    int r0 = sysv_gprs[gpr_i++], r1 = sysv_gprs[gpr_i++];
+                    emit_rex(c, 1, r0 >> 3, 0, 0); emit_b(c, 0x8B); emit_b(c, (uint8_t)((r0 & 7) << 3));
+                    emit_rex(c, 1, r1 >> 3, 0, 0); emit_b(c, 0x8B);
+                    emit_b(c, (uint8_t)(0x40 | ((r1 & 7) << 3))); emit_b(c, 0x08);
+                } else {
+                    if (gpr_i < 6) {
+                        int reg = sysv_gprs[gpr_i++];
+                        emit_rex(c, 1, reg >> 3, 0, 0);
+                        emit_b(c, 0x8B);
+                        emit_b(c, (uint8_t)(0x84 | ((reg & 7) << 3))); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                    } else if (overflow_cnt < 32) {
+                        overflow_args[overflow_cnt++] = k;
+                    }
+                }
+            }
+        }
+
+        int need_pad = ((c->push_depth + overflow_cnt) & 1) ? 1 : 0;
+        if (need_pad) {
+            emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 0x08);
+        }
+        /* Push overflow args right-to-left via r10 so 7th+ GPR / 9th+ XMM args reach callee! */
+        for (int m = overflow_cnt - 1; m >= 0; m--) {
+            int k = overflow_args[m];
+            int pushed_so_far = (overflow_cnt - 1 - m) + need_pad;
+            int32_t disp = (nargs - 1 - k + pushed_so_far) * 8;
+            emit_rex(c, 1, 1, 0, 0); /* mov r10, [rsp + disp32] */
+            emit_b(c, 0x8B); emit_b(c, 0x94); emit_b(c, 0x24); emit_u32(c, (uint32_t)disp);
+            emit_b(c, 0x41); emit_b(c, 0x52); /* push r10 */
+        }
+        int shadow_sub = c->win64 ? 32 : 0;
+        if (shadow_sub > 0) {
+            emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, (uint8_t)shadow_sub);
+        }
+        /* Set al = number of XMM args for SysV variadics */
+        emit_b(c, 0xB8); emit_u32(c, (uint32_t)xmm_i);
+        emit_b(c, 0xE8);
+        add_reloc(c, c->text_len, fidx, R_X86_64_PLT32, -4);
+        emit_u32(c, 0);
+
+        int32_t total_clean = shadow_sub + (overflow_cnt + need_pad + nargs) * 8;
+        if (total_clean > 0) {
+            emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC4); emit_u32(c, (uint32_t)total_clean);
+        }
+        c->push_depth -= nargs;
+
+        /* Move float return value from xmm0 into rax */
+        if (sig->ret_kind == UARG_F32) {
+            emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
+        } else if (sig->ret_kind == UARG_F64) {
+            emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movq rax, xmm0 */
+        }
+        return;
+    }
+
+    int reg_args = nargs < 6 ? nargs : 6;
+    int stack_args = nargs - reg_args;
+
+    if (stack_args == 0) {
+        for (int i = reg_args - 1; i >= 0; i--) {
+            if (i == 0) emit_pop_reg(c, REG_RDI);
+            else if (i == 1) emit_pop_reg(c, REG_RSI);
+            else if (i == 2) emit_pop_reg(c, REG_RDX);
+            else if (i == 3) emit_pop_reg(c, REG_RCX);
+            else if (i == 4) emit_pop_reg(c, REG_R8);
+            else if (i == 5) emit_pop_reg(c, REG_R9);
+        }
+        /* Auto-inline tiny pure straight-line leaf functions (zero call/ret/stack-align!) */
+        if (!c->fn_is_leaf && !c->win64 && !c->funcs[fidx].is_extern &&
+            c->func_sigs[fidx].can_inline && nargs == c->func_sigs[fidx].inline_nargs) {
+            size_t ioff = c->func_sigs[fidx].inline_off;
+            size_t ilen = c->func_sigs[fidx].inline_len;
+            for (size_t b = 0; b < ilen; b++) emit_b(c, c->text[ioff + b]);
+            return;
+        }
+        bool pad = (c->push_depth & 1) != 0;
+        if (pad) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 0x08); }
+        emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax */
+        emit_b(c, 0xE8);
+        add_reloc(c, c->text_len, fidx, R_X86_64_PLT32, -4);
+        emit_u32(c, 0);
+        if (pad) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 0x08); }
+        return;
+    }
+
+    int need_pad = ((c->push_depth - reg_args) & 1) != 0 ? 1 : 0;
+    int temp_bytes = (stack_args + need_pad) * 8;
+    const int arg_regs[6] = { REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9 };
+    for (int i = 0; i < 6; i++) {
+        int32_t disp = (nargs - 1 - i) * 8;
+        emit_rex(c, 1, arg_regs[i] >> 3, 0, 0);
+        emit_b(c, 0x8B);
+        emit_b(c, (uint8_t)(0x84 | ((arg_regs[i] & 7) << 3)));
+        emit_b(c, 0x24);
+        emit_u32(c, (uint32_t)disp);
+    }
+    if (need_pad) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 0x08); }
+    for (int k = nargs - 1; k >= 6; k--) {
+        int pushed_so_far = (nargs - 1 - k) + need_pad;
+        int32_t disp = (nargs - 1 - k + pushed_so_far) * 8;
+        emit_rex(c, 1, 1, 0, 0);
+        emit_b(c, 0x8B); emit_b(c, 0x94); emit_b(c, 0x24); emit_u32(c, (uint32_t)disp);
+        emit_b(c, 0x41); emit_b(c, 0x52);
+    }
+    emit_b(c, 0x31); emit_b(c, 0xC0);
+    emit_b(c, 0xE8);
+    add_reloc(c, c->text_len, fidx, R_X86_64_PLT32, -4);
+    emit_u32(c, 0);
+
+    int32_t total_clean = temp_bytes + nargs * 8;
+    emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC4); emit_u32(c, (uint32_t)total_clean);
+    c->push_depth -= nargs;
+}
+
+static void parse_expr(UComp *c);
+
+/* Fast-path check: can the next primary be evaluated without touching the stack? */
+static bool try_eval_simple_into_rcx(UComp *c) {
+    if (c->cur.kind == UTOK_INT && c->cur.ival >= 0 && c->cur.ival <= 0xFFFFFFFFLL) {
+        emit_b(c, 0xB9); emit_u32(c, (uint32_t)c->cur.ival); /* mov ecx, imm32 (zero-extends to rcx) */
+        next_tok(c);
+        return true;
+    }
+    if (c->cur.kind == UTOK_IDENT) {
+        /* Peek ahead: only simple if NOT followed by '(', '->', or '[' */
+        size_t sp = c->pos;
+        int sl = c->line;
+        UToken st = c->cur;
+        char name[64];
+        copy_str64(name, c->cur.text);
+        next_tok(c);
+        if (c->cur.kind != UTOK_LPAREN && c->cur.kind != UTOK_ARROW && c->cur.kind != UTOK_LBRACK) {
+            int lidx = find_local_idx(c, name);
+            if (lidx >= 0) {
+                if (c->locals[lidx].reg >= 0) {
+                    emit_mov_rr(c, REG_RCX, c->locals[lidx].reg);
+                } else {
+                    int32_t off = local_rbp_offset(c, c->locals[lidx].slot);
+                    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x8D);
+                    emit_u32(c, (uint32_t)off); /* mov rcx, [rbp + off] */
+                }
+                return true;
+            }
+            int cidx = find_const(c, name);
+            if (cidx >= 0 && c->consts[cidx].val >= 0 && c->consts[cidx].val <= 0xFFFFFFFFLL) {
+                emit_b(c, 0xB9); emit_u32(c, (uint32_t)c->consts[cidx].val);
+                return true;
+            }
+        }
+        c->pos = sp; c->line = sl; c->cur = st;
+    }
+    return false;
+}
+
+static void record_line(UComp *c) {
+    if (c->line <= 0 || c->line == c->last_recorded_line) return;
+    if (c->line_count >= c->line_cap) {
+        c->line_cap = c->line_cap ? c->line_cap * 2 : 256;
+        c->lines = (LatLineEntry *)realloc(c->lines, (size_t)c->line_cap * sizeof(LatLineEntry));
+    }
+    c->lines[c->line_count].text_offset = c->text_len;
+    c->lines[c->line_count].line = c->line;
+    c->line_count++;
+    c->last_recorded_line = c->line;
+}
+
+/* Emit inline null-pointer sanitizer check on rax when --sanitize is active */
+static void emit_null_check(UComp *c) {
+    if (!c->sanitize) return;
+    emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
+    emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jnz ok */
+    size_t jnz_off = c->text_len; emit_u32(c, 0);
+    if (c->freestanding) {
+        emit_b(c, 0x0F); emit_b(c, 0x0B); /* ud2 */
+    } else {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "SANITIZER: NULL POINTER DEREFERENCE at %s:%d\n", c->cur_file, c->line);
+        size_t ro = add_rodata_str(c, msg, strlen(msg));
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
+        emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC7); /* mov rdi, rax */
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        int pf = find_or_add_func(c, "printf", true);
+        emit_b(c, 0xE8); add_reloc(c, c->text_len, pf, R_X86_64_PLT32, -4); emit_u32(c, 0);
+        emit_b(c, 0xBF); emit_u32(c, 1); /* mov edi, 1 */
+        int ef = find_or_add_func(c, "exit", true);
+        emit_b(c, 0xE8); add_reloc(c, c->text_len, ef, R_X86_64_PLT32, -4); emit_u32(c, 0);
+    }
+    patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
+}
+
+/* Direct x86-64 addressing-mode load into rax: [base], [base+disp32], or [base+idx*1] */
+static void emit_load_sized_mem(UComp *c, int sz, int base, int idx, int32_t disp) {
+    /* Normalize: r12/rsp cannot be SIB index */
+    if (idx >= 0 && (idx & 7) == 4) { int t = base; base = idx; idx = t; }
+    bool need_disp8 = (disp == 0 && (base & 7) == 5); /* rbp/r13 needs disp8=0 */
+    bool has_disp8 = need_disp8 || (disp >= -128 && disp <= 127 && disp != 0);
+    bool has_disp32 = (!has_disp8 && disp != 0);
+    uint8_t mod = has_disp32 ? 0x80 : has_disp8 ? 0x40 : 0x00;
+
+    uint8_t rex_w = (sz == 4) ? 0 : 1;
+    uint8_t rex_x = (idx >= 0) ? (uint8_t)(idx >> 3) : 0;
+    uint8_t rex_b = (uint8_t)(base >> 3);
+    if (rex_w || rex_x || rex_b) emit_rex(c, rex_w, 0, rex_x, rex_b);
+
+    if (sz == 1) { emit_b(c, 0x0F); emit_b(c, 0xB6); }
+    else if (sz == 2) { emit_b(c, 0x0F); emit_b(c, 0xB7); }
+    else { emit_b(c, 0x8B); }
+
+    if (idx >= 0) {
+        emit_b(c, (uint8_t)(mod | 0x04)); /* SIB */
+        emit_b(c, (uint8_t)(((idx & 7) << 3) | (base & 7)));
+    } else if ((base & 7) == 4) {
+        emit_b(c, (uint8_t)(mod | 0x04));
+        emit_b(c, 0x24);
+    } else {
+        emit_b(c, (uint8_t)(mod | (base & 7)));
+    }
+    if (has_disp8) emit_b(c, (uint8_t)(int8_t)disp);
+    else if (has_disp32) emit_u32(c, (uint32_t)disp);
+}
+
+static bool try_emit_direct_load(UComp *c, int sz) {
+    if (c->sanitize || c->cur.kind != UTOK_IDENT) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    int l1 = find_local_idx(c, c->cur.text);
+    if (l1 >= 0 && c->locals[l1].reg >= 0) {
+        int r1 = c->locals[l1].reg;
+        next_tok(c);
+        if (c->cur.kind == UTOK_RPAREN) {
+            next_tok(c);
+            emit_load_sized_mem(c, sz, r1, -1, 0);
+            return true;
+        }
+        if (c->cur.kind == UTOK_PLUS) {
+            next_tok(c);
+            if (c->cur.kind == UTOK_INT && c->cur.ival >= -2147483648LL && c->cur.ival <= 2147483647LL) {
+                int32_t d = (int32_t)c->cur.ival;
+                next_tok(c);
+                if (c->cur.kind == UTOK_RPAREN) {
+                    next_tok(c);
+                    emit_load_sized_mem(c, sz, r1, -1, d);
+                    return true;
+                }
+            } else if (c->cur.kind == UTOK_IDENT) {
+                int l2 = find_local_idx(c, c->cur.text);
+                if (l2 >= 0 && c->locals[l2].reg >= 0 && !((r1 & 7) == 4 && (c->locals[l2].reg & 7) == 4)) {
+                    int r2 = c->locals[l2].reg;
+                    next_tok(c);
+                    if (c->cur.kind == UTOK_RPAREN) {
+                        next_tok(c);
+                        emit_load_sized_mem(c, sz, r1, r2, 0);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    return false;
+}
+
+static void emit_load_sized_ext(UComp *c, int sz, bool is_signed) {
+    emit_null_check(c);
+    if (sz == 1) { emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0x00); }
+    else if (sz == 2) { emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, is_signed ? 0xBF : 0xB7); emit_b(c, 0x00); }
+    else if (sz == 4) {
+        if (is_signed) { emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x00); } /* movsxd rax, dword [rax] */
+        else { emit_b(c, 0x8B); emit_b(c, 0x00); }                             /* mov eax, dword [rax] */
+    } else { emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x00); }
+}
+
+static void emit_load_sized(UComp *c, int sz) { emit_load_sized_ext(c, sz, false); }
+
+static void emit_store_sized(UComp *c, int sz) {
+    /* addr in rcx, val in rax */
+    if (sz == 1) { emit_b(c, 0x88); emit_b(c, 0x01); }
+    else if (sz == 2) { emit_b(c, 0x66); emit_b(c, 0x89); emit_b(c, 0x01); }
+    else if (sz == 4) { emit_b(c, 0x89); emit_b(c, 0x01); }
+    else { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x01); }
+}
+
+/* Emit `rax = base_in_rcx + idx_in_rax * stride` */
+static void emit_index_addr(UComp *c, int stride) {
+    if (stride == 1) {
+        emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8);
+    } else if (stride == 2) {
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x04); emit_b(c, 0x41);
+    } else if (stride == 4) {
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x04); emit_b(c, 0x81);
+    } else if (stride == 8) {
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x04); emit_b(c, 0xC1);
+    } else {
+        emit_b(c, 0x48); emit_b(c, 0x69); emit_b(c, 0xC0); emit_u32(c, (uint32_t)stride);
+        emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8);
+    }
+}
+
+/* Emit unconditional release-mode bounds check on idx_reg (rax or rcx) inside @safe fn */
+static void emit_safe_bounds_check(UComp *c, int idx_reg, int64_t arr_len) {
+    if (!c->fn_is_safe || arr_len <= 0 || arr_len > 0x7FFFFFFF) return;
+    /* cmp idx_reg, arr_len; jb ok; ud2 */
+    emit_rex(c, 1, 0, 0, idx_reg >> 3);
+    emit_b(c, 0x81); emit_b(c, (uint8_t)(0xF8 | (idx_reg & 7))); emit_u32(c, (uint32_t)arr_len);
+    emit_b(c, 0x0F); emit_b(c, 0x82); emit_u32(c, 2); /* jb +2 (skip 2-byte ud2) */
+    emit_b(c, 0x0F); emit_b(c, 0x0B);                 /* ud2 */
+}
+
+/* Chained postfix reads: p->field, p->arr[i], p->arr[i]->sub, arr[i] */
+static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, int64_t cur_arr_len) {
+    for (;;) {
+        if (c->cur.kind == UTOK_ARROW) {
+            next_tok(c);
+            if (cur_struct < 0) { u_err(c, "'->' requires typed struct"); return; }
+            int fidx = find_struct_field(&c->structs[cur_struct], c->cur.text);
+            if (fidx < 0) { u_err(c, "unknown struct field"); return; }
+            next_tok(c);
+            const UStructField *fld = &c->structs[cur_struct].fields[fidx];
+            if (fld->offset > 0) {
+                emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
+            }
+            if (fld->is_array) {
+                cur_struct = fld->elem_struct;
+                cur_elem_sz = fld->elem_size;
+                cur_arr_len = fld->arr_len;
+                if (c->cur.kind != UTOK_LBRACK && c->cur.kind != UTOK_ARROW) return;
+            } else {
+                emit_load_sized_ext(c, fld->size, fld->is_signed);
+                cur_struct = fld->elem_struct;
+                cur_elem_sz = 8;
+                cur_arr_len = 0;
+            }
+        } else if (c->cur.kind == UTOK_LBRACK) {
+            next_tok(c);
+            int stride = cur_elem_sz > 0 ? cur_elem_sz : 8;
+            size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+            size_t saved_tlen = c->text_len;
+            bool fast_idx = false;
+            if (c->cur.kind == UTOK_INT) {
+                int64_t k = c->cur.ival;
+                next_tok(c);
+                if (c->cur.kind == UTOK_RBRACK && k >= 0 && k * stride <= 0x7FFFFFFF) {
+                    next_tok(c);
+                    if (c->fn_is_safe && cur_arr_len > 0 && k >= cur_arr_len) {
+                        u_err(c, "compile-time out-of-bounds array index in @safe fn");
+                        return;
+                    }
+                    int32_t disp = (int32_t)(k * stride);
+                    if (disp > 0) {
+                        if (disp <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC0); emit_b(c, (uint8_t)disp); }
+                        else { emit_b(c, 0x48); emit_b(c, 0x05); emit_u32(c, (uint32_t)disp); }
+                    }
+                    fast_idx = true;
+                } else {
+                    c->pos = sp; c->line = sl; c->cur = st;
+                }
+            }
+            if (!fast_idx && try_eval_simple_into_rcx(c)) {
+                if (c->cur.kind == UTOK_RBRACK) {
+                    next_tok(c);
+                    emit_safe_bounds_check(c, REG_RCX, cur_arr_len);
+                    /* rax = base + rcx * stride (zero push/pop!) */
+                    if (stride == 1) { emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8); }
+                    else if (stride == 2) { emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x04); emit_b(c, 0x48); }
+                    else if (stride == 4) { emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x04); emit_b(c, 0x88); }
+                    else if (stride == 8) { emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x04); emit_b(c, 0xC8); }
+                    else {
+                        emit_b(c, 0x48); emit_b(c, 0x69); emit_b(c, 0xC9); emit_u32(c, (uint32_t)stride);
+                        emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8);
+                    }
+                    fast_idx = true;
+                } else {
+                    c->text_len = saved_tlen;
+                    c->pos = sp; c->line = sl; c->cur = st;
+                }
+            }
+            if (!fast_idx) {
+                emit_push_reg(c, REG_RAX);
+                parse_expr(c);
+                expect_tok(c, UTOK_RBRACK, "expected ']'");
+                emit_safe_bounds_check(c, REG_RAX, cur_arr_len);
+                emit_pop_reg(c, REG_RCX);
+                emit_index_addr(c, stride);
+            }
+            cur_arr_len = 0;
+            if (cur_struct >= 0) {
+                cur_elem_sz = 8;
+            } else {
+                emit_load_sized(c, stride);
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+static void parse_primary(UComp *c) {
+    if (c->cur.kind == UTOK_INT || c->cur.kind == UTOK_FLOAT) {
+        emit_mov_rax_imm64(c, c->cur.ival);
+        next_tok(c);
+        return;
+    }
+    if (c->cur.kind == UTOK_STR) {
+        size_t ro_off = add_rodata_str(c, c->cur.text, (size_t)c->cur.ival);
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro_off - 4);
+        emit_u32(c, 0);
+        next_tok(c);
+        return;
+    }
+    if (c->cur.kind == UTOK_LPAREN) {
+        next_tok(c);
+        parse_expr(c);
+        expect_tok(c, UTOK_RPAREN, "expected ')'");
+        return;
+    }
+    if (c->cur.kind == UTOK_IDENT) {
+        char name[64];
+        copy_str64(name, c->cur.text);
+        next_tok(c);
+
+        /* Built-in sizeof(StructName) & offsetof(StructName, field) */
+        if (strcmp(name, "sizeof") == 0 && c->cur.kind == UTOK_LPAREN) {
+            next_tok(c);
+            int sidx = find_struct(c, c->cur.text);
+            if (sidx < 0) { u_err(c, "unknown struct in sizeof()"); return; }
+            next_tok(c);
+            expect_tok(c, UTOK_RPAREN, "expected ')'");
+            emit_mov_rax_imm64(c, c->structs[sidx].total_size);
+            return;
+        }
+        if (strcmp(name, "offsetof") == 0 && c->cur.kind == UTOK_LPAREN) {
+            next_tok(c);
+            int sidx = find_struct(c, c->cur.text);
+            if (sidx < 0) { u_err(c, "unknown struct in offsetof()"); return; }
+            next_tok(c);
+            expect_tok(c, UTOK_COMMA, "expected ','");
+            int fidx = find_struct_field(&c->structs[sidx], c->cur.text);
+            if (fidx < 0) { u_err(c, "unknown field in offsetof()"); return; }
+            next_tok(c);
+            expect_tok(c, UTOK_RPAREN, "expected ')'");
+            emit_mov_rax_imm64(c, c->structs[sidx].fields[fidx].offset);
+            return;
+        }
+
+        if (c->cur.kind == UTOK_LPAREN) {
+            next_tok(c);
+            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
+                require_unsafe(c, name);
+                int sz = (name[4] == '8') ? 1 : (name[4] == '1') ? 2 : (name[4] == '3') ? 4 : 8;
+                if (try_emit_direct_load(c, sz)) return;
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_load_sized(c, sz);
+                return;
+            }
+            if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c);
+                emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX);
+                int sz = (name[5] == '8') ? 1 : (name[5] == '1') ? 2 : (name[5] == '3') ? 4 : 8;
+                emit_store_sized(c, sz);
+                return;
+            }
+            /* Branchless select(cond, if_true, if_false) -> cmovne */
+            if (strcmp(name, "select") == 0) {
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* cond */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* if_true */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); /* if_false in rax */
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RDX); /* if_true */
+                emit_pop_reg(c, REG_RCX); /* cond */
+                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
+                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x45); emit_b(c, 0xC2); /* cmovne rax, rdx */
+                return;
+            }
+            /* f32_neg(x): flip IEEE-754 sign bit */
+            if (strcmp(name, "f32_neg") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x35); emit_u32(c, 0x80000000u); /* xor eax, 0x80000000 */
+                return;
+            }
+            /* f32 conversion helper: f32_from_int(i64) -> f32 bits in rax */
+            if (strcmp(name, "f32_from_int") == 0) {
+                require_sse(c, name);
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                /* cvtsi2ss xmm0, rax; movd eax, xmm0 */
+                emit_b(c, 0xF3); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x2A); emit_b(c, 0xC0);
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0);
+                return;
+            }
+            /* f32_to_int(f32_bits) -> truncated i64 in rax */
+            if (strcmp(name, "f32_to_int") == 0) {
+                require_sse(c, name);
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0);
+                emit_b(c, 0xF3); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x2C); emit_b(c, 0xC0);
+                return;
+            }
+            /* Scalar f32 arithmetic: f32_add/sub/mul/div/lt/gt(a, b) */
+            if (strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
+                strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
+                strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0) {
+                require_sse(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX); /* rcx = a, rax = b */
+                /* movd xmm0, ecx; movd xmm1, eax */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1);
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8);
+                if (name[4] == 'l' || name[4] == 'g') {
+                    /* ucomiss xmm0, xmm1; setb/seta al; movzx rax, al */
+                    emit_b(c, 0x0F); emit_b(c, 0x2E); emit_b(c, 0xC1);
+                    emit_b(c, 0x0F); emit_b(c, name[4] == 'l' ? 0x92 : 0x97); emit_b(c, 0xC0);
+                    emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+                } else {
+                    uint8_t op = (name[4] == 'a') ? 0x58 : (name[4] == 's') ? 0x5C :
+                                 (name[4] == 'm') ? 0x59 : 0x5E;
+                    emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, op); emit_b(c, 0xC1);
+                    emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
+                }
+                return;
+            }
+            /* f64 conversions & arithmetic: f64_from_f32, f32_from_f64, f64_from_int, f64_to_int, f64_add/sub/mul/div */
+            if (strcmp(name, "f64_from_f32") == 0) {
+                require_sse(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0); /* movd xmm0, eax */
+                emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x5A); emit_b(c, 0xC0); /* cvtss2sd xmm0, xmm0 */
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movq rax, xmm0 */
+                return;
+            }
+            if (strcmp(name, "f32_from_f64") == 0) {
+                require_sse(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0);
+                emit_b(c, 0xF2); emit_b(c, 0x0F); emit_b(c, 0x5A); emit_b(c, 0xC0); /* cvtsd2ss xmm0, xmm0 */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0);
+                return;
+            }
+            if (strcmp(name, "f64_from_int") == 0) {
+                require_sse(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0xF2); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x2A); emit_b(c, 0xC0);
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0);
+                return;
+            }
+            if (strcmp(name, "f64_to_int") == 0) {
+                require_sse(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0);
+                emit_b(c, 0xF2); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x2C); emit_b(c, 0xC0);
+                return;
+            }
+            if (strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||
+                strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0) {
+                require_sse(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX);
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1);
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8);
+                uint8_t op = (name[4] == 'a') ? 0x58 : (name[4] == 's') ? 0x5C :
+                             (name[4] == 'm') ? 0x59 : 0x5E;
+                emit_b(c, 0xF2); emit_b(c, 0x0F); emit_b(c, op); emit_b(c, 0xC1);
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0);
+                return;
+            }
+            /* Linux x86-64 raw syscall: syscall3(num, a0, a1, a2) -> rax (zero libc!) */
+            if (strcmp(name, "syscall3") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* num */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* a0 -> rdi */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* a1 -> rsi */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); /* a2 -> rdx */
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_mov_rr(c, REG_RDX, REG_RAX);
+                emit_pop_reg(c, REG_RSI);
+                emit_pop_reg(c, REG_RDI);
+                emit_pop_reg(c, REG_RAX);
+                emit_b(c, 0x0F); emit_b(c, 0x05); /* syscall */
+                return;
+            }
+            /* Debug bounds_check(idx, len): traps under --sanitize, zero cost in release */
+            if (strcmp(name, "bounds_check") == 0) {
+                parse_expr(c); emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX); /* rcx = idx, rax = len */
+                if (c->sanitize) {
+                    /* unsigned cmp rcx, rax; jb ok */
+                    emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1);
+                    emit_b(c, 0x0F); emit_b(c, 0x82);
+                    size_t jb_off = c->text_len; emit_u32(c, 0);
+                    if (c->freestanding) {
+                        emit_b(c, 0x0F); emit_b(c, 0x0B);
+                    } else {
+                        char msg[600];
+                        snprintf(msg, sizeof(msg), "SANITIZER: OUT OF BOUNDS at %s:%d\n", c->cur_file, c->line);
+                        size_t ro = add_rodata_str(c, msg, strlen(msg));
+                        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+                        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
+                        emit_u32(c, 0);
+                        emit_push_reg(c, REG_RAX);
+                        emit_call(c, "printf", 1);
+                        emit_mov_rax_imm64(c, 1);
+                        emit_push_reg(c, REG_RAX);
+                        emit_call(c, "exit", 1);
+                    }
+                    patch_i32(c, jb_off, (int32_t)(c->text_len - (jb_off + 4)));
+                }
+                return;
+            }
+            /* assert(cond) */
+            if (strcmp(name, "assert") == 0) {
+                int aline = c->line;
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
+                emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jnz ok */
+                size_t jnz_off = c->text_len; emit_u32(c, 0);
+                if (c->freestanding) {
+                    emit_b(c, 0x0F); emit_b(c, 0x0B); /* ud2: zero-libc hardware trap */
+                } else {
+                    char msg[600];
+                    snprintf(msg, sizeof(msg), "ASSERT FAILED at %s:%d\n", c->cur_file, aline);
+                    size_t ro = add_rodata_str(c, msg, strlen(msg));
+                    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+                    add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
+                    emit_u32(c, 0);
+                    emit_push_reg(c, REG_RAX);
+                    emit_call(c, "printf", 1);
+                    emit_mov_rax_imm64(c, 1);
+                    emit_push_reg(c, REG_RAX);
+                    emit_call(c, "exit", 1);
+                }
+                patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
+                return;
+            }
+            /* fn_addr(func_name) -> function pointer in rax */
+            if (strcmp(name, "fn_addr") == 0) {
+                char fname[64];
+                copy_str64(fname, c->cur.text);
+                expect_tok(c, UTOK_IDENT, "expected function name in fn_addr()");
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                int fidx = find_or_add_func(c, fname, true);
+                /* lea rax, [rip + 0] + R_X86_64_PC32 against function symbol */
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+                add_reloc(c, c->text_len, fidx, R_X86_64_PC32, -4);
+                emit_u32(c, 0);
+                return;
+            }
+            /* call_fn(fp, a0..a5) -> indirect call via r10 (enables HAL vtables) */
+            if (strcmp(name, "call_fn") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); /* fp */
+                emit_push_reg(c, REG_RAX);
+                int nargs = 0;
+                while (c->cur.kind == UTOK_COMMA) {
+                    next_tok(c);
+                    parse_expr(c);
+                    emit_push_reg(c, REG_RAX);
+                    nargs++;
+                }
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                if (nargs > 6) { u_err(c, "call_fn supports max 6 arguments"); return; }
+                if (c->win64) {
+                    /* Win64 ABI: rcx, rdx, r8, r9; args 4..5 on stack above 32-byte shadow space.
+                     * Stack currently holds (top to bottom): arg_{nargs-1} .. arg_0, fp. */
+                    const int win_gprs[4] = { REG_RCX, REG_RDX, REG_R8, REG_R9 };
+                    int reg_n = nargs < 4 ? nargs : 4;
+                    int overflow = nargs > 4 ? nargs - 4 : 0;
+                    for (int k = 0; k < reg_n; k++) {
+                        int32_t disp = (nargs - 1 - k) * 8;
+                        int reg = win_gprs[k];
+                        emit_rex(c, 1, reg >> 3, 0, 0);
+                        emit_b(c, 0x8B);
+                        emit_b(c, (uint8_t)(0x84 | ((reg & 7) << 3))); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                    }
+                    /* Load fp into r10 from [rsp + nargs*8] */
+                    emit_rex(c, 1, 1, 0, 0);
+                    emit_b(c, 0x8B); emit_b(c, 0x94); emit_b(c, 0x24);
+                    emit_u32(c, (uint32_t)(nargs * 8));
+
+                    int need_pad = ((c->push_depth + overflow) & 1) ? 1 : 0;
+                    if (need_pad) {
+                        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 0x08);
+                    }
+                    for (int m = overflow - 1; m >= 0; m--) {
+                        int k = 4 + m;
+                        int pushed_so_far = (overflow - 1 - m) + need_pad;
+                        int32_t disp = (nargs - 1 - k + pushed_so_far) * 8;
+                        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                        emit_b(c, 0x50); /* push rax */
+                    }
+                    emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 32); /* 32B shadow space */
+                    emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax */
+                    if (c->return_thunk) {
+                        int rt = find_or_add_func(c, "__x86_indirect_thunk_r10", true);
+                        emit_b(c, 0xE8);
+                        add_reloc(c, c->text_len, rt, R_X86_64_PLT32, -4);
+                        emit_u32(c, 0);
+                    } else {
+                        emit_b(c, 0x41); emit_b(c, 0xFF); emit_b(c, 0xD2); /* call r10 */
+                    }
+                    int32_t total_clean = 32 + (overflow + need_pad + nargs + 1) * 8;
+                    emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC4); emit_u32(c, (uint32_t)total_clean);
+                    c->push_depth -= (nargs + 1);
+                    return;
+                }
+                for (int i = nargs - 1; i >= 0; i--) {
+                    if (i == 0) emit_pop_reg(c, REG_RDI);
+                    else if (i == 1) emit_pop_reg(c, REG_RSI);
+                    else if (i == 2) emit_pop_reg(c, REG_RDX);
+                    else if (i == 3) emit_pop_reg(c, REG_RCX);
+                    else if (i == 4) emit_pop_reg(c, REG_R8);
+                    else if (i == 5) emit_pop_reg(c, REG_R9);
+                }
+                emit_pop_reg(c, REG_R10); /* fp into r10 */
+                bool pad = (c->push_depth & 1) != 0;
+                if (pad) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 0x08); }
+                emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax */
+                if (c->return_thunk) {
+                    /* Retpoline indirect call via __x86_indirect_thunk_r10 (Spectre v2 safe) */
+                    int rt = find_or_add_func(c, "__x86_indirect_thunk_r10", true);
+                    emit_b(c, 0xE8);
+                    add_reloc(c, c->text_len, rt, R_X86_64_PLT32, -4);
+                    emit_u32(c, 0);
+                } else {
+                    emit_b(c, 0x41); emit_b(c, 0xFF); emit_b(c, 0xD2); /* call r10 */
+                }
+                if (pad) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 0x08); }
+                return;
+            }
+            /* Unsigned comparisons: ult/ule/ugt/uge(a, b) */
+            if (strcmp(name, "ult") == 0 || strcmp(name, "ule") == 0 ||
+                strcmp(name, "ugt") == 0 || strcmp(name, "uge") == 0) {
+                parse_expr(c);
+                emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX);
+                emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1); /* cmp rcx, rax */
+                uint8_t cc = 0x92; /* setb (ult) */
+                if (name[1] == 'l' && name[2] == 'e') cc = 0x96; /* setbe */
+                else if (name[1] == 'g' && name[2] == 't') cc = 0x97; /* seta */
+                else if (name[1] == 'g' && name[2] == 'e') cc = 0x93; /* setae */
+                emit_b(c, 0x0F); emit_b(c, cc); emit_b(c, 0xC0);
+                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+                return;
+            }
+            /* Unsigned division/modulo: udiv(a, b), umod(a, b) */
+            if (strcmp(name, "udiv") == 0 || strcmp(name, "umod") == 0) {
+                parse_expr(c);
+                emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX);
+                emit_b(c, 0x48); emit_b(c, 0x91); /* xchg rax, rcx => rax=a, rcx=b */
+                emit_b(c, 0x31); emit_b(c, 0xD2); /* xor edx, edx */
+                emit_b(c, 0x48); emit_b(c, 0xF7); emit_b(c, 0xF1); /* div rcx */
+                if (name[1] == 'm') { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD0); }
+                return;
+            }
+            /* 32-bit wrapping arithmetic (zero-extends to 64-bit rax; cuts & 0xFFFFFFFF in crypto) */
+            if (strcmp(name, "add32") == 0 || strcmp(name, "sub32") == 0) {
+                parse_expr(c); emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX);
+                if (name[0] == 'a') {
+                    emit_b(c, 0x01); emit_b(c, 0xC8); /* add eax, ecx */
+                } else {
+                    emit_b(c, 0x29); emit_b(c, 0xC1); /* sub ecx, eax */
+                    emit_b(c, 0x89); emit_b(c, 0xC8); /* mov eax, ecx */
+                }
+                return;
+            }
+            if (strcmp(name, "not32") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0xF7); emit_b(c, 0xD0); /* not eax (zero-extends to rax) */
+                return;
+            }
+            /* Hardware byte-swap intrinsics for wire protocols: bswap16/32/64(x) */
+            if (strcmp(name, "bswap64") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xC8); /* bswap rax */
+                return;
+            }
+            if (strcmp(name, "bswap32") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x0F); emit_b(c, 0xC8); /* bswap eax (zero-extends to rax) */
+                return;
+            }
+            if (strcmp(name, "bswap16") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x0F); emit_b(c, 0xB7); emit_b(c, 0xC0); /* movzx eax, ax */
+                emit_b(c, 0x86); emit_b(c, 0xC4);                 /* xchg al, ah */
+                return;
+            }
+            /* Bit-manipulation intrinsics for codecs/bitreaders: clz64, ctz64, popcnt64, pext64, bzhi64 */
+            if (strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 || strcmp(name, "popcnt64") == 0) {
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                uint8_t op2 = (name[1] == 'l') ? 0xBD : (name[1] == 't') ? 0xBC : 0xB8;
+                emit_b(c, 0xF3); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, op2); emit_b(c, 0xC0);
+                return;
+            }
+            if (strcmp(name, "pext64") == 0 || strcmp(name, "bzhi64") == 0) {
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* src */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* mask/idx in rax */
+                emit_pop_reg(c, REG_RCX); /* src in rcx */
+                if (name[0] == 'p') {
+                    /* pext rax, rcx, rax (BMI2: VEX.LZ.F3.0F38.W1 F5 /r) */
+                    emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0xF2); emit_b(c, 0xF5); emit_b(c, 0xC0);
+                } else {
+                    /* bzhi rax, rcx, rax (BMI2: VEX.LZ.0F38.W1 F5 /r) */
+                    emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0xF8); emit_b(c, 0xF5); emit_b(c, 0xC1);
+                }
+                return;
+            }
+            /* 32-bit rotates: ror32(x, n), rol32(x, n) (ChaCha20 / SHA-256) */
+            if (strcmp(name, "ror32") == 0 || strcmp(name, "rol32") == 0) {
+                parse_expr(c);
+                emit_push_reg(c, REG_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RCX);
+                emit_b(c, 0x48); emit_b(c, 0x91); /* xchg rax, rcx => eax=x, cl=n */
+                emit_b(c, 0xD3);
+                emit_b(c, name[2] == 'r' ? 0xC8 : 0xC0); /* ror/rol eax, cl (zero-extends to rax) */
+                return;
+            }
+            /* Atomic 64-bit CAS: atomic_cas64(ptr, expected, desired) -> old value */
+            if (strcmp(name, "atomic_cas64") == 0) {
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* ptr */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* expected */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); /* desired in rax */
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_mov_rr(c, REG_RDX, REG_RAX);         /* rdx = desired */
+                emit_pop_reg(c, REG_RAX);                 /* rax = expected */
+                emit_pop_reg(c, REG_RCX);                 /* rcx = ptr */
+                /* lock cmpxchg [rcx], rdx */
+                emit_b(c, 0xF0); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB1); emit_b(c, 0x11);
+                return;
+            }
+            /* Ring-0 / Hardware intrinsics: rdtsc, mfence, pause, cli, sti, hlt, inb/outb/inw/outw/inl/outl */
+            if (strcmp(name, "rdtsc") == 0) {
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x0F); emit_b(c, 0x31);                 /* rdtsc */
+                emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE2); emit_b(c, 0x20); /* shl rdx, 32 */
+                emit_b(c, 0x48); emit_b(c, 0x09); emit_b(c, 0xD0); /* or rax, rdx */
+                return;
+            }
+            if (strcmp(name, "mfence") == 0 || strcmp(name, "pause") == 0 ||
+                strcmp(name, "cli") == 0 || strcmp(name, "sti") == 0 || strcmp(name, "hlt") == 0) {
+                if (name[0] != 'p') require_unsafe(c, name);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                if (name[0] == 'm') { emit_b(c, 0x0F); emit_b(c, 0xAE); emit_b(c, 0xF0); }
+                else if (name[0] == 'p') { emit_b(c, 0xF3); emit_b(c, 0x90); }
+                else if (name[0] == 'c') emit_b(c, 0xFA);
+                else if (name[0] == 's') emit_b(c, 0xFB);
+                else emit_b(c, 0xF4);
+                return;
+            }
+            if (strcmp(name, "inb") == 0 || strcmp(name, "inw") == 0 || strcmp(name, "inl") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x89); emit_b(c, 0xC2); /* mov edx, eax */
+                emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax */
+                if (name[2] == 'b') emit_b(c, 0xEC);
+                else if (name[2] == 'w') { emit_b(c, 0x66); emit_b(c, 0xED); }
+                else emit_b(c, 0xED);
+                return;
+            }
+            if (strcmp(name, "outb") == 0 || strcmp(name, "outw") == 0 || strcmp(name, "outl") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* port */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); /* val in eax */
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, REG_RDX); /* port in dx */
+                if (name[3] == 'b') emit_b(c, 0xEE);
+                else if (name[3] == 'w') { emit_b(c, 0x66); emit_b(c, 0xEF); }
+                else emit_b(c, 0xEF);
+                return;
+            }
+            /* Privileged Ring-0 x86-64 intrinsics: MSRs, CR0/2/3/4, TLB, GDT/IDT/TSS, SWAPGS, SVM VMRUN */
+            if (strcmp(name, "rdmsr") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x89); emit_b(c, 0xC1);                                   /* mov ecx, eax */
+                emit_b(c, 0x0F); emit_b(c, 0x32);                                   /* rdmsr */
+                emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE2); emit_b(c, 0x20); /* shl rdx, 32 */
+                emit_b(c, 0x48); emit_b(c, 0x09); emit_b(c, 0xD0);                  /* or rax, rdx */
+                return;
+            }
+            if (strcmp(name, "wrmsr") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* msr */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* val in rax */
+                emit_pop_reg(c, REG_RCX); /* msr in ecx */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC2);                  /* mov rdx, rax */
+                emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xEA); emit_b(c, 0x20); /* shr rdx, 32 */
+                emit_b(c, 0x0F); emit_b(c, 0x30);                                   /* wrmsr */
+                return;
+            }
+            if (strcmp(name, "read_cr0") == 0 || strcmp(name, "read_cr2") == 0 ||
+                strcmp(name, "read_cr3") == 0 || strcmp(name, "read_cr4") == 0) {
+                require_unsafe(c, name);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                uint8_t mr = (name[7] == '0') ? 0xC0 : (name[7] == '2') ? 0xD0 :
+                             (name[7] == '3') ? 0xD8 : 0xE0;
+                emit_b(c, 0x0F); emit_b(c, 0x20); emit_b(c, mr); /* mov rax, crN */
+                return;
+            }
+            if (strcmp(name, "write_cr0") == 0 || strcmp(name, "write_cr3") == 0 ||
+                strcmp(name, "write_cr4") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                uint8_t mr = (name[8] == '0') ? 0xC0 : (name[8] == '3') ? 0xD8 : 0xE0;
+                emit_b(c, 0x0F); emit_b(c, 0x22); emit_b(c, mr); /* mov crN, rax */
+                return;
+            }
+            if (strcmp(name, "invlpg") == 0 || strcmp(name, "lgdt") == 0 ||
+                strcmp(name, "lidt") == 0   || strcmp(name, "ltr") == 0  ||
+                strcmp(name, "vmrun") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                if (name[0] == 'i') { emit_b(c, 0x0F); emit_b(c, 0x01); emit_b(c, 0x38); }      /* invlpg [rax] */
+                else if (name[1] == 'g') { emit_b(c, 0x0F); emit_b(c, 0x01); emit_b(c, 0x10); } /* lgdt [rax] */
+                else if (name[1] == 'i') { emit_b(c, 0x0F); emit_b(c, 0x01); emit_b(c, 0x18); } /* lidt [rax] */
+                else if (name[1] == 't') { emit_b(c, 0x0F); emit_b(c, 0x00); emit_b(c, 0xD8); } /* ltr ax */
+                else { emit_b(c, 0x0F); emit_b(c, 0x01); emit_b(c, 0xD8); }                     /* vmrun */
+                return;
+            }
+            if (strcmp(name, "swapgs") == 0) {
+                require_unsafe(c, name);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x0F); emit_b(c, 0x01); emit_b(c, 0xF8); /* swapgs */
+                return;
+            }
+            if (strcmp(name, "atomic_add64") == 0 || strcmp(name, "atomic_xchg64") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, REG_RAX); /* ptr */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* val in rax */
+                emit_pop_reg(c, REG_RCX); /* ptr in rcx */
+                if (name[7] == 'a') {
+                    emit_b(c, 0xF0); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xC1); emit_b(c, 0x01); /* lock xadd [rcx], rax */
+                } else {
+                    emit_b(c, 0x48); emit_b(c, 0x87); emit_b(c, 0x01); /* xchg [rcx], rax */
+                }
+                return;
+            }
+
+            int nargs = 0;
+            while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !c->err) {
+                parse_expr(c);
+                emit_push_reg(c, REG_RAX);
+                nargs++;
+                if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            }
+            expect_tok(c, UTOK_RPAREN, "expected ')'");
+            emit_call(c, name, nargs);
+            return;
+        }
+
+        int lidx = find_local_idx(c, name);
+        if (lidx >= 0) {
+            emit_load_local(c, lidx);
+            if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
+                int sidx = c->locals[lidx].struct_idx >= 0 ? c->locals[lidx].struct_idx
+                                                           : c->locals[lidx].arr_struct;
+                parse_postfix_read_len(c, sidx, c->locals[lidx].arr_elem_sz, c->locals[lidx].arr_len);
+            }
+            return;
+        }
+
+        int cidx = find_const(c, name);
+        if (cidx >= 0) { emit_mov_rax_imm64(c, c->consts[cidx].val); return; }
+
+        int gidx = find_global(c, name);
+        if (gidx >= 0) {
+            /* lea rax, [rip + 0] + R_X86_64_PC32 against extern symbol, .rodata (-1), or .bss (-2) */
+            emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+            if (c->globals[gidx].extern_sym >= 0) {
+                add_reloc(c, c->text_len, c->globals[gidx].extern_sym, R_X86_64_PC32, -4);
+            } else {
+                int sec_sym = c->globals[gidx].is_rodata ? -1 : -2;
+                add_reloc(c, c->text_len, sec_sym, R_X86_64_PC32, (int64_t)c->globals[gidx].offset - 4);
+            }
+            emit_u32(c, 0);
+            if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
+                parse_postfix_read_len(c, c->globals[gidx].struct_idx, c->globals[gidx].elem_size,
+                                       c->globals[gidx].arr_len);
+            }
+            return;
+        }
+
+        u_err(c, "undefined identifier");
+        return;
+    }
+    u_err(c, "expected expression");
+}
+
+static void parse_unary(UComp *c) {
+    if (c->cur.kind == UTOK_MINUS) {
+        next_tok(c);
+        if (c->cur.kind == UTOK_FLOAT) {
+            /* Flip IEEE-754 f32 sign bit instead of two's-complement integer neg! */
+            uint32_t bits = (uint32_t)c->cur.ival ^ 0x80000000u;
+            emit_mov_rax_imm64(c, (int64_t)bits);
+            next_tok(c);
+            return;
+        }
+        parse_unary(c);
+        emit_b(c, 0x48); emit_b(c, 0xF7); emit_b(c, 0xD8);
+        return;
+    }
+    if (c->cur.kind == UTOK_TILDE) {
+        next_tok(c);
+        parse_unary(c);
+        emit_b(c, 0x48); emit_b(c, 0xF7); emit_b(c, 0xD0);
+        return;
+    }
+    if (c->cur.kind == UTOK_BANG) {
+        next_tok(c);
+        parse_unary(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x94); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+        return;
+    }
+    parse_primary(c);
+}
+
+static int log2_pow2(int64_t v) {
+    if (v <= 0 || (v & (v - 1)) != 0) return -1;
+    int k = 0;
+    while ((v >> k) > 1) k++;
+    return k;
+}
+
+static void parse_mul(UComp *c) {
+    parse_unary(c);
+    while (c->cur.kind == UTOK_STAR || c->cur.kind == UTOK_SLASH || c->cur.kind == UTOK_MOD) {
+        UTokKind op = c->cur.kind;
+        next_tok(c);
+        /* Strength reduction: mul/mod by power-of-2 constant -> single shl / and */
+        if (c->cur.kind == UTOK_INT) {
+            int k = log2_pow2(c->cur.ival);
+            if (op == UTOK_STAR && k >= 0 && k < 63) {
+                next_tok(c);
+                if (k > 0) { emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE0); emit_b(c, (uint8_t)k); }
+                continue;
+            }
+            if (op == UTOK_MOD && k >= 0 && c->cur.ival <= 0x7FFFFFFF) {
+                uint32_t mask = (uint32_t)(c->cur.ival - 1);
+                next_tok(c);
+                emit_b(c, 0x48); emit_b(c, 0x25); emit_u32(c, mask); /* and rax, mask */
+                continue;
+            }
+        }
+        if (op == UTOK_STAR && try_eval_simple_into_rcx(c)) {
+            emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC1);
+            continue;
+        }
+        emit_push_reg(c, REG_RAX);
+        parse_unary(c);
+        emit_pop_reg(c, REG_RCX);
+        if (op == UTOK_STAR) {
+            emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC1);
+        } else {
+            emit_b(c, 0x48); emit_b(c, 0x91);
+            emit_b(c, 0x48); emit_b(c, 0x99);
+            emit_b(c, 0x48); emit_b(c, 0xF7); emit_b(c, 0xF9);
+            if (op == UTOK_MOD) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD0); }
+        }
+    }
+}
+
+static bool next_is_higher_prec(UTokKind k, int level) {
+    /* Precedence levels: 1=mul, 2=add, 3=shift, 4=bitand, 5=bitxor, 6=bitor, 7=cmp */
+    if (k == UTOK_ARROW || k == UTOK_LBRACK || k == UTOK_LPAREN) return true;
+    if (level >= 2 && (k == UTOK_STAR || k == UTOK_SLASH || k == UTOK_MOD)) return true;
+    if (level >= 3 && (k == UTOK_PLUS || k == UTOK_MINUS)) return true;
+    if (level >= 4 && (k == UTOK_SHL || k == UTOK_SHR || k == UTOK_USHR)) return true;
+    if (level >= 5 && k == UTOK_AMP) return true;
+    if (level >= 6 && k == UTOK_CARET) return true;
+    if (level >= 7 && k == UTOK_PIPE) return true;
+    return false;
+}
+
+/* Speculatively consume a signed 32-bit constant (int literal or `const`) if no tighter op follows. */
+static bool try_parse_imm32(UComp *c, int32_t *out, int prec_level) {
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    int64_t val = 0;
+    bool ok = false;
+    if (c->cur.kind == UTOK_INT) {
+        val = c->cur.ival;
+        ok = true;
+    } else if (c->cur.kind == UTOK_IDENT) {
+        int cidx = find_const(c, c->cur.text);
+        if (cidx >= 0) { val = c->consts[cidx].val; ok = true; }
+    }
+    if (ok && val >= -2147483648LL && val <= 2147483647LL) {
+        next_tok(c);
+        if (!next_is_higher_prec(c->cur.kind, prec_level)) {
+            *out = (int32_t)val;
+            return true;
+        }
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    return false;
+}
+
+static bool try_eval_rhs_into_rcx(UComp *c, int prec_level) {
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    size_t saved_tlen = c->text_len;
+    if (try_eval_simple_into_rcx(c)) {
+        if (!next_is_higher_prec(c->cur.kind, prec_level)) return true;
+        c->text_len = saved_tlen;
+        c->pos = sp; c->line = sl; c->cur = st;
+    }
+    return false;
+}
+
+static void parse_add(UComp *c) {
+    parse_mul(c);
+    while (c->cur.kind == UTOK_PLUS || c->cur.kind == UTOK_MINUS) {
+        UTokKind op = c->cur.kind;
+        next_tok(c);
+        int32_t imm = 0;
+        if (try_parse_imm32(c, &imm, 2)) {
+            if (imm != 0) {
+                if (op == UTOK_PLUS) {
+                    if (imm >= -128 && imm <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC0); emit_b(c, (uint8_t)(int8_t)imm); }
+                    else { emit_b(c, 0x48); emit_b(c, 0x05); emit_u32(c, (uint32_t)imm); }
+                } else {
+                    if (imm >= -128 && imm <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xE8); emit_b(c, (uint8_t)(int8_t)imm); }
+                    else { emit_b(c, 0x48); emit_b(c, 0x2D); emit_u32(c, (uint32_t)imm); }
+                }
+            }
+            continue;
+        }
+        if (try_eval_rhs_into_rcx(c, 2)) {
+            if (op == UTOK_PLUS) { emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8); }
+            else { emit_b(c, 0x48); emit_b(c, 0x29); emit_b(c, 0xC8); }
+            continue;
+        }
+        emit_push_reg(c, REG_RAX);
+        parse_mul(c);
+        emit_pop_reg(c, REG_RCX);
+        if (op == UTOK_PLUS) {
+            emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8);
+        } else {
+            emit_b(c, 0x48); emit_b(c, 0x29); emit_b(c, 0xC1);
+            emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC8);
+        }
+    }
+}
+
+static void parse_shift(UComp *c) {
+    parse_add(c);
+    while (c->cur.kind == UTOK_SHL || c->cur.kind == UTOK_SHR || c->cur.kind == UTOK_USHR) {
+        UTokKind op = c->cur.kind;
+        next_tok(c);
+        int32_t imm = 0;
+        if (try_parse_imm32(c, &imm, 3) && imm >= 0 && imm < 64) {
+            if (imm > 0) {
+                uint8_t sub = (op == UTOK_SHL) ? 0xE0 : (op == UTOK_USHR) ? 0xE8 : 0xF8;
+                emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, sub); emit_b(c, (uint8_t)imm);
+            }
+            continue;
+        }
+        if (try_eval_rhs_into_rcx(c, 3)) {
+            uint8_t sub = (op == UTOK_SHL) ? 0xE0 : (op == UTOK_USHR) ? 0xE8 : 0xF8;
+            emit_b(c, 0x48); emit_b(c, 0xD3); emit_b(c, sub);
+            continue;
+        }
+        emit_push_reg(c, REG_RAX);
+        parse_add(c);
+        emit_pop_reg(c, REG_RCX);
+        emit_b(c, 0x48); emit_b(c, 0x91);
+        if (op == UTOK_SHL) { emit_b(c, 0x48); emit_b(c, 0xD3); emit_b(c, 0xE0); }
+        else if (op == UTOK_USHR) { emit_b(c, 0x48); emit_b(c, 0xD3); emit_b(c, 0xE8); }
+        else { emit_b(c, 0x48); emit_b(c, 0xD3); emit_b(c, 0xF8); }
+    }
+}
+
+static void parse_bitand(UComp *c) {
+    parse_shift(c);
+    while (c->cur.kind == UTOK_AMP) {
+        next_tok(c);
+        int32_t imm = 0;
+        if (try_parse_imm32(c, &imm, 4)) {
+            if (imm >= -128 && imm <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xE0); emit_b(c, (uint8_t)(int8_t)imm); }
+            else { emit_b(c, 0x48); emit_b(c, 0x25); emit_u32(c, (uint32_t)imm); }
+            continue;
+        }
+        if (try_eval_rhs_into_rcx(c, 4)) {
+            emit_b(c, 0x48); emit_b(c, 0x21); emit_b(c, 0xC8);
+            continue;
+        }
+        emit_push_reg(c, REG_RAX);
+        parse_shift(c);
+        emit_pop_reg(c, REG_RCX);
+        emit_b(c, 0x48); emit_b(c, 0x21); emit_b(c, 0xC8);
+    }
+}
+
+static void parse_bitxor(UComp *c) {
+    parse_bitand(c);
+    while (c->cur.kind == UTOK_CARET) {
+        next_tok(c);
+        int32_t imm = 0;
+        if (try_parse_imm32(c, &imm, 5)) {
+            if (imm >= -128 && imm <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xF0); emit_b(c, (uint8_t)(int8_t)imm); }
+            else { emit_b(c, 0x48); emit_b(c, 0x35); emit_u32(c, (uint32_t)imm); }
+            continue;
+        }
+        if (try_eval_rhs_into_rcx(c, 5)) {
+            emit_b(c, 0x48); emit_b(c, 0x31); emit_b(c, 0xC8);
+            continue;
+        }
+        emit_push_reg(c, REG_RAX);
+        parse_bitand(c);
+        emit_pop_reg(c, REG_RCX);
+        emit_b(c, 0x48); emit_b(c, 0x31); emit_b(c, 0xC8);
+    }
+}
+
+static void parse_bitor(UComp *c) {
+    parse_bitxor(c);
+    while (c->cur.kind == UTOK_PIPE) {
+        next_tok(c);
+        int32_t imm = 0;
+        if (try_parse_imm32(c, &imm, 6)) {
+            if (imm >= -128 && imm <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC8); emit_b(c, (uint8_t)(int8_t)imm); }
+            else { emit_b(c, 0x48); emit_b(c, 0x0D); emit_u32(c, (uint32_t)imm); }
+            continue;
+        }
+        if (try_eval_rhs_into_rcx(c, 6)) {
+            emit_b(c, 0x48); emit_b(c, 0x09); emit_b(c, 0xC8);
+            continue;
+        }
+        emit_push_reg(c, REG_RAX);
+        parse_bitxor(c);
+        emit_pop_reg(c, REG_RCX);
+        emit_b(c, 0x48); emit_b(c, 0x09); emit_b(c, 0xC8);
+    }
+}
+
+static uint8_t tok_to_setcc(UTokKind op) {
+    if (op == UTOK_NE) return 0x95;
+    if (op == UTOK_LT) return 0x9C;
+    if (op == UTOK_LE) return 0x9E;
+    if (op == UTOK_GT) return 0x9F;
+    if (op == UTOK_GE) return 0x9D;
+    return 0x94;
+}
+
+static uint8_t tok_to_jcc_false(UTokKind op) {
+    if (op == UTOK_NE) return 0x84; /* je */
+    if (op == UTOK_LT) return 0x8D; /* jge */
+    if (op == UTOK_LE) return 0x8F; /* jg */
+    if (op == UTOK_GT) return 0x8E; /* jle */
+    if (op == UTOK_GE) return 0x8C; /* jl */
+    return 0x85;                    /* jne */
+}
+
+/* Emit `cmp lhs_in_rax, rhs` with zero push/pop for imm32 or simple local RHS! */
+static void emit_cmp_rax_rhs(UComp *c) {
+    int32_t imm = 0;
+    if (try_parse_imm32(c, &imm, 7)) {
+        if (imm >= -128 && imm <= 127) { emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xF8); emit_b(c, (uint8_t)(int8_t)imm); }
+        else { emit_b(c, 0x48); emit_b(c, 0x3D); emit_u32(c, (uint32_t)imm); }
+        return;
+    }
+    if (try_eval_rhs_into_rcx(c, 7)) {
+        emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC8); /* cmp rax, rcx */
+        return;
+    }
+    emit_push_reg(c, REG_RAX);
+    parse_bitor(c);
+    emit_pop_reg(c, REG_RCX);
+    emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1);     /* cmp rcx, rax (lhs=rcx, rhs=rax) */
+}
+
+static void parse_cmp(UComp *c) {
+    parse_bitor(c);
+    while (c->cur.kind == UTOK_EQEQ || c->cur.kind == UTOK_NE ||
+           c->cur.kind == UTOK_LT || c->cur.kind == UTOK_LE ||
+           c->cur.kind == UTOK_GT || c->cur.kind == UTOK_GE) {
+        UTokKind op = c->cur.kind;
+        next_tok(c);
+        emit_cmp_rax_rhs(c);
+        emit_b(c, 0x0F); emit_b(c, tok_to_setcc(op)); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+    }
+}
+
+static void parse_logand(UComp *c) {
+    parse_cmp(c);
+    while (c->cur.kind == UTOK_AMPAMP) {
+        next_tok(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x84);
+        size_t jz_off = c->text_len; emit_u32(c, 0);
+        parse_cmp(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x95); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+        emit_b(c, 0xE9);
+        size_t jmp_off = c->text_len; emit_u32(c, 0);
+        patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        patch_i32(c, jmp_off, (int32_t)(c->text_len - (jmp_off + 4)));
+    }
+}
+
+static void parse_expr(UComp *c) {
+    parse_logand(c);
+    while (c->cur.kind == UTOK_PIPEPIPE) {
+        next_tok(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x85);
+        size_t jnz_off = c->text_len; emit_u32(c, 0);
+        parse_logand(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x95); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+        emit_b(c, 0xE9);
+        size_t jmp_off = c->text_len; emit_u32(c, 0);
+        patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
+        emit_mov_rax_imm64(c, 1);
+        patch_i32(c, jmp_off, (int32_t)(c->text_len - (jmp_off + 4)));
+    }
+}
+
+static void parse_block(UComp *c);
+
+/* Fast-path fused compare-and-branch for `while a < b` / `while i + 4 <= n` / `if (x & 1) == 0` */
+static size_t emit_cond_jump_false(UComp *c) {
+    /* 1. Ultra-fast path: `local <op> imm32/reg/simple` directly into 1-insn cmp + jcc! */
+    if (c->cur.kind == UTOK_IDENT) {
+        size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+        int lidx = find_local_idx(c, c->cur.text);
+        if (lidx >= 0) {
+            next_tok(c);
+            UTokKind op = c->cur.kind;
+            if (op == UTOK_LT || op == UTOK_LE || op == UTOK_GT ||
+                op == UTOK_GE || op == UTOK_EQEQ || op == UTOK_NE) {
+                next_tok(c);
+                size_t saved_tlen = c->text_len;
+                /* 1a. Direct reg-vs-imm32: `cmp $imm, lreg; jcc` (2 insns total!) */
+                if (c->locals[lidx].reg >= 0) {
+                    int lreg = c->locals[lidx].reg;
+                    int32_t imm = 0;
+                    if (try_parse_imm32(c, &imm, 7) && c->cur.kind == UTOK_LBRACE) {
+                        emit_rex(c, 1, 0, 0, lreg >> 3);
+                        if (imm >= -128 && imm <= 127) {
+                            emit_b(c, 0x83); emit_b(c, (uint8_t)(0xF8 | (lreg & 7)));
+                            emit_b(c, (uint8_t)(int8_t)imm);
+                        } else {
+                            emit_b(c, 0x81); emit_b(c, (uint8_t)(0xF8 | (lreg & 7)));
+                            emit_u32(c, (uint32_t)imm);
+                        }
+                        emit_b(c, 0x0F); emit_b(c, tok_to_jcc_false(op));
+                        size_t patch = c->text_len; emit_u32(c, 0);
+                        return patch;
+                    }
+                    /* 1b. Direct reg-vs-reg: `cmp rreg, lreg; jcc` (2 insns total!) */
+                    if (c->cur.kind == UTOK_IDENT) {
+                        size_t sp2 = c->pos; int sl2 = c->line; UToken st2 = c->cur;
+                        int ridx = find_local_idx(c, c->cur.text);
+                        if (ridx >= 0 && c->locals[ridx].reg >= 0) {
+                            int rreg = c->locals[ridx].reg;
+                            next_tok(c);
+                            if (c->cur.kind == UTOK_LBRACE) {
+                                emit_rex(c, 1, rreg >> 3, 0, lreg >> 3);
+                                emit_b(c, 0x39);
+                                emit_b(c, (uint8_t)(0xC0 | ((rreg & 7) << 3) | (lreg & 7)));
+                                emit_b(c, 0x0F); emit_b(c, tok_to_jcc_false(op));
+                                size_t patch = c->text_len; emit_u32(c, 0);
+                                return patch;
+                            }
+                        }
+                        c->pos = sp2; c->line = sl2; c->cur = st2;
+                    }
+                }
+                if (try_eval_simple_into_rcx(c) && c->cur.kind == UTOK_LBRACE) {
+                    if (c->locals[lidx].reg >= 0) {
+                        int lreg = c->locals[lidx].reg;
+                        emit_rex(c, 1, 0, 0, lreg >> 3);
+                        emit_b(c, 0x39);
+                        emit_b(c, (uint8_t)(0xC0 | (1 << 3) | (lreg & 7))); /* cmp lreg, rcx */
+                    } else {
+                        int32_t off = local_rbp_offset(c, c->locals[lidx].slot);
+                        emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0x8D);
+                        emit_u32(c, (uint32_t)off);
+                    }
+                    emit_b(c, 0x0F); emit_b(c, tok_to_jcc_false(op));
+                    size_t patch = c->text_len; emit_u32(c, 0);
+                    return patch;
+                }
+                c->text_len = saved_tlen;
+            }
+        }
+        c->pos = sp; c->line = sl; c->cur = st;
+    }
+
+    /* 2. General compare-to-branch fusion: `any_expr <op> any_expr {` -> cmp + jcc (no setcc/test!) */
+    parse_bitor(c);
+    if (c->cur.kind == UTOK_EQEQ || c->cur.kind == UTOK_NE ||
+        c->cur.kind == UTOK_LT || c->cur.kind == UTOK_LE ||
+        c->cur.kind == UTOK_GT || c->cur.kind == UTOK_GE) {
+        UTokKind op = c->cur.kind;
+        next_tok(c);
+        emit_cmp_rax_rhs(c);
+        if (c->cur.kind == UTOK_LBRACE) {
+            emit_b(c, 0x0F); emit_b(c, tok_to_jcc_false(op));
+            size_t patch = c->text_len; emit_u32(c, 0);
+            return patch;
+        }
+        /* Followed by && / || / chained cmp: materialize boolean and finish expr */
+        emit_b(c, 0x0F); emit_b(c, tok_to_setcc(op)); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+    }
+    /* Finish any trailing && / || */
+    while (c->cur.kind == UTOK_AMPAMP) {
+        next_tok(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x84);
+        size_t jz_off = c->text_len; emit_u32(c, 0);
+        parse_cmp(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x95); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+        emit_b(c, 0xE9);
+        size_t jmp_off = c->text_len; emit_u32(c, 0);
+        patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        patch_i32(c, jmp_off, (int32_t)(c->text_len - (jmp_off + 4)));
+    }
+    while (c->cur.kind == UTOK_PIPEPIPE) {
+        next_tok(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x85);
+        size_t jnz_off = c->text_len; emit_u32(c, 0);
+        parse_logand(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+        emit_b(c, 0x0F); emit_b(c, 0x95); emit_b(c, 0xC0);
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0);
+        emit_b(c, 0xE9);
+        size_t jmp_off = c->text_len; emit_u32(c, 0);
+        patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
+        emit_mov_rax_imm64(c, 1);
+        patch_i32(c, jmp_off, (int32_t)(c->text_len - (jmp_off + 4)));
+    }
+    emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+    emit_b(c, 0x0F); emit_b(c, 0x84);
+    size_t patch = c->text_len; emit_u32(c, 0);
+    return patch;
+}
+
+static void parse_stmt(UComp *c) {
+    record_line(c);
+    if (accept_kw(c, "let")) {
+        char name[64];
+        copy_str64(name, c->cur.text);
+        expect_tok(c, UTOK_IDENT, "expected variable name");
+        int struct_idx = -1;
+        if (c->cur.kind == UTOK_COLON) {
+            next_tok(c);
+            /* Stack-allocated fixed buffer: let buf: [N]u8 | [sizeof(T)]u8 | [64]u32 | [16]MyStruct */
+            if (c->cur.kind == UTOK_LBRACK) {
+                next_tok(c);
+                int64_t count = parse_const_size(c);
+                expect_tok(c, UTOK_RBRACK, "expected ']'");
+                int elem_sz = 1, elem_align = 1, elem_sidx = -1;
+                bool elem_flt = false, elem_signed = false;
+                parse_elem_type(c, &elem_sz, &elem_align, &elem_sidx, &elem_flt, &elem_signed);
+                (void)elem_align; (void)elem_flt; (void)elem_signed;
+                int slots = (int)((count * elem_sz + 7) / 8);
+                if (slots < 1) slots = 1;
+                c->stack_local_count += slots;
+                int32_t base_off = local_rbp_offset(c, c->stack_local_count);
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x85); emit_u32(c, (uint32_t)base_off);
+                int lidx = add_local(c, name, -1);
+                c->locals[lidx].arr_elem_sz = elem_sz;
+                c->locals[lidx].arr_struct = elem_sidx;
+                c->locals[lidx].arr_len = count;
+                emit_store_local(c, lidx);
+                return;
+            }
+            struct_idx = find_struct(c, c->cur.text);
+            next_tok(c);
+            /* Stack-allocated struct without `= expr`: `let eng: StrataEngine`! */
+            if (c->cur.kind != UTOK_EQ && struct_idx >= 0) {
+                int slots = (c->structs[struct_idx].total_size + 7) / 8;
+                if (slots < 1) slots = 1;
+                c->stack_local_count += slots;
+                int32_t base_off = local_rbp_offset(c, c->stack_local_count);
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x85); emit_u32(c, (uint32_t)base_off);
+                int lidx = add_local(c, name, struct_idx);
+                emit_store_local(c, lidx);
+                return;
+            }
+        }
+        expect_tok(c, UTOK_EQ, "expected '='");
+        parse_expr(c);
+        int lidx = add_local(c, name, struct_idx);
+        emit_store_local(c, lidx);
+        return;
+    }
+    if (accept_kw(c, "return")) {
+        if (c->cur.kind != UTOK_RBRACE) parse_expr(c);
+        else { emit_b(c, 0x31); emit_b(c, 0xC0); }
+        c->fn_return_count++;
+        emit_epilogue(c);
+        c->fn_last_ret_off = c->text_len - 1;
+        return;
+    }
+    if (accept_kw(c, "switch")) {
+        parse_expr(c);
+        /* Save switch discriminant in a temporary stack slot */
+        int disc_slot = add_local(c, "__switch_disc", -1);
+        emit_store_local(c, disc_slot);
+        expect_tok(c, UTOK_LBRACE, "expected '{'");
+        size_t end_jmps[128];
+        int end_cnt = 0;
+        while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
+            if (accept_kw(c, "case")) {
+                int64_t val = 0;
+                if (c->cur.kind == UTOK_IDENT) {
+                    int cidx = find_const(c, c->cur.text);
+                    if (cidx < 0) { u_err(c, "unknown constant in case"); break; }
+                    val = c->consts[cidx].val;
+                    next_tok(c);
+                } else {
+                    bool neg = false;
+                    if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
+                    val = neg ? -c->cur.ival : c->cur.ival;
+                    expect_tok(c, UTOK_INT, "expected int or enum constant in case");
+                }
+                expect_tok(c, UTOK_COLON, "expected ':' after case value");
+                emit_load_local(c, disc_slot);
+                emit_push_reg(c, REG_RAX);
+                emit_mov_rax_imm64(c, val);
+                emit_pop_reg(c, REG_RCX);
+                emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1); /* cmp rcx, rax */
+                emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jne next_case */
+                size_t jne_off = c->text_len; emit_u32(c, 0);
+                if (c->cur.kind == UTOK_LBRACE) parse_block(c);
+                else parse_stmt(c);
+                emit_b(c, 0xE9);
+                if (end_cnt < 128) end_jmps[end_cnt++] = c->text_len;
+                emit_u32(c, 0);
+                patch_i32(c, jne_off, (int32_t)(c->text_len - (jne_off + 4)));
+            } else if (accept_kw(c, "default")) {
+                expect_tok(c, UTOK_COLON, "expected ':' after default");
+                if (c->cur.kind == UTOK_LBRACE) parse_block(c);
+                else parse_stmt(c);
+            } else {
+                u_err(c, "expected 'case' or 'default' in switch");
+                break;
+            }
+        }
+        expect_tok(c, UTOK_RBRACE, "expected '}'");
+        for (int i = 0; i < end_cnt; i++) {
+            patch_i32(c, end_jmps[i], (int32_t)(c->text_len - (end_jmps[i] + 4)));
+        }
+        return;
+    }
+    if (accept_kw(c, "if")) {
+        size_t jz_off = emit_cond_jump_false(c);
+        parse_block(c);
+        if (accept_kw(c, "else")) {
+            emit_b(c, 0xE9);
+            size_t jmp_off = c->text_len; emit_u32(c, 0);
+            patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
+            if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "if") == 0) parse_stmt(c);
+            else parse_block(c);
+            patch_i32(c, jmp_off, (int32_t)(c->text_len - (jmp_off + 4)));
+        } else {
+            patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
+        }
+        return;
+    }
+    if (accept_kw(c, "while")) {
+        ULoop *lp = &c->loops[c->loop_depth++];
+        lp->continue_target = c->text_len;
+        lp->break_count = 0;
+
+        size_t exit_jz = emit_cond_jump_false(c);
+
+        parse_block(c);
+
+        emit_b(c, 0xE9);
+        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
+        emit_u32(c, (uint32_t)back);
+
+        size_t end_pos = c->text_len;
+        patch_i32(c, exit_jz, (int32_t)(end_pos - (exit_jz + 4)));
+        for (int i = 0; i < lp->break_count; i++) {
+            patch_i32(c, lp->break_patches[i], (int32_t)(end_pos - (lp->break_patches[i] + 4)));
+        }
+        c->loop_depth--;
+        return;
+    }
+    if (accept_kw(c, "break")) {
+        if (c->loop_depth <= 0) { u_err(c, "break outside loop"); return; }
+        ULoop *lp = &c->loops[c->loop_depth - 1];
+        emit_b(c, 0xE9);
+        lp->break_patches[lp->break_count++] = c->text_len;
+        emit_u32(c, 0);
+        return;
+    }
+    if (accept_kw(c, "continue")) {
+        if (c->loop_depth <= 0) { u_err(c, "continue outside loop"); return; }
+        ULoop *lp = &c->loops[c->loop_depth - 1];
+        emit_b(c, 0xE9);
+        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
+        emit_u32(c, (uint32_t)back);
+        return;
+    }
+
+    /* Assignments: x = expr, p->field = expr, p->arr[i] = expr, p->arr[i]->field = expr, arr[i] = expr */
+    if (c->cur.kind == UTOK_IDENT) {
+        size_t saved_pos = c->pos;
+        int saved_line = c->line;
+        UToken saved_tok = c->cur;
+        char name[64];
+        copy_str64(name, c->cur.text);
+        next_tok(c);
+
+        if (c->cur.kind == UTOK_EQ) {
+            next_tok(c);
+            int lidx = find_local_idx(c, name);
+            if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
+            /* Fast-path direct in-place RMW on register local: `x = x <op> imm/reg` (1 instruction!) */
+            if (c->locals[lidx].reg >= 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, name) == 0) {
+                size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+                int lreg = c->locals[lidx].reg;
+                next_tok(c);
+                UTokKind op = c->cur.kind;
+                if (op == UTOK_PLUS || op == UTOK_MINUS || op == UTOK_AMP || op == UTOK_PIPE ||
+                    op == UTOK_CARET || op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
+                    next_tok(c);
+                    /* Check imm32 RHS (only if not followed by any binary/postfix op) */
+                    int32_t imm = 0;
+                    if (try_parse_imm32(c, &imm, 7) &&
+                        c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
+                        c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
+                        c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
+                        c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
+                        if (op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
+                            if (imm >= 0 && imm < 64) {
+                                if (imm > 0) {
+                                    uint8_t sub = (op == UTOK_SHL) ? 0xE0 : (op == UTOK_USHR) ? 0xE8 : 0xF8;
+                                    emit_rex(c, 1, 0, 0, lreg >> 3);
+                                    emit_b(c, 0xC1); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)imm);
+                                }
+                                return;
+                            }
+                        } else {
+                            uint8_t sub = (op == UTOK_PLUS) ? 0xC0 : (op == UTOK_MINUS) ? 0xE8 :
+                                          (op == UTOK_AMP)  ? 0xE0 : (op == UTOK_PIPE)  ? 0xC8 : 0xF0;
+                            emit_rex(c, 1, 0, 0, lreg >> 3);
+                            if (imm >= -128 && imm <= 127) {
+                                emit_b(c, 0x83); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)(int8_t)imm);
+                            } else {
+                                emit_b(c, 0x81); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_u32(c, (uint32_t)imm);
+                            }
+                            return;
+                        }
+                    } else if (c->cur.kind == UTOK_IDENT &&
+                               op != UTOK_SHL && op != UTOK_SHR && op != UTOK_USHR) {
+                        int ridx = find_local_idx(c, c->cur.text);
+                        if (ridx >= 0 && c->locals[ridx].reg >= 0) {
+                            int rreg = c->locals[ridx].reg;
+                            next_tok(c);
+                            if (!next_is_higher_prec(c->cur.kind, 7) &&
+                                c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
+                                c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
+                                c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
+                                c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
+                                uint8_t opc = (op == UTOK_PLUS) ? 0x01 : (op == UTOK_MINUS) ? 0x29 :
+                                              (op == UTOK_AMP)  ? 0x21 : (op == UTOK_PIPE)  ? 0x09 : 0x31;
+                                emit_rex(c, 1, rreg >> 3, 0, lreg >> 3);
+                                emit_b(c, opc);
+                                emit_b(c, (uint8_t)(0xC0 | ((rreg & 7) << 3) | (lreg & 7)));
+                                return;
+                            }
+                        }
+                    }
+                }
+                c->pos = sp; c->line = sl; c->cur = st;
+            }
+            parse_expr(c);
+            emit_store_local(c, lidx);
+            return;
+        }
+        if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
+            int lidx = find_local_idx(c, name);
+            int gidx = (lidx < 0) ? find_global(c, name) : -1;
+            if (lidx >= 0 || gidx >= 0) {
+                size_t saved_tlen = c->text_len;
+                int cur_struct, cur_elem_sz;
+                if (lidx >= 0) {
+                    emit_load_local(c, lidx);
+                    cur_struct = c->locals[lidx].struct_idx >= 0 ? c->locals[lidx].struct_idx
+                                                                 : c->locals[lidx].arr_struct;
+                    cur_elem_sz = c->locals[lidx].arr_elem_sz;
+                } else {
+                    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+                    int sec_sym = c->globals[gidx].is_rodata ? -1 : -2;
+                    add_reloc(c, c->text_len, sec_sym, R_X86_64_PC32, (int64_t)c->globals[gidx].offset - 4);
+                    emit_u32(c, 0);
+                    cur_struct = c->globals[gidx].struct_idx;
+                    cur_elem_sz = c->globals[gidx].elem_size;
+                }
+                int store_sz = 8;
+                while (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
+                    if (c->cur.kind == UTOK_ARROW) {
+                        next_tok(c);
+                        if (cur_struct < 0) { u_err(c, "'->' requires typed struct"); return; }
+                        int fidx = find_struct_field(&c->structs[cur_struct], c->cur.text);
+                        if (fidx < 0) { u_err(c, "unknown struct field"); return; }
+                        next_tok(c);
+                        const UStructField *fld = &c->structs[cur_struct].fields[fidx];
+                        if (fld->offset > 0) {
+                            emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
+                        }
+                        if (fld->is_array) {
+                            cur_struct = fld->elem_struct;
+                            cur_elem_sz = fld->elem_size;
+                            store_sz = fld->elem_size;
+                        } else {
+                            store_sz = fld->size;
+                            if (c->cur.kind == UTOK_ARROW) {
+                                emit_load_sized(c, fld->size);
+                                cur_struct = fld->elem_struct;
+                            }
+                        }
+                    } else {
+                        next_tok(c);
+                        emit_push_reg(c, REG_RAX);
+                        parse_expr(c);
+                        expect_tok(c, UTOK_RBRACK, "expected ']'");
+                        emit_pop_reg(c, REG_RCX);
+                        int stride = cur_elem_sz > 0 ? cur_elem_sz : 8;
+                        emit_index_addr(c, stride);
+                        store_sz = stride;
+                        if (cur_struct >= 0) cur_elem_sz = 8;
+                    }
+                }
+                if (c->cur.kind == UTOK_EQ) {
+                    next_tok(c);
+                    emit_push_reg(c, REG_RAX); /* save target lvalue address */
+                    parse_expr(c);             /* rhs value in rax */
+                    emit_pop_reg(c, REG_RCX);  /* target addr in rcx */
+                    emit_store_sized(c, store_sz);
+                    return;
+                }
+                /* Not an assignment: rewind and parse as expression */
+                c->text_len = saved_tlen;
+            }
+        }
+        c->pos = saved_pos;
+        c->line = saved_line;
+        c->cur = saved_tok;
+    }
+    parse_expr(c);
+}
+
+static void parse_block(UComp *c) {
+    expect_tok(c, UTOK_LBRACE, "expected '{'");
+    while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
+        parse_stmt(c);
+    }
+    expect_tok(c, UTOK_RBRACE, "expected '}'");
+}
+
+static void parse_struct_def(UComp *c) {
+    if (c->struct_count >= c->struct_cap) {
+        c->struct_cap = c->struct_cap ? c->struct_cap * 2 : 32;
+        c->structs = (UStruct *)realloc(c->structs, (size_t)c->struct_cap * sizeof(UStruct));
+    }
+    UStruct *s = &c->structs[c->struct_count++];
+    memset(s, 0, sizeof(*s));
+    copy_str64(s->name, c->cur.text);
+    expect_tok(c, UTOK_IDENT, "expected struct name");
+    expect_tok(c, UTOK_LBRACE, "expected '{'");
+    int off = 0;
+    int max_align = 1;
+    while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) {
+        UStructField *f = &s->fields[s->field_count++];
+        copy_str64(f->name, c->cur.text);
+        expect_tok(c, UTOK_IDENT, "expected field name");
+        expect_tok(c, UTOK_COLON, "expected ':'");
+        int align_sz = 8, total_sz = 8, elem_sz = 8, elem_sidx = -1;
+        bool is_flt = false, is_arr = false, is_signed = false;
+        if (c->cur.kind == UTOK_LBRACK) {
+            /* Fixed-size embedded array: [N]u8 | [N]u32 | [N]i64 | [N]MyStruct */
+            is_arr = true;
+            next_tok(c);
+            int64_t arr_n = parse_const_size(c);
+            expect_tok(c, UTOK_RBRACK, "expected ']'");
+            parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &is_flt, &is_signed);
+            total_sz = (int)(arr_n * elem_sz);
+            f->arr_len = arr_n;
+        } else {
+            parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &is_flt, &is_signed);
+            total_sz = elem_sz;
+            if (elem_sidx >= 0) {
+                /* Embedded sub-struct field: behaves like pointer-yielding interior struct */
+                is_arr = true;
+            }
+        }
+        off = (off + align_sz - 1) & ~(align_sz - 1);
+        f->offset = off;
+        f->size = total_sz;
+        f->elem_size = elem_sz;
+        f->elem_struct = elem_sidx;
+        f->is_float = is_flt;
+        f->is_signed = is_signed;
+        f->is_array = is_arr;
+        off += total_sz;
+        if (align_sz > max_align) max_align = align_sz;
+        if (c->cur.kind == UTOK_COMMA) next_tok(c);
+    }
+    s->total_size = (off + max_align - 1) & ~(max_align - 1);
+    expect_tok(c, UTOK_RBRACE, "expected '}'");
+}
+
+static bool is_pure_leaf_builtin(const char *name) {
+    return strcmp(name, "if") == 0 || strcmp(name, "while") == 0 ||
+           strcmp(name, "return") == 0 || strcmp(name, "match") == 0 ||
+           strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+           strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
+           strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+           strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0 ||
+           strcmp(name, "select") == 0 || strcmp(name, "sizeof") == 0 ||
+           strcmp(name, "offsetof") == 0 || strcmp(name, "add32") == 0 ||
+           strcmp(name, "sub32") == 0 || strcmp(name, "not32") == 0 ||
+           strcmp(name, "bswap16") == 0 || strcmp(name, "bswap32") == 0 || strcmp(name, "bswap64") == 0 ||
+           strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 || strcmp(name, "popcnt64") == 0 ||
+           strcmp(name, "pext64") == 0 || strcmp(name, "bzhi64") == 0 ||
+           strcmp(name, "f32_neg") == 0 ||
+           strcmp(name, "f32_from_int") == 0 || strcmp(name, "f32_to_int") == 0 ||
+           strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
+           strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
+           strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0 ||
+           strcmp(name, "f64_from_f32") == 0 || strcmp(name, "f32_from_f64") == 0 ||
+           strcmp(name, "f64_from_int") == 0 || strcmp(name, "f64_to_int") == 0 ||
+           strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||
+           strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0;
+}
+
+/* Fast single-pass token pre-scan of `{ ... }` to determine leaf status, control flow & local count */
+static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
+                            bool *out_stack_buf, bool *out_has_cf) {
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    bool leaf = (!c->win64 && !c->sanitize);
+    int lets = 0;
+    bool sbuf = false;
+    bool cf = false;
+
+    if (c->cur.kind == UTOK_LBRACE) {
+        int depth = 1;
+        next_tok(c);
+        while (depth > 0 && c->cur.kind != UTOK_EOF) {
+            if (c->cur.kind == UTOK_LBRACE) { depth++; next_tok(c); continue; }
+            if (c->cur.kind == UTOK_RBRACE) { depth--; next_tok(c); continue; }
+            if (c->cur.kind == UTOK_IDENT) {
+                char id[64];
+                copy_str64(id, c->cur.text);
+                next_tok(c);
+                if (strcmp(id, "if") == 0 || strcmp(id, "while") == 0 ||
+                    strcmp(id, "switch") == 0) {
+                    cf = true;
+                    continue;
+                }
+                if (strcmp(id, "let") == 0) {
+                    lets++;
+                    /* Check for stack buffer `let x: [N]...` or `let x: Struct` (no `=`) */
+                    if (c->cur.kind == UTOK_IDENT) {
+                        next_tok(c);
+                        if (c->cur.kind == UTOK_COLON) {
+                            next_tok(c);
+                            if (c->cur.kind == UTOK_LBRACK) sbuf = true;
+                            else if (c->cur.kind == UTOK_IDENT) {
+                                int sidx = find_struct(c, c->cur.text);
+                                next_tok(c);
+                                if (sidx >= 0 && c->cur.kind != UTOK_EQ) sbuf = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (strcmp(id, "match") == 0) { lets++; cf = true; continue; }
+                if (c->cur.kind == UTOK_LPAREN && !is_pure_leaf_builtin(id)) {
+                    leaf = false;
+                }
+                continue;
+            }
+            next_tok(c);
+        }
+    }
+
+    c->pos = sp; c->line = sl; c->cur = st;
+    *out_leaf = leaf;
+    *out_let_count = lets;
+    *out_stack_buf = sbuf;
+    *out_has_cf = cf;
+}
+
+static void parse_fn(UComp *c) {
+    char name[64];
+    copy_str64(name, c->cur.text);
+    expect_tok(c, UTOK_IDENT, "expected function name");
+    expect_tok(c, UTOK_LPAREN, "expected '('");
+
+    int fidx = find_or_add_func(c, name, false);
+    c->funcs[fidx].is_extern = false;
+    c->funcs[fidx].offset = c->text_len;
+
+    c->local_count = 0;
+    c->stack_local_count = 0;
+    c->push_depth = 0;
+
+    char param_names[16][64];
+    int param_structs[16];
+    int param_count = 0;
+    while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+        if (param_count < 16) copy_str64(param_names[param_count], c->cur.text);
+        expect_tok(c, UTOK_IDENT, "expected param name");
+        int sidx = -1;
+        if (c->cur.kind == UTOK_COLON) {
+            next_tok(c);
+            sidx = find_struct(c, c->cur.text);
+            next_tok(c);
+        }
+        if (param_count < 16) param_structs[param_count] = sidx;
+        param_count++;
+        if (c->cur.kind == UTOK_COMMA) next_tok(c);
+    }
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+
+    /* Pre-scan body to pick optimal register pool & minimal prologue! */
+    bool is_leaf = false, has_stack_buf = false, has_cf = false;
+    int let_count = 0;
+    prescan_fn_body(c, &is_leaf, &let_count, &has_stack_buf, &has_cf);
+    c->fn_return_count = 0;
+    c->fn_last_ret_off = 0;
+    int reloc_start = c->reloc_count;
+    int est_locals = param_count + let_count;
+    c->fn_is_leaf = is_leaf;
+    if (is_leaf) {
+        int need = est_locals > 6 ? (est_locals - 6) : 0;
+        if (need > 5) need = 5;
+        c->fn_callee_saved = need;
+        c->fn_no_frame = (need == 0 && !has_stack_buf && est_locals <= 6 && param_count <= 6);
+    } else {
+        int need = est_locals > 5 ? 5 : est_locals;
+        c->fn_callee_saved = need;
+        c->fn_no_frame = false;
+    }
+
+    for (int i = 0; i < param_count; i++) {
+        add_local(c, param_names[i], param_structs[i]);
+    }
+
+    /* Emit minimal prologue: pure leaf with <=6 locals gets ZERO prologue instructions! */
+    size_t frame_patch = 0;
+    if (!c->fn_no_frame) {
+        emit_b(c, 0x55);                                  /* push rbp */
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xE5);/* mov rbp, rsp */
+        for (int i = 0; i < c->fn_callee_saved; i++) {
+            int r = PINNED_LOCAL_REGS[i];
+            if (r >= 8) emit_b(c, 0x41);
+            emit_b(c, (uint8_t)(0x50 + (r & 7)));
+        }
+        emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xEC);/* sub rsp, frame_size */
+        frame_patch = c->text_len;
+        emit_u32(c, 0);
+    }
+
+    /* Move incoming parameters into their assigned regs or stack slots
+     * (in leaf mode, params 0,1,4,5 are ALREADY in rdi,rsi,r8,r9 -> emit_mov_rr is a no-op!) */
+    const int sysv_arg_regs[6] = { REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9 };
+    const int win_arg_regs[4]  = { REG_RCX, REG_RDX, REG_R8, REG_R9 };
+    int reg_limit = c->win64 ? 4 : 6;
+    for (int i = 0; i < param_count; i++) {
+        if (i < reg_limit) {
+            int areg = c->win64 ? win_arg_regs[i] : sysv_arg_regs[i];
+            if (c->locals[i].reg >= 0) {
+                emit_mov_rr(c, c->locals[i].reg, areg);
+            } else {
+                int32_t off = local_rbp_offset(c, c->locals[i].slot);
+                emit_rex(c, 1, areg >> 3, 0, 0);
+                emit_b(c, 0x89);
+                emit_b(c, (uint8_t)(0x85 | ((areg & 7) << 3)));
+                emit_u32(c, (uint32_t)off);
+            }
+        } else {
+            int32_t src_off = c->win64 ? (48 + (i - 4) * 8) : (16 + (i - 6) * 8);
+            emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x85); emit_u32(c, (uint32_t)src_off);
+            emit_store_local(c, i);
+        }
+    }
+
+    parse_block(c);
+
+    size_t body_end = c->text_len;
+    if (c->fn_no_frame && !c->return_thunk && !has_cf && param_count <= 4 && c->reloc_count == reloc_start &&
+        c->fn_return_count == 1 && c->fn_last_ret_off == body_end - 1 &&
+        (body_end - 1 - c->funcs[fidx].offset) <= 64) {
+        c->func_sigs[fidx].can_inline = true;
+        c->func_sigs[fidx].inline_off = c->funcs[fidx].offset;
+        c->func_sigs[fidx].inline_len = (body_end - 1) - c->funcs[fidx].offset;
+        c->func_sigs[fidx].inline_nargs = param_count;
+    }
+
+    emit_b(c, 0x31); emit_b(c, 0xC0);
+    emit_epilogue(c);
+
+    if (!c->fn_no_frame) {
+        int32_t raw_bytes = c->stack_local_count * 8;
+        int32_t need_mod = (c->fn_callee_saved & 1) ? 8 : 0;
+        int32_t frame_sz = (raw_bytes + 15) & ~15;
+        if ((frame_sz & 15) != need_mod) frame_sz += 8;
+        patch_i32(c, frame_patch, frame_sz);
+    }
+
+    c->funcs[fidx].size = c->text_len - c->funcs[fidx].offset;
+}
+
+/* Capture raw balanced-brace block for Plane 1/2 (`table`, `kernel`, `plan`) */
+static void capture_plane12_item(UComp *c, size_t kw_start) {
+    /* Advance until matching '}' */
+    while (c->cur.kind != UTOK_LBRACE && c->cur.kind != UTOK_EOF) next_tok(c);
+    if (c->cur.kind == UTOK_LBRACE) {
+        int depth = 1;
+        next_tok(c);
+        while (depth > 0 && c->cur.kind != UTOK_EOF) {
+            if (c->cur.kind == UTOK_LBRACE) depth++;
+            else if (c->cur.kind == UTOK_RBRACE) depth--;
+            next_tok(c);
+        }
+    }
+    /* c->pos is now just past the token AFTER '}'; find the closing '}' before c->pos */
+    size_t end = c->pos;
+    /* Trim back to the last '}' */
+    while (end > kw_start && c->src[end - 1] != '}') end--;
+    append_plane12(c, c->src + kw_start, end - kw_start);
+}
+
+static LgPhysStrategy find_index_strategy(const LgGraph *g, const char *idx_name, bool *out_wal) {
+    LgPhysStrategy strat = LG_PHYS_ROBIN_HOOD_HASH;
+    if (out_wal) *out_wal = false;
+    for (int j = 0; j < g->node_count; j++) {
+        if (g->nodes[j].kind == LG_NODE_PHYSICAL &&
+            strcmp(g->nodes[j].target, idx_name) == 0) {
+            strat = g->nodes[j].strategy;
+            if (out_wal && g->nodes[j].wal_enabled) *out_wal = true;
+        }
+    }
+    return strat;
+}
+
+static void collect_index_guards(const LgGraph *g, const char *idx_name, LgGuardSpec *out) {
+    memset(out, 0, sizeof(*out));
+    int iidx = lg_find_node(g, idx_name);
+    if (iidx < 0 || g->nodes[iidx].kind != LG_NODE_INDEX) return;
+    int ridx = lg_find_node(g, g->nodes[iidx].relation);
+    if (ridx < 0 || g->nodes[ridx].kind != LG_NODE_RELATION) return;
+    const LgNode *rel = &g->nodes[ridx];
+    for (int k = 0; k < rel->check_count && out->check_count < LG_MAX_CHECKS; k++) {
+        out->checks[out->check_count++] = rel->checks[k];
+    }
+}
+
+static void emit_synth_ret_relocs(UComp *c, size_t base, const LgSynthIndex *s) {
+    if (!c->return_thunk || s->ret_reloc_count <= 0) return;
+    int tidx = find_or_add_func(c, "__x86_return_thunk", true);
+    for (int r = 0; r < s->ret_reloc_count; r++) {
+        add_reloc(c, base + s->ret_relocs[r], tidx, R_X86_64_PLT32, -4);
+    }
+}
+
+/* Synthesize all (phys ...), (tx ...), (join ...), and (view ...) nodes from an imported
+ * .lats/.latb graph directly into UComp's .text section as native callable functions! */
+static bool import_graph_into(UComp *c, const char *path) {
+    LgGraph *g = (LgGraph *)calloc(1, sizeof(LgGraph));
+    if (!g) return false;
+    if (!lg_load_graph(path, g) || !lg_verify_graph(g, false)) {
+        fprintf(stderr, "error: failed to load/verify imported semantic graph '%s'\n", path);
+        free(g);
+        return false;
+    }
+    lg_synth_set_return_thunk(c->return_thunk);
+
+    for (int i = 0; i < g->node_count; i++) {
+        const LgNode *n = &g->nodes[i];
+        if (n->kind == LG_NODE_PHYSICAL) {
+            LgGuardSpec guards;
+            collect_index_guards(g, n->target, &guards);
+            LgSynthIndex s;
+            if (!lg_synth_index_full_x64(n->strategy, &guards, n->wal_enabled, &s)) { lg_synth_set_return_thunk(false); free(g); return false; }
+            while (c->text_len & 15) emit_b(c, 0x90);
+            size_t base = c->text_len;
+            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
+            emit_synth_ret_relocs(c, base, &s);
+
+            struct { const char *suf; size_t off; size_t sz; } syms[10] = {
+                { "lookup",          s.lookup_off,      s.lookup_size },
+                { "lookup_aux",      s.lookup_aux_off,  s.lookup_aux_size },
+                { "upsert",          s.upsert_off,      s.upsert_size },
+                { "delete",          s.delete_off,      s.delete_size },
+                { "range_scan",      s.range_off,       s.range_size },
+                { "upsert_blob",     s.upsert_blob_off, s.upsert_blob_size },
+                { "lookup_blob",     s.lookup_blob_off, s.lookup_blob_size },
+                { "lookup_at",       s.lookup_at_off,   s.lookup_at_size },
+                { "recover",         s.recover_off,     s.recover_size },
+                { "upsert_batch_be", s.batch_be_off,    s.batch_be_size },
+            };
+            for (int k = 0; k < 10; k++) {
+                char sym[128];
+                snprintf(sym, sizeof(sym), "%s_%s", n->name, syms[k].suf);
+                int fk = find_or_add_func(c, sym, false);
+                c->funcs[fk].is_extern = false;
+                c->funcs[fk].offset = base + syms[k].off;
+                c->funcs[fk].size = syms[k].sz;
+            }
+            lg_free_synth(&s);
+        } else if (n->kind == LG_NODE_TX) {
+            bool wal1 = false;
+            LgPhysStrategy strat1 = find_index_strategy(g, n->tx_target, &wal1);
+            bool has2 = (n->tx_target2[0] != '\0');
+            LgPhysStrategy strat2 = has2 ? find_index_strategy(g, n->tx_target2, NULL) : strat1;
+            bool has_fk = (n->tx_fk_target[0] != '\0');
+            LgPhysStrategy fk_strat = has_fk ? find_index_strategy(g, n->tx_fk_target, NULL) : LG_PHYS_ROBIN_HOOD_HASH;
+            LgGuardSpec guards;
+            collect_index_guards(g, n->tx_target, &guards);
+
+            LgSynthIndex s;
+            if (n->tx_updates_view[0] != '\0') {
+                LgAggOp vagg = LG_AGG_SUM;
+                int vidx = lg_find_node(g, n->tx_updates_view);
+                if (vidx >= 0 && g->nodes[vidx].kind == LG_NODE_VIEW) vagg = g->nodes[vidx].view_agg;
+                if (!lg_synth_tx_delta_x64(strat1, &guards, vagg, wal1, &s)) { free(g); return false; }
+            } else {
+                if (!lg_synth_tx_x64(strat1, strat2, has2, fk_strat, has_fk,
+                                     &guards, n->tx_snapshot, wal1, &s)) { free(g); return false; }
+            }
+            while (c->text_len & 15) emit_b(c, 0x90);
+            size_t base = c->text_len;
+            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
+            emit_synth_ret_relocs(c, base, &s);
+            int fi = find_or_add_func(c, n->name, false);
+            c->funcs[fi].is_extern = false; c->funcs[fi].offset = base; c->funcs[fi].size = s.code_size;
+            lg_free_synth(&s);
+        } else if (n->kind == LG_NODE_JOIN) {
+            LgPhysStrategy rstrat = find_index_strategy(g, n->right_index, NULL);
+            LgSynthIndex s;
+            if (!lg_synth_join_pred_x64(rstrat, n->join_op, n->join_on_aux,
+                                        n->join_has_where, n->join_where_col, n->join_where_op,
+                                        n->join_where_imm, &s)) { lg_synth_set_return_thunk(false); free(g); return false; }
+            while (c->text_len & 15) emit_b(c, 0x90);
+            size_t base = c->text_len;
+            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
+            emit_synth_ret_relocs(c, base, &s);
+            int fi = find_or_add_func(c, n->name, false);
+            c->funcs[fi].is_extern = false; c->funcs[fi].offset = base; c->funcs[fi].size = s.code_size;
+            lg_free_synth(&s);
+        } else if (n->kind == LG_NODE_VIEW) {
+            LgPhysStrategy sstrat = find_index_strategy(g, n->view_source, NULL);
+            LgSynthIndex s;
+            if (!lg_synth_view_x64(n, sstrat, &s)) { lg_synth_set_return_thunk(false); free(g); return false; }
+            while (c->text_len & 15) emit_b(c, 0x90);
+            size_t base = c->text_len;
+            for (size_t b = 0; b < s.code_size; b++) emit_b(c, s.code[b]);
+            emit_synth_ret_relocs(c, base, &s);
+            int fi = find_or_add_func(c, n->name, false);
+            c->funcs[fi].is_extern = false;
+            c->funcs[fi].offset = base;
+            c->funcs[fi].size = (s.delta_size > 0) ? s.delta_off : s.code_size;
+            if (s.delta_size > 0) {
+                char dsym[128];
+                snprintf(dsym, sizeof(dsym), "%s_delta", n->name);
+                int fd = find_or_add_func(c, dsym, false);
+                c->funcs[fd].is_extern = false;
+                c->funcs[fd].offset = base + s.delta_off;
+                c->funcs[fd].size = s.delta_size;
+            }
+            lg_free_synth(&s);
+        }
+    }
+
+    lg_synth_set_return_thunk(false);
+    free(g);
+    return true;
+}
+
+static bool parse_file_into(UComp *c, const char *path) {
+    char resolved[512];
+    if (!realpath(path, resolved)) {
+        snprintf(resolved, sizeof(resolved), "%s", path);
+    }
+    for (int i = 0; i < c->import_count; i++) {
+        if (strcmp(c->imported[i], resolved) == 0) return true; /* already imported */
+    }
+    if (c->import_count >= c->import_cap) {
+        c->import_cap = c->import_cap ? c->import_cap * 2 : 32;
+        c->imported = (char (*)[512])realloc(c->imported, (size_t)c->import_cap * 512);
+    }
+    snprintf(c->imported[c->import_count++], 512, "%s", resolved);
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "error: cannot open '%s'\n", path);
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *src = (char *)malloc((size_t)sz + 1);
+    if (!src) { fclose(f); return false; }
+    size_t nr = fread(src, 1, (size_t)sz, f);
+    src[nr] = '\0';
+    fclose(f);
+
+    /* Save outer parser state for nested imports */
+    const char *prev_src = c->src;
+    size_t prev_pos = c->pos;
+    int prev_line = c->line;
+    UToken prev_tok = c->cur;
+    char prev_file[512];
+    memcpy(prev_file, c->cur_file, sizeof(prev_file));
+
+    c->src = src;
+    c->pos = 0;
+    c->line = 1;
+    snprintf(c->cur_file, sizeof(c->cur_file), "%s", path);
+    next_tok(c);
+
+    while (c->cur.kind != UTOK_EOF && !c->err) {
+        size_t item_start = c->pos;
+        if (c->cur.kind == UTOK_IDENT) {
+            /* Walk back to the start of the current identifier in src */
+            size_t tlen = strlen(c->cur.text);
+            if (item_start >= tlen) item_start -= tlen;
+        }
+
+        if (accept_kw(c, "import")) {
+            if (c->cur.kind != UTOK_STR) { u_err(c, "expected string path after import"); break; }
+            char rel[256];
+            snprintf(rel, sizeof(rel), "%s", c->cur.text);
+            next_tok(c);
+
+            char dir_copy[512];
+            snprintf(dir_copy, sizeof(dir_copy), "%s", path);
+            char *dir = dirname(dir_copy);
+            char full[768];
+            snprintf(full, sizeof(full), "%s/%s", dir, rel);
+            size_t flen = strlen(full);
+            bool is_graph = (flen >= 5 && (strcmp(full + flen - 5, ".lats") == 0 ||
+                                           strcmp(full + flen - 5, ".latb") == 0 ||
+                                           strcmp(full + flen - 5, ".latg") == 0));
+            if (is_graph) {
+                if (!import_graph_into(c, full)) { c->err = true; break; }
+            } else {
+                if (!parse_file_into(c, full)) { c->err = true; break; }
+            }
+        } else if (accept_kw(c, "const")) {
+            char cname[64];
+            copy_str64(cname, c->cur.text);
+            expect_tok(c, UTOK_IDENT, "expected const name");
+            expect_tok(c, UTOK_EQ, "expected '='");
+            bool neg = false;
+            if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
+            int64_t val = neg ? -c->cur.ival : c->cur.ival;
+            expect_tok(c, UTOK_INT, "expected int constant");
+            add_const_entry(c, cname, val);
+        } else if (accept_kw(c, "struct")) {
+            parse_struct_def(c);
+        } else if (accept_kw(c, "global")) {
+            char gname[64];
+            copy_str64(gname, c->cur.text);
+            expect_tok(c, UTOK_IDENT, "expected global name");
+            size_t gsz = 8;
+            int g_sidx = -1, g_esz = 8;
+            if (c->cur.kind == UTOK_COLON) {
+                /* Typed global struct: `global SRV_ENG: StrataEngine`! */
+                next_tok(c);
+                g_sidx = find_struct(c, c->cur.text);
+                if (g_sidx < 0) { u_err(c, "unknown struct in global declaration"); break; }
+                gsz = (size_t)c->structs[g_sidx].total_size;
+                next_tok(c);
+            } else {
+                expect_tok(c, UTOK_LBRACK, "expected '[' or ':'");
+                gsz = (size_t)parse_const_size(c);
+                expect_tok(c, UTOK_RBRACK, "expected ']'");
+            }
+            c->bss_len = (c->bss_len + 15) & ~(size_t)15;
+            add_global_entry(c, gname, c->bss_len, gsz, false, g_esz, g_sidx);
+            c->bss_len += gsz;
+        } else if (accept_kw(c, "rodata_u32") || accept_kw(c, "rodata_u8")) {
+            bool is_u32 = (c->src[item_start + 7] == 'u' && c->src[item_start + 8] == '3');
+            char rname[64];
+            copy_str64(rname, c->cur.text);
+            expect_tok(c, UTOK_IDENT, "expected rodata array name");
+            expect_tok(c, UTOK_EQ, "expected '='");
+            expect_tok(c, UTOK_LBRACK, "expected '['");
+            uint8_t *tmp = NULL;
+            size_t tlen = 0, tcap = 0;
+            while (c->cur.kind != UTOK_RBRACK && c->cur.kind != UTOK_EOF) {
+                bool neg = false;
+                if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
+                int64_t v = neg ? -c->cur.ival : c->cur.ival;
+                expect_tok(c, UTOK_INT, "expected int element in rodata array");
+                size_t esz = is_u32 ? 4 : 1;
+                if (tlen + esz > tcap) {
+                    tcap = tcap ? tcap * 2 : 256;
+                    tmp = (uint8_t *)realloc(tmp, tcap);
+                }
+                if (is_u32) {
+                    uint32_t u = (uint32_t)v;
+                    memcpy(tmp + tlen, &u, 4);
+                } else {
+                    tmp[tlen] = (uint8_t)(v & 0xFF);
+                }
+                tlen += esz;
+                if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            }
+            expect_tok(c, UTOK_RBRACK, "expected ']'");
+            size_t ro_off = add_rodata_bytes(c, tmp, tlen, 16);
+            add_global_entry(c, rname, ro_off, tlen, true, is_u32 ? 4 : 1, -1);
+            free(tmp);
+        } else if (accept_kw(c, "enum")) {
+            /* enum Name { A = 0, B, C } -> registers integer constants */
+            expect_tok(c, UTOK_IDENT, "expected enum name");
+            expect_tok(c, UTOK_LBRACE, "expected '{'");
+            int64_t next_val = 0;
+            while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) {
+                char ename[64];
+                copy_str64(ename, c->cur.text);
+                expect_tok(c, UTOK_IDENT, "expected enum member name");
+                if (c->cur.kind == UTOK_EQ) {
+                    next_tok(c);
+                    bool neg = false;
+                    if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
+                    next_val = neg ? -c->cur.ival : c->cur.ival;
+                    expect_tok(c, UTOK_INT, "expected enum integer value");
+                }
+                add_const_entry(c, ename, next_val);
+                next_val++;
+                if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            }
+            expect_tok(c, UTOK_RBRACE, "expected '}'");
+        } else if (accept_kw(c, "extern")) {
+            if (accept_kw(c, "global")) {
+                /* External linker-script symbol: `extern global kernelTextStart` */
+                char gname[64];
+                copy_str64(gname, c->cur.text);
+                expect_tok(c, UTOK_IDENT, "expected extern global name");
+                int sym_idx = find_or_add_func(c, gname, true);
+                add_global_entry(c, gname, 0, 8, false, 8, -1);
+                c->globals[c->global_count - 1].extern_sym = sym_idx;
+                continue;
+            }
+            if (!accept_kw(c, "fn")) { u_err(c, "expected 'fn' or 'global' after 'extern'"); break; }
+            int fidx = find_or_add_func(c, c->cur.text, true);
+            UFuncSig *sig = &c->func_sigs[fidx];
+            memset(sig, 0, sizeof(*sig));
+            expect_tok(c, UTOK_IDENT, "expected extern fn name");
+            expect_tok(c, UTOK_LPAREN, "expected '('");
+            bool saw_types = false;
+            while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+                if (c->cur.kind == UTOK_DOT) {
+                    /* Variadic '...' */
+                    while (c->cur.kind == UTOK_DOT) next_tok(c);
+                    sig->is_variadic = true;
+                    break;
+                }
+                next_tok(c); /* param name */
+                UArgKind ak = UARG_I64;
+                if (c->cur.kind == UTOK_COLON) {
+                    saw_types = true;
+                    next_tok(c);
+                    if (strcmp(c->cur.text, "f32") == 0) ak = UARG_F32;
+                    else if (strcmp(c->cur.text, "f64") == 0) ak = UARG_F64;
+                    else if (strcmp(c->cur.text, "val_f32x2") == 0) ak = UARG_VAL_F32X2;
+                    else if (strcmp(c->cur.text, "val_f32x4") == 0) ak = UARG_VAL_F32X4;
+                    else if (strcmp(c->cur.text, "val_i64x2") == 0) ak = UARG_VAL_I64X2;
+                    next_tok(c);
+                }
+                if (sig->param_count < 16) sig->param_kinds[sig->param_count++] = ak;
+                if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            }
+            expect_tok(c, UTOK_RPAREN, "expected ')'");
+            if (c->cur.kind == UTOK_ARROW) {
+                saw_types = true;
+                next_tok(c);
+                if (strcmp(c->cur.text, "f32") == 0) sig->ret_kind = UARG_F32;
+                else if (strcmp(c->cur.text, "f64") == 0) sig->ret_kind = UARG_F64;
+                next_tok(c);
+            }
+            sig->has_sig = saw_types;
+        } else if (c->cur.kind == UTOK_AT) {
+            next_tok(c);
+            if (accept_kw(c, "align")) {
+                expect_tok(c, UTOK_LPAREN, "expected '(' after @align");
+                size_t galign = (size_t)parse_const_size(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                if (galign < 16) galign = 16;
+                if (!accept_kw(c, "global")) { u_err(c, "expected 'global' after @align(N)"); break; }
+                char gname[64];
+                copy_str64(gname, c->cur.text);
+                expect_tok(c, UTOK_IDENT, "expected global name");
+                size_t gsz = 8;
+                int g_sidx = -1, g_esz = 8;
+                if (c->cur.kind == UTOK_COLON) {
+                    next_tok(c);
+                    g_sidx = find_struct(c, c->cur.text);
+                    if (g_sidx < 0) { u_err(c, "unknown struct in global declaration"); break; }
+                    gsz = (size_t)c->structs[g_sidx].total_size;
+                    next_tok(c);
+                } else {
+                    expect_tok(c, UTOK_LBRACK, "expected '[' or ':'");
+                    gsz = (size_t)parse_const_size(c);
+                    expect_tok(c, UTOK_RBRACK, "expected ']'");
+                }
+                c->bss_len = (c->bss_len + galign - 1) & ~(galign - 1);
+                if (galign > c->bss_align) c->bss_align = galign;
+                add_global_entry(c, gname, c->bss_len, gsz, false, g_esz, g_sidx);
+                c->bss_len += gsz;
+                continue;
+            }
+            bool is_safe = c->safe_default;
+            if (accept_kw(c, "safe")) is_safe = true;
+            else if (accept_kw(c, "trusted") || accept_kw(c, "system")) is_safe = false;
+            else { u_err(c, "expected @safe, @trusted, @system, or @align attribute"); break; }
+            if (!accept_kw(c, "fn")) { u_err(c, "expected 'fn' after safety attribute"); break; }
+            c->fn_is_safe = is_safe;
+            parse_fn(c);
+            c->fn_is_safe = false;
+        } else if (accept_kw(c, "fn")) {
+            c->fn_is_safe = c->safe_default;
+            parse_fn(c);
+            c->fn_is_safe = false;
+        } else if (accept_kw(c, "table") || accept_kw(c, "kernel") ||
+                   accept_kw(c, "pipeline") || accept_kw(c, "plan")) {
+            capture_plane12_item(c, item_start);
+        } else {
+            u_err(c, "expected import, const, struct, extern fn, @safe/@trusted/@system fn, fn, table, kernel, pipeline, or plan");
+            break;
+        }
+    }
+
+    free(src);
+    c->src = prev_src;
+    c->pos = prev_pos;
+    c->line = prev_line;
+    c->cur = prev_tok;
+    memcpy(c->cur_file, prev_file, sizeof(prev_file));
+    return !c->err;
+}
+
+bool lat_compile_unified_opts(const char *in_path, const char *out_path,
+                              const LatCompileOpts *opts) {
+    double t0 = now_ms();
+    UComp *c = (UComp *)calloc(1, sizeof(UComp));
+    if (!c) return false;
+    c->freestanding   = opts->freestanding || opts->direct_elf || opts->mcmodel_kernel;
+    c->win64          = opts->win64;
+    c->sanitize       = opts->sanitize;
+    c->mcmodel_kernel = opts->mcmodel_kernel;
+    c->no_red_zone    = opts->no_red_zone;
+    c->no_sse         = opts->no_sse;
+    c->return_thunk   = opts->return_thunk;
+    c->safe_default   = opts->safe_default;
+
+    if (!parse_file_into(c, in_path)) {
+        free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+        return false;
+    }
+
+    /* Compile all Plane 1/2 plans directly into the SAME .text section as Plane 0! */
+    int plans_compiled = 0;
+    bool has_cuda_plans = false;
+    bool has_par_plans = false;
+    if (c->plane12_len > 0) {
+        if (c->no_sse) {
+            fprintf(stderr, "error: Plane 1/2 SIMD/AVX2 plans forbidden under --no-sse\n");
+            free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+            return false;
+        }
+        LatModule *mod = (LatModule *)calloc(1, sizeof(LatModule));
+        if (!lat_parse_source(c->plane12_src, in_path, mod) || !lat_verify_and_hash(mod)) {
+            for (int i = 0; i < mod->diag_count; i++) {
+                fprintf(stderr, "%s:%d: plane12 error: %s\n",
+                        in_path, mod->diags[i].line, mod->diags[i].message);
+            }
+            free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+            return false;
+        }
+        for (int i = 0; i < mod->plan_count; i++) {
+            const LatPlan *pl = &mod->plans[i];
+            const LatKernel *k = &mod->kernels[pl->kernel_idx];
+            LatLowered low;
+            if (!lat_lower_plan(mod, pl->kernel_idx, i, &low)) {
+                fprintf(stderr, "error: failed to lower plan '%s'\n", pl->name);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                return false;
+            }
+            if (pl->target == LAT_TARGET_PTX && !c->freestanding && !c->win64) {
+                /* Embed zero-dependency PTX 7.0 in .rodata and emit a 30-byte libcuda.so.1 launcher */
+                char *ptx_str = NULL;
+                size_t ptx_len = 0;
+                if (!lat_emit_ptx_mem(&low, &ptx_str, &ptx_len)) {
+                    fprintf(stderr, "error: failed to emit PTX for plan '%s'\n", pl->name);
+                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                    return false;
+                }
+                size_t ptx_ro = add_rodata_str(c, ptx_str, ptx_len);
+                size_t ent_ro = add_rodata_str(c, k->name, strlen(k->name));
+                free(ptx_str);
+
+                uint32_t nbufs = 0, rmask = 0, wmask = 0, esz_pack = 0;
+                bool all_f32 = true;
+                for (int p = 0; p < k->param_count; p++) {
+                    if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+                    const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+                    for (int fi = 0; fi < tbl->field_count; fi++) {
+                        uint32_t bit = 1u << fi;
+                        if (!((k->reads_mask[p] | k->writes_mask[p]) & bit)) continue;
+                        if (k->reads_mask[p] & bit)  rmask |= (1u << nbufs);
+                        if (k->writes_mask[p] & bit) wmask |= (1u << nbufs);
+                        LatScalarType ft = tbl->fields[fi].type;
+                        if (ft != LAT_TYPE_F32) all_f32 = false;
+                        uint32_t code = (ft == LAT_TYPE_U8) ? 1u : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 2u : 0u;
+                        if (nbufs < 7) esz_pack |= (code << (nbufs * 2));
+                        nbufs++;
+                    }
+                }
+                bool is_v4 = (all_f32 && low.where_inst < 0);
+                uint64_t meta = (uint64_t)(nbufs & 0x3F)
+                              | ((uint64_t)(k->scalar_param_count & 0x3F) << 6)
+                              | ((uint64_t)(pl->workgroup_size & 0xFFF) << 12)
+                              | ((uint64_t)(rmask & 0xFFF) << 24)
+                              | ((uint64_t)(wmask & 0xFFF) << 36)
+                              | ((uint64_t)(esz_pack & 0x3FFF) << 48)
+                              | ((uint64_t)(is_v4 ? 1 : 0) << 62);
+
+                while (c->text_len & 15) emit_b(c, 0x90);
+                int fidx = find_or_add_func(c, pl->name, false);
+                size_t stub_off = c->text_len;
+                c->funcs[fidx].is_extern = false;
+                c->funcs[fidx].offset = stub_off;
+                int fn_cuda = find_or_add_func(c, "__lat_cuda_launch", true);
+
+                /* rdi=streams, rsi=scalars, rdx=flags(1=dev_ptrs), rcx=count
+                 * -> __lat_cuda_launch(rdi=ptx, rsi=entry, rdx=meta|(flags?1<<63:0), rcx=streams, r8=scalars, r9=count) */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov rax, rdx */
+                emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xC9); /* mov r9, rcx */
+                emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xF0); /* mov r8, rsi */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xF9); /* mov rcx, rdi */
+                emit_b(c, 0x48); emit_b(c, 0xBA); emit_u64(c, meta);/* movabs rdx, meta */
+                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
+                emit_b(c, 0x74); emit_b(c, 0x05);                  /* jz +5 */
+                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xBA); emit_b(c, 0xEA); emit_b(c, 63); /* bts rdx, 63 */
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x35); /* lea rsi, [rip+ent_ro] */
+                add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ent_ro - 4);
+                emit_u32(c, 0);
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D); /* lea rdi, [rip+ptx_ro] */
+                add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ptx_ro - 4);
+                emit_u32(c, 0);
+                emit_b(c, 0xE9);                                   /* jmp __lat_cuda_launch */
+                add_reloc(c, c->text_len, fn_cuda, R_X86_64_PLT32, -4);
+                emit_u32(c, 0);
+                c->funcs[fidx].size = c->text_len - stub_off;
+                has_cuda_plans = true;
+                plans_compiled++;
+                continue;
+            }
+            bool use_parallel = (pl->parallel > 1 && pl->block_size == 0 &&
+                                 k->reduce_param_count == 0 && !c->freestanding && !c->win64);
+            LatCompiled comp;
+            if (!lat_compile_x64_ex(&low, &comp, use_parallel)) {
+                fprintf(stderr, "error: failed to compile plan '%s'\n", pl->name);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                return false;
+            }
+            /* Align .text to 16 bytes for AVX2 kernel entry */
+            while (c->text_len & 15) emit_b(c, 0x90);
+            if (!use_parallel) {
+                int fidx = find_or_add_func(c, pl->name, false);
+                c->funcs[fidx].is_extern = false;
+                c->funcs[fidx].offset = c->text_len;
+                c->funcs[fidx].size = comp.code_size;
+                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+            } else if (k->is_2d) {
+                /* Persistent futex thread-pool 2D dispatcher (25-byte tail-call stub!) */
+                int nthreads = pl->parallel > 64 ? 64 : pl->parallel;
+                char wname[96];
+                snprintf(wname, sizeof(wname), "__lat_w_%s", pl->name);
+                int widx = find_or_add_func(c, wname, false);
+                size_t worker_off = c->text_len;
+                c->funcs[widx].is_extern = false;
+                c->funcs[widx].offset = worker_off;
+                c->funcs[widx].size = comp.code_size;
+                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+
+                while (c->text_len & 15) emit_b(c, 0x90);
+                int fidx = find_or_add_func(c, pl->name, false);
+                size_t disp_off = c->text_len;
+                c->funcs[fidx].is_extern = false;
+                c->funcs[fidx].offset = disp_off;
+                int fn_par2 = find_or_add_func(c, "__lat_par_2d", true);
+
+                /* rdi=streams, rsi=scalars, rdx=width, rcx=height, r8=stride
+                 * -> __lat_par_2d(rdi=worker, rsi=streams, rdx=scalars, rcx=width|(N<<48), r8=height, r9=stride) */
+                emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xC1); /* mov r9, r8 */
+                emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xC8); /* mov r8, rcx */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD1); /* mov rcx, rdx */
+                emit_b(c, 0x48); emit_b(c, 0xB8); emit_u64(c, (uint64_t)nthreads << 48); /* movabs rax, N<<48 */
+                emit_b(c, 0x48); emit_b(c, 0x09); emit_b(c, 0xC1); /* or rcx, rax */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xF2); /* mov rdx, rsi */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xFE); /* mov rsi, rdi */
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D); /* lea rdi, [rip + worker_off] */
+                emit_u32(c, (uint32_t)(int32_t)((int64_t)worker_off - (int64_t)(c->text_len + 4)));
+                emit_b(c, 0xE9); add_reloc(c, c->text_len, fn_par2, R_X86_64_PLT32, -4); emit_u32(c, 0);
+                c->funcs[fidx].size = c->text_len - disp_off;
+                has_par_plans = true;
+            } else {
+                /* Persistent futex thread-pool 1D dispatcher (25-byte tail-call stub!) */
+                int nthreads = pl->parallel > 64 ? 64 : pl->parallel;
+                char wname[96];
+                snprintf(wname, sizeof(wname), "__lat_w_%s", pl->name);
+                int widx = find_or_add_func(c, wname, false);
+                size_t worker_off = c->text_len;
+                c->funcs[widx].is_extern = false;
+                c->funcs[widx].offset = worker_off;
+                c->funcs[widx].size = comp.code_size;
+                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+
+                while (c->text_len & 15) emit_b(c, 0x90);
+                int fidx = find_or_add_func(c, pl->name, false);
+                size_t disp_off = c->text_len;
+                c->funcs[fidx].is_extern = false;
+                c->funcs[fidx].offset = disp_off;
+                int fn_par1 = find_or_add_func(c, "__lat_par_1d", true);
+
+                /* rdi=streams, rsi=scalars, rdx=reds, rcx=count
+                 * -> __lat_par_1d(rdi=worker, rsi=N, rdx=streams, rcx=scalars, r8=reds, r9=count) */
+                emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xC9); /* mov r9, rcx */
+                emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov r8, rdx */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xF1); /* mov rcx, rsi */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xFA); /* mov rdx, rdi */
+                emit_b(c, 0xBE); emit_u32(c, (uint32_t)nthreads);  /* mov esi, N */
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D); /* lea rdi, [rip + worker_off] */
+                emit_u32(c, (uint32_t)(int32_t)((int64_t)worker_off - (int64_t)(c->text_len + 4)));
+                emit_b(c, 0xE9); add_reloc(c, c->text_len, fn_par1, R_X86_64_PLT32, -4); emit_u32(c, 0);
+                c->funcs[fidx].size = c->text_len - disp_off;
+                has_par_plans = true;
+            }
+            lat_free_compiled(&comp);
+            plans_compiled++;
+        }
+        free(mod);
+    }
+
+    char obj_path[512];
+    if (opts->link_exe) {
+        snprintf(obj_path, sizeof(obj_path), "/tmp/lat_unified_%d.o", (int)getpid());
+    } else {
+        snprintf(obj_path, sizeof(obj_path), "%s", out_path);
+    }
+
+    LatElfObject obj;
+    memset(&obj, 0, sizeof(obj));
+    obj.text = c->text;
+    obj.text_size = c->text_len;
+    obj.rodata = c->rodata;
+    obj.rodata_size = c->rodata_len;
+    obj.bss_size = c->bss_len;
+    obj.bss_align = c->bss_align;
+    obj.funcs = c->funcs;
+    obj.func_count = c->func_count;
+    obj.relocs = c->relocs;
+    obj.reloc_count = c->reloc_count;
+    obj.source_file = in_path;
+    obj.lines = c->lines;
+    obj.line_count = c->line_count;
+
+    bool ok;
+    if (opts->direct_elf) {
+        ok = lat_write_elf64_exe(out_path, &obj, "main");
+    } else if (opts->win64) {
+        ok = lat_write_coff64_object(obj_path, &obj);
+    } else {
+        ok = lat_write_elf64_multi(obj_path, &obj);
+    }
+    double compile_ms = now_ms() - t0;
+
+    if (ok && opts->link_exe && !opts->win64 && !opts->direct_elf) {
+        char cmd[2400];
+        if (has_cuda_plans || has_par_plans) {
+            char rt_path[256];
+            snprintf(rt_path, sizeof(rt_path), "/tmp/lat_rt_%d.c", (int)getpid());
+            FILE *rf = fopen(rt_path, "wb");
+            if (rf) {
+                if (has_par_plans) {
+                    static const char k_par_rt[] =
+                        "#define _GNU_SOURCE\n"
+                        "#include <linux/futex.h>\n"
+                        "#include <pthread.h>\n"
+                        "#include <stdatomic.h>\n"
+                        "#include <stdint.h>\n"
+                        "#include <sys/syscall.h>\n"
+                        "#include <unistd.h>\n"
+                        "typedef void (*LatW1D)(void**, const float*, float*, int64_t, int64_t);\n"
+                        "typedef void (*LatW2D)(void**, const float*, int64_t, int64_t, int64_t, uint64_t);\n"
+                        "static struct {\n"
+                        "    _Alignas(64) _Atomic uint32_t gen;\n"
+                        "    _Alignas(64) _Atomic uint32_t waiters;\n"
+                        "    _Alignas(64) _Atomic uint32_t done;\n"
+                        "    _Alignas(64) _Atomic uint32_t main_wait;\n"
+                        "    _Alignas(64) int nthreads, is_2d;\n"
+                        "    void *fn; void **streams; const float *scalars; float *reds;\n"
+                        "    int64_t count, width, height, stride, chunk;\n"
+                        "} g_pool;\n"
+                        "static int g_pool_n = 0;\n"
+                        "static pthread_t g_pool_tids[64];\n"
+                        "static void *lat_pool_worker(void *arg) {\n"
+                        "    int tid = (int)(intptr_t)arg;\n"
+                        "    uint32_t last = 0;\n"
+                        "    for (;;) {\n"
+                        "        uint32_t g;\n"
+                        "        for (int sp = 0; sp < 8000; sp++) {\n"
+                        "            g = atomic_load_explicit(&g_pool.gen, memory_order_acquire);\n"
+                        "            if (g != last) goto run;\n"
+                        "            __asm__ volatile(\"pause\");\n"
+                        "        }\n"
+                        "        atomic_fetch_add_explicit(&g_pool.waiters, 1, memory_order_acq_rel);\n"
+                        "        while ((g = atomic_load_explicit(&g_pool.gen, memory_order_acquire)) == last) {\n"
+                        "            syscall(SYS_futex, &g_pool.gen, FUTEX_WAIT_PRIVATE, last, NULL, NULL, 0);\n"
+                        "        }\n"
+                        "        atomic_fetch_sub_explicit(&g_pool.waiters, 1, memory_order_relaxed);\n"
+                        "    run:\n"
+                        "        last = g;\n"
+                        "        if (tid < g_pool.nthreads) {\n"
+                        "            if (!g_pool.is_2d) {\n"
+                        "                int64_t st = (int64_t)tid * g_pool.chunk;\n"
+                        "                int64_t en = (tid == g_pool.nthreads - 1) ? g_pool.count : st + g_pool.chunk;\n"
+                        "                if (st > g_pool.count) st = g_pool.count;\n"
+                        "                if (en > g_pool.count) en = g_pool.count;\n"
+                        "                if (st < en) ((LatW1D)g_pool.fn)(g_pool.streams, g_pool.scalars, g_pool.reds, en, st);\n"
+                        "            } else {\n"
+                        "                int64_t y0 = (int64_t)tid * g_pool.chunk;\n"
+                        "                int64_t y1 = (tid == g_pool.nthreads - 1) ? g_pool.height : y0 + g_pool.chunk;\n"
+                        "                if (y0 < y1) ((LatW2D)g_pool.fn)(g_pool.streams, g_pool.scalars, g_pool.width, g_pool.height, g_pool.stride,\n"
+                        "                    ((uint64_t)(uint32_t)y0) | ((uint64_t)(uint32_t)y1 << 32));\n"
+                        "            }\n"
+                        "            if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel) + 1 == (uint32_t)(g_pool.nthreads - 1)) {\n"
+                        "                if (atomic_load_explicit(&g_pool.main_wait, memory_order_acquire)) {\n"
+                        "                    syscall(SYS_futex, &g_pool.done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);\n"
+                        "                }\n"
+                        "            }\n"
+                        "        }\n"
+                        "    }\n"
+                        "}\n"
+                        "static void lat_pool_ensure(int n) {\n"
+                        "    while (g_pool_n < n - 1) {\n"
+                        "        int tid = ++g_pool_n;\n"
+                        "        pthread_create(&g_pool_tids[tid], NULL, lat_pool_worker, (void*)(intptr_t)tid);\n"
+                        "    }\n"
+                        "}\n"
+                        "static void lat_pool_wait(uint32_t target) {\n"
+                        "    for (int sp = 0; sp < 8000; sp++) {\n"
+                        "        if (atomic_load_explicit(&g_pool.done, memory_order_acquire) >= target) return;\n"
+                        "        __asm__ volatile(\"pause\");\n"
+                        "    }\n"
+                        "    atomic_store_explicit(&g_pool.main_wait, 1, memory_order_release);\n"
+                        "    uint32_t d;\n"
+                        "    while ((d = atomic_load_explicit(&g_pool.done, memory_order_acquire)) < target) {\n"
+                        "        syscall(SYS_futex, &g_pool.done, FUTEX_WAIT_PRIVATE, d, NULL, NULL, 0);\n"
+                        "    }\n"
+                        "    atomic_store_explicit(&g_pool.main_wait, 0, memory_order_relaxed);\n"
+                        "}\n"
+                        "void __lat_par_1d(void *fn, int nthreads, void **streams, const float *scalars, float *reds, int64_t count) {\n"
+                        "    if (count < (int64_t)nthreads * 64 || nthreads <= 1) {\n"
+                        "        ((LatW1D)fn)(streams, scalars, reds, count, 0);\n"
+                        "        return;\n"
+                        "    }\n"
+                        "    lat_pool_ensure(nthreads);\n"
+                        "    int64_t chunk = ((count / nthreads) + 7) & ~7LL;\n"
+                        "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.is_2d = 0;\n"
+                        "    g_pool.streams = streams; g_pool.scalars = scalars; g_pool.reds = reds;\n"
+                        "    g_pool.count = count; g_pool.chunk = chunk;\n"
+                        "    atomic_store_explicit(&g_pool.done, 0, memory_order_relaxed);\n"
+                        "    atomic_fetch_add_explicit(&g_pool.gen, 1, memory_order_acq_rel);\n"
+                        "    if (atomic_load_explicit(&g_pool.waiters, memory_order_acquire)) {\n"
+                        "        syscall(SYS_futex, &g_pool.gen, FUTEX_WAKE_PRIVATE, nthreads, NULL, NULL, 0);\n"
+                        "    }\n"
+                        "    ((LatW1D)fn)(streams, scalars, reds, chunk < count ? chunk : count, 0);\n"
+                        "    lat_pool_wait((uint32_t)(nthreads - 1));\n"
+                        "}\n"
+                        "void __lat_par_2d(void *fn, void **streams, const float *scalars, uint64_t width_n, int64_t height, int64_t stride) {\n"
+                        "    int nthreads = (int)(width_n >> 48);\n"
+                        "    int64_t width = (int64_t)(width_n & 0xFFFFFFFFFFFFULL);\n"
+                        "    if (height < nthreads * 2 || nthreads <= 1) {\n"
+                        "        ((LatW2D)fn)(streams, scalars, width, height, stride, (uint64_t)(uint32_t)height << 32);\n"
+                        "        return;\n"
+                        "    }\n"
+                        "    lat_pool_ensure(nthreads);\n"
+                        "    int64_t chunk = height / nthreads;\n"
+                        "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.is_2d = 1;\n"
+                        "    g_pool.streams = streams; g_pool.scalars = scalars;\n"
+                        "    g_pool.width = width; g_pool.height = height; g_pool.stride = stride; g_pool.chunk = chunk;\n"
+                        "    atomic_store_explicit(&g_pool.done, 0, memory_order_relaxed);\n"
+                        "    atomic_fetch_add_explicit(&g_pool.gen, 1, memory_order_acq_rel);\n"
+                        "    if (atomic_load_explicit(&g_pool.waiters, memory_order_acquire)) {\n"
+                        "        syscall(SYS_futex, &g_pool.gen, FUTEX_WAKE_PRIVATE, nthreads, NULL, NULL, 0);\n"
+                        "    }\n"
+                        "    ((LatW2D)fn)(streams, scalars, width, height, stride, (uint64_t)(uint32_t)chunk << 32);\n"
+                        "    lat_pool_wait((uint32_t)(nthreads - 1));\n"
+                        "}\n";
+                    fwrite(k_par_rt, 1, sizeof(k_par_rt) - 1, rf);
+                }
+                if (has_cuda_plans) {
+                    static const char k_cuda_rt[] =
+                        "#include <dlfcn.h>\n"
+                        "#include <stdint.h>\n"
+                        "#include <stdio.h>\n"
+                        "#include <stdlib.h>\n"
+                        "typedef int (*fn_init)(unsigned);\n"
+                        "typedef int (*fn_devget)(int*, int);\n"
+                        "typedef int (*fn_ctxret)(void**, int);\n"
+                        "typedef int (*fn_ctxset)(void*);\n"
+                        "typedef int (*fn_modload)(void**, const void*);\n"
+                        "typedef int (*fn_modfn)(void**, void*, const char*);\n"
+                        "typedef int (*fn_alloc)(uint64_t*, size_t);\n"
+                        "typedef int (*fn_free)(uint64_t);\n"
+                        "typedef int (*fn_halloc)(void**, size_t, unsigned);\n"
+                        "typedef int (*fn_hfree)(void*);\n"
+                        "typedef int (*fn_h2d)(uint64_t, const void*, size_t);\n"
+                        "typedef int (*fn_d2h)(void*, uint64_t, size_t);\n"
+                        "typedef int (*fn_h2da)(uint64_t, const void*, size_t, void*);\n"
+                        "typedef int (*fn_d2ha)(void*, uint64_t, size_t, void*);\n"
+                        "typedef int (*fn_screat)(void**, unsigned);\n"
+                        "typedef int (*fn_sdest)(void*);\n"
+                        "typedef int (*fn_ssync)(void*);\n"
+                        "typedef int (*fn_launch)(void*, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);\n"
+                        "typedef int (*fn_sync)(void);\n"
+                        "static void *g_lib, *g_ctx, *g_cur_stream;\n"
+                        "static fn_modload p_modload; static fn_modfn p_modfn; static fn_alloc p_alloc;\n"
+                        "static fn_free p_free; static fn_halloc p_halloc; static fn_hfree p_hfree;\n"
+                        "static fn_h2d p_h2d; static fn_d2h p_d2h; static fn_h2da p_h2da; static fn_d2ha p_d2ha;\n"
+                        "static fn_screat p_screat; static fn_sdest p_sdest; static fn_ssync p_ssync;\n"
+                        "static fn_launch p_launch; static fn_sync p_sync;\n"
+                        "static struct { const char *ptx; void *mod; void *fn; } g_cache[32];\n"
+                        "static int g_cache_n = 0;\n"
+                        "static void lat_cuda_init(void) {\n"
+                        "    if (g_lib) return;\n"
+                        "    g_lib = dlopen(\"libcuda.so.1\", RTLD_LAZY);\n"
+                        "    if (!g_lib) { fprintf(stderr, \"lattice gpu: failed to load libcuda.so.1\\n\"); exit(1); }\n"
+                        "    fn_init p_init = (fn_init)dlsym(g_lib, \"cuInit\");\n"
+                        "    fn_devget p_dg = (fn_devget)dlsym(g_lib, \"cuDeviceGet\");\n"
+                        "    fn_ctxret p_cr = (fn_ctxret)dlsym(g_lib, \"cuDevicePrimaryCtxRetain\");\n"
+                        "    fn_ctxset p_cs = (fn_ctxset)dlsym(g_lib, \"cuCtxSetCurrent\");\n"
+                        "    p_modload = (fn_modload)dlsym(g_lib, \"cuModuleLoadData\");\n"
+                        "    p_modfn   = (fn_modfn)dlsym(g_lib, \"cuModuleGetFunction\");\n"
+                        "    p_alloc   = (fn_alloc)dlsym(g_lib, \"cuMemAlloc_v2\");\n"
+                        "    p_free    = (fn_free)dlsym(g_lib, \"cuMemFree_v2\");\n"
+                        "    p_halloc  = (fn_halloc)dlsym(g_lib, \"cuMemHostAlloc\");\n"
+                        "    p_hfree   = (fn_hfree)dlsym(g_lib, \"cuMemFreeHost\");\n"
+                        "    p_h2d     = (fn_h2d)dlsym(g_lib, \"cuMemcpyHtoD_v2\");\n"
+                        "    p_d2h     = (fn_d2h)dlsym(g_lib, \"cuMemcpyDtoH_v2\");\n"
+                        "    p_h2da    = (fn_h2da)dlsym(g_lib, \"cuMemcpyHtoDAsync_v2\");\n"
+                        "    p_d2ha    = (fn_d2ha)dlsym(g_lib, \"cuMemcpyDtoHAsync_v2\");\n"
+                        "    p_screat  = (fn_screat)dlsym(g_lib, \"cuStreamCreate\");\n"
+                        "    p_sdest   = (fn_sdest)dlsym(g_lib, \"cuStreamDestroy_v2\");\n"
+                        "    p_ssync   = (fn_ssync)dlsym(g_lib, \"cuStreamSynchronize\");\n"
+                        "    p_launch  = (fn_launch)dlsym(g_lib, \"cuLaunchKernel\");\n"
+                        "    p_sync    = (fn_sync)dlsym(g_lib, \"cuCtxSynchronize\");\n"
+                        "    int dev = 0;\n"
+                        "    if (p_init(0) || p_dg(&dev, 0) || p_cr(&g_ctx, dev) || p_cs(g_ctx)) {\n"
+                        "        fprintf(stderr, \"lattice gpu: CUDA init failed\\n\"); exit(1);\n"
+                        "    }\n"
+                        "}\n"
+                        "void __lat_cuda_launch(const char *ptx, const char *entry, uint64_t meta,\n"
+                        "                       void **streams, const float *scalars, int64_t count) {\n"
+                        "    lat_cuda_init();\n"
+                        "    void *fn = NULL;\n"
+                        "    for (int i = 0; i < g_cache_n; i++) if (g_cache[i].ptx == ptx) { fn = g_cache[i].fn; break; }\n"
+                        "    if (!fn) {\n"
+                        "        void *mod = NULL;\n"
+                        "        int rc = p_modload(&mod, ptx);\n"
+                        "        if (rc) { fprintf(stderr, \"lattice gpu: cuModuleLoadData failed (%d)\\n\", rc); exit(1); }\n"
+                        "        rc = p_modfn(&fn, mod, entry);\n"
+                        "        if (rc) { fprintf(stderr, \"lattice gpu: cuModuleGetFunction('%s') failed (%d)\\n\", entry, rc); exit(1); }\n"
+                        "        if (g_cache_n < 32) { g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++; }\n"
+                        "    }\n"
+                        "    int nbufs = (int)(meta & 0x3F), nsc = (int)((meta >> 6) & 0x3F), wg = (int)((meta >> 12) & 0xFFF);\n"
+                        "    uint32_t rmask = (uint32_t)((meta >> 24) & 0xFFF), wmask = (uint32_t)((meta >> 36) & 0xFFF);\n"
+                        "    uint32_t esz_pack = (uint32_t)((meta >> 48) & 0x3FFF);\n"
+                        "    int is_v4 = (int)((meta >> 62) & 1), dev_ptrs = (int)((meta >> 63) & 1);\n"
+                        "    if (wg < 1) wg = 256;\n"
+                        "    uint64_t dbufs[16]; size_t bbytes[16]; void *args[36]; float sc_copy[16]; uint32_t cnt32 = (uint32_t)count;\n"
+                        "    int na = 0;\n"
+                        "    for (int b = 0; b < nbufs; b++) {\n"
+                        "        uint32_t ec = (b < 7) ? ((esz_pack >> (b * 2)) & 3u) : 0u;\n"
+                        "        size_t esz = (ec == 1u) ? 1u : (ec == 2u) ? 2u : 4u;\n"
+                        "        bbytes[b] = (size_t)count * esz;\n"
+                        "        if (dev_ptrs) {\n"
+                        "            dbufs[b] = (uint64_t)(uintptr_t)streams[b];\n"
+                        "        } else {\n"
+                        "            p_alloc(&dbufs[b], bbytes[b]);\n"
+                        "            if (rmask & (1u << b)) p_h2da(dbufs[b], streams[b], bbytes[b], g_cur_stream);\n"
+                        "        }\n"
+                        "        args[na++] = &dbufs[b];\n"
+                        "    }\n"
+                        "    for (int s = 0; s < nsc; s++) { sc_copy[s] = scalars[s]; args[na++] = &sc_copy[s]; }\n"
+                        "    args[na++] = &cnt32;\n"
+                        "    unsigned nthreads = is_v4 ? (unsigned)((count + 3) / 4) : (unsigned)count;\n"
+                        "    unsigned grid = (nthreads + (unsigned)wg - 1u) / (unsigned)wg;\n"
+                        "    int rc = p_launch(fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, g_cur_stream, args, NULL);\n"
+                        "    if (rc) { fprintf(stderr, \"lattice gpu: cuLaunchKernel failed (%d)\\n\", rc); exit(1); }\n"
+                        "    if (!dev_ptrs) {\n"
+                        "        for (int b = 0; b < nbufs; b++) if (wmask & (1u << b)) p_d2ha(streams[b], dbufs[b], bbytes[b], g_cur_stream);\n"
+                        "        if (g_cur_stream) p_ssync(g_cur_stream); else p_sync();\n"
+                        "        for (int b = 0; b < nbufs; b++) p_free(dbufs[b]);\n"
+                        "    }\n"
+                        "}\n"
+                        "uint64_t gpu_alloc(size_t bytes) { lat_cuda_init(); uint64_t p = 0; p_alloc(&p, bytes); return p; }\n"
+                        "void gpu_free(uint64_t p) { if (p) p_free(p); }\n"
+                        "void *gpu_alloc_pinned(size_t bytes) { lat_cuda_init(); void *p = NULL; p_halloc(&p, bytes, 0); return p; }\n"
+                        "void gpu_free_pinned(void *p) { if (p) p_hfree(p); }\n"
+                        "void gpu_h2d(uint64_t dst, const void *src, size_t bytes) { lat_cuda_init(); p_h2d(dst, src, bytes); }\n"
+                        "void gpu_d2h(void *dst, uint64_t src, size_t bytes) { lat_cuda_init(); p_d2h(dst, src, bytes); }\n"
+                        "void gpu_h2d_async(uint64_t dst, const void *src, size_t bytes, void *s) { lat_cuda_init(); p_h2da(dst, src, bytes, s); }\n"
+                        "void gpu_d2h_async(void *dst, uint64_t src, size_t bytes, void *s) { lat_cuda_init(); p_d2ha(dst, src, bytes, s); }\n"
+                        "void *gpu_stream_create(void) { lat_cuda_init(); void *s = NULL; p_screat(&s, 0); return s; }\n"
+                        "void gpu_stream_destroy(void *s) { if (s) p_sdest(s); }\n"
+                        "void gpu_stream_sync(void *s) { if (s) p_ssync(s); }\n"
+                        "void gpu_set_stream(void *s) { g_cur_stream = s; }\n"
+                        "void gpu_sync(void) { if (p_sync) p_sync(); }\n";
+                    fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
+                }
+                fclose(rf);
+            }
+            snprintf(cmd, sizeof(cmd), "gcc -no-pie -O2 \"%s\" \"%s\" -o \"%s\" -lm -lpthread%s%s",
+                     obj_path, rt_path, out_path, has_cuda_plans ? " -ldl" : "", opts->ldflags);
+            int rc = system(cmd);
+            unlink(rt_path);
+            unlink(obj_path);
+            ok = (rc == 0);
+        } else {
+            snprintf(cmd, sizeof(cmd), "gcc -no-pie \"%s\" -o \"%s\" -lm -lpthread%s",
+                     obj_path, out_path, opts->ldflags);
+            int rc = system(cmd);
+            unlink(obj_path);
+            ok = (rc == 0);
+        }
+    }
+
+    if (ok) {
+        printf("Compiled %s -> %s in %.2f ms (%d funcs, %d AVX2/dataflow plans, %zu B .text, %d structs%s%s)\n",
+               in_path, out_path, compile_ms, c->func_count, plans_compiled, c->text_len, c->struct_count,
+               opts->direct_elf ? ", direct ET_EXEC" : (opts->win64 ? ", Win64 PE/COFF" : ", ELF64+DWARF"),
+               opts->return_thunk ? "+retthunk" : "");
+    }
+
+    free(c->funcs);
+    free(c->func_sigs);
+    free(c->relocs);
+    free(c->consts);
+    free(c->structs);
+    free(c->globals);
+    free(c->imported);
+    free(c->lines);
+    free(c->text);
+    free(c->rodata);
+    free(c->plane12_src);
+    free(c);
+    return ok;
+}
+
+bool lat_compile_unified(const char *in_path, const char *out_path,
+                         bool link_exe, bool freestanding, bool win64,
+                         bool sanitize, bool direct_elf) {
+    LatCompileOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.link_exe = link_exe;
+    opts.freestanding = freestanding;
+    opts.win64 = win64;
+    opts.sanitize = sanitize;
+    opts.direct_elf = direct_elf;
+    return lat_compile_unified_opts(in_path, out_path, &opts);
+}

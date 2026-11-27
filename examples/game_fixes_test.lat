@@ -1,0 +1,43 @@
+# Regression test for all 5 game-port compiler bug fixes
+
+extern fn printf(fmt: ptr, ...) -> i64
+extern fn snprintf(buf: ptr, sz: i64, fmt: ptr, a: f64, ...) -> i64
+
+struct Vec2 {
+    x: i32
+    y: i32
+}
+
+struct Entity {
+    id: i32
+    pos: Vec2
+    hp: i32
+}
+
+global E: Entity
+global OUT_BUF[256]
+
+fn main() {
+    # 1. Embedded non-array sub-struct chained `->` (read & write) + 3. i32 sign extension (-1!)
+    E->id = -1
+    E->pos->x = -42
+    E->pos->y = 77
+    E->hp = -7
+    assert(E->id == -1)
+    assert(E->pos->x == -42)
+    assert(E->pos->y == 77)
+    assert(E->hp == -7)
+
+    # 2. Plane-0 negative float literal `-0.707` (IEEE-754 sign bit, not integer neg!)
+    let neg_f = -0.707
+    let sum_f = f32_add(neg_f, 0.707)
+    assert(f32_to_int(f32_mul(sum_f, 1000.0)) == 0)
+    assert(f32_to_int(f32_mul(f32_neg(neg_f), 1000.0)) == 707)
+
+    # 5. Variadic call with float arg + >6 GPR args (7th+ GPR on stack!)
+    let d = f64_from_f32(1.5)
+    let n = snprintf(OUT_BUF, 256, "%.1f %ld %ld %ld %ld %ld", d, 10, 20, 30, 40, 50)
+    assert(n > 0)
+    printf("[Game-Port 5 Fixes] PASS! fmt='%s'\n", OUT_BUF)
+    return 0
+}
