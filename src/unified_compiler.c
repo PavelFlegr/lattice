@@ -5344,7 +5344,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "static fn_h2d p_h2d; static fn_d2h p_d2h; static fn_h2da p_h2da; static fn_d2ha p_d2ha;\n"
                         "static fn_screat p_screat; static fn_sdest p_sdest; static fn_ssync p_ssync;\n"
                         "static fn_launch p_launch; static fn_sync p_sync;\n"
-                        "typedef struct { const char *ptx; void *mod; void *fn; } LatCuMod;\n"
+                        "typedef struct { const char *ptx; const char *entry; void *mod; void *fn; } LatCuMod;\n"
                         "static LatCuMod *g_cache = NULL;\n"
                         "static int g_cache_n = 0, g_cache_cap = 0;\n"
                         "#define LAT_CU_CHK(expr, name) do { int _rc = (expr); if (_rc) { fprintf(stderr, \"lattice gpu: %s failed (%d)\\n\", (name), _rc); exit(1); } } while (0)\n"
@@ -5384,9 +5384,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "typedef struct { uint32_t nbufs, nsc, wg, flags; uint64_t rmask, wmask; uint8_t esz[64]; uint32_t nred; uint8_t red_ops[8]; } LatCuMeta;\n"
                         "static void *lat_cuda_get_fn(const char *ptx, const char *entry) {\n"
                         "    lat_cuda_init();\n"
-                        "    for (int i = 0; i < g_cache_n; i++) if (g_cache[i].ptx == ptx) return g_cache[i].fn;\n"
                         "    void *mod = NULL, *fn = NULL;\n"
-                        "    LAT_CU_CHK(p_modload(&mod, ptx), \"cuModuleLoadData\");\n"
+                        "    for (int i = 0; i < g_cache_n; i++) {\n"
+                        "        if (g_cache[i].ptx == ptx) {\n"
+                        "            mod = g_cache[i].mod;\n"
+                        "            if (__builtin_strcmp(g_cache[i].entry, entry) == 0) return g_cache[i].fn;\n"
+                        "        }\n"
+                        "    }\n"
+                        "    if (!mod) LAT_CU_CHK(p_modload(&mod, ptx), \"cuModuleLoadData\");\n"
                         "    LAT_CU_CHK(p_modfn(&fn, mod, entry), \"cuModuleGetFunction\");\n"
                         "    if (g_cache_n >= g_cache_cap) {\n"
                         "        int nc = g_cache_cap ? g_cache_cap * 2 : 32;\n"
@@ -5394,7 +5399,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        if (!tmp) { fprintf(stderr, \"lattice gpu: OOM in module cache\\n\"); exit(1); }\n"
                         "        g_cache = tmp; g_cache_cap = nc;\n"
                         "    }\n"
-                        "    g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++;\n"
+                        "    g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].entry = entry; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++;\n"
                         "    return fn;\n"
                         "}\n"
                         "void __lat_cuda_launch(const char *ptx, const char *entry, const LatCuMeta *m,\n"
@@ -5475,14 +5480,26 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "void gpu_set_stream(void *s) { g_cur_stream = s; }\n"
                         "void gpu_sync(void) { if (p_sync) LAT_CU_CHK(p_sync(), \"cuCtxSynchronize\"); }\n";
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
-                    /* Emit zero-SDK LLM PTX kernels (Tensor Core BF16/FP8 GEMM, RMSNorm, Softmax) on demand */
-                    bool need_bf16 = false, need_fp8 = false, need_rms = false, need_sm = false;
+                    /* Emit zero-SDK LLM PTX kernels (Tensor Core BF16/FP8 GEMM, RMSNorm, Softmax, FlashAttn, LinearCE, Training Ops) on demand */
+                    bool need_bf16 = false, need_fp8 = false, need_rms = false, need_sm = false, need_ops = false;
+                    bool need_fa = false, need_ce = false;
                     for (int fi = 0; fi < c->func_count; fi++) {
                         if (!c->funcs[fi].is_extern) continue;
-                        if (strcmp(c->funcs[fi].name, "gpu_gemm_bf16") == 0) need_bf16 = true;
+                        if (strcmp(c->funcs[fi].name, "gpu_gemm_bf16") == 0 ||
+                            strcmp(c->funcs[fi].name, "gpu_gemm_bf16_ex") == 0) need_bf16 = true;
                         else if (strcmp(c->funcs[fi].name, "gpu_gemm_fp8") == 0) need_fp8 = true;
                         else if (strcmp(c->funcs[fi].name, "gpu_rmsnorm_f32") == 0) need_rms = true;
                         else if (strcmp(c->funcs[fi].name, "gpu_softmax_f32") == 0) need_sm = true;
+                        else if (strcmp(c->funcs[fi].name, "gpu_flash_attn_bf16") == 0) need_fa = true;
+                        else if (strcmp(c->funcs[fi].name, "gpu_linear_ce_f32") == 0) need_ce = true;
+                        else if (strcmp(c->funcs[fi].name, "gpu_f32_to_bf16") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_transpose_f32_to_bf16") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_relu2_fwd_f32") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_relu2_bwd_f32") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_add_f32") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_rmsnorm_bwd_f32") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_sgd_update_f32") == 0 ||
+                                 strcmp(c->funcs[fi].name, "gpu_zero_f32") == 0) need_ops = true;
                     }
                     if (need_bf16) {
                         char *ptx = NULL; size_t plen = 0;
@@ -5495,8 +5512,16 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                                 "    void *fn = lat_cuda_get_fn(k_ptx_gemm_bf16, \"lat_gemm_bf16\");\n"
                                 "    uint32_t m32 = (uint32_t)M, n32 = (uint32_t)N, k32 = (uint32_t)K;\n"
                                 "    void *args[6] = { &d_C, &d_A, &d_B, &m32, &n32, &k32 };\n"
-                                "    unsigned gx = (n32 + 63u) / 64u, gy = (m32 + 63u) / 64u;\n"
-                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 128, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_bf16)\");\n"
+                                "    unsigned gx = (n32 + 127u) / 128u, gy = (m32 + 127u) / 128u;\n"
+                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_bf16)\");\n"
+                                "}\n"
+                                "void gpu_gemm_bf16_ex(uint64_t d_C, uint64_t d_A, uint64_t d_B, int64_t M, int64_t N, int64_t K, int64_t flags) {\n"
+                                "    if (M <= 0 || N <= 0 || K <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_gemm_bf16, \"lat_gemm_bf16_ex\");\n"
+                                "    uint32_t m32 = (uint32_t)M, n32 = (uint32_t)N, k32 = (uint32_t)K, f32 = (uint32_t)flags;\n"
+                                "    void *args[7] = { &d_C, &d_A, &d_B, &m32, &n32, &k32, &f32 };\n"
+                                "    unsigned gx = (n32 + 127u) / 128u, gy = (m32 + 127u) / 128u;\n"
+                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_bf16_ex)\");\n"
                                 "}\n", rf);
                         }
                     }
@@ -5511,8 +5536,43 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                                 "    void *fn = lat_cuda_get_fn(k_ptx_gemm_fp8, \"lat_gemm_fp8\");\n"
                                 "    uint32_t m32 = (uint32_t)M, n32 = (uint32_t)N, k32 = (uint32_t)K;\n"
                                 "    void *args[6] = { &d_C, &d_A, &d_B, &m32, &n32, &k32 };\n"
-                                "    unsigned gx = (n32 + 63u) / 64u, gy = (m32 + 63u) / 64u;\n"
-                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 128, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_fp8)\");\n"
+                                "    unsigned gx = (n32 + 127u) / 128u, gy = (m32 + 127u) / 128u;\n"
+                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_fp8)\");\n"
+                                "}\n", rf);
+                        }
+                    }
+                    if (need_fa) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_flash_attn(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_flash_attn", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_flash_attn_bf16(uint64_t d_O, uint64_t d_Q, uint64_t d_K, uint64_t d_V, int64_t bh_s, int64_t d_flags) {\n"
+                                "    uint32_t bh = (uint32_t)((uint64_t)bh_s >> 32), s32 = (uint32_t)((uint64_t)bh_s & 0xFFFFFFFFu);\n"
+                                "    uint32_t fl = (uint32_t)((uint64_t)d_flags >> 32), d32 = (uint32_t)((uint64_t)d_flags & 0xFFFFFFFFu);\n"
+                                "    if (bh == 0 || s32 == 0 || d32 == 0 || d32 > 128) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_flash_attn, \"lat_flash_attn_bf16\");\n"
+                                "    float sc = 1.0f / __builtin_sqrtf((float)d32);\n"
+                                "    void *args[8] = { &d_O, &d_Q, &d_K, &d_V, &s32, &d32, &fl, &sc };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (s32 + 3u) / 4u, bh, 1, 128, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(flash_attn)\");\n"
+                                "}\n", rf);
+                        }
+                    }
+                    if (need_ce) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_linear_ce(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_linear_ce", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_linear_ce_f32(uint64_t d_loss, uint64_t d_logits, uint64_t d_targets, int64_t rows, int64_t vocab, int64_t scale_bits) {\n"
+                                "    if (rows <= 0 || vocab <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_linear_ce, \"lat_linear_ce_f32\");\n"
+                                "    uint32_t v32 = (uint32_t)vocab;\n"
+                                "    float sc;\n"
+                                "    if (scale_bits == 0) { sc = 1.0f / (float)rows; }\n"
+                                "    else { uint32_t sb = (uint32_t)scale_bits; __builtin_memcpy(&sc, &sb, 4); }\n"
+                                "    void *args[5] = { &d_loss, &d_logits, &d_targets, &v32, &sc };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (unsigned)rows, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(linear_ce)\");\n"
                                 "}\n", rf);
                         }
                     }
@@ -5544,6 +5604,65 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                                 "    uint32_t c32 = (uint32_t)cols;\n"
                                 "    void *args[3] = { &d_out, &d_in, &c32 };\n"
                                 "    LAT_CU_CHK(p_launch(fn, (unsigned)rows, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(softmax)\");\n"
+                                "}\n", rf);
+                        }
+                    }
+                    if (need_ops) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_llm_ops(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_llm_ops", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_f32_to_bf16(uint64_t dst, uint64_t src, int64_t n) {\n"
+                                "    if (n <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_f32_to_bf16\");\n"
+                                "    uint32_t n32 = (uint32_t)n; void *args[3] = { &dst, &src, &n32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (n32 + 255u) / 256u, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(f32_to_bf16)\");\n"
+                                "}\n"
+                                "void gpu_transpose_f32_to_bf16(uint64_t dst, uint64_t src, int64_t rows, int64_t cols) {\n"
+                                "    if (rows <= 0 || cols <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_transpose_f32_to_bf16\");\n"
+                                "    uint32_t r32 = (uint32_t)rows, c32 = (uint32_t)cols; void *args[4] = { &dst, &src, &r32, &c32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (c32 + 15u) / 16u, (r32 + 15u) / 16u, 1, 16, 16, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(transpose)\");\n"
+                                "}\n"
+                                "void gpu_relu2_fwd_f32(uint64_t out, uint64_t in, int64_t n) {\n"
+                                "    if (n <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_relu2_fwd_f32\");\n"
+                                "    uint32_t n32 = (uint32_t)n; void *args[3] = { &out, &in, &n32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (n32 + 255u) / 256u, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(relu2_fwd)\");\n"
+                                "}\n"
+                                "void gpu_relu2_bwd_f32(uint64_t dx, uint64_t dy, uint64_t in, int64_t n) {\n"
+                                "    if (n <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_relu2_bwd_f32\");\n"
+                                "    uint32_t n32 = (uint32_t)n; void *args[4] = { &dx, &dy, &in, &n32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (n32 + 255u) / 256u, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(relu2_bwd)\");\n"
+                                "}\n"
+                                "void gpu_add_f32(uint64_t out, uint64_t a, uint64_t b, int64_t n) {\n"
+                                "    if (n <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_add_f32\");\n"
+                                "    uint32_t n32 = (uint32_t)n; void *args[4] = { &out, &a, &b, &n32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (n32 + 255u) / 256u, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(add)\");\n"
+                                "}\n"
+                                "void gpu_rmsnorm_bwd_f32(uint64_t dx, uint64_t dw, uint64_t dy, uint64_t in, uint64_t w, int64_t rows_cols) {\n"
+                                "    uint32_t r32 = (uint32_t)((uint64_t)rows_cols >> 32), c32 = (uint32_t)((uint64_t)rows_cols & 0xFFFFFFFFu);\n"
+                                "    if (r32 == 0 || c32 == 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_rmsnorm_bwd_f32\");\n"
+                                "    float eps = 1e-6f;\n"
+                                "    void *args[7] = { &dx, &dw, &dy, &in, &w, &c32, &eps };\n"
+                                "    LAT_CU_CHK(p_launch(fn, r32, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(rmsnorm_bwd)\");\n"
+                                "}\n"
+                                "void gpu_sgd_update_f32(uint64_t w, uint64_t dw, int64_t lr_bits, int64_t n) {\n"
+                                "    if (n <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_sgd_update_f32\");\n"
+                                "    uint32_t n32 = (uint32_t)n, lb = (uint32_t)lr_bits; float lr; __builtin_memcpy(&lr, &lb, 4);\n"
+                                "    void *args[4] = { &w, &dw, &lr, &n32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (n32 + 255u) / 256u, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(sgd)\");\n"
+                                "}\n"
+                                "void gpu_zero_f32(uint64_t dst, int64_t n) {\n"
+                                "    if (n <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_zero_f32\");\n"
+                                "    uint32_t n32 = (uint32_t)n; void *args[2] = { &dst, &n32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (n32 + 255u) / 256u, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(zero)\");\n"
                                 "}\n", rf);
                         }
                     }
