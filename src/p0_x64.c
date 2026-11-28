@@ -40,6 +40,25 @@ static int cmp_live_start(const void *a, const void *b) {
     return la->vreg - lb->vreg;
 }
 
+/* All incoming parameter moves are emitted together in the prologue (possibly
+ * reordered to resolve register permutations), not at each P0_PARAM's position.
+ * So every parameter must be live from entry through the last P0_PARAM: otherwise
+ * an unused parameter's one-instruction range would let a later parameter share
+ * its register, and the reordered entry moves would clobber the live one. */
+static void extend_param_live_ranges(const P0Func *fn, int *st, int *en, int nv) {
+    int last_param_pos = -1;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (!in->dead && in->op == P0_PARAM) last_param_pos = i;
+    }
+    for (int i = 0; i <= last_param_pos; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead || in->op != P0_PARAM || in->dst < 0 || in->dst >= nv) continue;
+        st[in->dst] = 0;
+        if (en[in->dst] < last_param_pos) en[in->dst] = last_param_pos;
+    }
+}
+
 void p0_regalloc(P0Func *fn) {
     int nv = fn->vreg_count;
     free(fn->vreg_reg);
@@ -79,6 +98,7 @@ void p0_regalloc(P0Func *fn) {
         }
     }
     #undef TOUCH
+    extend_param_live_ranges(fn, st, en, nv);
 
     /* Extend live ranges across all backward branches (loops) */
     for (int pass = 0; pass < 2; pass++) {

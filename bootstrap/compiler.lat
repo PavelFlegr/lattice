@@ -105,6 +105,8 @@ const ST_LOOPS       = 176
 const ST_LOOP_DEPTH  = 184
 const LOOP_STRIDE    = 2064
 
+const ST_NEST_DEPTH  = 192   # current parse_unary/parse_stmt recursion depth
+
 # Fixed table capacities (must match SYS_MAX_* in src/sys_compiler.c so that
 # both stage0 and the self-hosted stages reject the same oversized inputs)
 const MAX_FUNCS      = 512
@@ -114,6 +116,8 @@ const MAX_LOCALS     = 256
 const MAX_LOOPS      = 64
 const MAX_BREAKS     = 256
 const MAX_STR_LEN    = 255   # token text buffer is 256 bytes including NUL
+const MAX_IDENT_LEN  = 63    # name tables hold 64 bytes including NUL
+const MAX_NEST       = 256   # expression + statement nesting; bounds stack use
 
 const R_X86_64_PC32  = 2
 const R_X86_64_PLT32 = 4
@@ -201,9 +205,11 @@ fn add_reloc(st, text_off, sym_idx, r_type, addend) {
     return 0
 }
 
+# Copies an identifier into a 64-byte name slot. The lexer rejects longer
+# identifiers, so the clamp only guards against misuse.
 fn copy_name64(dst, src) {
     let n = strlen(src)
-    if n > 63 { n = 63 }
+    if n > MAX_IDENT_LEN { n = MAX_IDENT_LEN }
     memcpy(dst, src, n)
     store8(dst + n, 0)
     return 0
@@ -314,6 +320,9 @@ fn read_escape(st) {
     let src = load64(st + ST_SRC)
     let pos = load64(st + ST_POS)
     let ch = load8(src + pos)
+    # A backslash right before EOF: stay on the NUL so the caller sees the
+    # end of input instead of reading past the buffer
+    if ch == 0 { return 0 }
     store64(st + ST_POS, pos + 1)
     if ch == 'n' { return '\n' }
     if ch == 't' { return '\t' }
@@ -351,6 +360,9 @@ fn next_tok(st) {
         store8(tbuf + n, 0)
         store64(st + ST_POS, pos)
         store64(st + ST_TOK_KIND, TOK_IDENT)
+        # Reject rather than truncate: two long names sharing a 63-char prefix
+        # would otherwise silently resolve to the same symbol
+        if n > MAX_IDENT_LEN { fail(st, "identifier exceeds maximum length (63 chars)") }
         return 0
     }
 
@@ -388,10 +400,12 @@ fn next_tok(st) {
         } else {
             let p2 = load64(st + ST_POS)
             v = load8(src + p2)
-            store64(st + ST_POS, p2 + 1)
+            if v != 0 { store64(st + ST_POS, p2 + 1) }
         }
         if load8(src + load64(st + ST_POS)) == '\'' {
             store64(st + ST_POS, load64(st + ST_POS) + 1)
+        } else {
+            fail(st, "unterminated character literal")
         }
         store64(st + ST_TOK_IVAL, v)
         store64(st + ST_TOK_KIND, TOK_INT)
@@ -421,10 +435,12 @@ fn next_tok(st) {
                 too_long = 1
             }
         }
+        store8(tbuf + n, 0)
         if load8(src + load64(st + ST_POS)) == '"' {
             store64(st + ST_POS, load64(st + ST_POS) + 1)
+        } else {
+            fail(st, "unterminated string literal")
         }
-        store8(tbuf + n, 0)
         # Reject rather than silently truncate (matches `lattice compile`)
         if too_long { fail(st, "string literal exceeds maximum length (255 bytes)") }
         store64(st + ST_TOK_IVAL, n)
@@ -536,6 +552,24 @@ fn emit_epilogue(st) {
     return 0
 }
 
+# Every nested '(' passes through parse_unary and every nested block through
+# parse_stmt, so counting those two bounds recursion; pathological input (e.g.
+# 300k open parens) then fails with a diagnostic instead of overflowing the stack.
+fn enter_nesting(st) {
+    let depth = load64(st + ST_NEST_DEPTH)
+    if depth >= MAX_NEST {
+        fail(st, "nesting depth limit exceeded")
+        return 0
+    }
+    store64(st + ST_NEST_DEPTH, depth + 1)
+    return 1
+}
+
+fn leave_nesting(st) {
+    store64(st + ST_NEST_DEPTH, load64(st + ST_NEST_DEPTH) - 1)
+    return 0
+}
+
 fn emit_call(st, name, nargs) {
     let i = nargs - 1
     while i >= 0 {
@@ -633,13 +667,20 @@ fn parse_primary(st) {
             }
 
             let nargs = 0
-            while load64(st + ST_TOK_KIND) != TOK_RPAREN && load64(st + ST_TOK_KIND) != TOK_EOF {
+            # Stop on error too: a failed parse_expr consumes nothing, so the
+            # loop would otherwise spin forever on the offending token
+            while load64(st + ST_TOK_KIND) != TOK_RPAREN && load64(st + ST_TOK_KIND) != TOK_EOF && load64(st + ST_ERR) == 0 {
                 parse_expr(st)
                 emit_push_rax(st)
                 nargs = nargs + 1
                 if load64(st + ST_TOK_KIND) == TOK_COMMA { next_tok(st) }
             }
             expect_tok(st, TOK_RPAREN, "expected ')'")
+            # Only the six System V register arguments are supported
+            if nargs > 6 {
+                free(name)
+                return fail(st, "max 6 call arguments")
+            }
             emit_call(st, name, nargs)
             free(name)
             return 0
@@ -667,6 +708,13 @@ fn parse_primary(st) {
 }
 
 fn parse_unary(st) {
+    if enter_nesting(st) == 0 { return 0 }
+    parse_unary_ops(st)
+    leave_nesting(st)
+    return 0
+}
+
+fn parse_unary_ops(st) {
     let k = load64(st + ST_TOK_KIND)
     if k == TOK_MINUS {
         next_tok(st)
@@ -862,6 +910,13 @@ fn parse_expr(st) {
 # =============================================================================
 
 fn parse_stmt(st) {
+    if enter_nesting(st) == 0 { return 0 }
+    parse_stmt_kinds(st)
+    leave_nesting(st)
+    return 0
+}
+
+fn parse_stmt_kinds(st) {
     if accept_kw(st, "let") {
         let name = malloc(64)
         copy_name64(name, load64(st + ST_TOK_TEXT))
@@ -1012,7 +1067,8 @@ fn parse_fn(st) {
     store64(st + ST_PUSH_DEPTH, 0)
 
     let pcnt = 0
-    while load64(st + ST_TOK_KIND) != TOK_RPAREN && load64(st + ST_TOK_KIND) != TOK_EOF {
+    # Stop on error: a rejected param token is never consumed
+    while load64(st + ST_TOK_KIND) != TOK_RPAREN && load64(st + ST_TOK_KIND) != TOK_EOF && load64(st + ST_ERR) == 0 {
         add_local(st, load64(st + ST_TOK_TEXT))
         pcnt = pcnt + 1
         expect_tok(st, TOK_IDENT, "expected param name")
@@ -1027,16 +1083,23 @@ fn parse_fn(st) {
     let frame_patch = load64(st + ST_TEXT_LEN)
     emit_u32(st, 0)
 
+    # Spill register params [0..5] and copy stack params [6..] (caller pushed
+    # them above the return address, at [rbp+16], [rbp+24], ...) into local
+    # slots [rbp - (i+1)*8]
     let pi = 0
     while pi < pcnt {
         let off = 0 - (pi + 1) * 8
-        if pi == 0 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0xBD) }
-        else if pi == 1 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0xB5) }
-        else if pi == 2 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0x95) }
-        else if pi == 3 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0x8D) }
-        else if pi == 4 { emit_b(st, 0x4C) emit_b(st, 0x89) emit_b(st, 0x85) }
-        else if pi == 5 { emit_b(st, 0x4C) emit_b(st, 0x89) emit_b(st, 0x8D) }
-        emit_u32(st, off)
+        if pi == 0 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0xBD) emit_u32(st, off) }
+        else if pi == 1 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0xB5) emit_u32(st, off) }
+        else if pi == 2 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0x95) emit_u32(st, off) }
+        else if pi == 3 { emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0x8D) emit_u32(st, off) }
+        else if pi == 4 { emit_b(st, 0x4C) emit_b(st, 0x89) emit_b(st, 0x85) emit_u32(st, off) }
+        else if pi == 5 { emit_b(st, 0x4C) emit_b(st, 0x89) emit_b(st, 0x8D) emit_u32(st, off) }
+        else {
+            let src_off = 16 + (pi - 6) * 8
+            emit_b(st, 0x48) emit_b(st, 0x8B) emit_b(st, 0x85) emit_u32(st, src_off)   # mov rax, [rbp + src_off]
+            emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0x85) emit_u32(st, off)       # mov [rbp + off], rax
+        }
         pi = pi + 1
     }
 

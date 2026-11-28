@@ -108,13 +108,22 @@ static void next_token(Parser *p) {
     }
 
     if (isalpha((unsigned char)c) || c == '_') {
-        size_t n = 0;
+        size_t start = p->pos;
         while (isalnum((unsigned char)p->src[p->pos]) || p->src[p->pos] == '_') {
-            if (n + 1 < LAT_MAX_NAME) t->text[n++] = p->src[p->pos];
             p->pos++;
             p->col++;
         }
-        t->text[n] = '\0';
+        size_t len = p->pos - start;
+        /* Truncating silently would let two long names that share a prefix alias. The
+         * diagnostic fails the parse; the truncated token only lets parsing continue
+         * without a cascade of follow-on errors. */
+        if (len >= LAT_MAX_NAME) {
+            lat_add_diag(p->mod, t->line, t->col, "identifier '%.20s...' is too long (%zu chars, max %d)",
+                         p->src + start, len, LAT_MAX_NAME - 1);
+            len = LAT_MAX_NAME - 1;
+        }
+        memcpy(t->text, p->src + start, len);
+        t->text[len] = '\0';
         t->kind = TOK_IDENT;
         return;
     }
@@ -788,6 +797,12 @@ static bool parse_kernel(Parser *p) {
     return check_no_inplace_stencil(p, k, "kernel");
 }
 
+/* Plan numbers are lexed as doubles; check before casting so 2.9 is not silently
+ * truncated to 2 and huge values like 1e10 never reach an out-of-range (UB) cast. */
+static bool is_int_in_range(double v, int min, int max) {
+    return v >= min && v <= max && v == (double)(int)v;
+}
+
 static bool parse_plan(Parser *p) {
     if (p->mod->plan_count >= LAT_MAX_PLANS) {
         lat_add_diag(p->mod, p->cur.line, 1, "too many plans");
@@ -847,12 +862,13 @@ static bool parse_plan(Parser *p) {
                 lat_add_diag(p->mod, line, 1, "expected integer for unroll");
                 return false;
             }
-            pl->unroll = (int)p->cur.num_val;
+            double unroll = p->cur.num_val;
             next_token(p);
-            if (pl->unroll != 1 && pl->unroll != 2 && pl->unroll != 4) {
-                lat_add_diag(p->mod, line, 1, "unroll must be 1, 2, or 4 (got %d)", pl->unroll);
+            if (unroll != 1 && unroll != 2 && unroll != 4) {
+                lat_add_diag(p->mod, line, 1, "unroll must be 1, 2, or 4 (got %g)", unroll);
                 return false;
             }
+            pl->unroll = (int)unroll;
         } else if (accept_kw(p, "fma")) {
             char val[LAT_MAX_NAME];
             if (!expect_tok(p, TOK_EQ, "'='")) return false;
@@ -927,22 +943,22 @@ static bool parse_plan(Parser *p) {
                 lat_add_diag(p->mod, line, 1, "expected integer or 4x4/8x8 for block/workgroup");
                 return false;
             }
-            int v = (int)p->cur.num_val;
+            double size = p->cur.num_val;
             next_token(p);
             if (p->cur.kind == TOK_IDENT && (strcmp(p->cur.text, "x4") == 0 || strcmp(p->cur.text, "x8") == 0)) {
-                int v2 = (p->cur.text[1] == '4') ? 4 : 8;
+                int tile = (p->cur.text[1] == '4') ? 4 : 8;
                 next_token(p);
-                if (v != v2 || (v != 4 && v != 8)) {
+                if (size != tile) {
                     lat_add_diag(p->mod, line, 1, "block tile must be 4x4 or 8x8");
                     return false;
                 }
-                pl->block_size = v;
+                pl->block_size = tile;
             } else {
-                pl->workgroup_size = v;
-                if (pl->workgroup_size < 1 || pl->workgroup_size > 1024) {
-                    lat_add_diag(p->mod, line, 1, "workgroup size must be 1..1024");
+                if (!is_int_in_range(size, 1, 1024)) {
+                    lat_add_diag(p->mod, line, 1, "workgroup size must be an integer 1..1024 (got %g)", size);
                     return false;
                 }
+                pl->workgroup_size = (int)size;
             }
         } else if (accept_kw(p, "parallel")) {
             if (!expect_tok(p, TOK_EQ, "'='")) return false;
@@ -950,12 +966,13 @@ static bool parse_plan(Parser *p) {
                 lat_add_diag(p->mod, line, 1, "expected thread count for parallel");
                 return false;
             }
-            pl->parallel = (int)p->cur.num_val;
+            double threads = p->cur.num_val;
             next_token(p);
-            if (pl->parallel < 1 || pl->parallel > 64) {
-                lat_add_diag(p->mod, line, 1, "parallel threads must be 1..64 (got %d)", pl->parallel);
+            if (!is_int_in_range(threads, 1, 64)) {
+                lat_add_diag(p->mod, line, 1, "parallel threads must be an integer 1..64 (got %g)", threads);
                 return false;
             }
+            pl->parallel = (int)threads;
         } else {
             lat_add_diag(p->mod, line, p->cur.col, "unknown physical directive '%s'", p->cur.text);
             return false;
@@ -1058,7 +1075,10 @@ static bool parse_pipeline(Parser *p) {
                 lat_add_diag(p->mod, line, 1, "unknown pipeline param '%s'", aname);
                 return false;
             }
-            if (nargs < LAT_MAX_PARAMS) arg_map[nargs++] = pidx;
+            /* Count every arg, even past the map's capacity, so surplus args fail the arity check
+             * below (a stage never has more than LAT_MAX_PARAMS params) instead of being dropped */
+            if (nargs < LAT_MAX_PARAMS) arg_map[nargs] = pidx;
+            nargs++;
             if (p->cur.kind == TOK_COMMA) next_token(p);
         }
         if (!expect_tok(p, TOK_RPAREN, "')'")) return false;

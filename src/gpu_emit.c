@@ -71,8 +71,10 @@ enum {
     SPV_OP_UCONVERT          = 113,
     SPV_OP_SCONVERT          = 114,
     SPV_OP_FNEGATE           = 127,
+    SPV_OP_IADD              = 128,
     SPV_OP_FADD              = 129,
     SPV_OP_FSUB              = 131,
+    SPV_OP_IMUL              = 132,
     SPV_OP_FMUL              = 133,
     SPV_OP_FDIV              = 136,
     SPV_OP_IS_NAN            = 156,
@@ -245,6 +247,34 @@ static uint32_t spv_get_uconst(SpvGen *g, uint32_t v) {
     spv_push(&g->types, id);
     spv_push(&g->types, v);
     return id;
+}
+
+static uint32_t spv_emit_u32_binop(SpvGen *g, uint32_t op, uint32_t a, uint32_t b) {
+    uint32_t id = spv_id(g);
+    spv_op(&g->body, op, 5); spv_push(&g->body, g->t_u32); spv_push(&g->body, id); spv_push(&g->body, a); spv_push(&g->body, b);
+    return id;
+}
+
+static uint32_t spv_emit_uvec3_component(SpvGen *g, uint32_t var, uint32_t comp) {
+    uint32_t vec = spv_id(g);
+    spv_op(&g->body, SPV_OP_LOAD, 4); spv_push(&g->body, g->t_uvec3); spv_push(&g->body, vec); spv_push(&g->body, var);
+    uint32_t id = spv_id(g);
+    spv_op(&g->body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&g->body, g->t_u32); spv_push(&g->body, id); spv_push(&g->body, vec); spv_push(&g->body, comp);
+    return id;
+}
+
+/*
+ * Flat element index of a compute invocation: gid.y * (num_workgroups.x * wg_size) + gid.x.
+ * One dispatch dimension is capped at 65535 workgroups, so large counts dispatch a 2D grid;
+ * a 1D dispatch has gid.y == 0 and reduces to gid.x.
+ */
+static uint32_t spv_emit_flat_index(SpvGen *g, uint32_t gid_var, uint32_t nwg_var, uint32_t wg_size) {
+    uint32_t gid_x = spv_emit_uvec3_component(g, gid_var, 0);
+    uint32_t gid_y = spv_emit_uvec3_component(g, gid_var, 1);
+    uint32_t groups_x = spv_emit_uvec3_component(g, nwg_var, 0);
+    uint32_t row_pitch = spv_emit_u32_binop(g, SPV_OP_IMUL, groups_x, spv_get_uconst(g, wg_size));
+    uint32_t row_start = spv_emit_u32_binop(g, SPV_OP_IMUL, gid_y, row_pitch);
+    return spv_emit_u32_binop(g, SPV_OP_IADD, row_start, gid_x);
 }
 
 /* ---- Non-f32 (u8/u16/i16/i32) table fields --------------------------------------------- */
@@ -630,7 +660,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         const LatTable *tbl = &mod->tables[k->params[p].table_idx];
         for (int f = 0; f < tbl->field_count; f++) field_ty[p][f] = tbl->fields[f].type;
     }
-    uint32_t gl_gid_var = 0;
+    uint32_t gl_gid_var = 0, gl_nwg_var = 0;
     uint32_t out_vec4_var = 0; /* gl_Position for vertex, Location 0 fragColor for fragment */
 
     if (is_compute) {
@@ -641,6 +671,11 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, g.t_ptr_in_uvec3); spv_push(&g.types, gl_gid_var); spv_push(&g.types, SPV_SC_INPUT);
         spv_decorate(&g.decos, gl_gid_var, SPV_DEC_BUILTIN, true, 28 /* GlobalInvocationId */);
         iface_vars[iface_count++] = gl_gid_var;
+        /* gl_NumWorkGroups: the row pitch of a 2D dispatch (see the flat index in main) */
+        gl_nwg_var = spv_id(&g);
+        spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, g.t_ptr_in_uvec3); spv_push(&g.types, gl_nwg_var); spv_push(&g.types, SPV_SC_INPUT);
+        spv_decorate(&g.decos, gl_nwg_var, SPV_DEC_BUILTIN, true, 24 /* NumWorkgroups */);
+        iface_vars[iface_count++] = gl_nwg_var;
 
         /* Shared SSBO types: RuntimeArray<f32> inside BufferBlock struct */
         uint32_t t_rarr = spv_id(&g);
@@ -740,11 +775,9 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     uint32_t gid_x = 0;
     uint32_t lbl_end = spv_id(&g);
     if (is_compute) {
-        /* gid_x = gl_GlobalInvocationID.x; if (gid_x < count) { body } */
-        uint32_t gid_v = spv_id(&g);
-        spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, g.t_uvec3); spv_push(&g.body, gid_v); spv_push(&g.body, gl_gid_var);
-        gid_x = spv_id(&g);
-        spv_op(&g.body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&g.body, g.t_u32); spv_push(&g.body, gid_x); spv_push(&g.body, gid_v); spv_push(&g.body, 0);
+        /* gid_x = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * wg_size) + gl_GlobalInvocationID.x;
+         * if (gid_x < count) { body }   (2D dispatch lifts the 65535-workgroup cap of one dimension) */
+        gid_x = spv_emit_flat_index(&g, gl_gid_var, gl_nwg_var, (uint32_t)pl->workgroup_size);
 
         uint32_t p_cnt = spv_id(&g);
         spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 5); spv_push(&g.body, g.t_ptr_pc_u32); spv_push(&g.body, p_cnt); spv_push(&g.body, pc_var); spv_push(&g.body, g.c_u32_0);
@@ -1329,14 +1362,31 @@ static void emit_round_sat_text(FILE *f, ShLang lang, const LatInst *ins, int i,
 }
 
 /*
- * `precise_arith` (GLSL/HLSL with fma = off) declares arithmetic results `precise`,
- * which forbids the driver from contracting a*b+c into an FMA.
+ * How a text shader keeps the driver from contracting a*b+c into an FMA under `fma = off`:
+ *   SH_CONTRACT_PRECISE  GLSL/HLSL declare arithmetic results `precise`.
+ *   SH_CONTRACT_GUARD    WGSL has no such qualifier and naga emits no NoContraction (wgpu on
+ *                        NVIDIA Vulkan fuses a*s+b), so every product goes through
+ *                        bitcast<f32>(bitcast<u32>(a * b) ^ pc.fma_guard). The host sets
+ *                        fma_guard = 0, but no compiler can know a uniform's value, so the add
+ *                        sees an opaque integer result instead of a product it could fuse.
+ *                        (Measured: a bare bitcast round trip, `var`, private/`select`
+ *                        temporaries or `+ 0.0` are all folded away and still fuse.)
+ *   SH_CONTRACT_ALLOW    `fma = on`, or MSL (which uses `#pragma METAL fp contract(off)`).
  */
+typedef enum { SH_CONTRACT_ALLOW, SH_CONTRACT_PRECISE, SH_CONTRACT_GUARD } ShContract;
+
+static ShContract sh_contract_mode(ShLang lang, const LatPlan *pl) {
+    if (pl->fma) return SH_CONTRACT_ALLOW;
+    if (lang == SH_GLSL || lang == SH_HLSL) return SH_CONTRACT_PRECISE;
+    if (lang == SH_WGSL) return SH_CONTRACT_GUARD;
+    return SH_CONTRACT_ALLOW;
+}
+
 static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, const char *ind,
-                               bool precise_arith) {
+                               ShContract contract) {
     const char *fdecl = (lang == SH_WGSL) ? "let" : "float";
     const char *bdecl = (lang == SH_WGSL) ? "let" : "bool";
-    const char *adecl = precise_arith ? "precise float" : fdecl;
+    const char *adecl = (contract == SH_CONTRACT_PRECISE) ? "precise float" : fdecl;
     const char *fma_fn = (lang == SH_HLSL) ? "mad" : "fma";
     switch (ins->op) {
         case LAT_OP_CONST_F32:
@@ -1347,7 +1397,14 @@ static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, 
             break;
         case LAT_OP_ADD: fprintf(f, "%s%s v%d = v%d + v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_SUB: fprintf(f, "%s%s v%d = v%d - v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
-        case LAT_OP_MUL: fprintf(f, "%s%s v%d = v%d * v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_MUL:
+            if (contract == SH_CONTRACT_GUARD) {
+                fprintf(f, "%slet v%d = bitcast<f32>(bitcast<u32>(v%d * v%d) ^ pc.fma_guard);\n",
+                        ind, i, ins->arg0, ins->arg1);
+            } else {
+                fprintf(f, "%s%s v%d = v%d * v%d;\n", ind, adecl, i, ins->arg0, ins->arg1);
+            }
+            break;
         case LAT_OP_DIV: fprintf(f, "%s%s v%d = v%d / v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MIN: fprintf(f, "%s%s v%d = min(v%d, v%d);\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MAX: fprintf(f, "%s%s v%d = max(v%d, v%d);\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
@@ -1595,15 +1652,18 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
     /* Fragment fields >= 4 become colour targets 1..N (matching the SPIR-V path), which
      * needs a struct return in WGSL/MSL/HLSL; GLSL declares them as plain outputs. */
     bool frag_extra_out = (stage == ST_FRAG && nout_extra > 0);
-    bool precise_arith = !pl->fma && (lang == SH_GLSL || lang == SH_HLSL);
+    ShContract contract = sh_contract_mode(lang, pl);
+    /* Params holds count (compute), the scalars, and the WGSL contraction guard */
+    bool has_params = (stage == ST_COMP || k->scalar_param_count > 0 || contract == SH_CONTRACT_GUARD);
 
     /* Header & Resource Declarations */
     if (lang == SH_WGSL) {
         fprintf(f, "// Generated by Lattice GPU Backend (WGSL)\n");
-        if (stage == ST_COMP || k->scalar_param_count > 0) {
+        if (has_params) {
             fprintf(f, "struct Params {\n");
             if (stage == ST_COMP) fprintf(f, "    count: u32,\n");
             for (int s = 0; s < k->scalar_param_count; s++) fprintf(f, "    s%d: f32,\n", s);
+            if (contract == SH_CONTRACT_GUARD) fprintf(f, "    fma_guard: u32,  // host must set 0 (fma = off)\n");
             fprintf(f, "};\n@group(0) @binding(%d) var<uniform> pc: Params;\n", nbufs);
         }
         if (stage == ST_COMP) {
@@ -1614,8 +1674,11 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                 fprintf(f, "@group(0) @binding(%d) var<storage, %s> buf%d: array<%s>;\n",
                         b, buf_wr[b] ? "read_write" : "read", b, et);
             }
-            fprintf(f, "\n@compute @workgroup_size(%d, 1, 1)\nfn main(@builtin(global_invocation_id) gid3: vec3<u32>) {\n", pl->workgroup_size);
-            fprintf(f, "    let gid: u32 = gid3.x;\n    if (gid >= pc.count) { return; }\n");
+            fprintf(f, "\n@compute @workgroup_size(%d, 1, 1)\n"
+                       "fn main(@builtin(global_invocation_id) gid3: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {\n",
+                    pl->workgroup_size);
+            fprintf(f, "    let gid: u32 = gid3.y * (groups.x * %du) + gid3.x;\n    if (gid >= pc.count) { return; }\n",
+                    pl->workgroup_size);
         } else {
             /* WGSL forbids empty structs, so a stage with no field reads takes no input */
             if (nin > 0) {
@@ -1672,18 +1735,23 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                 }
             }
         }
-        if (stage == ST_COMP || k->scalar_param_count > 0) {
+        if (has_params) {
             fprintf(f, "layout(push_constant) uniform Params {\n");
             if (stage == ST_COMP) fprintf(f, "    uint count;\n");
             for (int s = 0; s < k->scalar_param_count; s++) fprintf(f, "    float s%d;\n", s);
             fprintf(f, "} pc;\n");
         }
         fprintf(f, "\nvoid main() {\n");
-        if (stage == ST_COMP) fprintf(f, "    uint gid = gl_GlobalInvocationID.x;\n    if (gid >= pc.count) return;\n");
+        if (stage == ST_COMP) {
+            fprintf(f, "    uint gid = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * %du) + gl_GlobalInvocationID.x;\n"
+                       "    if (gid >= pc.count) return;\n", pl->workgroup_size);
+        }
     } else if (lang == SH_MSL) {
         fprintf(f, "// Generated by Lattice GPU Backend (Apple Metal MSL)\n");
         fprintf(f, "#include <metal_stdlib>\nusing namespace metal;\n\n");
-        if (stage == ST_COMP || k->scalar_param_count > 0) {
+        /* Metal compiles with fast math by default, which lets a*b+c contract into an FMA */
+        if (!pl->fma) fprintf(f, "#pragma METAL fp contract(off)\n\n");
+        if (has_params) {
             fprintf(f, "struct Params {\n");
             if (stage == ST_COMP) fprintf(f, "    uint count;\n");
             for (int s = 0; s < k->scalar_param_count; s++) fprintf(f, "    float s%d;\n", s);
@@ -1696,8 +1764,9 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                                  (buf_ty[b] == LAT_TYPE_I16) ? "short" : sh_iface_type(lang, buf_ty[b]);
                 fprintf(f, "    device %s%s* buf%d [[buffer(%d)]],\n", buf_wr[b] ? "" : "const ", et, b, b);
             }
-            fprintf(f, "    constant Params& pc [[buffer(%d)]],\n    uint gid [[thread_position_in_grid]]) {\n", nbufs);
-            fprintf(f, "    if (gid >= pc.count) return;\n");
+            fprintf(f, "    constant Params& pc [[buffer(%d)]],\n"
+                       "    uint2 gid2 [[thread_position_in_grid]],\n    uint2 grid [[threads_per_grid]]) {\n", nbufs);
+            fprintf(f, "    uint gid = gid2.y * grid.x + gid2.x;\n    if (gid >= pc.count) return;\n");
         } else {
             /* Vertex inputs are vertex attributes; fragment inputs are the interpolated
              * varyings, matched to the vertex StageOut members by their user(locN) name. */
@@ -1733,10 +1802,12 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
     } else {
         /* HLSL (DirectX 12): SRV t# for read-only buffers, UAV u# for writable buffers */
         fprintf(f, "// Generated by Lattice GPU Backend (DirectX 12 HLSL)\n");
-        if (stage == ST_COMP || k->scalar_param_count > 0) {
+        if (has_params) {
             fprintf(f, "cbuffer Params : register(b0) {\n");
             if (stage == ST_COMP) fprintf(f, "    uint count;\n");
             for (int s = 0; s < k->scalar_param_count; s++) fprintf(f, "    float s%d;\n", s);
+            /* HLSL has no num-workgroups builtin; the host passes the X group count of a 2D dispatch */
+            if (stage == ST_COMP) fprintf(f, "    uint groups_x;\n");
             fprintf(f, "};\n");
         }
         if (stage == ST_COMP) {
@@ -1753,7 +1824,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                 else fprintf(f, "RWStructuredBuffer<%s> buf%d : register(u%d);\n", et, b, uav_reg++);
             }
             fprintf(f, "\n[numthreads(%d, 1, 1)]\nvoid main(uint3 gid3 : SV_DispatchThreadID) {\n", pl->workgroup_size);
-            fprintf(f, "    uint gid = gid3.x;\n    if (gid >= count) return;\n");
+            fprintf(f, "    uint gid = gid3.y * (groups_x * %du) + gid3.x;\n    if (gid >= count) return;\n", pl->workgroup_size);
         } else {
             if (nin > 0) {
                 fprintf(f, "struct StageIn {\n");
@@ -1852,7 +1923,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                 }
             }
         } else if (ins->op != LAT_OP_EMIT_REDUCE) {
-            emit_ssa_stmt_text(f, lang, ins, i, ind, precise_arith);
+            emit_ssa_stmt_text(f, lang, ins, i, ind, contract);
         }
     }
 
@@ -1954,6 +2025,8 @@ static const SpvOpInfo SPV_OP_TABLE[] = {
     { SPV_OP_UCONVERT,          "OpUConvert",             true,  true,  "i",    SPV_SEC_FUNCTION },
     { SPV_OP_SCONVERT,          "OpSConvert",             true,  true,  "i",    SPV_SEC_FUNCTION },
     { SPV_OP_FNEGATE,           "OpFNegate",              true,  true,  "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_IADD,              "OpIAdd",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_IMUL,              "OpIMul",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
     { SPV_OP_FADD,              "OpFAdd",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
     { SPV_OP_FSUB,              "OpFSub",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
     { SPV_OP_FMUL,              "OpFMul",                 true,  true,  "ii",   SPV_SEC_FUNCTION },

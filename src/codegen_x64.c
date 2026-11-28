@@ -838,6 +838,41 @@ static void emit_blend_val(CodeBuf *cb, const LatLowered *low, int val_inst,
     }
 }
 
+/* vmaskmovps [base + index<<scale_bits + disp], src under mask_reg (VEX.66.0F38.W0 2E /r).
+ * Writes only the dword lanes whose mask sign bit is set (the lanes vblendvps would take
+ * from its true source); masked-out lanes are neither written nor faulted on. A plain bit
+ * copy, so it stores i32 lanes exactly; AVX1, unlike vpmaskmovd, so scalar plans can use it. */
+static void emit_vmaskmovps_store(CodeBuf *cb, int base, int index, int scale_bits, int32_t disp,
+                                  int mask_reg, int src, bool avx2) {
+    emit_vex3(cb, src, index, base, 2, 0, mask_reg, avx2 ? 1 : 0, 1);
+    emit8(cb, 0x2E);
+    emit_modrm_sib_disp32(cb, src, base, index, scale_bits, disp);
+}
+
+/* where-predicated i32 field store: [base + index<<scale_bits + disp] = saturating_i32(val)
+ * in the active lanes, untouched elsewhere. The blend must stay in the integer domain:
+ * loading the old value as f32 and converting it back would corrupt inactive elements with
+ * |v| > 2^24, so only the active lanes are written (vmaskmovps). The scalar form (!avx2)
+ * narrows the mask to lane 0, since the upper lanes of a scalar register are undefined.
+ * Clobbers xmm/ymm14 and 15; leaves every GPR (including a base in RAX) intact. */
+static void emit_where_store_f32_i32(CodeBuf *cb, const LatLowered *low, int val_inst, int bank_off,
+                                     int lane, int base, int index, int scale_bits, int32_t disp,
+                                     bool avx2) {
+    int val = load_operand(cb, low, val_inst, bank_off, 14, lane, avx2);
+    emit_saturate_to_field_range(cb, 15, val, LAT_TYPE_I32, avx2);
+    emit_cvt_saturated_i32(cb, 15, 14, avx2);
+    int mask = load_operand(cb, low, low->where_inst, bank_off, 14, lane, avx2);
+    if (!avx2) {
+        /* vinsertps xmm14, xmm_mask, xmm_mask, 0x0E: keep lane 0, zero lanes 1..3 */
+        emit_vex3(cb, 14, 0, mask, 3, 0, mask, 0, 1);
+        emit8(cb, 0x21);
+        emit8(cb, (uint8_t)(0xC0 | ((14 & 7) << 3) | (mask & 7)));
+        emit8(cb, 0x0E);
+        mask = 14;
+    }
+    emit_vmaskmovps_store(cb, base, index, scale_bits, disp, mask, 15, avx2);
+}
+
 static int aos_elem_bytes(LatScalarType t) {
     if (t == LAT_TYPE_U8) return 1;
     if (t == LAT_TYPE_U16 || t == LAT_TYPE_I16) return 2;
@@ -1073,10 +1108,7 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 } else if (ftype == LAT_TYPE_I32) {
                     int32_t disp = lane * vec_width * 4;
                     if (low->where_inst >= 0) {
-                        int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
-                        emit_vload_i32_f32(cb, 14, base, RBX, disp, avx2);
-                        emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
-                        emit_vstore_f32_i32(cb, base, RBX, disp, 14, avx2);
+                        emit_where_store_f32_i32(cb, low, in->arg2, bank_off, lane, base, RBX, 2, disp, avx2);
                     } else {
                         int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
                         emit_vstore_f32_i32(cb, base, RBX, disp, val, avx2);
@@ -1101,6 +1133,14 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 const LatTable *tbl = &low->mod->tables[k->params[pidx].table_idx];
                 int nfields = tbl->field_count;
                 int base = get_stream_base_gpr(cb, low, sslot);
+                if (low->where_inst >= 0 && ftype == LAT_TYPE_I32) {
+                    /* No vectorized AoS i32 layout: this is the per-element store of the generic
+                     * path below, predicated without the lossy f32 blend. */
+                    int32_t disp = lane * aos_table_stride(tbl) + aos_field_byte_off(tbl, fidx);
+                    emit_imul_rri32(cb, RCX, RBX, aos_table_stride(tbl));
+                    emit_where_store_f32_i32(cb, low, in->arg2, bank_off, lane, base, RCX, 0, disp, false);
+                    break;
+                }
                 int val;
                 if (low->where_inst >= 0) {
                     /* Predicated AoS store: load existing AoS field into 14, blend with val under where mask */
@@ -1470,19 +1510,19 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
         emit_mov_rr(cb, RCX, R15);
         emit_add_rr(cb, RCX, RBX);
         int base = get_stream_base_gpr(cb, low, sslot);
-        if (low->where_inst >= 0) {
+        if (low->where_inst >= 0 && ftype == LAT_TYPE_I32) {
+            emit_where_store_f32_i32(cb, low, in->arg2, 0, 0, base, RCX, 2, 0, avx2);
+        } else if (low->where_inst >= 0) {
             int mask = load_operand(cb, low, low->where_inst, 0, 15, 0, avx2);
             if (ftype == LAT_TYPE_U8) emit_vload_u8_f32(cb, 14, base, RCX, 0, avx2);
             else if (ftype == LAT_TYPE_U16) emit_vload_u16_f32(cb, 14, base, RCX, 0, avx2);
             else if (ftype == LAT_TYPE_I16) emit_vload_i16_f32(cb, 14, base, RCX, 0, avx2);
-            else if (ftype == LAT_TYPE_I32) emit_vload_i32_f32(cb, 14, base, RCX, 0, avx2);
             else emit_vload_sib_disp32(cb, 14, base, RCX, 2, 0, avx2);
             emit_blend_val(cb, low, in->arg2, 0, mask, 0, avx2);
             base = get_stream_base_gpr(cb, low, sslot);
             if (ftype == LAT_TYPE_U8) emit_vstore_f32_u8(cb, base, RCX, 0, 14, avx2);
             else if (ftype == LAT_TYPE_U16) emit_vstore_f32_u16(cb, base, RCX, 0, 14, avx2);
             else if (ftype == LAT_TYPE_I16) emit_vstore_f32_i16(cb, base, RCX, 0, 14, avx2);
-            else if (ftype == LAT_TYPE_I32) emit_vstore_f32_i32(cb, base, RCX, 0, 14, avx2);
             else emit_vstore_sib_disp32(cb, base, RCX, 2, 0, 14, avx2);
         } else {
             int val = load_operand(cb, low, in->arg2, 0, 14, 0, avx2);

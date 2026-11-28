@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <elf.h>
 #include <libgen.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,9 @@
 #define U_MAX_LOOPS   64
 #define U_MAX_BREAKS  256
 #define U_MAX_IDENT_LEN 63 /* name buffers are char[64] */
+#define U_MAX_FRAME_BYTES (INT32_MAX / 2) /* keeps frame size and rbp offsets in int32 */
+#define U_MAX_BSS_BYTES ((int64_t)INT32_MAX / 2) /* keeps RIP-relative global addressing in disp32 */
+#define U_MAX_STRUCT_BYTES (INT32_MAX / 2) /* struct offsets and sizes are int */
 
 /* x86-64 GPR numbers (GPR_ prefix: glibc <sys/ucontext.h>, pulled in by <sys/wait.h>,
  * already defines REG_RAX etc. as gregset_t indices) */
@@ -131,13 +135,17 @@ typedef enum {
     URET_I8,  URET_U8, /* u8 also covers C bool */
 } URetWidth;
 
+#define U_MAX_EXTERN_PARAMS 16
+
 typedef struct {
-    UArgKind param_kinds[16];
+    UArgKind param_kinds[U_MAX_EXTERN_PARAMS];
     int param_count;
     bool has_sig;
     bool is_variadic;
     UArgKind ret_kind;
     URetWidth ret_width;
+    bool declared;   /* an `extern fn` declaration has been seen */
+    bool called;     /* a call was emitted (possibly before any declaration) */
     bool can_inline;
     size_t inline_off;
     size_t inline_len;
@@ -273,6 +281,16 @@ static void u_err(UComp *c, const char *msg) {
     }
 }
 
+static void u_errf(UComp *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void u_errf(UComp *c, const char *fmt, ...) {
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    u_err(c, msg);
+}
+
 static void emit_b(UComp *c, uint8_t b) {
     if (c->text_len + 1 > c->text_cap) {
         c->text_cap = c->text_cap ? c->text_cap * 2 : 16384;
@@ -370,12 +388,17 @@ static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
     }
     int idx = c->func_count++;
     memset(&c->funcs[idx], 0, sizeof(LatElfFunc));
+    /* The slot may be reused after an IR lowering rollback truncated func_count */
+    memset(&c->func_sigs[idx], 0, sizeof(UFuncSig));
     copy_str64(c->funcs[idx].name, name);
     c->funcs[idx].is_extern = is_extern;
     return idx;
 }
 
+static int find_const(const UComp *c, const char *name);
+
 static void add_const_entry(UComp *c, const char *name, int64_t val) {
+    if (find_const(c, name) >= 0) { u_errf(c, "duplicate definition of constant '%s'", name); return; }
     if (c->const_count >= c->const_cap) {
         c->const_cap = c->const_cap ? c->const_cap * 2 : 256;
         c->consts = (UConst *)realloc(c->consts, (size_t)c->const_cap * sizeof(UConst));
@@ -495,6 +518,22 @@ static void next_tok(UComp *c);
 static void expect_tok(UComp *c, UTokKind k, const char *msg);
 
 /* Parse a compile-time size expression: int literal, const name, or sizeof(Struct) */
+/* Negate in unsigned arithmetic: -INT64_MIN is signed-overflow UB, but the literal
+ * 9223372036854775808 lexes to INT64_MIN and "-9223372036854775808" must stay INT64_MIN */
+static int64_t apply_literal_sign(int64_t literal, bool negative) {
+    return negative ? (int64_t)(0u - (uint64_t)literal) : literal;
+}
+
+/* Global (.bss) sizes: negative sizes would wrap to huge size_t values, and every global
+ * is reached with RIP-relative disp32 addressing, so the whole .bss must stay well under 2 GB */
+static bool global_size_is_valid(UComp *c, int64_t size) {
+    if (size < 0 || size > U_MAX_BSS_BYTES || (int64_t)c->bss_len > U_MAX_BSS_BYTES - size) {
+        u_err(c, "global too large (total .bss is limited to 1 GB)");
+        return false;
+    }
+    return true;
+}
+
 static int64_t parse_const_size(UComp *c) {
     if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "sizeof") == 0) {
         next_tok(c);
@@ -756,15 +795,19 @@ static void next_tok(UComp *c) {
 
     if (isdigit((unsigned char)ch)) {
         if (ch == '0' && (c->src[c->pos + 1] == 'x' || c->src[c->pos + 1] == 'X')) {
-            int64_t val = 0;
+            /* Accumulate unsigned: literals up to 0xFFFFFFFFFFFFFFFF are valid bit patterns */
+            uint64_t val = 0;
+            int digits = 0;
             c->pos += 2;
             while (isxdigit((unsigned char)c->src[c->pos])) {
                 char d = c->src[c->pos++];
                 int v = (d >= '0' && d <= '9') ? (d - '0') :
                         (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
-                val = (val << 4) | v;
+                val = (val << 4) | (uint64_t)v;
+                if (digits > 0 || v != 0) digits++; /* leading zeros never overflow */
             }
-            t->ival = val;
+            if (digits > 16) u_lex_err(c, "hex integer literal does not fit in 64 bits");
+            t->ival = (int64_t)val;
             t->kind = UTOK_INT;
             return;
         }
@@ -787,11 +830,15 @@ static void next_tok(UComp *c) {
             t->kind = UTOK_FLOAT;
             return;
         }
-        int64_t val = 0;
+        uint64_t val = 0;
+        bool overflow = false;
         while (isdigit((unsigned char)c->src[c->pos])) {
-            val = val * 10 + (c->src[c->pos++] - '0');
+            uint64_t d = (uint64_t)(c->src[c->pos++] - '0');
+            if (val > (UINT64_MAX - d) / 10) overflow = true;
+            val = val * 10 + d;
         }
-        t->ival = val;
+        if (overflow) u_lex_err(c, "integer literal does not fit in 64 bits");
+        t->ival = (int64_t)val; /* 2^63..2^64-1 wrap to their two's-complement bit pattern */
         t->kind = UTOK_INT;
         return;
     }
@@ -935,6 +982,7 @@ static void emit_call(UComp *c, const char *name, int nargs) {
  * AND Win64 ABI (rcx/rdx/r8/r9 + xmm0..xmm3 + 32-byte shadow space). */
 static void emit_call_unextended(UComp *c, const char *name, int nargs) {
     int fidx = find_or_add_func(c, name, true);
+    c->func_sigs[fidx].called = true;
     const UFuncSig *sig = &c->func_sigs[fidx];
 
     if (sig->has_sig && !sig->is_variadic && nargs != sig->param_count) {
@@ -972,7 +1020,16 @@ static void emit_call_unextended(UComp *c, const char *name, int nargs) {
                         emit_b(c, (uint8_t)(0x84 | ((k & 7) << 3))); emit_b(c, 0x24);
                         emit_u32(c, (uint32_t)disp);
                         xmm_i++;
+                    } else if (ak == UARG_VAL_F32X2) {
+                        /* 8-byte aggregates travel by value in the GPR: the slot holds a
+                         * pointer -> mov rax, [rsp + disp32]; mov reg, [rax] */
+                        int reg = win_gprs[k];
+                        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                        emit_rex(c, 1, reg >> 3, 0, 0);
+                        emit_b(c, 0x8B); emit_b(c, (uint8_t)((reg & 7) << 3));
                     } else {
+                        /* Integers, and 16-byte aggregates (passed by reference on Win64) */
                         int reg = win_gprs[k];
                         emit_rex(c, 1, reg >> 3, 0, 0);
                         emit_b(c, 0x8B);
@@ -980,7 +1037,10 @@ static void emit_call_unextended(UComp *c, const char *name, int nargs) {
                         emit_u32(c, (uint32_t)disp);
                     }
                 } else if (overflow_cnt < 32) {
-                    overflow_args[overflow_cnt++] = k;
+                    /* A negative entry pushes the 8 bytes the slot points at (by-value f32x2) */
+                    overflow_args[overflow_cnt++] = (ak == UARG_VAL_F32X2) ? -(k + 1) : k;
+                } else {
+                    u_err(c, "too many stack overflow arguments");
                 }
             } else {
                 /* System V AMD64: separate GPR (rdi..r9) and XMM (xmm0..xmm7) counters + stack overflow */
@@ -993,6 +1053,8 @@ static void emit_call_unextended(UComp *c, const char *name, int nargs) {
                         xmm_i++;
                     } else if (overflow_cnt < 32) {
                         overflow_args[overflow_cnt++] = k;
+                    } else {
+                        u_err(c, "too many stack overflow arguments");
                     }
                 } else if (ak == UARG_VAL_F32X2) {
                     if (xmm_i >= 8) { u_err(c, "too many XMM arguments for val_f32x2"); break; }
@@ -1226,6 +1288,31 @@ static void end_plane0_line_coverage(UComp *c) {
     if (c->line_count > 0) append_line_entry(c, c->text_len, 0, 0);
 }
 
+/* Hosted runtime failure path: printf("<what> at <file>:<line>\n"); exit(1).
+ * The message is printf's format string, so '%' in the file path is doubled.
+ * Goes through emit_call so both SysV and Win64 get their ABI (regs, shadow space,
+ * alignment). */
+static void emit_report_and_exit(UComp *c, const char *what, int line) {
+    char escaped_file[2 * sizeof(c->cur_file)];
+    size_t n = 0;
+    for (const char *p = c->cur_file; *p; p++) {
+        if (*p == '%') escaped_file[n++] = '%';
+        escaped_file[n++] = *p;
+    }
+    escaped_file[n] = '\0';
+    char msg[sizeof(escaped_file) + 128];
+    snprintf(msg, sizeof(msg), "%s at %s:%d\n", what, escaped_file, line);
+    size_t ro = add_rodata_str(c, msg, strlen(msg));
+    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05); /* lea rax, [rip + msg] */
+    add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
+    emit_u32(c, 0);
+    emit_push_reg(c, GPR_RAX);
+    emit_call(c, "printf", 1);
+    emit_mov_rax_imm64(c, 1);
+    emit_push_reg(c, GPR_RAX);
+    emit_call(c, "exit", 1);
+}
+
 /* Emit inline null-pointer sanitizer check on rax when --sanitize is active */
 static void emit_null_check(UComp *c) {
     if (!c->sanitize) return;
@@ -1235,19 +1322,7 @@ static void emit_null_check(UComp *c) {
     if (c->freestanding) {
         emit_b(c, 0x0F); emit_b(c, 0x0B); /* ud2 */
     } else {
-        char msg[600];
-        snprintf(msg, sizeof(msg), "SANITIZER: NULL POINTER DEREFERENCE at %s:%d\n", c->cur_file, c->line);
-        size_t ro = add_rodata_str(c, msg, strlen(msg));
-        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
-        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
-        emit_u32(c, 0);
-        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC7); /* mov rdi, rax */
-        emit_b(c, 0x31); emit_b(c, 0xC0);
-        int pf = find_or_add_func(c, "printf", true);
-        emit_b(c, 0xE8); add_reloc(c, c->text_len, pf, R_X86_64_PLT32, -4); emit_u32(c, 0);
-        emit_b(c, 0xBF); emit_u32(c, 1); /* mov edi, 1 */
-        int ef = find_or_add_func(c, "exit", true);
-        emit_b(c, 0xE8); add_reloc(c, c->text_len, ef, R_X86_64_PLT32, -4); emit_u32(c, 0);
+        emit_report_and_exit(c, "SANITIZER: NULL POINTER DEREFERENCE", c->line);
     }
     patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
 }
@@ -1449,13 +1524,13 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
                 emit_index_addr(c, stride);
             }
             cur_arr_len = 0;
-            if (cur_struct >= 0) {
-                cur_elem_sz = 8;
-                cur_signed = false;
-            } else {
+            if (cur_struct < 0) {
+                /* Scalar element: load it; a further `[j]` indexes it as an untyped
+                 * i64 pointer, matching the assignment path. */
                 emit_load_sized_ext(c, stride, cur_signed);
-                return;
             }
+            cur_elem_sz = 8;
+            cur_signed = false;
         } else {
             return;
         }
@@ -1503,11 +1578,9 @@ static void parse_primary(UComp *c) {
         return;
     }
     if (c->cur.kind == UTOK_LPAREN) {
-        if (++c->parse_depth > 256) { u_err(c, "maximum nesting depth exceeded"); c->parse_depth--; return; }
         next_tok(c);
         parse_expr(c);
         expect_tok(c, UTOK_RPAREN, "expected ')'");
-        c->parse_depth--;
         return;
     }
     if (c->cur.kind == UTOK_IDENT) {
@@ -1697,17 +1770,7 @@ static void parse_primary(UComp *c) {
                     if (c->freestanding) {
                         emit_b(c, 0x0F); emit_b(c, 0x0B);
                     } else {
-                        char msg[600];
-                        snprintf(msg, sizeof(msg), "SANITIZER: OUT OF BOUNDS at %s:%d\n", c->cur_file, c->line);
-                        size_t ro = add_rodata_str(c, msg, strlen(msg));
-                        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
-                        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
-                        emit_u32(c, 0);
-                        emit_push_reg(c, GPR_RAX);
-                        emit_call(c, "printf", 1);
-                        emit_mov_rax_imm64(c, 1);
-                        emit_push_reg(c, GPR_RAX);
-                        emit_call(c, "exit", 1);
+                        emit_report_and_exit(c, "SANITIZER: OUT OF BOUNDS", c->line);
                     }
                     patch_i32(c, jb_off, (int32_t)(c->text_len - (jb_off + 4)));
                 }
@@ -1724,17 +1787,7 @@ static void parse_primary(UComp *c) {
                 if (c->freestanding) {
                     emit_b(c, 0x0F); emit_b(c, 0x0B); /* ud2: zero-libc hardware trap */
                 } else {
-                    char msg[600];
-                    snprintf(msg, sizeof(msg), "ASSERT FAILED at %s:%d\n", c->cur_file, aline);
-                    size_t ro = add_rodata_str(c, msg, strlen(msg));
-                    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
-                    add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ro - 4);
-                    emit_u32(c, 0);
-                    emit_push_reg(c, GPR_RAX);
-                    emit_call(c, "printf", 1);
-                    emit_mov_rax_imm64(c, 1);
-                    emit_push_reg(c, GPR_RAX);
-                    emit_call(c, "exit", 1);
+                    emit_report_and_exit(c, "ASSERT FAILED", aline);
                 }
                 patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
                 return;
@@ -2156,7 +2209,9 @@ static void parse_primary(UComp *c) {
     u_err(c, "expected expression");
 }
 
-static void parse_unary(UComp *c) {
+static void parse_unary(UComp *c);
+
+static void parse_unary_ops(UComp *c) {
     if (c->cur.kind == UTOK_MINUS) {
         next_tok(c);
         if (c->cur.kind == UTOK_FLOAT) {
@@ -2185,6 +2240,14 @@ static void parse_unary(UComp *c) {
         return;
     }
     parse_primary(c);
+}
+
+/* Every nested sub-expression (unary chains, parens, call arguments, index
+ * expressions) recurses through here, so this bounds the parser's C stack use. */
+static void parse_unary(UComp *c) {
+    if (++c->parse_depth > 256) { u_err(c, "maximum nesting depth exceeded"); c->parse_depth--; return; }
+    parse_unary_ops(c);
+    c->parse_depth--;
 }
 
 static int log2_pow2(int64_t v) {
@@ -2629,6 +2692,18 @@ static size_t emit_cond_jump_false(UComp *c) {
     return patch;
 }
 
+/* Grow the frame by `slots` 8-byte slots (at least one) for a stack buffer. Frame
+ * size and rbp offsets are 32-bit, so oversized frames are a compile error. */
+static bool reserve_stack_slots(UComp *c, int64_t slots) {
+    if (slots < 1) slots = 1;
+    if (slots > U_MAX_FRAME_BYTES / 8 - c->stack_local_count) {
+        u_err(c, "stack frame too large");
+        return false;
+    }
+    c->stack_local_count += (int)slots;
+    return true;
+}
+
 static void parse_stmt(UComp *c) {
     if (c->parse_depth >= 256) { u_err(c, "maximum nesting depth exceeded"); return; }
     record_line(c);
@@ -2648,9 +2723,11 @@ static void parse_stmt(UComp *c) {
                 bool elem_flt = false, elem_signed = false;
                 parse_elem_type(c, &elem_sz, &elem_align, &elem_sidx, &elem_flt, &elem_signed);
                 (void)elem_align; (void)elem_flt;
-                int slots = (int)((count * elem_sz + 7) / 8);
-                if (slots < 1) slots = 1;
-                c->stack_local_count += slots;
+                if (count < 0 || (elem_sz > 0 && count > U_MAX_FRAME_BYTES / elem_sz)) {
+                    u_err(c, "stack array too large");
+                    return;
+                }
+                if (!reserve_stack_slots(c, (count * elem_sz + 7) / 8)) return;
                 int32_t base_off = local_rbp_offset(c, c->stack_local_count);
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x85); emit_u32(c, (uint32_t)base_off);
                 int lidx = add_local(c, name, -1);
@@ -2665,9 +2742,7 @@ static void parse_stmt(UComp *c) {
             next_tok(c);
             /* Stack-allocated struct without `= expr`: `let eng: StrataEngine`! */
             if (c->cur.kind != UTOK_EQ && struct_idx >= 0) {
-                int slots = (c->structs[struct_idx].total_size + 7) / 8;
-                if (slots < 1) slots = 1;
-                c->stack_local_count += slots;
+                if (!reserve_stack_slots(c, (c->structs[struct_idx].total_size + 7) / 8)) return;
                 int32_t base_off = local_rbp_offset(c, c->stack_local_count);
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x85); emit_u32(c, (uint32_t)base_off);
                 int lidx = add_local(c, name, struct_idx);
@@ -2710,7 +2785,7 @@ static void parse_stmt(UComp *c) {
                 } else {
                     bool neg = false;
                     if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
-                    val = neg ? -c->cur.ival : c->cur.ival;
+                    val = apply_literal_sign(c->cur.ival, neg);
                     expect_tok(c, UTOK_INT, "expected int or enum constant in case");
                 }
                 expect_tok(c, UTOK_COLON, "expected ':' after case value");
@@ -2915,7 +2990,12 @@ static void parse_stmt(UComp *c) {
             int lidx = find_local_idx(c, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
             if (lidx >= 0 || gidx >= 0) {
+                /* Snapshot everything the speculative lvalue walk can append, so the
+                 * rewind below also drops relocations/line rows pointing into the
+                 * discarded code. */
                 size_t saved_tlen = c->text_len;
+                int saved_reloc_count = c->reloc_count;
+                int saved_line_count = c->line_count;
                 int cur_struct, cur_elem_sz;
                 int64_t cur_arr_len = 0;
                 if (lidx >= 0) {
@@ -2993,6 +3073,8 @@ static void parse_stmt(UComp *c) {
                 }
                 /* Not an assignment: rewind and parse as expression */
                 c->text_len = saved_tlen;
+                c->reloc_count = saved_reloc_count;
+                c->line_count = saved_line_count;
             }
         }
         c->pos = saved_pos;
@@ -3011,6 +3093,7 @@ static void parse_block(UComp *c) {
 }
 
 static void parse_struct_def(UComp *c) {
+    if (find_struct(c, c->cur.text) >= 0) { u_errf(c, "duplicate definition of struct '%s'", c->cur.text); return; }
     if (c->struct_count >= c->struct_cap) {
         c->struct_cap = c->struct_cap ? c->struct_cap * 2 : 32;
         c->structs = (UStruct *)realloc(c->structs, (size_t)c->struct_cap * sizeof(UStruct));
@@ -3040,6 +3123,10 @@ static void parse_struct_def(UComp *c) {
             int64_t arr_n = parse_const_size(c);
             expect_tok(c, UTOK_RBRACK, "expected ']'");
             parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &is_flt, &is_signed);
+            if (arr_n < 0 || (elem_sz > 0 && arr_n > U_MAX_STRUCT_BYTES / elem_sz)) {
+                u_err(c, "struct array field too large");
+                return;
+            }
             total_sz = (int)(arr_n * elem_sz);
             f->arr_len = arr_n;
         } else {
@@ -3051,6 +3138,10 @@ static void parse_struct_def(UComp *c) {
             }
         }
         off = (off + align_sz - 1) & ~(align_sz - 1);
+        if (total_sz > U_MAX_STRUCT_BYTES - off) {
+            u_err(c, "struct too large");
+            return;
+        }
         f->offset = off;
         f->size = total_sz;
         f->elem_size = elem_sz;
@@ -3069,7 +3160,7 @@ static void parse_struct_def(UComp *c) {
 
 static bool is_pure_leaf_builtin(const char *name) {
     return strcmp(name, "if") == 0 || strcmp(name, "while") == 0 ||
-           strcmp(name, "return") == 0 || strcmp(name, "match") == 0 ||
+           strcmp(name, "return") == 0 ||
            strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
            strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
            strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
@@ -3138,7 +3229,9 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
                     }
                     continue;
                 }
-                if (strcmp(id, "match") == 0) { lets++; cf = true; continue; }
+                /* No `continue`: `match(...)` is an ordinary call to a user fn and must
+                 * still clear `leaf` below. */
+                if (strcmp(id, "match") == 0) { lets++; cf = true; }
                 if (c->cur.kind == UTOK_LPAREN && !is_pure_leaf_builtin(id)) {
                     leaf = false;
                 }
@@ -3425,6 +3518,7 @@ static int32_t p0b_primary(P0Build *b) {
             } else {
                 /* Direct function call (up to 8 i64 args) */
                 int fidx = find_or_add_func(c, name, true);
+                c->func_sigs[fidx].called = true;
                 /* Copy: argument expressions may add funcs and realloc func_sigs */
                 const UFuncSig sig_copy = c->func_sigs[fidx];
                 const UFuncSig *sig = &sig_copy;
@@ -3852,7 +3946,7 @@ static void p0b_stmt_inner(P0Build *b) {
                     bool neg = false;
                     if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
                     if (c->cur.kind != UTOK_INT) { b->abort = true; break; }
-                    val = neg ? -c->cur.ival : c->cur.ival;
+                    val = apply_literal_sign(c->cur.ival, neg);
                     next_tok(c);
                 }
                 if (c->cur.kind != UTOK_COLON) { b->abort = true; break; }
@@ -4092,7 +4186,9 @@ static void parse_fn(UComp *c) {
     expect_tok(c, UTOK_IDENT, "expected function name");
     expect_tok(c, UTOK_LPAREN, "expected '('");
 
-    int fidx = find_or_add_func(c, name, false);
+    /* Entries made by earlier calls or `extern fn` stay is_extern until a body is seen */
+    int fidx = find_or_add_func(c, name, true);
+    if (!c->funcs[fidx].is_extern) { u_errf(c, "duplicate definition of function '%s'", name); return; }
     c->funcs[fidx].is_extern = false;
     c->funcs[fidx].offset = c->text_len;
 
@@ -4240,6 +4336,121 @@ static void capture_plane12_item(UComp *c, size_t kw_start, int kw_line) {
     append_plane12(c, c->src + kw_start, end - kw_start, kw_line, kw_start - line_start);
 }
 
+/* Do two declarations of one extern fn disagree on anything a call depends on? */
+static bool extern_sigs_conflict(const UFuncSig *a, const UFuncSig *b) {
+    if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
+        a->ret_kind != b->ret_kind || a->ret_width != b->ret_width) {
+        return true;
+    }
+    return memcmp(a->param_kinds, b->param_kinds, (size_t)a->param_count * sizeof(UArgKind)) != 0;
+}
+
+/* Would a call compiled without this signature (plain i64 args/return) be wrong? */
+static bool sig_changes_call_abi(const UFuncSig *sig) {
+    if (sig->ret_kind != UARG_I64 || sig->ret_width != URET_FULL) return true;
+    for (int i = 0; i < sig->param_count; i++) {
+        if (sig->param_kinds[i] != UARG_I64) return true;
+    }
+    return false;
+}
+
+/* Parse `NAME(params) [-> type]` after `extern fn` and record the signature.
+ * Runs twice per declaration (prescan_extern_fn_decls, then the main pass); the
+ * second run only re-checks that the declaration agrees with the first. */
+static void parse_extern_fn_decl(UComp *c) {
+    char name[64];
+    copy_str64(name, c->cur.text);
+    expect_tok(c, UTOK_IDENT, "expected extern fn name");
+    expect_tok(c, UTOK_LPAREN, "expected '('");
+    UFuncSig sig;
+    memset(&sig, 0, sizeof(sig));
+    bool saw_types = false;
+    int declared_params = 0;
+    while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+        if (c->cur.kind == UTOK_DOT) {
+            /* Variadic '...' */
+            while (c->cur.kind == UTOK_DOT) next_tok(c);
+            sig.is_variadic = true;
+            break;
+        }
+        next_tok(c); /* param name */
+        UArgKind ak = UARG_I64;
+        if (c->cur.kind == UTOK_COLON) {
+            saw_types = true;
+            next_tok(c);
+            if (strcmp(c->cur.text, "f32") == 0) ak = UARG_F32;
+            else if (strcmp(c->cur.text, "f64") == 0) ak = UARG_F64;
+            else if (strcmp(c->cur.text, "val_f32x2") == 0) ak = UARG_VAL_F32X2;
+            else if (strcmp(c->cur.text, "val_f32x4") == 0) ak = UARG_VAL_F32X4;
+            else if (strcmp(c->cur.text, "val_i64x2") == 0) ak = UARG_VAL_I64X2;
+            next_tok(c);
+        }
+        if (declared_params < U_MAX_EXTERN_PARAMS) sig.param_kinds[declared_params] = ak;
+        declared_params++;
+        if (c->cur.kind == UTOK_COMMA) next_tok(c);
+    }
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+    if (c->cur.kind == UTOK_ARROW) {
+        saw_types = true;
+        next_tok(c);
+        if (strcmp(c->cur.text, "f32") == 0) sig.ret_kind = UARG_F32;
+        else if (strcmp(c->cur.text, "f64") == 0) sig.ret_kind = UARG_F64;
+        else sig.ret_width = parse_ret_width(c->cur.text);
+        next_tok(c);
+    }
+    if (c->err) return;
+    /* Typed signatures drive the arity check and per-slot marshaling, so they cannot
+     * be truncated; untyped ones only ever pass plain i64s. */
+    if (saw_types && declared_params > U_MAX_EXTERN_PARAMS) {
+        u_errf(c, "typed extern fn '%s' has more than %d parameters", name, U_MAX_EXTERN_PARAMS);
+        return;
+    }
+    sig.param_count = declared_params < U_MAX_EXTERN_PARAMS ? declared_params : U_MAX_EXTERN_PARAMS;
+    sig.has_sig = saw_types;
+
+    int fidx = find_or_add_func(c, name, true);
+    UFuncSig *known = &c->func_sigs[fidx];
+    if (known->declared) {
+        if (extern_sigs_conflict(known, &sig)) {
+            u_errf(c, "extern fn '%s' redeclared with a different signature", name);
+        }
+        return;
+    }
+    /* Only reachable when the call sits in an earlier file than the declaration */
+    if (known->called && sig_changes_call_abi(&sig)) {
+        u_errf(c, "extern fn '%s' declared after its first call; declare (or import) it before use", name);
+        return;
+    }
+    memcpy(known->param_kinds, sig.param_kinds, sizeof(sig.param_kinds));
+    known->param_count = sig.param_count;
+    known->has_sig = sig.has_sig;
+    known->is_variadic = sig.is_variadic;
+    known->ret_kind = sig.ret_kind;
+    known->ret_width = sig.ret_width;
+    known->declared = true;
+}
+
+/* Register every top-level `extern fn` of the current file before any of its
+ * functions is compiled, so a call that precedes the declaration in the file still
+ * gets the declared ABI. */
+static void prescan_extern_fn_decls(UComp *c) {
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    int depth = 0;
+    while (c->cur.kind != UTOK_EOF && !c->err) {
+        if (c->cur.kind == UTOK_LBRACE) {
+            depth++;
+        } else if (c->cur.kind == UTOK_RBRACE) {
+            depth--;
+        } else if (depth == 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "extern") == 0) {
+            next_tok(c);
+            if (accept_kw(c, "fn")) parse_extern_fn_decl(c);
+            continue;
+        }
+        next_tok(c);
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+}
+
 static bool parse_file_into(UComp *c, const char *path) {
     char resolved[512];
     if (!realpath(path, resolved)) {
@@ -4316,6 +4527,7 @@ static bool parse_file_into(UComp *c, const char *path) {
     c->line = 1;
     snprintf(c->cur_file, sizeof(c->cur_file), "%s", path);
     next_tok(c);
+    prescan_extern_fn_decls(c);
 
     while (c->cur.kind != UTOK_EOF && !c->err) {
         size_t item_start = c->pos;
@@ -4350,7 +4562,7 @@ static bool parse_file_into(UComp *c, const char *path) {
             expect_tok(c, UTOK_EQ, "expected '='");
             bool neg = false;
             if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
-            int64_t val = neg ? -c->cur.ival : c->cur.ival;
+            int64_t val = apply_literal_sign(c->cur.ival, neg);
             expect_tok(c, UTOK_INT, "expected int constant");
             add_const_entry(c, cname, val);
         } else if (accept_kw(c, "struct")) {
@@ -4366,11 +4578,14 @@ static bool parse_file_into(UComp *c, const char *path) {
                 next_tok(c);
                 g_sidx = find_struct(c, c->cur.text);
                 if (g_sidx < 0) { u_err(c, "unknown struct in global declaration"); break; }
+                if (!global_size_is_valid(c, c->structs[g_sidx].total_size)) break;
                 gsz = (size_t)c->structs[g_sidx].total_size;
                 next_tok(c);
             } else {
                 expect_tok(c, UTOK_LBRACK, "expected '[' or ':'");
-                gsz = (size_t)parse_const_size(c);
+                int64_t declared_size = parse_const_size(c);
+                if (!global_size_is_valid(c, declared_size)) break;
+                gsz = (size_t)declared_size;
                 expect_tok(c, UTOK_RBRACK, "expected ']'");
             }
             c->bss_len = (c->bss_len + 15) & ~(size_t)15;
@@ -4388,7 +4603,7 @@ static bool parse_file_into(UComp *c, const char *path) {
             while (c->cur.kind != UTOK_RBRACK && c->cur.kind != UTOK_EOF) {
                 bool neg = false;
                 if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
-                int64_t v = neg ? -c->cur.ival : c->cur.ival;
+                int64_t v = apply_literal_sign(c->cur.ival, neg);
                 expect_tok(c, UTOK_INT, "expected int element in rodata array");
                 size_t esz = is_u32 ? 4 : 1;
                 if (tlen + esz > tcap) {
@@ -4421,7 +4636,7 @@ static bool parse_file_into(UComp *c, const char *path) {
                     next_tok(c);
                     bool neg = false;
                     if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
-                    next_val = neg ? -c->cur.ival : c->cur.ival;
+                    next_val = apply_literal_sign(c->cur.ival, neg);
                     expect_tok(c, UTOK_INT, "expected enum integer value");
                 }
                 add_const_entry(c, ename, next_val);
@@ -4441,44 +4656,7 @@ static bool parse_file_into(UComp *c, const char *path) {
                 continue;
             }
             if (!accept_kw(c, "fn")) { u_err(c, "expected 'fn' or 'global' after 'extern'"); break; }
-            int fidx = find_or_add_func(c, c->cur.text, true);
-            UFuncSig *sig = &c->func_sigs[fidx];
-            memset(sig, 0, sizeof(*sig));
-            expect_tok(c, UTOK_IDENT, "expected extern fn name");
-            expect_tok(c, UTOK_LPAREN, "expected '('");
-            bool saw_types = false;
-            while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
-                if (c->cur.kind == UTOK_DOT) {
-                    /* Variadic '...' */
-                    while (c->cur.kind == UTOK_DOT) next_tok(c);
-                    sig->is_variadic = true;
-                    break;
-                }
-                next_tok(c); /* param name */
-                UArgKind ak = UARG_I64;
-                if (c->cur.kind == UTOK_COLON) {
-                    saw_types = true;
-                    next_tok(c);
-                    if (strcmp(c->cur.text, "f32") == 0) ak = UARG_F32;
-                    else if (strcmp(c->cur.text, "f64") == 0) ak = UARG_F64;
-                    else if (strcmp(c->cur.text, "val_f32x2") == 0) ak = UARG_VAL_F32X2;
-                    else if (strcmp(c->cur.text, "val_f32x4") == 0) ak = UARG_VAL_F32X4;
-                    else if (strcmp(c->cur.text, "val_i64x2") == 0) ak = UARG_VAL_I64X2;
-                    next_tok(c);
-                }
-                if (sig->param_count < 16) sig->param_kinds[sig->param_count++] = ak;
-                if (c->cur.kind == UTOK_COMMA) next_tok(c);
-            }
-            expect_tok(c, UTOK_RPAREN, "expected ')'");
-            if (c->cur.kind == UTOK_ARROW) {
-                saw_types = true;
-                next_tok(c);
-                if (strcmp(c->cur.text, "f32") == 0) sig->ret_kind = UARG_F32;
-                else if (strcmp(c->cur.text, "f64") == 0) sig->ret_kind = UARG_F64;
-                else sig->ret_width = parse_ret_width(c->cur.text);
-                next_tok(c);
-            }
-            sig->has_sig = saw_types;
+            parse_extern_fn_decl(c);
         } else if (c->cur.kind == UTOK_AT) {
             next_tok(c);
             if (accept_kw(c, "align")) {
@@ -4501,11 +4679,14 @@ static bool parse_file_into(UComp *c, const char *path) {
                     next_tok(c);
                     g_sidx = find_struct(c, c->cur.text);
                     if (g_sidx < 0) { u_err(c, "unknown struct in global declaration"); break; }
+                    if (!global_size_is_valid(c, c->structs[g_sidx].total_size)) break;
                     gsz = (size_t)c->structs[g_sidx].total_size;
                     next_tok(c);
                 } else {
                     expect_tok(c, UTOK_LBRACK, "expected '[' or ':'");
-                    gsz = (size_t)parse_const_size(c);
+                    int64_t declared_size = parse_const_size(c);
+                    if (!global_size_is_valid(c, declared_size)) break;
+                    gsz = (size_t)declared_size;
                     expect_tok(c, UTOK_RBRACK, "expected ']'");
                 }
                 c->bss_len = (c->bss_len + galign - 1) & ~(galign - 1);

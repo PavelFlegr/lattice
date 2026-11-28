@@ -20,6 +20,8 @@
 #define SYS_MAX_LOCALS 256
 #define SYS_MAX_LOOPS  64
 #define SYS_MAX_BREAKS 256
+#define SYS_MAX_IDENT  63   /* name tables hold 64 bytes including the NUL */
+#define SYS_MAX_NEST   256  /* expression + statement nesting; bounds C stack use */
 
 typedef enum {
     STOK_EOF = 0,
@@ -93,6 +95,8 @@ typedef struct {
 
     SysLoop loops[SYS_MAX_LOOPS];
     int loop_depth;
+
+    int nest_depth; /* current parse_unary/parse_stmt recursion depth */
 } SysComp;
 
 static void sys_error(SysComp *c, const char *msg) {
@@ -101,6 +105,15 @@ static void sys_error(SysComp *c, const char *msg) {
                 c->line, msg, c->cur.text);
         c->err = true;
     }
+}
+
+/* Copies an identifier into a 64-byte name slot. The lexer rejects longer
+ * identifiers, so the clamp only guards against misuse. */
+static void copy_ident(char *dst, const char *src) {
+    size_t len = strlen(src);
+    if (len > SYS_MAX_IDENT) len = SYS_MAX_IDENT;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
 }
 
 static void emit_b(SysComp *c, uint8_t b) {
@@ -160,9 +173,7 @@ static int find_or_add_func(SysComp *c, const char *name, bool is_extern) {
     if (c->func_count >= SYS_MAX_FUNCS) { sys_error(c, "too many functions"); return 0; }
     int idx = c->func_count++;
     memset(&c->funcs[idx], 0, sizeof(LatElfFunc));
-    size_t len = strlen(name);
-    if (len >= 63) len = 63;
-    memcpy(c->funcs[idx].name, name, len);
+    copy_ident(c->funcs[idx].name, name);
     c->funcs[idx].is_extern = is_extern;
     return idx;
 }
@@ -185,10 +196,7 @@ static int add_local(SysComp *c, const char *name) {
     if (c->local_count >= SYS_MAX_LOCALS) { sys_error(c, "too many locals"); return 1; }
     int slot = c->local_count + 1;
     SysLocal *l = &c->locals[c->local_count++];
-    size_t len = strlen(name);
-    if (len >= 63) len = 63;
-    memcpy(l->name, name, len);
-    l->name[len] = '\0';
+    copy_ident(l->name, name);
     l->slot = slot;
     return slot;
 }
@@ -241,6 +249,9 @@ static void next_tok(SysComp *c) {
         }
         t->text[n] = '\0';
         t->kind = STOK_IDENT;
+        /* Reject rather than truncate: two long names sharing a 63-char prefix
+         * would otherwise silently resolve to the same symbol */
+        if (n > SYS_MAX_IDENT) sys_error(c, "identifier exceeds maximum length (63 chars)");
         return;
     }
 
@@ -270,6 +281,7 @@ static void next_tok(SysComp *c) {
         if (c->src[c->pos] == '\\') { c->pos++; v = read_escape(c); }
         else if (c->src[c->pos]) { v = c->src[c->pos++]; }
         if (c->src[c->pos] == '\'') c->pos++;
+        else sys_error(c, "unterminated character literal");
         t->ival = (unsigned char)v;
         t->kind = STOK_INT;
         return;
@@ -284,8 +296,9 @@ static void next_tok(SysComp *c) {
             if (n < sizeof(t->text) - 1) t->text[n++] = v;
             else too_long = true;
         }
-        if (c->src[c->pos] == '"') c->pos++;
         t->text[n] = '\0';
+        if (c->src[c->pos] == '"') c->pos++;
+        else sys_error(c, "unterminated string literal");
         t->ival = (int64_t)n;
         t->kind = STOK_STR;
         /* Reject rather than silently truncate (matches `lattice compile`) */
@@ -392,6 +405,22 @@ static void emit_epilogue(SysComp *c) {
 
 static void parse_expr(SysComp *c);
 
+/* Every nested '(' passes through parse_unary and every nested block through
+ * parse_stmt, so counting those two bounds recursion; pathological input (e.g.
+ * 300k open parens) then fails with a diagnostic instead of overflowing the stack. */
+static bool enter_nesting(SysComp *c) {
+    if (c->nest_depth >= SYS_MAX_NEST) {
+        sys_error(c, "nesting depth limit exceeded");
+        return false;
+    }
+    c->nest_depth++;
+    return true;
+}
+
+static void leave_nesting(SysComp *c) {
+    c->nest_depth--;
+}
+
 static void emit_call(SysComp *c, const char *name, int nargs) {
     /* Pop args in reverse order into System V AMD64 arg regs */
     for (int i = nargs - 1; i >= 0; i--) {
@@ -447,10 +476,7 @@ static void parse_primary(SysComp *c) {
     }
     if (c->cur.kind == STOK_IDENT) {
         char name[64];
-        size_t len = strlen(c->cur.text);
-        if (len >= 63) len = 63;
-        memcpy(name, c->cur.text, len);
-        name[len] = '\0';
+        copy_ident(name, c->cur.text);
         next_tok(c);
 
         if (c->cur.kind == STOK_LPAREN) {
@@ -517,7 +543,9 @@ static void parse_primary(SysComp *c) {
     sys_error(c, "expected expression");
 }
 
-static void parse_unary(SysComp *c) {
+static void parse_unary(SysComp *c);
+
+static void parse_unary_ops(SysComp *c) {
     if (c->cur.kind == STOK_MINUS) {
         next_tok(c);
         parse_unary(c);
@@ -539,6 +567,12 @@ static void parse_unary(SysComp *c) {
         return;
     }
     parse_primary(c);
+}
+
+static void parse_unary(SysComp *c) {
+    if (!enter_nesting(c)) return;
+    parse_unary_ops(c);
+    leave_nesting(c);
 }
 
 static void parse_mul(SysComp *c) {
@@ -690,13 +724,12 @@ static void parse_expr(SysComp *c) {
 }
 
 static void parse_block(SysComp *c);
+static void parse_stmt(SysComp *c);
 
-static void parse_stmt(SysComp *c) {
+static void parse_stmt_kinds(SysComp *c) {
     if (accept_kw(c, "let")) {
         char name[64];
-        size_t len = strlen(c->cur.text);
-        if (len >= 63) len = 63;
-        memcpy(name, c->cur.text, len); name[len] = '\0';
+        copy_ident(name, c->cur.text);
         expect_tok(c, STOK_IDENT, "expected variable name");
         expect_tok(c, STOK_EQ, "expected '='");
         parse_expr(c);
@@ -777,9 +810,7 @@ static void parse_stmt(SysComp *c) {
         int saved_line = c->line;
         SToken saved_tok = c->cur;
         char name[64];
-        size_t len = strlen(c->cur.text);
-        if (len >= 63) len = 63;
-        memcpy(name, c->cur.text, len); name[len] = '\0';
+        copy_ident(name, c->cur.text);
         next_tok(c);
         if (c->cur.kind == STOK_EQ) {
             next_tok(c);
@@ -797,6 +828,12 @@ static void parse_stmt(SysComp *c) {
     parse_expr(c);
 }
 
+static void parse_stmt(SysComp *c) {
+    if (!enter_nesting(c)) return;
+    parse_stmt_kinds(c);
+    leave_nesting(c);
+}
+
 static void parse_block(SysComp *c) {
     expect_tok(c, STOK_LBRACE, "expected '{'");
     int saved_locals = c->local_count;
@@ -810,9 +847,7 @@ static void parse_block(SysComp *c) {
 
 static void parse_fn(SysComp *c) {
     char name[64];
-    size_t len = strlen(c->cur.text);
-    if (len >= 63) len = 63;
-    memcpy(name, c->cur.text, len); name[len] = '\0';
+    copy_ident(name, c->cur.text);
     expect_tok(c, STOK_IDENT, "expected function name");
     expect_tok(c, STOK_LPAREN, "expected '('");
 
@@ -911,9 +946,7 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
     while (c->cur.kind != STOK_EOF && !c->err) {
         if (accept_kw(c, "const")) {
             char cname[64];
-            size_t len = strlen(c->cur.text);
-            if (len >= 63) len = 63;
-            memcpy(cname, c->cur.text, len); cname[len] = '\0';
+            copy_ident(cname, c->cur.text);
             expect_tok(c, STOK_IDENT, "expected const name");
             expect_tok(c, STOK_EQ, "expected '='");
             bool neg = false;

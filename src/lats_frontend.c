@@ -75,6 +75,35 @@ static void sx_skip_ws(SxParser *p) {
     }
 }
 
+/*
+ * A .lat char literal, 'x' or '\x', kept verbatim as one atom for the .lat lexer to
+ * decode. It must be lexed here because the plain atom scan stops at ( ) ; # and
+ * whitespace, which would split '(' or ' ' apart. Like the .lat lexer, any single
+ * character may follow the backslash.
+ */
+static SxNode *sx_parse_char_literal(SxParser *p) {
+    size_t start = p->pos;
+    int line = p->line;
+    p->pos++; /* opening quote */
+    if (p->src[p->pos] == '\\' && p->src[p->pos + 1]) p->pos++;
+    if (p->src[p->pos] == '\n') p->line++;
+    if (p->src[p->pos]) p->pos++; /* the character itself */
+    if (p->src[p->pos] != '\'') {
+        snprintf(p->err_msg, sizeof(p->err_msg), "line %d: unterminated character literal", line);
+        p->err = true;
+        return NULL;
+    }
+    p->pos++; /* closing quote */
+    size_t len = p->pos - start;
+    SxNode *n = sx_new(SX_ATOM, line);
+    n->text = (char *)malloc(len + 1);
+    memcpy(n->text, p->src + start, len);
+    n->text[len] = '\0';
+    n->src_start = start;
+    n->src_end = p->pos;
+    return n;
+}
+
 static SxNode *sx_parse_one(SxParser *p) {
     sx_skip_ws(p);
     char c = p->src[p->pos];
@@ -116,8 +145,11 @@ static SxNode *sx_parse_one(SxParser *p) {
         p->pos++;
         size_t s0 = p->pos;
         while (p->src[p->pos] && p->src[p->pos] != '"') {
-            if (p->src[p->pos] == '\\' && p->src[p->pos + 1]) p->pos += 2;
-            else {
+            if (p->src[p->pos] == '\\' && p->src[p->pos + 1]) {
+                /* A backslash-newline still ends a source line; keep later diagnostics aligned */
+                if (p->src[p->pos + 1] == '\n') p->line++;
+                p->pos += 2;
+            } else {
                 if (p->src[p->pos] == '\n') p->line++;
                 p->pos++;
             }
@@ -138,6 +170,8 @@ static SxNode *sx_parse_one(SxParser *p) {
         n->src_end = p->pos;
         return n;
     }
+
+    if (c == '\'') return sx_parse_char_literal(p);
 
     if (c == ')') {
         snprintf(p->err_msg, sizeof(p->err_msg), "line %d: unexpected ')'", line);
@@ -504,7 +538,14 @@ static void emit_block_close(LatsOut *o) {
 }
 
 static void emit_stmt(LatsOut *o, const SxNode *n) {
-    if (!n || n->kind != SX_LIST || n->count == 0 || o->err) return;
+    if (!n || o->err) return;
+    if (n->kind != SX_LIST) {
+        /* A bare atom or string does nothing as a statement; dropping it silently would
+         * hide mistakes like (if c 5) where a form was meant */
+        lats_error(o, n, "statement must be a list form, got '%s'", sx_txt(n));
+        return;
+    }
+    if (n->count == 0) return;
     const SxNode *hd = n->items[0];
     if (hd->kind != SX_ATOM) return;
     const char *op = hd->text;
@@ -514,12 +555,19 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         return;
     }
     lats_at(o, n->line);
-    if (strcmp(op, "let") == 0 && n->count >= 3) {
-        const SxNode *rhs = n->items[2];
+    if (strcmp(op, "let") == 0) {
+        const SxNode *rhs = n->count >= 3 ? n->items[2] : NULL;
+        bool is_struct_let = rhs && rhs->kind == SX_LIST && rhs->count >= 2 && sx_is_atom(rhs->items[0], "struct");
+        /* Only (let s (struct Foo) init) takes a 4th operand; anything else extra would be dropped */
+        int max_count = is_struct_let ? 4 : 3;
+        if (n->count < 3 || n->count > max_count || n->items[1]->kind != SX_ATOM) {
+            lats_error(o, n, "%s", "'let' takes (let name value)");
+            return;
+        }
         if (rhs->kind == SX_LIST && rhs->count >= 3 && sx_is_atom(rhs->items[0], "array")) {
             /* (let arr (array 8 i64)) -> let arr: [8]i64 */
             fprintf(o->out, "let %s: [%s]%s", sx_txt(n->items[1]), sx_txt(rhs->items[1]), sx_txt(rhs->items[2]));
-        } else if (rhs->kind == SX_LIST && rhs->count >= 2 && sx_is_atom(rhs->items[0], "struct")) {
+        } else if (is_struct_let) {
             /* (let s (struct Foo)) or (let s (struct Foo) init_expr) */
             fprintf(o->out, "let %s: %s", sx_txt(n->items[1]), sx_txt(rhs->items[1]));
             if (n->count >= 4) {
@@ -532,13 +580,23 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         }
         return;
     }
-    if (strcmp(op, "set") == 0 && n->count == 3) {
+    if (strcmp(op, "set") == 0) {
+        /* Without this check a malformed set falls through to a call of an undefined function 'set' */
+        if (n->count != 3) {
+            lats_error(o, n, "%s", "'set' takes (set target value)");
+            return;
+        }
         emit_expr(o, n->items[1]);
         fprintf(o->out, " = ");
         emit_expr(o, n->items[2]);
         return;
     }
-    if (strcmp(op, "if") == 0 && n->count >= 3) {
+    if (strcmp(op, "if") == 0) {
+        /* Extra operands would otherwise be silently dropped; use (do ...) for multi-statement branches */
+        if (n->count != 3 && n->count != 4) {
+            lats_error(o, n, "%s", "'if' takes (if cond then) or (if cond then else)");
+            return;
+        }
         fprintf(o->out, "if ");
         emit_expr(o, n->items[1]);
         fprintf(o->out, " {");
@@ -564,7 +622,10 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         fprintf(o->out, " {");
         for (int i = 2; i < n->count; i++) {
             const SxNode *c = n->items[i];
-            if (c->kind != SX_LIST || c->count == 0) continue;
+            if (c->kind != SX_LIST || c->count == 0) {
+                lats_error(o, c, "%s", "switch arms must be (case value ...) or (default ...)");
+                return;
+            }
             int first_stmt;
             if (sx_is_atom(c->items[0], "case") && c->count >= 2) {
                 lats_at(o, c->line);
@@ -575,7 +636,8 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
                 fprintf(o->out, "default: {");
                 first_stmt = 1;
             } else {
-                continue;
+                lats_error(o, c, "%s", "switch arms must be (case value ...) or (default ...)");
+                return;
             }
             for (int j = first_stmt; j < c->count; j++) emit_stmt(o, c->items[j]);
             emit_block_close(o);
@@ -584,7 +646,11 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         return;
     }
     if (strcmp(op, "return") == 0) {
-        if (n->count >= 2) { fprintf(o->out, "return "); emit_expr(o, n->items[1]); }
+        if (n->count > 2) {
+            lats_error(o, n, "%s", "'return' takes at most one value");
+            return;
+        }
+        if (n->count == 2) { fprintf(o->out, "return "); emit_expr(o, n->items[1]); }
         else fprintf(o->out, "return 0");
         return;
     }

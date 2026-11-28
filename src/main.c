@@ -2,6 +2,7 @@
 #include "lattice_sys.h"
 #include "ssa_opt.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -459,6 +460,54 @@ static int cmd_bench(const LatModule *mod, const char *kernel_name,
     return 0;
 }
 
+/* The commands that take <file> as their first argument, and what their second argument names
+ * (NULL when there is none). */
+typedef struct {
+    const char *name;
+    const char *second_arg;
+} FileCommand;
+
+static const FileCommand FILE_COMMANDS[] = {
+    { "check", NULL },          { "query", NULL },
+    { "emit-ir", "plan_name" }, { "emit-asm", "plan_name" }, { "build", "plan_name" },
+    { "build-sys", NULL },      { "compile", NULL },
+    { "diff-test", "kernel_name" }, { "bench", "kernel_name" },
+};
+
+static const FileCommand *find_file_command(const char *name) {
+    for (size_t i = 0; i < sizeof(FILE_COMMANDS) / sizeof(FILE_COMMANDS[0]); i++) {
+        if (strcmp(FILE_COMMANDS[i].name, name) == 0) return &FILE_COMMANDS[i];
+    }
+    return NULL;
+}
+
+/* A missing positional argument shows up as absent or as the next option ("-o", "--json") */
+static bool positional_missing(int argc, char **argv, int i) {
+    return i >= argc || argv[i][0] == '-';
+}
+
+/* Options whose value is the next argument; a trailing one would otherwise be silently ignored */
+static bool option_takes_value(const char *opt) {
+    static const char *const VALUE_OPTIONS[] = { "--ldflags", "--count", "--iters", "--bin", "-o", "--symbol" };
+    for (size_t i = 0; i < sizeof(VALUE_OPTIONS) / sizeof(VALUE_OPTIONS[0]); i++) {
+        if (strcmp(VALUE_OPTIONS[i], opt) == 0) return true;
+    }
+    return false;
+}
+
+/* A whole decimal integer in [min, max], or false with an error naming the option */
+static bool parse_int_option(const char *opt, const char *text, int64_t min, int64_t max, int64_t *out) {
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(text, &end, 10);
+    if (end == text || *end != '\0' || errno == ERANGE || v < min || v > max) {
+        fprintf(stderr, "error: %s expects an integer from %" PRId64 " to %" PRId64 ", got '%s'\n", opt, min, max, text);
+        return false;
+    }
+    *out = (int64_t)v;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         print_usage();
@@ -487,6 +536,22 @@ int main(int argc, char **argv) {
         }
         return lat_cmd_bindgen(argv[2], out_p);
     }
+    const FileCommand *fc = find_file_command(cmd);
+    if (!fc) {
+        fprintf(stderr, "error: unknown command '%s'\n", cmd);
+        print_usage();
+        return 1;
+    }
+    if (positional_missing(argc, argv, 2)) {
+        fprintf(stderr, "error: '%s' needs a <file.lat> argument\n", cmd);
+        print_usage();
+        return 1;
+    }
+    if (fc->second_arg && positional_missing(argc, argv, 3)) {
+        fprintf(stderr, "error: '%s' needs a <%s> argument after the file\n", cmd, fc->second_arg);
+        print_usage();
+        return 1;
+    }
     const char *file = argv[2];
     bool as_json = false;
     LatCompileOpts copts;
@@ -498,6 +563,10 @@ int main(int argc, char **argv) {
     const char *sym_name = NULL;
 
     for (int i = 3; i < argc; i++) {
+        if (option_takes_value(argv[i]) && i + 1 >= argc) {
+            fprintf(stderr, "error: option %s needs a value\n", argv[i]);
+            return 1;
+        }
         if (strcmp(argv[i], "--json") == 0) as_json = true;
         else if (strcmp(argv[i], "--freestanding") == 0) copts.freestanding = true;
         else if (strcmp(argv[i], "--target=win64") == 0) copts.win64 = true;
@@ -513,14 +582,20 @@ int main(int argc, char **argv) {
                  strncmp(argv[i], "-Wl,", 4) == 0) {
             size_t cur_len = strlen(copts.ldflags);
             snprintf(copts.ldflags + cur_len, sizeof(copts.ldflags) - cur_len, " %s", argv[i]);
-        } else if (strcmp(argv[i], "--ldflags") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--ldflags") == 0) {
             size_t cur_len = strlen(copts.ldflags);
             snprintf(copts.ldflags + cur_len, sizeof(copts.ldflags) - cur_len, " %s", argv[++i]);
-        } else if (strcmp(argv[i], "--count") == 0 && i + 1 < argc) count = atoll(argv[++i]);
-        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--bin") == 0 && i + 1 < argc) bin_out = argv[++i];
-        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) obj_out = argv[++i];
-        else if (strcmp(argv[i], "--symbol") == 0 && i + 1 < argc) sym_name = argv[++i];
+        } else if (strcmp(argv[i], "--count") == 0) {
+            /* bench divides by count and iters and allocates count elements per field */
+            if (!parse_int_option("--count", argv[++i], 1, INT64_MAX, &count)) return 1;
+        } else if (strcmp(argv[i], "--iters") == 0) {
+            int64_t v;
+            if (!parse_int_option("--iters", argv[++i], 1, INT32_MAX, &v)) return 1;
+            iters = (int)v;
+        }
+        else if (strcmp(argv[i], "--bin") == 0) bin_out = argv[++i];
+        else if (strcmp(argv[i], "-o") == 0) obj_out = argv[++i];
+        else if (strcmp(argv[i], "--symbol") == 0) sym_name = argv[++i];
     }
 
     if (strcmp(cmd, "build-sys") == 0) {
@@ -551,23 +626,16 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "query") == 0) {
         rc = cmd_query(mod, as_json);
     } else if (strcmp(cmd, "emit-ir") == 0) {
-        if (argc < 4) { print_usage(); rc = 1; }
-        else rc = cmd_emit_ir(mod, argv[3]);
+        rc = cmd_emit_ir(mod, argv[3]);
     } else if (strcmp(cmd, "emit-asm") == 0) {
-        if (argc < 4) { print_usage(); rc = 1; }
-        else rc = cmd_emit_asm(mod, argv[3], bin_out);
+        rc = cmd_emit_asm(mod, argv[3], bin_out);
     } else if (strcmp(cmd, "build") == 0) {
-        if (argc < 4 || !obj_out) { print_usage(); rc = 1; }
+        if (!obj_out) { print_usage(); rc = 1; }
         else rc = cmd_build(mod, argv[3], obj_out, sym_name);
     } else if (strcmp(cmd, "diff-test") == 0) {
-        if (argc < 4) { print_usage(); rc = 1; }
-        else rc = cmd_diff_test(mod, argv[3], as_json);
-    } else if (strcmp(cmd, "bench") == 0) {
-        if (argc < 4) { print_usage(); rc = 1; }
-        else rc = cmd_bench(mod, argv[3], count, iters, as_json);
-    } else {
-        print_usage();
-        rc = 1;
+        rc = cmd_diff_test(mod, argv[3], as_json);
+    } else {  /* bench, the last command in FILE_COMMANDS */
+        rc = cmd_bench(mod, argv[3], count, iters, as_json);
     }
 
     free(mod);

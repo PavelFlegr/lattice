@@ -113,6 +113,19 @@ static int get_stream_xreg(ArmBuf *b, int sslot) {
     return 7;
 }
 
+/* where-predicated i32 field store to [x7]: fcvtns(val) in the active lanes, old bits elsewhere.
+ * The blend happens on the raw integer bits: loading the old value as f32 and converting it
+ * back would corrupt inactive elements with |v| > 2^24. fcvtns saturates and maps NaN to 0,
+ * exactly like the unpredicated store. Clobbers v30/v31. */
+static void emit_where_store_i32(ArmBuf *b, int val, int mask, bool neon) {
+    ab_emit(b, 0x4E21A800u | ((uint32_t)val << 5) | 30u);                 /* fcvtns v30.4s, val.4s */
+    if (neon) ab_emit(b, 0x3DC00000u | (7u << 5) | 31u);                  /* ldr q31, [x7] */
+    else ab_emit(b, 0xBD400000u | (7u << 5) | 31u);                       /* ldr s31, [x7] */
+    ab_emit(b, 0x6EA01C00u | ((uint32_t)mask << 16) | (30u << 5) | 31u);  /* bit v31.16b, v30.16b, mask.16b */
+    if (neon) ab_emit(b, 0x3D800000u | (7u << 5) | 31u);                  /* str q31, [x7] */
+    else ab_emit(b, 0xBD000000u | (7u << 5) | 31u);                       /* str s31, [x7] */
+}
+
 static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
     const LatInst *in = &low->insts[i];
     if (in->dead || in->hoisted) return;
@@ -196,6 +209,10 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
             int shift = (ft == LAT_TYPE_U8) ? 0 : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 1 : 2;
             ab_emit(b, a64_add_x_lsl(7, base, 4, shift));
 
+            if (low->where_inst >= 0 && ft == LAT_TYPE_I32) {
+                emit_where_store_i32(b, val, map_vreg(low->reg_of[low->where_inst]), neon);
+                break;
+            }
             if (low->where_inst >= 0) {
                 int mask = map_vreg(low->reg_of[low->where_inst]);
                 ab_emit(b, a64_mov_v16b(31, mask));
@@ -225,14 +242,6 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
                         ab_emit(b, 0x4E21D800u | (30u << 5) | 30u);
                     } else {
                         ab_emit(b, 0x79C00000u | (7u << 5) | 16u);
-                        ab_emit(b, 0x1E220000u | (16u << 5) | 30u);
-                    }
-                } else if (ft == LAT_TYPE_I32) {
-                    if (neon) {
-                        ab_emit(b, 0x3DC00000u | (7u << 5) | 30u);
-                        ab_emit(b, 0x4E21D800u | (30u << 5) | 30u);
-                    } else {
-                        ab_emit(b, 0xB9400000u | (7u << 5) | 16u);
                         ab_emit(b, 0x1E220000u | (16u << 5) | 30u);
                     }
                 } else {

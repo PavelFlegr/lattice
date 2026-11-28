@@ -38,6 +38,10 @@ static void put_u32(uint8_t *p, uint32_t v) {
 
 static size_t align16(size_t v) { return (v + 15) & ~(size_t)15; }
 
+/* IMAGE_SCN_ALIGN_* is a 4-bit field topping out at 8192 bytes (0xE << 20) */
+#define COFF_MAX_SECTION_ALIGN   8192u
+
+/* Section alignment flag for align <= COFF_MAX_SECTION_ALIGN (checked by lat_write_coff64_object) */
 static uint32_t coff_align_flag(size_t align) {
     if (align <= 16) return IMAGE_SCN_ALIGN_16BYTES;
     uint32_t p = 5; /* 16 = 2^4 -> 5 << 20 */
@@ -47,6 +51,13 @@ static uint32_t coff_align_flag(size_t align) {
 }
 
 bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj) {
+    if (obj->bss_align > COFF_MAX_SECTION_ALIGN) {
+        /* Clamping would silently under-align the @align globals in .bss */
+        fprintf(stderr, "coff error: .bss alignment %zu exceeds the COFF section limit (%u); "
+                        "use @align(N) with N <= %u for win64\n",
+                obj->bss_align, COFF_MAX_SECTION_ALIGN, COFF_MAX_SECTION_ALIGN);
+        return false;
+    }
     if (obj->reloc_count > 65535) {
         fprintf(stderr, "coff error: relocation count %d exceeds COFF 16-bit limit (65535)\n", obj->reloc_count);
         return false;

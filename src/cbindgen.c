@@ -186,12 +186,69 @@ static void trim_ws(char *s) {
     if (p != s) memmove(s, p, strlen(p) + 1);
 }
 
-/* Copy src with comments and preprocessor lines blanked out (newlines kept) */
+static bool is_ident_char(char ch) {
+    return isalnum((unsigned char)ch) || ch == '_';
+}
+
+/* Index just past the string or char literal opening at s[i]. Escapes are honoured;
+ * an unterminated literal ends at the newline so one stray quote cannot eat the file. */
+static size_t literal_end(const char *s, size_t i) {
+    char quote = s[i++];
+    while (s[i] && s[i] != quote && s[i] != '\n') {
+        if (s[i] == '\\' && s[i + 1]) i++;
+        i++;
+    }
+    return s[i] == quote ? i + 1 : i;
+}
+
+/* Index of the ')' or '}' matching the opener at s[open], skipping literals, or the
+ * index of the terminating NUL when the group is unbalanced */
+static size_t matching_close(const char *s, size_t open) {
+    char opener = s[open], closer = opener == '(' ? ')' : '}';
+    int depth = 0;
+    size_t i = open;
+    while (s[i]) {
+        if (s[i] == '"' || s[i] == '\'') { i = literal_end(s, i); continue; }
+        if (s[i] == opener) depth++;
+        else if (s[i] == closer && --depth == 0) return i;
+        i++;
+    }
+    return i;
+}
+
+/* The conditional directives that matter for finding `#if 0` regions */
+typedef enum { BG_DIR_OTHER, BG_DIR_IF_ZERO, BG_DIR_IF, BG_DIR_ELSE, BG_DIR_ENDIF } BgDirective;
+
+static BgDirective classify_directive(const char *hash) {
+    const char *p = hash + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *word = p;
+    while (is_ident_char(*p)) p++;
+    size_t len = (size_t)(p - word);
+    if (len == 2 && strncmp(word, "if", 2) == 0) {
+        while (*p == ' ' || *p == '\t') p++;
+        return (p[0] == '0' && !is_ident_char(p[1])) ? BG_DIR_IF_ZERO : BG_DIR_IF;
+    }
+    if ((len == 5 && strncmp(word, "ifdef", 5) == 0) || (len == 6 && strncmp(word, "ifndef", 6) == 0)) {
+        return BG_DIR_IF;
+    }
+    /* #elif/#elifdef are treated as live: bindgen does not evaluate conditions */
+    if (len >= 4 && (strncmp(word, "else", 4) == 0 || strncmp(word, "elif", 4) == 0)) return BG_DIR_ELSE;
+    if (len == 5 && strncmp(word, "endif", 5) == 0) return BG_DIR_ENDIF;
+    return BG_DIR_OTHER;
+}
+
+/*
+ * Copy src with comments, preprocessor lines (including '\'-continued macro bodies)
+ * and `#if 0` regions blanked out. Newlines are kept and literals are copied verbatim,
+ * so a comment opener inside a string does not start a comment.
+ */
 static char *strip_comments_and_directives(const char *src) {
     size_t len = strlen(src);
     char *out = (char *)malloc(len + 1);
     if (!out) return NULL;
     bool line_start = true;
+    int disabled_depth = 0;  /* > 0 inside an `#if 0` group (counts nested #ifs) */
     size_t i = 0;
     while (i < len) {
         if (src[i] == '/' && src[i + 1] == '*') {
@@ -204,6 +261,16 @@ static char *strip_comments_and_directives(const char *src) {
             continue;
         }
         if ((src[i] == '/' && src[i + 1] == '/') || (line_start && src[i] == '#')) {
+            if (src[i] == '#') {
+                BgDirective dir = classify_directive(src + i);
+                if (disabled_depth > 0) {
+                    if (dir == BG_DIR_IF || dir == BG_DIR_IF_ZERO) disabled_depth++;
+                    else if (dir == BG_DIR_ENDIF) disabled_depth--;
+                    else if (dir == BG_DIR_ELSE && disabled_depth == 1) disabled_depth = 0;
+                } else if (dir == BG_DIR_IF_ZERO) {
+                    disabled_depth = 1;
+                }
+            }
             /* Line comment or directive: blank to end of line, honouring '\' continuations */
             while (i < len && src[i] != '\n') {
                 if (src[i] == '\\' && src[i + 1] == '\n') { out[i++] = ' '; out[i++] = '\n'; continue; }
@@ -211,17 +278,20 @@ static char *strip_comments_and_directives(const char *src) {
             }
             continue;
         }
-        out[i] = src[i];
+        if (disabled_depth == 0 && (src[i] == '"' || src[i] == '\'')) {
+            size_t end = literal_end(src, i);
+            memcpy(out + i, src + i, end - i);
+            i = end;
+            line_start = false;
+            continue;
+        }
+        out[i] = (disabled_depth > 0 && src[i] != '\n') ? ' ' : src[i];
         if (src[i] == '\n') line_start = true;
         else if (!isspace((unsigned char)src[i])) line_start = false;
         i++;
     }
     out[len] = '\0';
     return out;
-}
-
-static bool is_ident_char(char ch) {
-    return isalnum((unsigned char)ch) || ch == '_';
 }
 
 /* Last identifier in s (a declarator's name), or "" */
@@ -250,17 +320,61 @@ static void add_typedef(BgTypedefs *tds, const char *name, const char *lat, cons
     snprintf(td->why, sizeof(td->why), "%s", why ? why : "");
 }
 
-/* `typedef int (*cb_t)(int);` -> cb_t is a pointer. Plain function types
- * (`typedef int fn_t(int);`) are only usable through a pointer, so not recorded. */
+static bool is_pointer_qualifier(const char *word, size_t len) {
+    static const char *const qualifiers[] = {
+        "const", "volatile", "restrict", "__restrict", "__restrict__",
+    };
+    for (size_t i = 0; i < sizeof(qualifiers) / sizeof(qualifiers[0]); i++) {
+        if (strlen(qualifiers[i]) == len && strncmp(word, qualifiers[i], len) == 0) return true;
+    }
+    return false;
+}
+
+/*
+ * `typedef int (*cb_t)(int);` -> cb_t is a pointer. The first parenthesized group is
+ * a pointer declarator only when it contains a '*' and is itself followed by a
+ * parameter list or array dimension. Otherwise it is the parameter list of a plain
+ * function type (`typedef void fn_t(void *ctx);`), which is only usable through a
+ * pointer, so it is not recorded.
+ */
 static void add_function_pointer_typedef(BgTypedefs *tds, const char *decl) {
-    const char *star = strchr(strchr(decl, '('), '*');
-    if (!star) return;
-    while (*star == '*' || isspace((unsigned char)*star)) star++;
+    size_t open = (size_t)(strchr(decl, '(') - decl);
+    size_t close = matching_close(decl, open);
+    if (decl[close] != ')') return;
+    const char *after = decl + close + 1;
+    while (isspace((unsigned char)*after)) after++;
+    if (*after != '(' && *after != '[') return;
+
+    const char *last_star = NULL;
+    for (size_t i = open + 1; i < close; i++) {
+        if (decl[i] == '*') last_star = decl + i;
+    }
+    if (!last_star) return;
+
+    /* The name follows the last star, after any qualifiers: `(*const cb_t)` */
+    const char *p = last_star + 1;
+    for (;;) {
+        while (isspace((unsigned char)*p)) p++;
+        size_t len = 0;
+        while (is_ident_char(p[len])) len++;
+        if (len == 0 || !is_pointer_qualifier(p, len)) break;
+        p += len;
+    }
     char name[64];
     size_t n = 0;
-    while (is_ident_char(star[n]) && n < sizeof(name) - 1) { name[n] = star[n]; n++; }
+    while (is_ident_char(p[n]) && n < sizeof(name) - 1) { name[n] = p[n]; n++; }
     name[n] = '\0';
+    if (isdigit((unsigned char)name[0])) return;
     add_typedef(tds, name, "ptr", NULL);
+}
+
+/* A declarator's name: its last identifier before any array dimension, so
+ * `buf[16]` names `buf` and `mat[N]` names `mat`, not `N` */
+static void declarator_name(const char *declarator, char *out, size_t cap) {
+    char head[512];
+    size_t len = strcspn(declarator, "[");
+    snprintf(head, sizeof(head), "%.*s", (int)len, declarator);
+    last_identifier(head, out, cap);
 }
 
 /*
@@ -279,9 +393,10 @@ static void add_typedef_decl(BgTypedefs *tds, char *decl) {
     }
     if (decl_count == 0) return;
 
-    /* Base type = first declarator's text before its pointer stars and name */
+    /* Base type = first declarator's text before its pointer stars and name (array
+     * dimensions cut off first so the name, not the dimension, is found) */
     char base[512];
-    snprintf(base, sizeof(base), "%s", decls[0]);
+    snprintf(base, sizeof(base), "%.*s", (int)strcspn(decls[0], "["), decls[0]);
     size_t name_end = after_last_identifier(base);
     size_t base_end = name_end;
     while (base_end > 0 && is_ident_char(base[base_end - 1])) base_end--;
@@ -292,7 +407,7 @@ static void add_typedef_decl(BgTypedefs *tds, char *decl) {
     const char *base_lat = map_c_type(base, true, tds, why, sizeof(why));
     for (int i = 0; i < decl_count; i++) {
         char name[64];
-        last_identifier(decls[i], name, sizeof(name));
+        declarator_name(decls[i], name, sizeof(name));
         const char *declarator = i == 0 ? decls[0] + base_end : decls[i];
         /* Pointers, and arrays (which decay to pointers as parameters), are `ptr` */
         if (strchr(declarator, '*') || strchr(declarator, '[')) add_typedef(tds, name, "ptr", NULL);
@@ -300,10 +415,8 @@ static void add_typedef_decl(BgTypedefs *tds, char *decl) {
     }
 }
 
-/* Collect every typedef in the header, in order, outside comments and directives */
-static void scan_header_typedefs(const char *src, BgTypedefs *tds) {
-    char *clean = strip_comments_and_directives(src);
-    if (!clean) return;
+/* Collect every typedef in the stripped header text, in order */
+static void scan_header_typedefs(const char *clean, BgTypedefs *tds) {
     size_t len = strlen(clean);
     for (size_t i = 0; i + 7 <= len; i++) {
         bool at_word = (i == 0 || !is_ident_char(clean[i - 1]));
@@ -325,7 +438,6 @@ static void scan_header_typedefs(const char *src, BgTypedefs *tds) {
         add_typedef_decl(tds, decl);
         i = j;
     }
-    free(clean);
 }
 
 static char *read_whole_file(FILE *f) {
@@ -346,6 +458,219 @@ static char *read_whole_file(FILE *f) {
     return buf;
 }
 
+
+/* Longest top-level declaration (whitespace collapsed) that bindgen will parse */
+#define BG_MAX_DECL 4096
+
+/* Where bindings are written, and how many were emitted or skipped */
+typedef struct {
+    FILE *out;
+    const BgTypedefs *tds;
+    int count;
+    int skipped;
+} BgEmitter;
+
+static void emit_skip(BgEmitter *em, const char *fname, const char *why) {
+    fprintf(em->out, "# bindgen: skipped %s: %s\n", fname, why);
+    fprintf(stderr, "[lattice bindgen] warning: skipped %s: %s\n", fname, why);
+    em->skipped++;
+}
+
+static bool is_attribute_keyword(const char *word, size_t len) {
+    static const char *const keywords[] = { "__attribute__", "__attribute", "__declspec" };
+    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+        if (strlen(keywords[i]) == len && strncmp(word, keywords[i], len) == 0) return true;
+    }
+    return false;
+}
+
+/* Blank out `__attribute__((...))` and `__declspec(...)` wherever they appear, so a
+ * leading attribute's parenthesis is not mistaken for the parameter list */
+static void blank_attributes(char *decl) {
+    size_t i = 0;
+    while (decl[i]) {
+        if (!is_ident_char(decl[i])) { i++; continue; }
+        size_t len = 0;
+        while (is_ident_char(decl[i + len])) len++;
+        if (!is_attribute_keyword(decl + i, len)) { i += len; continue; }
+        size_t args = i + len;
+        while (isspace((unsigned char)decl[args])) args++;
+        size_t stop = i + len;
+        if (decl[args] == '(') {
+            size_t close = matching_close(decl, args);
+            stop = decl[close] ? close + 1 : close;
+        }
+        memset(decl + i, ' ', stop - i);
+        i = stop;
+    }
+}
+
+/* Does the statement text end with the linkage specification `marker` (`extern "C"`)? */
+static bool ends_with_linkage(const char *s, const char *marker) {
+    size_t len = strlen(s), mlen = strlen(marker);
+    if (len < mlen || strcmp(s + len - mlen, marker) != 0) return false;
+    return len == mlen || !is_ident_char(s[len - mlen - 1]);
+}
+
+/*
+ * Append the Lattice parameters for a C parameter list (the text between the
+ * parentheses) to decl. Returns false with *why set when a parameter cannot be passed.
+ */
+static bool append_params(char *params, const BgTypedefs *tds, char *decl, size_t cap,
+                          size_t *dlen, char *why, size_t why_cap) {
+    int p_idx = 0;
+    char *cur = params;
+    while (*cur && *dlen < cap) {
+        /* Split on top-level commas only so function-pointer params stay intact */
+        int pdepth = 0;
+        char *q = cur;
+        while (*q) {
+            if (*q == '(') pdepth++;
+            else if (*q == ')' && pdepth > 0) pdepth--;
+            else if (*q == ',' && pdepth == 0) break;
+            q++;
+        }
+        bool is_last = *q == '\0';
+        *q = '\0';
+        char *tok = cur;
+        trim_ws(tok);
+        const char *sep = p_idx > 0 ? ", " : "";
+        if (strcmp(tok, "...") == 0) {
+            *dlen += (size_t)snprintf(decl + *dlen, cap - *dlen, "%s...", sep);
+        } else {
+            const char *pt = map_c_type(tok, false, tds, why, why_cap);
+            if (!pt) return false;
+            if (strcmp(pt, "void") == 0) {
+                /* `(void)`, or `(VOID)` via `typedef void VOID;`, is an empty list */
+                if (p_idx == 0 && is_last) return true;
+                snprintf(why, why_cap, "void parameter");
+                return false;
+            }
+            *dlen += (size_t)snprintf(decl + *dlen, cap - *dlen, "%sa%d: %s", sep, p_idx, pt);
+        }
+        p_idx++;
+        if (is_last) break;
+        cur = q + 1;
+    }
+    return true;
+}
+
+/* Bind one top-level declaration (text before its ';') if it is a function prototype */
+static void bind_declaration(char *stmt, BgEmitter *em) {
+    /* `extern "C" int f(int);` declares a plain C function; `extern "C++"` ones are
+     * C++-only overloads (glibc's const-correct strchr) with no C symbol of their own */
+    if (strncmp(stmt, "extern \"C++\"", 12) == 0) return;
+    if (strncmp(stmt, "extern \"C\" ", 11) == 0) memset(stmt, ' ', 10);
+    trim_ws(stmt);
+    if (strncmp(stmt, "typedef", 7) == 0 && !is_ident_char(stmt[7])) return;
+    blank_attributes(stmt);
+
+    char *lp = strchr(stmt, '(');
+    if (!lp) return; /* a variable, not a function */
+    char *rp = stmt + matching_close(stmt, (size_t)(lp - stmt));
+    if (*rp != ')') return;
+    /* Text after the matching ')' is attributes or macros (`__THROW`, `__nonnull ((1, 2))`,
+     * `__wur`), which do not change the ABI and are ignored */
+
+    /* Extract function name right before '(' */
+    char prefix[BG_MAX_DECL];
+    snprintf(prefix, sizeof(prefix), "%.*s", (int)(lp - stmt), stmt);
+    trim_ws(prefix);
+
+    /* Last identifier token in prefix is the function name */
+    char *end = prefix + strlen(prefix);
+    char *name_start = end;
+    while (name_start > prefix && is_ident_char(name_start[-1])) name_start--;
+    if (name_start == end || !isalpha((unsigned char)*name_start)) return;
+    char fname[128];
+    snprintf(fname, sizeof(fname), "%.127s", name_start);
+    *name_start = '\0';
+    trim_ws(prefix);
+    if (prefix[0] == '\0') return;
+
+    char why[160] = "";
+    const char *ret_t = map_c_type(prefix, true, em->tds, why, sizeof(why));
+
+    char params[BG_MAX_DECL];
+    snprintf(params, sizeof(params), "%.*s", (int)(rp - (lp + 1)), lp + 1);
+    trim_ws(params);
+
+    /* Build the parameter list first so an unsupported parameter skips the whole fn */
+    char decl[1024];
+    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", fname);
+    if (ret_t && !append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
+        ret_t = NULL;
+    }
+    if (!ret_t) { emit_skip(em, fname, why); return; }
+    if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
+    if (strcmp(ret_t, "void") == 0) fprintf(em->out, "%s)\n", decl);
+    else fprintf(em->out, "%s) -> %s\n", decl, ret_t);
+    em->count++;
+}
+
+/*
+ * Split the stripped header into top-level declarations (the text before each ';',
+ * whitespace collapsed so multi-line prototypes read as one) and bind each one.
+ * Brace groups are never prototypes: `extern "C" { ... }` only wraps declarations,
+ * an inline function body or a skipped `extern "C++" { ... }` block ends its
+ * statement, and a struct/enum/union body or an initializer discards the rest of
+ * its statement up to the ';'.
+ */
+static void scan_header_prototypes(const char *clean, BgEmitter *em) {
+    char stmt[BG_MAX_DECL];
+    size_t sn = 0;
+    bool discard = false;  /* the statement has a non-function brace body */
+    bool overflow = false;
+    size_t i = 0;
+    while (clean[i]) {
+        char ch = clean[i];
+        if (ch == '{') {
+            stmt[sn] = '\0';
+            trim_ws(stmt);
+            if (ends_with_linkage(stmt, "extern \"C\"")) {
+                sn = 0; discard = false; overflow = false;
+                i++;
+                continue;
+            }
+            /* `int f(int x) __THROW {` is a function body; `struct S {` and `= {` are not */
+            bool is_cxx_block = ends_with_linkage(stmt, "extern \"C++\"");
+            blank_attributes(stmt);
+            bool is_function_body = strchr(stmt, '(') && !strchr(stmt, '=');
+            i = matching_close(clean, i);
+            if (clean[i]) i++;
+            if (is_function_body || is_cxx_block) { sn = 0; discard = false; overflow = false; }
+            else discard = true;
+            continue;
+        }
+        if (ch == '}') { /* closes an `extern "C" {` wrapper */
+            sn = 0; discard = false; overflow = false;
+            i++;
+            continue;
+        }
+        if (ch == ';') {
+            stmt[sn] = '\0';
+            if (overflow && strchr(stmt, '(')) {
+                char start[64];
+                snprintf(start, sizeof(start), "declaration '%.32s...'", stmt);
+                emit_skip(em, start, "declaration too long");
+            } else if (!overflow && !discard) {
+                bind_declaration(stmt, em);
+            }
+            sn = 0; discard = false; overflow = false;
+            i++;
+            continue;
+        }
+        /* Copy literals whole so a ';' or brace inside one does not split the statement */
+        size_t next = (ch == '"' || ch == '\'') ? literal_end(clean, i) : i + 1;
+        for (; i < next; i++) {
+            char c = isspace((unsigned char)clean[i]) ? ' ' : clean[i];
+            if (c == ' ' && (sn == 0 || stmt[sn - 1] == ' ')) continue;
+            if (sn < sizeof(stmt) - 1) stmt[sn++] = c;
+            else overflow = true;
+        }
+    }
+}
+
 int lat_cmd_bindgen(const char *header_path, const char *out_path) {
     FILE *in = fopen(header_path, "rb");
     if (!in) {
@@ -354,141 +679,33 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path) {
     }
     BgTypedefs *tds = (BgTypedefs *)calloc(1, sizeof(BgTypedefs));
     char *header_src = read_whole_file(in);
-    if (!tds || !header_src) {
-        fclose(in); free(tds); free(header_src);
+    fclose(in);
+    /* Both scans read the stripped text, so comments, macro bodies and `#if 0`
+     * regions never produce typedefs or bindings */
+    char *clean = header_src ? strip_comments_and_directives(header_src) : NULL;
+    free(header_src);
+    if (!tds || !clean) {
+        free(tds); free(clean);
         fprintf(stderr, "bindgen error: out of memory reading '%s'\n", header_path);
         return 1;
     }
-    scan_header_typedefs(header_src, tds);
-    free(header_src);
-    rewind(in);
+    scan_header_typedefs(clean, tds);
 
     FILE *out = out_path ? fopen(out_path, "wb") : stdout;
     if (!out) {
-        fclose(in); free(tds);
+        free(tds); free(clean);
         fprintf(stderr, "bindgen error: cannot write '%s'\n", out_path);
         return 1;
     }
 
     fprintf(out, "# Auto-generated Lattice C-ABI bindings from %s\n\n", header_path);
+    BgEmitter em = { out, tds, 0, 0 };
+    scan_header_prototypes(clean, &em);
 
-    char line[1024];
-    int count = 0, skipped = 0;
-    /* > 0 inside struct/enum/inline-function bodies, whose lines are not prototypes */
-    int brace_depth = 0;
-    while (fgets(line, sizeof(line), in)) {
-        trim_ws(line);
-        bool in_body = brace_depth > 0;
-        bool is_directive = line[0] == '#';
-        /* `extern "C" {` only wraps declarations; it does not open a body */
-        if (!is_directive && strstr(line, "extern \"C\"") == NULL) {
-            for (const char *q = line; *q; q++) {
-                if (*q == '{') brace_depth++;
-                else if (*q == '}' && brace_depth > 0) brace_depth--;
-            }
-        }
-        if (in_body || line[0] == '\0' || is_directive || (line[0] == '/' && line[1] == '/') ||
-            (line[0] == '/' && line[1] == '*') || strncmp(line, "typedef", 7) == 0 ||
-            strchr(line, '{') != NULL || strchr(line, '}') != NULL) {
-            continue;
-        }
-        char *lp = strchr(line, '(');
-        char *semi = lp ? strrchr(lp, ';') : NULL;
-        char *rp = NULL;
-        if (lp && semi) {
-            for (char *q = semi - 1; q > lp; q--) {
-                if (*q == ')') { rp = q; break; }
-            }
-        }
-        if (!lp || !rp || !semi) continue;
-
-        /* Extract function name right before '(' */
-        char prefix[256];
-        size_t plen = (size_t)(lp - line);
-        if (plen >= sizeof(prefix)) plen = sizeof(prefix) - 1;
-        memcpy(prefix, line, plen);
-        prefix[plen] = '\0';
-        trim_ws(prefix);
-
-        /* Last identifier token in prefix is the function name */
-        char *end = prefix + strlen(prefix);
-        char *name_start = end;
-        while (name_start > prefix && (isalnum((unsigned char)name_start[-1]) || name_start[-1] == '_')) {
-            name_start--;
-        }
-        if (name_start == end || !isalpha((unsigned char)*name_start)) continue;
-        char fname[128];
-        snprintf(fname, sizeof(fname), "%.127s", name_start);
-        *name_start = '\0';
-        trim_ws(prefix);
-        if (prefix[0] == '\0') continue;
-
-        char why[160] = "";
-        const char *ret_t = map_c_type(prefix, true, tds, why, sizeof(why));
-
-        /* Parse parameter list inside (...) */
-        char params_buf[512];
-        size_t alen = (size_t)(rp - (lp + 1));
-        if (alen >= sizeof(params_buf)) alen = sizeof(params_buf) - 1;
-        memcpy(params_buf, lp + 1, alen);
-        params_buf[alen] = '\0';
-        trim_ws(params_buf);
-
-        /* Build the parameter list first so an unsupported parameter skips the whole fn */
-        char decl[1024];
-        size_t dlen = 0;
-        dlen += (size_t)snprintf(decl + dlen, sizeof(decl) - dlen, "extern fn %s(", fname);
-        if (ret_t && params_buf[0] != '\0' && strcmp(params_buf, "void") != 0) {
-            int p_idx = 0;
-            char *cur = params_buf;
-            while (*cur && dlen < sizeof(decl)) {
-                /* Split on top-level commas only so function-pointer params stay intact */
-                int pdepth = 0;
-                char *q = cur;
-                while (*q) {
-                    if (*q == '(') pdepth++;
-                    else if (*q == ')' && pdepth > 0) pdepth--;
-                    else if (*q == ',' && pdepth == 0) break;
-                    q++;
-                }
-                char saved = *q;
-                *q = '\0';
-                char *tok = cur;
-                trim_ws(tok);
-                const char *sep = p_idx > 0 ? ", " : "";
-                if (strcmp(tok, "...") == 0) {
-                    dlen += (size_t)snprintf(decl + dlen, sizeof(decl) - dlen, "%s...", sep);
-                } else {
-                    const char *pt = map_c_type(tok, false, tds, why, sizeof(why));
-                    if (!pt) { ret_t = NULL; break; }
-                    dlen += (size_t)snprintf(decl + dlen, sizeof(decl) - dlen, "%sa%d: %s", sep, p_idx, pt);
-                }
-                p_idx++;
-                if (saved == '\0') break;
-                cur = q + 1;
-            }
-        }
-        if (!ret_t) {
-            fprintf(out, "# bindgen: skipped %s: %s\n", fname, why);
-            fprintf(stderr, "[lattice bindgen] warning: skipped %s: %s\n", fname, why);
-            skipped++;
-            continue;
-        }
-        if (dlen >= sizeof(decl)) {
-            fprintf(out, "# bindgen: skipped %s: prototype too long\n", fname);
-            fprintf(stderr, "[lattice bindgen] warning: skipped %s: prototype too long\n", fname);
-            skipped++;
-            continue;
-        }
-        if (strcmp(ret_t, "void") == 0) fprintf(out, "%s)\n", decl);
-        else fprintf(out, "%s) -> %s\n", decl, ret_t);
-        count++;
-    }
-
-    fclose(in);
+    free(clean);
     free(tds);
     if (out_path) fclose(out);
     fprintf(stderr, "[lattice bindgen] Generated %d typed extern fn bindings (%d skipped) from %s%s%s\n",
-            count, skipped, header_path, out_path ? " -> " : "", out_path ? out_path : "");
+            em.count, em.skipped, header_path, out_path ? " -> " : "", out_path ? out_path : "");
     return 0;
 }
