@@ -1,9 +1,13 @@
+#define _GNU_SOURCE /* fork/exec/pipe, realpath */
 #include "ssa_opt.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /*
  * Lightweight C Header Binding Generator (`lattice bindgen <header.h> -o <out.lat>`)
@@ -13,16 +17,22 @@
  * and width-specific integer returns (i32/u32/i16/u16/i8/u8/bool). Prototypes that
  * Lattice cannot call correctly are skipped with a warning comment.
  *
- * Typedef names are resolved from the header's own `typedef` declarations (in
- * declaration order, so typedef chains work) and from a table of common libc/POSIX
- * typedefs. Enum typedefs map to i32: enumeration constants have type int, and for
+ * The header is first run through the C preprocessor (`$CC -E`, default `cc`), so
+ * macros (`SDLCALL`, glibc's `__MATHCALL`), conditionals and typedefs from included
+ * headers are resolved the way a C compiler sees them. Only declarations from the
+ * header's own library are bound (keep_lines_in_scope), so `SDL3/SDL.h` binds SDL but
+ * not the libc headers it includes, and `zlib.h` does not bind unistd.h. Without a preprocessor (or with --no-cpp) the raw
+ * header text is scanned instead.
+ *
+ * Typedef names are resolved from the `typedef` declarations seen (in declaration
+ * order, so typedef chains work) and from a table of common libc/POSIX typedefs. Enum typedefs map to i32: enumeration constants have type int, and for
  * every value that fits in int, GCC/Clang's choice of `unsigned int` as the
  * underlying type has the same bits, so i32 is exact except for enums with
  * constants above INT_MAX. Struct/union typedefs are still skipped when passed by
  * value; pointers to anything are `ptr`.
  */
 
-#define BG_MAX_TYPEDEFS 1024
+#define BG_MAX_TYPEDEFS 16384 /* preprocessed system headers declare thousands */
 
 /* A typedef declared in the header: either a Lattice ABI type or why it has none */
 typedef struct {
@@ -51,6 +61,7 @@ static int c_type_words(const char *t, char words[][64], int max_words) {
     static const char *const ignored[] = {
         "const", "volatile", "extern", "static", "inline", "register",
         "restrict", "__restrict", "__restrict__", "__inline", "__inline__",
+        "__extension__",
     };
     int n = 0;
     const char *p = t;
@@ -110,6 +121,8 @@ static const char *map_c_typedef(const char *name) {
         { "sa_family_t", "u16" }, { "sig_atomic_t", "i32" },
         { "wchar_t", "i32" }, { "wint_t", "u32" },
         { "char16_t", "u16" }, { "char32_t", "u32" },
+        /* SysV x86-64 va_list is a one-element array, so it is passed as a pointer */
+        { "__builtin_va_list", "ptr" }, { "va_list", "ptr" }, { "__gnuc_va_list", "ptr" },
     };
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
         if (strcmp(name, table[i].c) == 0) return table[i].lat;
@@ -145,8 +158,12 @@ static const char *map_c_type(const char *t, bool is_return, const BgTypedefs *t
         snprintf(why, why_cap, "long double is not supported");
         return NULL;
     }
-    if (has_word(words, n, "double")) return "f64";
-    if (has_word(words, n, "float")) return "f32";
+    if (has_word(words, n, "_Float128") || has_word(words, n, "_Float64x") || has_word(words, n, "__float128")) {
+        snprintf(why, why_cap, "128-bit/extended floats are not supported");
+        return NULL;
+    }
+    if (has_word(words, n, "double") || has_word(words, n, "_Float64") || has_word(words, n, "_Float32x")) return "f64";
+    if (has_word(words, n, "float") || has_word(words, n, "_Float32")) return "f32";
     if (has_word(words, n, "void")) return "void";
 
     const char *lat = NULL;
@@ -468,7 +485,26 @@ typedef struct {
     const BgTypedefs *tds;
     int count;
     int skipped;
+    char (*seen_names)[128];  /* functions already bound or skipped */
+    int seen_count, seen_cap;
 } BgEmitter;
+
+/* C allows repeated compatible declarations (and raw mode sees both #ifdef branches);
+ * only the first one is bound. Returns true when name was already handled. */
+static bool already_seen(BgEmitter *em, const char *name) {
+    for (int i = 0; i < em->seen_count; i++) {
+        if (strcmp(em->seen_names[i], name) == 0) return true;
+    }
+    if (em->seen_count == em->seen_cap) {
+        int cap = em->seen_cap ? em->seen_cap * 2 : 256;
+        char (*grown)[128] = realloc(em->seen_names, (size_t)cap * sizeof(*grown));
+        if (!grown) return false;
+        em->seen_names = grown;
+        em->seen_cap = cap;
+    }
+    snprintf(em->seen_names[em->seen_count++], 128, "%s", name);
+    return false;
+}
 
 static void emit_skip(BgEmitter *em, const char *fname, const char *why) {
     fprintf(em->out, "# bindgen: skipped %s: %s\n", fname, why);
@@ -477,15 +513,15 @@ static void emit_skip(BgEmitter *em, const char *fname, const char *why) {
 }
 
 static bool is_attribute_keyword(const char *word, size_t len) {
-    static const char *const keywords[] = { "__attribute__", "__attribute", "__declspec" };
+    static const char *const keywords[] = { "__attribute__", "__attribute", "__declspec", "__asm__", "__asm" };
     for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
         if (strlen(keywords[i]) == len && strncmp(word, keywords[i], len) == 0) return true;
     }
     return false;
 }
 
-/* Blank out `__attribute__((...))` and `__declspec(...)` wherever they appear, so a
- * leading attribute's parenthesis is not mistaken for the parameter list */
+/* Blank out `__attribute__((...))`, `__declspec(...)` and `__asm__("label")` wherever
+ * they appear, so a leading attribute's parenthesis is not mistaken for the parameter list */
 static void blank_attributes(char *decl) {
     size_t i = 0;
     while (decl[i]) {
@@ -556,11 +592,41 @@ static bool append_params(char *params, const BgTypedefs *tds, char *decl, size_
 }
 
 /* Bind one top-level declaration (text before its ';') if it is a function prototype */
+/*
+ * `void (*signal(int sig, void (*h)(int)))(int)`: a function returning a function
+ * pointer. The first '(' opens `(*name(params))`; on success lp/rp are moved to name's
+ * own parameter list and *returns_pointer is set. A plain function pointer variable
+ * (`int (*fp)(int)`) has no parameter list after its name and returns false.
+ */
+static bool find_pointer_returning_declarator(char *stmt, char **lp, char **rp, char *fname, size_t cap) {
+    char *p = *lp + 1;
+    while (isspace((unsigned char)*p) || *p == '*') p++;
+    for (;;) { /* qualifiers between the stars and the name: `(*const f(...))` */
+        size_t len = 0;
+        while (is_ident_char(p[len])) len++;
+        if (len == 0 || !is_pointer_qualifier(p, len)) break;
+        p += len;
+        while (isspace((unsigned char)*p) || *p == '*') p++;
+    }
+    char *name = p;
+    while (is_ident_char(*p)) p++;
+    if (p == name || !isalpha((unsigned char)*name)) return false;
+    snprintf(fname, cap, "%.*s", (int)(p - name), name);
+    while (isspace((unsigned char)*p)) p++;
+    if (*p != '(') return false;
+    char *params_close = stmt + matching_close(stmt, (size_t)(p - stmt));
+    if (*params_close != ')') return false;
+    *lp = p;
+    *rp = params_close;
+    return true;
+}
+
 static void bind_declaration(char *stmt, BgEmitter *em) {
     /* `extern "C" int f(int);` declares a plain C function; `extern "C++"` ones are
      * C++-only overloads (glibc's const-correct strchr) with no C symbol of their own */
     if (strncmp(stmt, "extern \"C++\"", 12) == 0) return;
     if (strncmp(stmt, "extern \"C\" ", 11) == 0) memset(stmt, ' ', 10);
+    if (strncmp(stmt, "__extension__", 13) == 0) memset(stmt, ' ', 13);
     trim_ws(stmt);
     if (strncmp(stmt, "typedef", 7) == 0 && !is_ident_char(stmt[7])) return;
     blank_attributes(stmt);
@@ -571,6 +637,32 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
     if (*rp != ')') return;
     /* Text after the matching ')' is attributes or macros (`__THROW`, `__nonnull ((1, 2))`,
      * `__wur`), which do not change the ABI and are ignored */
+
+    /* `ret (*name(params))(...)`: whatever the pointee, the return value is a pointer */
+    char *before_lp = lp;
+    while (before_lp > stmt && isspace((unsigned char)before_lp[-1])) before_lp--;
+    bool name_precedes_paren = before_lp > stmt && is_ident_char(before_lp[-1]);
+    const char *after_open = lp + 1;
+    while (isspace((unsigned char)*after_open)) after_open++;
+    if (!name_precedes_paren && *after_open == '*') {
+        char fname[128];
+        if (!find_pointer_returning_declarator(stmt, &lp, &rp, fname, sizeof(fname))) return;
+        if (already_seen(em, fname)) return;
+        char params[BG_MAX_DECL], why[160] = "", decl[1024];
+        snprintf(params, sizeof(params), "%.*s", (int)(rp - (lp + 1)), lp + 1);
+        trim_ws(params);
+        size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", fname);
+        if (!append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
+            emit_skip(em, fname, why);
+            return;
+        }
+        if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
+        fprintf(em->out, "%s) -> ptr\n", decl);
+        em->count++;
+        return;
+    }
+    /* `int (name)(int)` and other parenthesized declarators: no name before the '(' */
+    if (!name_precedes_paren) return;
 
     /* Extract function name right before '(' */
     char prefix[BG_MAX_DECL];
@@ -587,6 +679,7 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
     *name_start = '\0';
     trim_ws(prefix);
     if (prefix[0] == '\0') return;
+    if (already_seen(em, fname)) return;
 
     char why[160] = "";
     const char *ret_t = map_c_type(prefix, true, em->tds, why, sizeof(why));
@@ -671,25 +764,223 @@ static void scan_header_prototypes(const char *clean, BgEmitter *em) {
     }
 }
 
-int lat_cmd_bindgen(const char *header_path, const char *out_path) {
+/*
+ * Run `$CC -E -x c <cpp_args> header` and return its stdout, or NULL when no
+ * preprocessor could be run or it reported an error. fork/exec instead of popen so
+ * header paths and -D values need no shell quoting.
+ */
+static char *run_preprocessor(const char *header_path, const char *const *cpp_args, int cpp_arg_count) {
+    const char *cc = getenv("CC");
+    if (!cc || !cc[0] || strchr(cc, ' ')) cc = "cc"; /* a multi-word $CC would need a shell */
+    const char **argv = (const char **)calloc((size_t)cpp_arg_count + 6, sizeof(char *));
+    if (!argv) return NULL;
+    int argc = 0;
+    argv[argc++] = cc;
+    argv[argc++] = "-E";
+    argv[argc++] = "-x";
+    argv[argc++] = "c";
+    for (int i = 0; i < cpp_arg_count; i++) argv[argc++] = cpp_args[i];
+    argv[argc++] = header_path;
+    argv[argc] = NULL;
+
+    int pipe_fds[2];
+    if (pipe(pipe_fds) != 0) { free(argv); return NULL; }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) { close(pipe_fds[0]); close(pipe_fds[1]); free(argv); return NULL; }
+    if (pid == 0) {
+        dup2(pipe_fds[1], STDOUT_FILENO);
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        execvp(cc, (char *const *)argv);
+        _exit(127);
+    }
+    close(pipe_fds[1]);
+    free(argv);
+    FILE *from_cpp = fdopen(pipe_fds[0], "rb");
+    char *text = from_cpp ? read_whole_file(from_cpp) : NULL;
+    if (from_cpp) fclose(from_cpp); else close(pipe_fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { free(text); return NULL; }
+    return text;
+}
+
+/* Is path (resolved) inside directory dir (resolved, no trailing '/')? */
+static bool path_is_under(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    if (n == 1 && dir[0] == '/') return path[0] == '/';
+    return strncmp(path, dir, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+/* Which preprocessed lines belong to the bound header (see keep_lines_in_scope) */
+typedef struct {
+    char header[PATH_MAX];      /* the header named on the command line, resolved */
+    char dir[PATH_MAX];         /* its directory */
+    bool dir_is_include_root;   /* dir is a search root such as /usr/include */
+} BgScope;
+
+/* A file seen in cpp's line markers and whether its declarations are bound */
+typedef struct {
+    char path[PATH_MAX];
+    bool in_scope;
+} BgScopedFile;
+
+/*
+ * Does a file entered from an in-scope file belong to the header's library? Inside a
+ * library directory (`SDL3/`) every header there does. In an include root
+ * (`/usr/include`) neighbours are separate libraries (zlib.h's zconf.h pulls in
+ * unistd.h), so only subdirectories count: glibc's bits/ and sys/ implementation files.
+ */
+static bool file_belongs_to_header(const BgScope *scope, const char *resolved) {
+    if (!path_is_under(resolved, scope->dir)) return false;
+    if (!scope->dir_is_include_root) return true;
+    return strchr(resolved + strlen(scope->dir) + 1, '/') != NULL;
+}
+
+/*
+ * Copy of preprocessed text keeping only lines from files that belong to the header,
+ * following the `# <line> "<file>" <flags>` markers cpp emits (flag 1 = entering an
+ * #include). A file belongs when the file including it does and it passes
+ * file_belongs_to_header, so everything a neighbouring library pulls in stays out.
+ * Other lines become blank (newlines kept): their prototypes are not bound while the
+ * full text still supplies their typedefs.
+ */
+static char *keep_lines_in_scope(const char *text, const BgScope *scope) {
+    size_t len = strlen(text);
+    char *out = (char *)malloc(len + 1);
+    BgScopedFile *files = NULL;
+    int file_count = 0, file_cap = 0;
+    if (!out) return NULL;
+    bool in_scope = false;
+    size_t i = 0;
+    while (i < len) {
+        size_t line_end = i;
+        while (line_end < len && text[line_end] != '\n') line_end++;
+        const char *line = text + i;
+        bool is_marker = line[0] == '#' && line[1] == ' ' && isdigit((unsigned char)line[2]);
+        const char *q = is_marker ? memchr(line, '"', line_end - i) : NULL;
+        const char *q_end = q ? memchr(q + 1, '"', (size_t)(text + line_end - q - 1)) : NULL;
+        if (q_end) {
+            char file[PATH_MAX], resolved[PATH_MAX];
+            snprintf(file, sizeof(file), "%.*s", (int)(q_end - q - 1), q + 1);
+            /* Flags follow the file name; "1" first means this marker enters an #include */
+            bool entering = q_end + 2 < text + line_end && q_end[1] == ' ' && q_end[2] == '1' &&
+                            (q_end + 3 == text + line_end || q_end[3] == ' ');
+            if (!realpath(file, resolved)) {
+                in_scope = false; /* <built-in>, <command-line> */
+            } else if (strcmp(resolved, scope->header) == 0) {
+                in_scope = true;
+            } else {
+                int found = -1;
+                for (int f = 0; f < file_count; f++) {
+                    if (strcmp(files[f].path, resolved) == 0) { found = f; break; }
+                }
+                if (found < 0 && entering) {
+                    if (file_count == file_cap) {
+                        file_cap = file_cap ? file_cap * 2 : 64;
+                        BgScopedFile *grown = realloc(files, (size_t)file_cap * sizeof(*grown));
+                        if (!grown) { free(files); free(out); return NULL; }
+                        files = grown;
+                    }
+                    found = file_count++;
+                    snprintf(files[found].path, sizeof(files[found].path), "%s", resolved);
+                    files[found].in_scope = in_scope && file_belongs_to_header(scope, resolved);
+                }
+                in_scope = found >= 0 && files[found].in_scope;
+            }
+        }
+        if (is_marker || !in_scope) memset(out + i, ' ', line_end - i);
+        else memcpy(out + i, line, line_end - i);
+        if (line_end < len) out[line_end] = '\n';
+        i = line_end + 1;
+    }
+    out[len] = '\0';
+    free(files);
+    return out;
+}
+
+/* Is dir a directory the compiler searches for <...> includes (or one passed with -I)? */
+static bool is_include_root(const char *dir, const BgOptions *opts) {
+    static const char *const system_roots[] = { "/usr/include", "/usr/local/include" };
+    for (size_t i = 0; i < sizeof(system_roots) / sizeof(system_roots[0]); i++) {
+        if (strcmp(dir, system_roots[i]) == 0) return true;
+    }
+    for (int i = 0; i < opts->cpp_arg_count; i++) {
+        const char *a = opts->cpp_args[i];
+        const char *root = NULL;
+        if (strcmp(a, "-I") == 0 || strcmp(a, "-isystem") == 0) root = i + 1 < opts->cpp_arg_count ? opts->cpp_args[i + 1] : NULL;
+        else if (strncmp(a, "-I", 2) == 0) root = a + 2;
+        char resolved[PATH_MAX];
+        if (root && realpath(root, resolved) && strcmp(resolved, dir) == 0) return true;
+    }
+    return false;
+}
+
+/* Resolved directory containing path, or false */
+static bool header_directory(const char *path, char *out, size_t cap) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return false;
+    char *slash = strrchr(resolved, '/');
+    if (slash == resolved) slash[1] = '\0'; else if (slash) *slash = '\0';
+    snprintf(out, cap, "%s", resolved);
+    return true;
+}
+
+/*
+ * Produce the text both scans read: *typedef_text (every declaration the header
+ * pulls in) and *prototype_text (only the header's own library, see keep_lines_in_scope). Comments,
+ * macro bodies and `#if 0` regions are blanked in both.
+ */
+static bool load_header_text(const char *header_path, const BgOptions *opts,
+                             char **typedef_text, char **prototype_text) {
+    *typedef_text = *prototype_text = NULL;
+    if (opts->use_preprocessor) {
+        BgScope scope;
+        bool resolved = realpath(header_path, scope.header) &&
+                        header_directory(header_path, scope.dir, sizeof(scope.dir));
+        scope.dir_is_include_root = resolved && is_include_root(scope.dir, opts);
+        char *pre = resolved ? run_preprocessor(header_path, opts->cpp_args, opts->cpp_arg_count) : NULL;
+        if (pre) {
+            char *own = keep_lines_in_scope(pre, &scope);
+            *typedef_text = strip_comments_and_directives(pre);
+            *prototype_text = own ? strip_comments_and_directives(own) : NULL;
+            free(pre);
+            free(own);
+            if (*typedef_text && *prototype_text) return true;
+            free(*typedef_text); free(*prototype_text);
+            *typedef_text = *prototype_text = NULL;
+            return false;
+        }
+        fprintf(stderr, "[lattice bindgen] warning: preprocessing failed; scanning the raw header "
+                        "(macros, #ifdef branches and typedefs from other headers are not resolved)\n");
+    }
     FILE *in = fopen(header_path, "rb");
-    if (!in) {
+    if (!in) return false;
+    char *header_src = read_whole_file(in);
+    fclose(in);
+    *typedef_text = header_src ? strip_comments_and_directives(header_src) : NULL;
+    free(header_src);
+    if (!*typedef_text) return false;
+    *prototype_text = strdup(*typedef_text);
+    if (!*prototype_text) { free(*typedef_text); *typedef_text = NULL; return false; }
+    return true;
+}
+
+int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptions *opts) {
+    if (access(header_path, R_OK) != 0) {
         fprintf(stderr, "bindgen error: cannot open '%s'\n", header_path);
         return 1;
     }
     BgTypedefs *tds = (BgTypedefs *)calloc(1, sizeof(BgTypedefs));
-    char *header_src = read_whole_file(in);
-    fclose(in);
-    /* Both scans read the stripped text, so comments, macro bodies and `#if 0`
-     * regions never produce typedefs or bindings */
-    char *clean = header_src ? strip_comments_and_directives(header_src) : NULL;
-    free(header_src);
-    if (!tds || !clean) {
-        free(tds); free(clean);
-        fprintf(stderr, "bindgen error: out of memory reading '%s'\n", header_path);
+    char *typedef_text = NULL, *clean = NULL;
+    if (!tds || !load_header_text(header_path, opts, &typedef_text, &clean)) {
+        free(tds);
+        fprintf(stderr, "bindgen error: cannot read '%s'\n", header_path);
         return 1;
     }
-    scan_header_typedefs(clean, tds);
+    scan_header_typedefs(typedef_text, tds);
+    free(typedef_text);
 
     FILE *out = out_path ? fopen(out_path, "wb") : stdout;
     if (!out) {
@@ -699,8 +990,9 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path) {
     }
 
     fprintf(out, "# Auto-generated Lattice C-ABI bindings from %s\n\n", header_path);
-    BgEmitter em = { out, tds, 0, 0 };
+    BgEmitter em = { out, tds, 0, 0, NULL, 0, 0 };
     scan_header_prototypes(clean, &em);
+    free(em.seen_names);
 
     free(clean);
     free(tds);

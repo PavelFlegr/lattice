@@ -83,6 +83,7 @@ typedef struct {
     char text[256];
     int64_t ival;
     float fval;
+    double dval;  /* exact value of a float literal, for f64 parameters */
     int line;
 } UToken;
 
@@ -517,7 +518,6 @@ static int add_local(UComp *c, const char *name, int struct_idx) {
 static void next_tok(UComp *c);
 static void expect_tok(UComp *c, UTokKind k, const char *msg);
 
-/* Parse a compile-time size expression: int literal, const name, or sizeof(Struct) */
 /* Negate in unsigned arithmetic: -INT64_MIN is signed-overflow UB, but the literal
  * 9223372036854775808 lexes to INT64_MIN and "-9223372036854775808" must stay INT64_MIN */
 static int64_t apply_literal_sign(int64_t literal, bool negative) {
@@ -534,6 +534,7 @@ static bool global_size_is_valid(UComp *c, int64_t size) {
     return true;
 }
 
+/* Parse a compile-time size expression: int literal, const name, or sizeof(Struct) */
 static int64_t parse_const_size(UComp *c) {
     if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "sizeof") == 0) {
         next_tok(c);
@@ -822,6 +823,7 @@ static void next_tok(UComp *c) {
         }
         if (is_flt) {
             char *end = NULL;
+            t->dval = strtod(start, NULL);
             t->fval = strtof(start, &end);
             uint32_t bits;
             memcpy(&bits, &t->fval, 4);
@@ -1563,6 +1565,32 @@ static void emit_raw_syscall(UComp *c, int nargs) {
     emit_b(c, 0x0F); emit_b(c, 0x05); /* syscall (clobbers rcx, r11) */
 }
 
+/*
+ * Float literals are f32 bit patterns, so `sqrt(2.0)` would hand an f64 parameter the
+ * f32 bits of 2.0 (a denormal). When an argument is exactly a float literal (optionally
+ * negated), consume it and return its f64 bits instead; any other argument is left
+ * untouched (computed f32 values still need f64_from_f32).
+ */
+static bool parse_float_literal_as_f64(UComp *c, int64_t *bits_out) {
+    UToken saved_tok = c->cur;
+    size_t saved_pos = c->pos;
+    int saved_line = c->line;
+    bool negative = false;
+    if (c->cur.kind == UTOK_MINUS) { negative = true; next_tok(c); }
+    if (c->cur.kind == UTOK_FLOAT) {
+        double value = negative ? -c->cur.dval : c->cur.dval;
+        next_tok(c);
+        if (c->cur.kind == UTOK_COMMA || c->cur.kind == UTOK_RPAREN) {
+            memcpy(bits_out, &value, sizeof(value));
+            return true;
+        }
+    }
+    c->cur = saved_tok;
+    c->pos = saved_pos;
+    c->line = saved_line;
+    return false;
+}
+
 static void parse_primary(UComp *c) {
     if (c->cur.kind == UTOK_INT || c->cur.kind == UTOK_FLOAT) {
         emit_mov_rax_imm64(c, c->cur.ival);
@@ -2159,8 +2187,13 @@ static void parse_primary(UComp *c) {
             }
 
             int nargs = 0;
+            const UFuncSig *callee_sig = &c->func_sigs[find_or_add_func(c, name, true)];
             while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !c->err) {
-                parse_expr(c);
+                int64_t f64_bits;
+                bool wants_f64 = callee_sig->has_sig && nargs < callee_sig->param_count &&
+                                 callee_sig->param_kinds[nargs] == UARG_F64;
+                if (wants_f64 && parse_float_literal_as_f64(c, &f64_bits)) emit_mov_rax_imm64(c, f64_bits);
+                else parse_expr(c);
                 emit_push_reg(c, GPR_RAX);
                 nargs++;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);

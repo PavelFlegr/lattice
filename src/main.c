@@ -20,7 +20,7 @@ static void print_usage(void) {
         "  lattice build-sys <file.lat> -o <out.o>\n"
         "  lattice compile <file.lat> -o <out_exe_or_o> [--freestanding] [--target=win64] [--sanitize] [--direct-elf]\n"
         "  lattice fuzz-ssa [--iters N] [--seed S]\n"
-        "  lattice bindgen <header.h> [-o <out.lat>]\n"
+        "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp]\n"
         "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
         "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n");
 }
@@ -531,10 +531,32 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "bindgen") == 0) {
         if (argc < 3) { print_usage(); return 1; }
         const char *out_p = NULL;
+        /* Preprocessor flags are passed through verbatim; at most every argument is one */
+        const char **cpp_args = (const char **)calloc((size_t)argc, sizeof(char *));
+        if (!cpp_args) { fprintf(stderr, "bindgen error: out of memory\n"); return 1; }
+        BgOptions opts = { true, cpp_args, 0 };
         for (int i = 3; i < argc; i++) {
-            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out_p = argv[++i];
+            const char *a = argv[i];
+            bool takes_value = strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
+                               strcmp(a, "-isystem") == 0 || strcmp(a, "-include") == 0;
+            if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+                out_p = argv[++i];
+            } else if (strcmp(a, "--no-cpp") == 0) {
+                opts.use_preprocessor = false;
+            } else if (takes_value && i + 1 < argc) {
+                cpp_args[opts.cpp_arg_count++] = a;
+                cpp_args[opts.cpp_arg_count++] = argv[++i];
+            } else if (strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0) {
+                cpp_args[opts.cpp_arg_count++] = a;
+            } else {
+                fprintf(stderr, "bindgen error: unknown option '%s'\n", a);
+                free(cpp_args);
+                return 1;
+            }
         }
-        return lat_cmd_bindgen(argv[2], out_p);
+        int rc = lat_cmd_bindgen(argv[2], out_p, &opts);
+        free(cpp_args);
+        return rc;
     }
     const FileCommand *fc = find_file_command(cmd);
     if (!fc) {

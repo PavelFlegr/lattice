@@ -85,6 +85,11 @@ void ssa_free_compiled(SsaCompiled *c);
 int ssa_run_fuzzer(int num_progs, uint64_t seed);
 
 /* C header binding generator (cbindgen.c) */
-int lat_cmd_bindgen(const char *header_path, const char *out_path);
+typedef struct {
+    bool use_preprocessor;          /* run `$CC -E` first (default); --no-cpp turns it off */
+    const char *const *cpp_args;    /* -I/-D/-U/-isystem/-include flags passed through */
+    int cpp_arg_count;
+} BgOptions;
+int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptions *opts);
 
 #endif /* LATTICE_SSA_H */
