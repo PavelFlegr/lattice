@@ -323,6 +323,7 @@ bool lat_emit_ptx_gemm_fp8(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_rmsnorm(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_softmax(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len);
+bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_flash_attn(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len);
 bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);
