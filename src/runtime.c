@@ -57,14 +57,17 @@ static float test_scalar_value(int slot) {
 }
 
 /* What storing v to a field of type t and reading it back yields: NaN -> 0, saturate to the
- * type's range, round to nearest-even. Matches the x64 (float-domain clamp + vcvtps2dq) and
- * NEON (fcvtn[su] + saturating narrow) narrowing stores. */
+ * type's range, round to nearest-even. This is true saturation: an i32 store of anything >= 2^31
+ * holds INT32_MAX, which reads back as 2^31 (the top of lat_field_type_range), so clamping in f32
+ * is exact. Matches the x64 (float-domain clamp + vcvtps2dq + overflow-lane fixup), NEON
+ * (fcvtn[su] + saturating narrow) and GPU narrowing stores bit for bit. */
 static float round_saturate_to_field_type(float v, LatScalarType t) {
     if (t == LAT_TYPE_F32) return v;
     if (isnan(v)) return 0.0f;
     float lo, hi;
     lat_field_type_range(t, &lo, &hi);
-    return rintf(fminf(fmaxf(v, lo), hi));
+    float r = rintf(fminf(fmaxf(v, lo), hi));
+    return (r == 0.0f) ? 0.0f : r;  /* an integer 0 reads back as +0, never rintf's -0 */
 }
 
 static float reduce_identity(LatReduceOp op) {
@@ -555,9 +558,11 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
                         else if (ft == LAT_TYPE_I32) { int32_t x; memcpy(&x, pbyte, 4); act = (float)x; }
                         else { memcpy(&act, pbyte, 4); }
                     }
-                    double field_tol = (ft != LAT_TYPE_F32) ? 0.5 : tol;
                     track_error(out, exp, act);
-                    if (!values_match(exp, act, field_tol)) {
+                    /* Integer fields must hold exactly round_saturate_to_field_type's value
+                     * (every backend saturates i32 at +-2^31 the same way), so no tolerance */
+                    bool ok = (ft != LAT_TYPE_F32) ? (exp == act) : values_match(exp, act, tol);
+                    if (!ok) {
                         out->passed = false;
                         out->fail_table = p;
                         out->fail_field = f;

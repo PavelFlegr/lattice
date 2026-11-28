@@ -391,8 +391,9 @@ static void emit_vcvtdq2ps(CodeBuf *cb, int dst, int src, bool avx2) {
 }
 
 /* dst = src with NaN -> 0 and clamped to the integer field type's range, still as f32 (dst != src).
- * vcvtps2dq/vcvtss2si turn NaN and anything >= 2^31 into 0x80000000, which the later integer
- * packs would then saturate the wrong way; clamping first matches the NEON fcvtn[su] stores. */
+ * vcvtps2dq turns NaN and anything >= 2^31 into 0x80000000, which the later integer packs would
+ * then saturate the wrong way; clamping first matches the NEON fcvtn[su] stores. The i32 range
+ * tops out at 2^31 itself, which still overflows: see emit_cvt_saturated_i32. */
 static void emit_saturate_to_field_range(CodeBuf *cb, int dst, int src, LatScalarType ftype, bool avx2) {
     float lo, hi;
     lat_field_type_range(ftype, &lo, &hi);
@@ -402,12 +403,32 @@ static void emit_saturate_to_field_range(CodeBuf *cb, int dst, int src, LatScala
     emit_vbinop_cpool(cb, 0x5D /* vminps */, dst, dst, add_const_splat8_f32(cb, hi), avx2);
 }
 
-/* eax = (int32)round(saturate(xmm_src)) for scalar narrowing stores (clobbers xmm15) */
+/* In place: f32 lanes of reg, already saturated to the i32 range [-2^31, 2^31], -> i32 lanes with
+ * true saturation (round to nearest-even). vcvtps2dq gives 0x80000000 for the +2^31 lanes, but
+ * those must hold INT32_MAX = 0x7FFFFFFF = 0x80000000 ^ 0xFFFFFFFF, so XOR them with an
+ * all-ones compare mask. -2^31 converts exactly. Clobbers tmp (tmp != reg). The 128-bit forms
+ * used when !avx2 also serve the scalar paths: lane 0 carries the value. */
+static void emit_cvt_saturated_i32(CodeBuf *cb, int reg, int tmp, bool avx2) {
+    int c_2p31 = add_const_splat8_f32(cb, 2147483648.0f);
+    /* vcmpps tmp, reg, [r11 + c_2p31*4], EQ_OQ (all-ones exactly in the +2^31 lanes) */
+    emit_vex3(cb, tmp, 0, R11, 1, 0, reg, avx2 ? 1 : 0, 0);
+    emit8(cb, 0xC2);
+    emit_modrm_base_disp32(cb, tmp, R11, c_2p31 * 4);
+    emit8(cb, 0x00);
+    emit_vcvtps2dq(cb, reg, reg, avx2);
+    emit_vbitop(cb, 0x57 /* vxorps */, reg, reg, tmp, avx2);
+}
+
+/* eax = (int32)round(saturate(xmm_src)) for scalar narrowing stores (clobbers xmm15, and xmm14
+ * for i32). Uses the packed conversion rather than vcvtss2si (which also returns 0x80000000 on
+ * overflow) so the i32 fixup is shared with the vector stores. */
 static void emit_scalar_saturating_cvt_eax(CodeBuf *cb, int src, LatScalarType ftype) {
     emit_saturate_to_field_range(cb, 15, src, ftype, false);
-    /* vcvtss2si eax, xmm15 (VEX.LIG.F3.0F.W0 2D) */
-    emit_vex3(cb, RAX, 0, 15, 1, 0, 0, 0, 2);
-    emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (15 & 7)));
+    if (ftype == LAT_TYPE_I32) emit_cvt_saturated_i32(cb, 15, 14, false);
+    else emit_vcvtps2dq(cb, 15, 15, false);
+    /* vmovd eax, xmm15 (VEX.128.66.0F.W0 7E /r) */
+    emit_vex3(cb, 15, 0, RAX, 1, 0, 0, 0, 1);
+    emit8(cb, 0x7E); emit8(cb, (uint8_t)(0xC0 | ((15 & 7) << 3) | (RAX & 7)));
 }
 
 /* Saturating pack stores: f32 -> clamped u8 [0..255] or u16 [0..65535] (clobbers ymm15/rax/rcx) */
@@ -518,10 +539,11 @@ static void emit_vstore_f32_i16(CodeBuf *cb, int base, int index, int32_t disp, 
     }
 }
 
+/* Saturating i32 store (clobbers ymm14/ymm15/rcx; src may be ymm14, it is read first) */
 static void emit_vstore_f32_i32(CodeBuf *cb, int base, int index, int32_t disp, int src, bool avx2) {
     if (avx2) {
         emit_saturate_to_field_range(cb, 15, src, LAT_TYPE_I32, true);
-        emit_vcvtps2dq(cb, 15, 15, true);
+        emit_cvt_saturated_i32(cb, 15, 14, true);
         /* vmovdqu ymmword [base + index*4 + disp], ymm15 (VEX.256.F3.0F.WIG 7F) */
         emit_vex3(cb, 15, index, base, 1, 0, 0, 1, 2);
         emit8(cb, 0x7F);
@@ -1270,11 +1292,16 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
             break;
         }
         case LAT_OP_ROUND_SAT: {
-            /* Same saturate + round-to-nearest-even as the narrowing store, then back to f32 */
+            /* Same saturate + round-to-nearest-even as the narrowing store, then back to f32
+             * (an i32 INT32_MAX lane widens to 2^31, matching the reload). work != s1 since
+             * the saturate reads s1 after writing work; tmp is whichever of ymm14/15 work is
+             * not, and only written once s1 has been consumed (s1 may be ymm14). */
+            LatScalarType ft = (LatScalarType)in->arg1;
             int s1 = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
             int work = (dst == s1) ? 15 : dst;
-            emit_saturate_to_field_range(cb, work, s1, (LatScalarType)in->arg1, avx2);
-            emit_vcvtps2dq(cb, work, work, avx2);
+            emit_saturate_to_field_range(cb, work, s1, ft, avx2);
+            if (ft == LAT_TYPE_I32) emit_cvt_saturated_i32(cb, work, (work == 14) ? 15 : 14, avx2);
+            else emit_vcvtps2dq(cb, work, work, avx2);
             emit_vcvtdq2ps(cb, dst, work, avx2);
             store_result(cb, low, i, dst, lane, avx2);
             break;

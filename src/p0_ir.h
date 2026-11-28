@@ -135,6 +135,10 @@ typedef struct {
     int64_t imm;          /* immediate / offset / bounds length / nargs */
     int32_t aux;          /* cc / label / elem_sz / sym_idx / fidx */
     int32_t call_args[8]; /* vregs for P0_CALL (up to 8 args) */
+    /* Source position for .debug_line: the statement this instruction was lowered from.
+     * src_line == 0 means "no position of its own"; the emitter keeps the previous one. */
+    int32_t src_line;
+    int32_t src_file;     /* index into the compiler's imported-file table (0 = main file) */
     bool    dead;
 } P0Inst;
 
@@ -147,6 +151,11 @@ typedef struct {
     int     stack_buf_bytes; /* extra stack space for local arrays/structs */
     bool    is_safe;
     bool    has_calls;
+    int     decl_line;    /* line of `fn name(`: the prologue is credited to it */
+    int     decl_file;
+    /* Position p0_emit stamps onto instructions that carry none (set by the lowerer per statement) */
+    int     cur_src_line;
+    int     cur_src_file;
     bool    emitted;
 
     P0Inst *insts;
@@ -169,6 +178,9 @@ typedef struct {
 
 /* Reloc callback for emitter so p0_x64.c stays decoupled from UComp internals */
 typedef void (*P0EmitRelocFn)(void *ctx, size_t text_off, int sym_idx, uint32_t rtype, int64_t addend);
+/* Line-table callback: code from text_off onward comes from (line, file). Called with
+ * non-decreasing text_off; NULL disables line recording. */
+typedef void (*P0EmitLineFn)(void *ctx, size_t text_off, int line, int file);
 
 typedef struct {
     uint8_t      **text;
@@ -176,6 +188,8 @@ typedef struct {
     size_t        *text_cap;
     void          *reloc_ctx;
     P0EmitRelocFn  add_reloc;
+    void          *line_ctx;
+    P0EmitLineFn   add_line;
     bool           return_thunk;
 } P0EmitTarget;
 

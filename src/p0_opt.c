@@ -44,6 +44,10 @@ int p0_emit(P0Func *fn, P0Inst in) {
         fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
     }
     in.dead = false;
+    if (in.src_line == 0) {
+        in.src_line = fn->cur_src_line;
+        in.src_file = fn->cur_src_file;
+    }
     fn->insts[fn->inst_count] = in;
     return fn->inst_count++;
 }
@@ -223,6 +227,13 @@ static void touched_free(P0TouchedSet *ts) {
     free(ts->in_set);
 }
 
+/* Give a synthesized instruction the source position of the one it stands in for */
+static P0Inst p0_at_src_of(P0Inst in, const P0Inst *origin) {
+    in.src_line = origin->src_line;
+    in.src_file = origin->src_file;
+    return in;
+}
+
 /* ============================================================================
  * Pass 1: IR-Level Function Inlining
  * ============================================================================ */
@@ -288,7 +299,8 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                             P0Inst mv = {0};
                             mv.op = P0_MOV; mv.dst = ci.dst; mv.src0 = in.call_args[p];
                             mv.src1 = -1; mv.src2 = -1;
-                            PUSH_OUT(mv);
+                            /* Argument moves happen at the call site */
+                            PUSH_OUT(p0_at_src_of(mv, &in));
                         } else if (ci.op == P0_RET) {
                             if (in.dst >= 0) {
                                 P0Inst mv = {0};
@@ -298,7 +310,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                                 } else {
                                     mv.op = P0_CONST; mv.dst = in.dst; mv.src0 = -1; mv.imm = 0;
                                 }
-                                PUSH_OUT(mv);
+                                PUSH_OUT(p0_at_src_of(mv, &ci));
                             }
                             /* Skip trailing jump if this is the very last instruction of callee */
                             bool is_last = true;
@@ -309,7 +321,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                                 P0Inst br = {0};
                                 br.op = P0_BR; br.dst = -1; br.src0 = -1; br.src1 = -1; br.src2 = -1;
                                 br.aux = ret_lbl;
-                                PUSH_OUT(br);
+                                PUSH_OUT(p0_at_src_of(br, &ci));
                                 need_ret_lbl = true;
                             }
                         } else {
@@ -324,13 +336,13 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                     if (falls_off && in.dst >= 0) {
                         P0Inst z = {0};
                         z.op = P0_CONST; z.dst = in.dst; z.src0 = -1; z.src1 = -1; z.src2 = -1; z.imm = 0;
-                        PUSH_OUT(z);
+                        PUSH_OUT(p0_at_src_of(z, &in));
                     }
                     if (need_ret_lbl) {
                         P0Inst lb = {0};
                         lb.op = P0_LABEL; lb.dst = -1; lb.src0 = -1; lb.src1 = -1; lb.src2 = -1;
                         lb.aux = ret_lbl;
-                        PUSH_OUT(lb);
+                        PUSH_OUT(p0_at_src_of(lb, &in));
                     }
                     changed = true;
                     continue;
@@ -1058,15 +1070,18 @@ static void p0_pass_unroll4(P0Func *fn) {
     for (int i = 0; i < loop.hdr; i++) out[oc++] = fn->insts[i];
 
     /* Compute limit - 3 once in the preheader (imm32 limit folds; a vreg limit is guarded) */
+    /* The guard and unrolled-loop header are part of evaluating the loop condition */
     if (cond.op == P0_CBR_CMP_IMM) {
-        out[oc++] = p0_make_inst(P0_CONST, lim_m3, -1, -1, cond.imm - 3, 0);
+        out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, lim_m3, -1, -1, cond.imm - 3, 0), &cond);
     } else {
-        out[oc++] = p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, 3, p0_cbr_aux(P0_CC_LT, tail_lbl));
-        out[oc++] = p0_make_inst(P0_SUB_IMM, lim_m3, cond.src1, -1, 3, 0);
+        out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, 3,
+                                              p0_cbr_aux(P0_CC_LT, tail_lbl)), &cond);
+        out[oc++] = p0_at_src_of(p0_make_inst(P0_SUB_IMM, lim_m3, cond.src1, -1, 3, 0), &cond);
     }
 
-    out[oc++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, u4_lbl);
-    out[oc++] = p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m3, 0, p0_cbr_aux(P0_CC_GE, tail_lbl));
+    out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, u4_lbl), &cond);
+    out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m3, 0,
+                                          p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
 
     /* 4 copies of body, remapping non-local temp vregs cleanly per copy */
     int old_nv = fn->vreg_count;
@@ -1089,7 +1104,7 @@ static void p0_pass_unroll4(P0Func *fn) {
     }
     free(vmap);
 
-    out[oc++] = p0_make_inst(P0_BR, -1, -1, -1, 0, u4_lbl);
+    out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, u4_lbl), &fn->insts[loop.back]);
 
     /* Original scalar tail loop + rest of function */
     for (int i = loop.hdr; i < fn->inst_count; i++) out[oc++] = fn->insts[i];

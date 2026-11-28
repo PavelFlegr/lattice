@@ -66,6 +66,14 @@ typedef enum {
     UTOK_BANG, UTOK_TILDE, UTOK_AT,
 } UTokKind;
 
+/* One table/kernel/plan item copied into the Plane 1/2 buffer: maps buffer lines
+ * back to the file and line the item was written at. */
+typedef struct {
+    int buf_line;   /* 1-based line in plane12_src where the item starts */
+    int src_line;   /* line of the item's keyword in its source file */
+    char *file;     /* source file path as passed to the compiler / import */
+} UPlane12Segment;
+
 typedef struct {
     UTokKind kind;
     char text[256];
@@ -210,18 +218,22 @@ typedef struct {
     bool safe_default;
     bool fn_is_safe;
 
-    /* DWARF .debug_line table */
+    /* DWARF .debug_line table, sorted by text_offset. Direct-path functions append rows
+     * while they are parsed; Plane-0 IR functions append theirs when emitted after
+     * parsing, at higher offsets, so appending keeps the table sorted. */
     LatLineEntry *lines;
     int line_count;
     int line_cap;
-    int last_recorded_line;
     int cur_file_index;
-    int last_recorded_file;
 
     /* Collected Plane 1/2 source chunks (table/kernel/plan) compiled into the same .o */
     char *plane12_src;
     size_t plane12_len;
     size_t plane12_cap;
+    int plane12_lines;              /* '\n' count in plane12_src */
+    UPlane12Segment *plane12_segs;  /* where each chunk came from, for diagnostics */
+    int plane12_seg_count;
+    int plane12_seg_cap;
 
     /* Deduplicated imports */
     char (*imported)[512];
@@ -619,18 +631,63 @@ static void emit_epilogue(UComp *c) {
     emit_ret_or_thunk(c);
 }
 
-/* Append Plane 1/2 source chunk (table/kernel/plan) for unified lowering */
-static void append_plane12(UComp *c, const char *start, size_t len) {
-    size_t need = len + 2;
+static void record_plane12_segment(UComp *c, int src_line) {
+    if (c->plane12_seg_count >= c->plane12_seg_cap) {
+        c->plane12_seg_cap = c->plane12_seg_cap ? c->plane12_seg_cap * 2 : 16;
+        c->plane12_segs = (UPlane12Segment *)realloc(c->plane12_segs,
+                                                     (size_t)c->plane12_seg_cap * sizeof(UPlane12Segment));
+    }
+    UPlane12Segment *seg = &c->plane12_segs[c->plane12_seg_count++];
+    seg->buf_line = c->plane12_lines + 1;
+    seg->src_line = src_line;
+    seg->file = strdup(c->cur_file);
+}
+
+/*
+ * Append a Plane 1/2 source chunk (table/kernel/plan) for unified lowering.
+ * Items from every file land in one buffer parsed after Plane 0, so each chunk is
+ * recorded as a segment for mapping diagnostics back, and its first line is indented
+ * by the keyword's original column so reported columns match the source too.
+ */
+static void append_plane12(UComp *c, const char *start, size_t len, int src_line, size_t src_col) {
+    record_plane12_segment(c, src_line);
+    size_t need = src_col + len + 2;
     if (c->plane12_len + need > c->plane12_cap) {
         c->plane12_cap = c->plane12_cap ? c->plane12_cap * 2 : 4096;
         while (c->plane12_cap < c->plane12_len + need) c->plane12_cap *= 2;
         c->plane12_src = (char *)realloc(c->plane12_src, c->plane12_cap);
     }
+    memset(c->plane12_src + c->plane12_len, ' ', src_col);
+    c->plane12_len += src_col;
     memcpy(c->plane12_src + c->plane12_len, start, len);
     c->plane12_len += len;
     c->plane12_src[c->plane12_len++] = '\n';
     c->plane12_src[c->plane12_len] = '\0';
+    for (size_t i = 0; i < len; i++) {
+        if (start[i] == '\n') c->plane12_lines++;
+    }
+    c->plane12_lines++;
+}
+
+/* Report a Plane 1/2 diagnostic at the file and line the offending item came from */
+static void report_plane12_diag(const UComp *c, const char *main_path, const LatDiag *d) {
+    const UPlane12Segment *seg = NULL;
+    for (int i = 0; i < c->plane12_seg_count && c->plane12_segs[i].buf_line <= d->line; i++) {
+        seg = &c->plane12_segs[i];
+    }
+    if (!seg) {
+        fprintf(stderr, "%s: error: %s\n", main_path, d->message);
+        return;
+    }
+    fprintf(stderr, "%s:%d:%d: error: %s\n", seg->file,
+            seg->src_line + (d->line - seg->buf_line), d->col, d->message);
+}
+
+static void free_plane12_segments(UComp *c) {
+    for (int i = 0; i < c->plane12_seg_count; i++) free(c->plane12_segs[i].file);
+    free(c->plane12_segs);
+    c->plane12_segs = NULL;
+    c->plane12_seg_count = 0;
 }
 
 /* Lexer */
@@ -1138,18 +1195,35 @@ static bool try_eval_simple_into_rcx(UComp *c) {
     return false;
 }
 
-static void record_line(UComp *c) {
-    if (c->line <= 0 || (c->line == c->last_recorded_line && c->cur_file_index == c->last_recorded_file)) return;
+/* Map code from text_offset onward to (line, file_index); offsets must not decrease.
+ * Line 0 is DWARF's "no source line", used for code that is not Plane-0 source. */
+static void append_line_entry(UComp *c, size_t text_offset, int line, int file_index) {
+    if (line < 0) return;
+    /* A row that covered no bytes (statement without code) is superseded by this one */
+    if (c->line_count > 0 && c->lines[c->line_count - 1].text_offset == text_offset) c->line_count--;
+    if (c->line_count > 0) {
+        const LatLineEntry *prev = &c->lines[c->line_count - 1];
+        if (prev->line == line && prev->file_index == file_index) return;
+    }
     if (c->line_count >= c->line_cap) {
         c->line_cap = c->line_cap ? c->line_cap * 2 : 256;
         c->lines = (LatLineEntry *)realloc(c->lines, (size_t)c->line_cap * sizeof(LatLineEntry));
     }
-    c->lines[c->line_count].text_offset = c->text_len;
-    c->lines[c->line_count].line = c->line;
-    c->lines[c->line_count].file_index = c->cur_file_index;
+    c->lines[c->line_count].text_offset = text_offset;
+    c->lines[c->line_count].line = line;
+    c->lines[c->line_count].file_index = file_index;
     c->line_count++;
-    c->last_recorded_line = c->line;
-    c->last_recorded_file = c->cur_file_index;
+}
+
+/* Direct path: the code emitted next comes from the current source line */
+static void record_line(UComp *c) {
+    if (c->line > 0) append_line_entry(c, c->text_len, c->line, c->cur_file_index);
+}
+
+/* Code appended from here on (Plane 1/2 plans) has no Plane-0 source line; without this
+ * row it would be attributed to the last function's last statement. */
+static void end_plane0_line_coverage(UComp *c) {
+    if (c->line_count > 0) append_line_entry(c, c->text_len, 0, 0);
 }
 
 /* Emit inline null-pointer sanitizer check on rax when --sanitize is active */
@@ -3634,7 +3708,9 @@ static int32_t p0b_expr(P0Build *b) {
 
 static void p0b_block(P0Build *b);
 
-static void p0b_stmt(P0Build *b) {
+static void p0b_stmt(P0Build *b);
+
+static void p0b_stmt_inner(P0Build *b) {
     UComp *c = b->c;
     if (b->abort || ++b->depth > 128) { b->abort = true; return; }
 
@@ -3931,6 +4007,22 @@ static void p0b_stmt(P0Build *b) {
     b->depth--;
 }
 
+/*
+ * Lower one statement with its instructions stamped with the statement's source line.
+ * The enclosing statement's line is restored afterwards so code an outer statement
+ * emits after a nested block (loop back-edges, join labels) is credited to the outer
+ * statement, not to the last nested one.
+ */
+static void p0b_stmt(P0Build *b) {
+    int outer_line = b->fn->cur_src_line;
+    int outer_file = b->fn->cur_src_file;
+    b->fn->cur_src_line = b->c->cur.line;
+    b->fn->cur_src_file = b->c->cur_file_index;
+    p0b_stmt_inner(b);
+    b->fn->cur_src_line = outer_line;
+    b->fn->cur_src_file = outer_file;
+}
+
 static void p0b_block(P0Build *b) {
     UComp *c = b->c;
     if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; return; }
@@ -3949,7 +4041,7 @@ static void p0b_block(P0Build *b) {
  * for it; larger functions take the direct path, which has no such limit. */
 #define P0_MAX_LOWERED_LABELS (0xFFFF - 16384)
 
-static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx,
+static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx, int decl_line,
                                   char param_names[][64], const int *param_structs, int param_count) {
     if (c->win64 || c->sanitize || c->return_thunk || c->no_red_zone || c->mcmodel_kernel || param_count > 16) {
         return NULL;
@@ -3958,6 +4050,10 @@ static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx,
     int saved_fcnt = c->func_count;
     P0Func *fn = p0_func_new(name, fidx, param_count, c->fn_is_safe);
     if (!fn) return NULL;
+    fn->decl_line = decl_line;
+    fn->decl_file = c->cur_file_index;
+    fn->cur_src_line = decl_line;
+    fn->cur_src_file = c->cur_file_index;
 
     P0Build b;
     memset(&b, 0, sizeof(b));
@@ -3985,8 +4081,13 @@ static void p0_reloc_cb(void *ctx, size_t text_off, int sym_idx, uint32_t rtype,
     add_reloc((UComp *)ctx, text_off, sym_idx, rtype, addend);
 }
 
+static void p0_line_cb(void *ctx, size_t text_off, int line, int file) {
+    append_line_entry((UComp *)ctx, text_off, line, file);
+}
+
 static void parse_fn(UComp *c) {
     char name[64];
+    int decl_line = c->cur.line;
     copy_str64(name, c->cur.text);
     expect_tok(c, UTOK_IDENT, "expected function name");
     expect_tok(c, UTOK_LPAREN, "expected '('");
@@ -3994,9 +4095,6 @@ static void parse_fn(UComp *c) {
     int fidx = find_or_add_func(c, name, false);
     c->funcs[fidx].is_extern = false;
     c->funcs[fidx].offset = c->text_len;
-    /* Credit the prologue to this function's line, not the previous function's last statement. */
-    c->last_recorded_line = 0;
-    record_line(c);
 
     c->local_count = 0;
     c->stack_local_count = 0;
@@ -4022,11 +4120,14 @@ static void parse_fn(UComp *c) {
     expect_tok(c, UTOK_RPAREN, "expected ')'");
 
     /* Route eligible Plane-0 functions through the optimizing IR + linear-scan regalloc backend */
-    P0Func *p0_fn = try_lower_fn_to_p0(c, name, fidx, param_names, param_structs, param_count);
+    P0Func *p0_fn = try_lower_fn_to_p0(c, name, fidx, decl_line, param_names, param_structs, param_count);
     if (p0_fn) {
         p0_mod_add(&c->p0_mod, p0_fn);
         return;
     }
+
+    /* Credit the prologue to this function's line, not the previous function's last statement. */
+    append_line_entry(c, c->text_len, decl_line, c->cur_file_index);
 
     /* Pre-scan body to pick optimal register pool & minimal prologue! */
     bool is_leaf = false, has_stack_buf = false, has_cf = false;
@@ -4118,7 +4219,7 @@ static void parse_fn(UComp *c) {
 }
 
 /* Capture raw balanced-brace block for Plane 1/2 (`table`, `kernel`, `plan`) */
-static void capture_plane12_item(UComp *c, size_t kw_start) {
+static void capture_plane12_item(UComp *c, size_t kw_start, int kw_line) {
     /* Advance until matching '}' */
     while (c->cur.kind != UTOK_LBRACE && c->cur.kind != UTOK_EOF) next_tok(c);
     if (c->cur.kind == UTOK_LBRACE) {
@@ -4134,7 +4235,9 @@ static void capture_plane12_item(UComp *c, size_t kw_start) {
     size_t end = c->pos;
     /* Trim back to the last '}' */
     while (end > kw_start && c->src[end - 1] != '}') end--;
-    append_plane12(c, c->src + kw_start, end - kw_start);
+    size_t line_start = kw_start;
+    while (line_start > 0 && c->src[line_start - 1] != '\n') line_start--;
+    append_plane12(c, c->src + kw_start, end - kw_start, kw_line, kw_start - line_start);
 }
 
 static bool parse_file_into(UComp *c, const char *path) {
@@ -4216,6 +4319,7 @@ static bool parse_file_into(UComp *c, const char *path) {
 
     while (c->cur.kind != UTOK_EOF && !c->err) {
         size_t item_start = c->pos;
+        int item_line = c->cur.line;
         if (c->cur.kind == UTOK_IDENT) {
             /* Walk back to the start of the current identifier in src */
             size_t tlen = strlen(c->cur.text);
@@ -4424,7 +4528,7 @@ static bool parse_file_into(UComp *c, const char *path) {
             c->fn_is_safe = false;
         } else if (accept_kw(c, "table") || accept_kw(c, "kernel") ||
                    accept_kw(c, "pipeline") || accept_kw(c, "plan")) {
-            capture_plane12_item(c, item_start);
+            capture_plane12_item(c, item_start, item_line);
         } else {
             u_err(c, "expected import, const, struct, extern fn, @safe/@trusted/@system fn, fn, table, kernel, pipeline, or plan");
             break;
@@ -4543,7 +4647,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
 
     if (!parse_file_into(c, in_path)) {
         p0_mod_free(&c->p0_mod);
-        free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+        free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
         return false;
     }
 
@@ -4555,6 +4659,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         tgt.text_cap = &c->text_cap;
         tgt.reloc_ctx = c;
         tgt.add_reloc = p0_reloc_cb;
+        tgt.line_ctx = c;
+        tgt.add_line = p0_line_cb;
         tgt.return_thunk = c->return_thunk;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
@@ -4573,18 +4679,16 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     bool has_cuda_plans = false;
     bool has_par_plans = false;
     if (c->plane12_len > 0) {
+        end_plane0_line_coverage(c);
         if (c->no_sse) {
             fprintf(stderr, "error: Plane 1/2 SIMD/AVX2 plans forbidden under --no-sse\n");
-            free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+            free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
             return false;
         }
         LatModule *mod = (LatModule *)calloc(1, sizeof(LatModule));
         if (!lat_parse_source(c->plane12_src, in_path, mod) || !lat_verify_and_hash(mod)) {
-            for (int i = 0; i < mod->diag_count; i++) {
-                fprintf(stderr, "%s:%d: plane12 error: %s\n",
-                        in_path, mod->diags[i].line, mod->diags[i].message);
-            }
-            free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+            for (int i = 0; i < mod->diag_count; i++) report_plane12_diag(c, in_path, &mod->diags[i]);
+            free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
             return false;
         }
         for (int i = 0; i < mod->plan_count; i++) {
@@ -4593,7 +4697,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
             LatLowered low;
             if (!lat_lower_plan(mod, pl->kernel_idx, i, &low)) {
                 fprintf(stderr, "error: failed to lower plan '%s'\n", pl->name);
-                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
             }
             if (pl->target == LAT_TARGET_PTX && !c->freestanding && !c->win64) {
@@ -4602,7 +4706,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 size_t ptx_len = 0;
                 if (!lat_emit_ptx_mem(&low, &ptx_str, &ptx_len)) {
                     fprintf(stderr, "error: failed to emit PTX for plan '%s'\n", pl->name);
-                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                     return false;
                 }
                 size_t ptx_ro = add_rodata_str(c, ptx_str, ptx_len);
@@ -4623,7 +4727,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         uint32_t bit = 1u << fi;
                         if (meta.nbufs >= 64) {
                             fprintf(stderr, "error: GPU plan '%s' exceeds maximum 64 buffer arguments\n", pl->name);
-                            free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                            free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                             return false;
                         }
                         if (k->reads_mask[p] & bit)  meta.rmask |= (1ULL << meta.nbufs);
@@ -4640,7 +4744,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 }
                 if (k->scalar_param_count > 32) {
                     fprintf(stderr, "error: GPU plan '%s' exceeds maximum 32 scalar arguments\n", pl->name);
-                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                     return false;
                 }
                 meta.nsc = (uint32_t)k->scalar_param_count;
@@ -4683,7 +4787,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
             }
             if (c->win64) {
                 fprintf(stderr, "error: Plane 1/2 SIMD kernel plan '%s' is not yet supported under --target=win64\n", pl->name);
-                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
             }
             bool use_parallel = (pl->parallel > 1 && pl->block_size == 0 &&
@@ -4699,7 +4803,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
             LatCompiled comp;
             if (!lat_compile_x64_ex(&low, &comp, use_parallel)) {
                 fprintf(stderr, "error: failed to compile plan '%s'\n", pl->name);
-                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
             }
             /* Align .text to 16 bytes for AVX2 kernel entry */
@@ -5131,7 +5235,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     free(c->lines);
     free(c->text);
     free(c->rodata);
-    free(c->plane12_src);
+    free(c->plane12_src); free_plane12_segments(c);
     free(c);
     return ok;
 }

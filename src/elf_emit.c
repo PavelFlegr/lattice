@@ -155,7 +155,7 @@ static uint8_t *build_dwarf_debug_line(const LatElfObject *obj, size_t *out_len,
     uint64_t cur_file = 1;
     for (int i = 0; i < obj->line_count; i++) {
         const LatLineEntry *ln = &obj->lines[i];
-        if (ln->line <= 0) continue;
+        if (ln->line < 0) continue; /* line 0 = code without a source line */
         if (ln->text_offset < cur_addr) continue;
         uint64_t file = dwarf_file_number(obj, ln);
         if (file != cur_file) {

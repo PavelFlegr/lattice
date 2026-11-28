@@ -303,7 +303,7 @@ bool lat_verify_and_hash(LatModule *mod);
 bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLowered *out);
 const char *lat_op_name(LatOp op);
 const char *lat_reduce_name(LatReduceOp op);
-/* Saturation bounds of an integer field type, as f32 (i32 hi is the largest f32 below 2^31) */
+/* f32 range a saturating store + reload of the field type can produce (i32: [-2^31, 2^31]) */
 void lat_field_type_range(LatScalarType t, float *lo, float *hi);
 int lat_find_table(const LatModule *mod, const char *name);
 int lat_find_kernel(const LatModule *mod, const char *name);

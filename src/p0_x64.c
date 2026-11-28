@@ -392,10 +392,28 @@ static void emit_epilogue_p0(P0EmitTarget *t, bool no_frame, const int *saved, i
     eb(t, 0xC3); /* ret */
 }
 
+/* Tracks the last (line, file) reported to the line table so only changes are emitted */
+typedef struct {
+    int line;
+    int file;
+} P0LinePos;
+
+static void note_src_pos(P0EmitTarget *t, P0LinePos *last, int line, int file) {
+    if (!t->add_line || line <= 0) return;
+    if (line == last->line && file == last->file) return;
+    t->add_line(t->line_ctx, *t->text_len, line, file);
+    last->line = line;
+    last->file = file;
+}
+
 bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size) {
     /* Align function entry to 16 bytes */
     while (*t->text_len & 15) eb(t, 0x90);
     size_t fn_start = *t->text_len;
+    /* Prologue and parameter moves belong to the `fn` line (gdb's prologue skip relies on
+     * the body starting a new row). */
+    P0LinePos last_pos = {0, -1};
+    note_src_pos(t, &last_pos, fn->decl_line, fn->decl_file);
 
     int saved[5];
     int callee_cnt = 0;
@@ -495,6 +513,8 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
         const P0Inst *in = &fn->insts[i];
         if (in->dead || in->op == P0_NOP || in->op == P0_PARAM) continue;
         last_was_ret = false;
+        /* Labels emit no bytes; the instruction after them carries the row */
+        if (in->op != P0_LABEL) note_src_pos(t, &last_pos, in->src_line, in->src_file);
 
         switch (in->op) {
             case P0_LABEL:

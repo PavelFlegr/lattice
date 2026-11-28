@@ -125,12 +125,17 @@ static void verify_block_plan(LatModule *mod, const LatPlan *pl, const LatKernel
     }
 }
 
+/* The f32 values a saturating store + reload of the field can produce. For i32 the top is
+ * 2^31, not INT32_MAX: storing anything >= 2^31 yields 2147483647, which reads back as the
+ * nearest f32, 2^31. Clamping to this range and then rounding gives the reloaded value exactly;
+ * backends converting the clamped value to i32 must handle the 2^31 lane themselves, since it
+ * overflows the conversion (x64 cvtps2dq returns 0x80000000 there). */
 void lat_field_type_range(LatScalarType t, float *lo, float *hi) {
     switch (t) {
         case LAT_TYPE_U8:  *lo = 0.0f;           *hi = 255.0f;        return;
         case LAT_TYPE_U16: *lo = 0.0f;           *hi = 65535.0f;      return;
         case LAT_TYPE_I16: *lo = -32768.0f;      *hi = 32767.0f;      return;
-        case LAT_TYPE_I32: *lo = -2147483648.0f; *hi = 2147483520.0f; return;
+        case LAT_TYPE_I32: *lo = -2147483648.0f; *hi = 2147483648.0f; return;
         case LAT_TYPE_F32: break;
     }
     *lo = -FLT_MAX;

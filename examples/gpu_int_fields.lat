@@ -1,0 +1,72 @@
+# Non-f32 table fields (u8 / u16 / i16 / i32) on the SPIR-V and text shader targets.
+# Loads widen to f32; stores do NaN -> 0, saturate to the field range, round half to even
+# (the same values as the CPU backends and the PTX cvt.rni.sat stores).
+#
+#   lattice diff-test examples/gpu_int_fields.lat mix_cpu
+#   lattice build examples/gpu_int_fields.lat mix_spv -o /tmp/mix.spv && lattice spirv-dis /tmp/mix.spv
+#   lattice build examples/gpu_int_fields.lat mix_wgsl -o /tmp/mix.wgsl
+#
+# See README "Language Notes & Limits" for the per-target buffer layout and device requirements.
+
+table Mixed {
+    a8: u8
+    b16: u16
+    c16: i16
+    d32: i32
+    o8: u8
+    o16: u16
+    os16: i16
+    o32: i32
+    f: f32
+}
+
+# Every integer field read and written; the reads of o8/os16 and the store to the same field
+# exercise read-modify-write of a packed word on WGSL/HLSL.
+kernel mix_int(m: table Mixed, gain: f32, bias: f32) {
+    m.o8 = m.a8 * gain + bias + m.o8
+    m.o16 = m.b16 * gain - bias
+    m.os16 = m.c16 * gain + bias - m.os16
+    m.o32 = m.d32 * gain + bias
+    m.f = m.a8 + m.b16 + m.c16 + m.d32
+}
+
+plan mix_cpu  for mix_int { layout m = soa  vectorize = avx2  fma = off }
+plan mix_spv  for mix_int { target = spirv_compute  workgroup = 64  fma = off }
+plan mix_wgsl for mix_int { target = wgsl_compute   workgroup = 64  fma = off }
+plan mix_glsl for mix_int { target = glsl_compute   workgroup = 64  fma = off }
+plan mix_msl  for mix_int { target = msl_compute    workgroup = 64  fma = off }
+plan mix_hlsl for mix_int { target = hlsl_compute   workgroup = 64  fma = off }
+
+# Graphics stages: integer fields are 32-bit integer vertex attributes / varyings / colour
+# targets (flat-interpolated); fields 0..3 land in gl_Position / colour 0 as floats.
+table PixIn  { r8: u8, g16: u16, b16s: i16, id: i32 }
+table PixOut { r: u8, g: u16, b: i16, a: f32, tag: i32, lum: u8 }
+
+kernel pix_vert(i: table PixIn, o: table PixOut, k: f32) {
+    o.r = i.r8 * k
+    o.g = i.g16
+    o.b = i.b16s
+    o.a = 1.0
+    o.tag = i.id + 1.0
+    o.lum = i.r8 * 0.5 + i.g16 * 0.25
+}
+
+kernel pix_frag(i: table PixIn, o: table PixOut, k: f32) {
+    o.r = i.r8 * k
+    o.g = i.g16 * k
+    o.b = i.b16s
+    o.a = 1.0
+    o.tag = i.id
+    o.lum = i.r8 * 0.5 + i.g16 * 0.25
+}
+
+plan pix_vert_spv  for pix_vert { target = spirv_vertex }
+plan pix_vert_wgsl for pix_vert { target = wgsl_vertex }
+plan pix_vert_glsl for pix_vert { target = glsl_vertex }
+plan pix_vert_msl  for pix_vert { target = msl_vertex }
+plan pix_vert_hlsl for pix_vert { target = hlsl_vertex }
+plan pix_frag_spv  for pix_frag { target = spirv_fragment }
+plan pix_frag_wgsl for pix_frag { target = wgsl_fragment }
+plan pix_frag_glsl for pix_frag { target = glsl_fragment }
+plan pix_frag_msl  for pix_frag { target = msl_fragment }
+plan pix_frag_hlsl for pix_frag { target = hlsl_fragment }
