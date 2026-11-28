@@ -72,6 +72,13 @@ typedef enum {
     P0_F32_NEG,     /* dst = src0 ^ 0x80000000 (32-bit zero-extended) */
     P0_F32_FROM_INT,/* dst = f32_from_int(src0) */
     P0_F32_TO_INT,  /* dst = f32_to_int(src0) */
+    P0_VF32_LOAD_IDX,  /* dst(ymm) = vmovups [src0 + src1*4 + disp] */
+    P0_VF32_STORE_IDX, /* vmovups [src0 + src1*4 + disp] = src2(ymm) */
+    P0_VF32_SPLAT,     /* dst(ymm) = vbroadcastss(src0) */
+    P0_VF32_ADD,       /* dst(ymm) = vaddps(src0, src1) */
+    P0_VF32_SUB,       /* dst(ymm) = vsubps(src0, src1) */
+    P0_VF32_MUL,       /* dst(ymm) = vmulps(src0, src1) */
+    P0_VF32_DIV,       /* dst(ymm) = vdivps(src0, src1) */
     P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */
     P0_LOAD16,      /* dst = *(uint16_t*)(src0 + imm) */
     P0_LOAD32,      /* dst = *(uint32_t*)(src0 + imm) */

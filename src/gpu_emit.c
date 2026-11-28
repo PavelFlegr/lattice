@@ -1469,10 +1469,10 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         "    .param .u32 p_N,\n"
         "    .param .u32 p_K%s\n"
         ")\n.maxntid 256, 1, 1\n{\n"
-        "    .shared .align 16 .b8 smem_A[16384];\n" /* 2 stages * 8192 B */
-        "    .shared .align 16 .b8 smem_B[16384];\n" /* 2 stages * 8192 B */
+        "    .shared .align 16 .b8 smem_A[24576];\n" /* 3 stages * 8192 B */
+        "    .shared .align 16 .b8 smem_B[24576];\n" /* 3 stages * 8192 B */
         "    .reg .pred %%p<14>;\n"
-        "    .reg .b32  %%r<48>;\n"
+        "    .reg .b32  %%r<49>;\n"
         "    .reg .b32  %%f8t<24>;\n"
         "    .reg .b16  %%h<4>;\n"
         "    .reg .b32  %%a<8>;\n"
@@ -1681,19 +1681,35 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    cp.async.cg.shared.global [%%rd19],        [%%rd16], 16;\n"
             "    cp.async.cg.shared.global [%%rd19 + 4096], [%%rd17], 16;\n"
             "    cp.async.commit_group;\n"
-            "    mov.u32 %%r15, 0; mov.u32 %%r34, 0;\n"
-            "L_%s_FLOOP:\n"
-            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r2;\n"
-            "    @!%%p6 bra L_%s_FWAIT0;\n"
+            "    setp.lt.u32 %%p6, %d, %%r2;\n"
+            "    @!%%p6 bra L_%s_FPRO_DONE;\n"
             "    add.u64 %%rd14, %%rd14, %%rd20; add.u64 %%rd15, %%rd15, %%rd20;\n"
             "    add.u64 %%rd16, %%rd16, %%rd21; add.u64 %%rd17, %%rd17, %%rd21;\n"
-            "    xor.b32 %%r17, %%r34, 1; shl.b32 %%r17, %%r17, 13; cvt.u64.u32 %%rd8, %%r17;\n"
+            "    cp.async.cg.shared.global [%%rd18 + 8192],  [%%rd14], 16;\n"
+            "    cp.async.cg.shared.global [%%rd18 + 12288], [%%rd15], 16;\n"
+            "    cp.async.cg.shared.global [%%rd19 + 8192],  [%%rd16], 16;\n"
+            "    cp.async.cg.shared.global [%%rd19 + 12288], [%%rd17], 16;\n"
+            "    cp.async.commit_group;\n"
+            "L_%s_FPRO_DONE:\n"
+            "    mov.u32 %%r15, 0; mov.u32 %%r34, 0; mov.u32 %%r48, 2;\n"
+            "L_%s_FLOOP:\n"
+            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r2;\n"
+            "    @!%%p6 bra L_%s_FWAIT_TAIL;\n"
+            "    add.u64 %%rd14, %%rd14, %%rd20; add.u64 %%rd15, %%rd15, %%rd20;\n"
+            "    add.u64 %%rd16, %%rd16, %%rd21; add.u64 %%rd17, %%rd17, %%rd21;\n"
+            "    shl.b32 %%r17, %%r48, 13; cvt.u64.u32 %%rd8, %%r17;\n"
             "    add.u64 %%rd5, %%rd18, %%rd8; add.u64 %%rd6, %%rd19, %%rd8;\n"
             "    cp.async.cg.shared.global [%%rd5],        [%%rd14], 16;\n"
             "    cp.async.cg.shared.global [%%rd5 + 4096], [%%rd15], 16;\n"
             "    cp.async.cg.shared.global [%%rd6],        [%%rd16], 16;\n"
             "    cp.async.cg.shared.global [%%rd6 + 4096], [%%rd17], 16;\n"
             "    cp.async.commit_group;\n"
+            "    add.u32 %%r48, %%r48, 1; setp.eq.u32 %%p7, %%r48, 3; selp.u32 %%r48, 0, %%r48, %%p7;\n"
+            "    cp.async.wait_group 2;\n"
+            "    bra L_%s_FCOMP;\n"
+            "L_%s_FWAIT_TAIL:\n"
+            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r2;\n"
+            "    @!%%p6 bra L_%s_FWAIT0;\n"
             "    cp.async.wait_group 1;\n"
             "    bra L_%s_FCOMP;\n"
             "L_%s_FWAIT0:\n"
@@ -1702,12 +1718,12 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    bar.sync 0;\n"
             "    shl.b32 %%r17, %%r34, 13; cvt.u64.u32 %%rd9, %%r17;\n"
             "    add.u64 %%rd10, %%rd3, %%rd9; add.u64 %%rd11, %%rd4, %%rd9;\n",
-            pfx, bk, pfx, pfx, pfx, pfx
+            bk, pfx, pfx, pfx, bk * 2, pfx, pfx, pfx, bk, pfx, pfx, pfx, pfx
         );
         emit_ptx_gemm_ldmatrix_mma(f, mma_op, trans_a && !is_fp8, trans_b && !is_fp8);
         fprintf(f,
             "    bar.sync 0;\n"
-            "    xor.b32 %%r34, %%r34, 1;\n"
+            "    add.u32 %%r34, %%r34, 1; setp.eq.u32 %%p7, %%r34, 3; selp.u32 %%r34, 0, %%r34, %%p7;\n"
             "    add.u32 %%r15, %%r15, %d;\n"
             "    setp.lt.u32 %%p0, %%r15, %%r2;\n"
             "    @%%p0 bra L_%s_FLOOP;\n"
@@ -3106,7 +3122,77 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         "    cvt.rn.satfinite.e4m3x2.f32 %%rs0, %%f5, %%f1;\n"
         "    cvt.u64.u32 %%rd7, %%r4; add.u64 %%rd7, %%rd1, %%rd7; st.global.u8 [%%rd7], %%rs0;\n"
         "    add.u32 %%r4, %%r4, %%r3; bra L_RL8_P2;\n"
-        "L_RL8_RET: ret;\n}\n"
+        "L_RL8_RET: ret;\n}\n\n"
+
+        /* 10. Fused ReLU^2 Backward + Dual-Output FP8 E4M3 Quantize (row-major + transposed) in 1 HBM read:
+         *     block=(32, 8, 1), grid=(ceil(cols/32), ceil(rows/32), 1), 32x33 padded SMEM tile.
+         *     If p_pre != 0: val = grad_out[r, c] * 2.0f * max(0.0f, pre[r, c])
+         *     If p_pre == 0: val = grad_out[r, c] (general f32 -> (fp8, fp8_T) dual quantizer!)
+         *     Writes q = e4m3(val / scale[0]) to p_out_fp8[r, c] (if != 0) AND p_out_fp8_T[c, r] (if != 0). */
+        ".visible .entry lat_relu2_bwd_fp8(\n"
+        "    .param .u64 p_out_fp8, .param .u64 p_out_fp8_t, .param .u64 p_scale,\n"
+        "    .param .u64 p_grad_out, .param .u64 p_pre,\n"
+        "    .param .u32 p_rows, .param .u32 p_cols\n"
+        ")\n{\n"
+        "    .shared .align 4 .b8 tile[1056];\n" /* 32 * 33 bytes */
+        "    .reg .pred %%p<7>;\n"
+        "    .reg .b16  %%rs0;\n"
+        "    .reg .b32  %%r<12>;\n"
+        "    .reg .b64  %%rd<10>;\n"
+        "    .reg .f32  %%f<6>;\n"
+        "    ld.param.u64 %%rd0, [p_out_fp8]; ld.param.u64 %%rd1, [p_out_fp8_t];\n"
+        "    ld.param.u64 %%rd2, [p_scale];   ld.param.u64 %%rd3, [p_grad_out];\n"
+        "    ld.param.u64 %%rd4, [p_pre];\n"
+        "    ld.param.u32 %%r0,  [p_rows];    ld.param.u32 %%r1,  [p_cols];\n"
+        "    setp.ne.u64 %%p3, %%rd0, 0;\n"  /* write row-major fp8? */
+        "    setp.ne.u64 %%p4, %%rd1, 0;\n"  /* write transposed fp8_T? */
+        "    setp.ne.u64 %%p5, %%rd4, 0;\n"  /* apply ReLU^2 backward derivative? */
+        "    ld.global.nc.f32 %%f0, [%%rd2]; max.f32 %%f0, %%f0, 0f2B8CBCCC; rcp.approx.f32 %%f1, %%f0;\n"
+        "    mov.f32 %%f5, 0f00000000;\n"
+        "    mov.u32 %%r2, %%tid.x; mov.u32 %%r3, %%tid.y;\n"
+        "    mov.u32 %%r4, %%ctaid.x; shl.b32 %%r4, %%r4, 5;\n" /* col0 */
+        "    mov.u32 %%r5, %%ctaid.y; shl.b32 %%r5, %%r5, 5;\n" /* row0 */
+        "    mov.u64 %%rd9, tile;\n"
+        "    mov.u32 %%r6, 0;\n"
+        "L_RB8_LD:\n"
+        "    setp.ge.u32 %%p0, %%r6, 32; @%%p0 bra L_RB8_BAR;\n"
+        "    add.u32 %%r7, %%r3, %%r6;\n" /* ly */
+        "    add.u32 %%r8, %%r5, %%r7;\n" /* global row */
+        "    add.u32 %%r9, %%r4, %%r2;\n" /* global col */
+        "    setp.lt.u32 %%p1, %%r8, %%r0; setp.lt.u32 %%p2, %%r9, %%r1; and.pred %%p1, %%p1, %%p2;\n"
+        "    @!%%p1 bra L_RB8_LN;\n"
+        "    mul.wide.u32 %%rd5, %%r8, %%r1; cvt.u64.u32 %%rd6, %%r9; add.u64 %%rd5, %%rd5, %%rd6;\n"
+        "    shl.b64 %%rd6, %%rd5, 2;\n"
+        "    add.u64 %%rd7, %%rd3, %%rd6; ld.global.nc.f32 %%f2, [%%rd7];\n"
+        "    @!%%p5 bra L_RB8_QUANT;\n"
+        "    add.u64 %%rd8, %%rd4, %%rd6; ld.global.nc.f32 %%f3, [%%rd8];\n"
+        "    max.f32 %%f3, %%f3, %%f5; add.f32 %%f3, %%f3, %%f3; mul.f32 %%f2, %%f2, %%f3;\n"
+        "L_RB8_QUANT:\n"
+        "    mul.f32 %%f2, %%f2, %%f1;\n"
+        "    cvt.rn.satfinite.e4m3x2.f32 %%rs0, %%f5, %%f2;\n"
+        "    add.u64 %%rd7, %%rd0, %%rd5; @%%p3 st.global.u8 [%%rd7], %%rs0;\n"
+        "    mad.lo.u32 %%r10, %%r7, 33, %%r2; cvt.u64.u32 %%rd7, %%r10; add.u64 %%rd7, %%rd9, %%rd7;\n"
+        "    @%%p4 st.shared.u8 [%%rd7], %%rs0;\n"
+        "L_RB8_LN:\n"
+        "    add.u32 %%r6, %%r6, 8; bra L_RB8_LD;\n"
+        "L_RB8_BAR:\n"
+        "    @!%%p4 bra L_RB8_RET;\n"
+        "    bar.sync 0;\n"
+        "    mov.u32 %%r6, 0;\n"
+        "L_RB8_ST:\n"
+        "    setp.ge.u32 %%p0, %%r6, 32; @%%p0 bra L_RB8_RET;\n"
+        "    add.u32 %%r7, %%r3, %%r6;\n" /* ly = col offset in tile */
+        "    add.u32 %%r8, %%r4, %%r7;\n" /* global col (dst row) */
+        "    add.u32 %%r9, %%r5, %%r2;\n" /* global row (dst col) */
+        "    setp.lt.u32 %%p1, %%r8, %%r1; setp.lt.u32 %%p2, %%r9, %%r0; and.pred %%p1, %%p1, %%p2;\n"
+        "    @!%%p1 bra L_RB8_SN;\n"
+        "    mad.lo.u32 %%r10, %%r2, 33, %%r7; cvt.u64.u32 %%rd7, %%r10; add.u64 %%rd7, %%rd9, %%rd7;\n"
+        "    ld.shared.u8 %%rs0, [%%rd7];\n"
+        "    mul.wide.u32 %%rd5, %%r8, %%r0; cvt.u64.u32 %%rd6, %%r9; add.u64 %%rd5, %%rd5, %%rd6;\n"
+        "    add.u64 %%rd5, %%rd1, %%rd5; st.global.u8 [%%rd5], %%rs0;\n"
+        "L_RB8_SN:\n"
+        "    add.u32 %%r6, %%r6, 8; bra L_RB8_ST;\n"
+        "L_RB8_RET: ret;\n}\n"
     );
     fclose(f);
     return true;

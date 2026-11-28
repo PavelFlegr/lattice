@@ -264,6 +264,25 @@ void p0_regalloc(P0Func *fn) {
                 if (in->src0 >= 0) has_f32[in->src0] = true;
                 if (in->dst >= 0) non_f32[in->dst] = true;
                 break;
+            case P0_VF32_LOAD_IDX:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->src1 >= 0) non_f32[in->src1] = true;
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                break;
+            case P0_VF32_STORE_IDX:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->src1 >= 0) non_f32[in->src1] = true;
+                if (in->src2 >= 0) has_f32[in->src2] = true;
+                break;
+            case P0_VF32_SPLAT:
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                if (in->src0 >= 0) has_f32[in->src0] = true;
+                break;
+            case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_DIV:
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                if (in->src0 >= 0) has_f32[in->src0] = true;
+                if (in->src1 >= 0) has_f32[in->src1] = true;
+                break;
             case P0_MOV:
                 break;
             case P0_LOAD32:
@@ -378,7 +397,7 @@ void p0_regalloc(P0Func *fn) {
         for (int a = 0; a < act_cnt; a++) {
             if (active[a].end <= cur.start) {
                 int r = fn->vreg_reg[active[a].vreg];
-                if (r >= 0) reg_used[r] = false;
+                if (r >= 0 && r < 16) reg_used[r] = false;
             } else {
                 active[w++] = active[a];
             }
@@ -391,7 +410,7 @@ void p0_regalloc(P0Func *fn) {
             const P0Inst *di = &fn->insts[cur.start];
             if (di->dst == cur.vreg && di->src0 >= 0 && di->src0 < nv) {
                 int hr = fn->vreg_reg[di->src0];
-                if (hr >= 0 && !reg_used[hr] && (!cur.crosses_call || is_callee_saved(hr))) {
+                if (hr >= 0 && hr < 16 && !reg_used[hr] && (!cur.crosses_call || is_callee_saved(hr))) {
                     chosen = hr;
                 }
             }
@@ -659,6 +678,12 @@ static void store_f32_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int
     store_vreg(t, fn, callee_cnt, v, d);
 }
 
+static void evex3(P0EmitTarget *t, int r, int x, int b, int mmmmm, int w, int vvvv, int l, int pp) {
+    eb(t, 0xC4);
+    eb(t, (uint8_t)(((r ? 0 : 1) << 7) | ((x ? 0 : 1) << 6) | ((b ? 0 : 1) << 5) | (mmmmm & 0x1F)));
+    eb(t, (uint8_t)(((w & 1) << 7) | (((~vvvv) & 0xF) << 3) | ((l & 1) << 2) | (pp & 3)));
+}
+
 static uint8_t cc_to_jcc(P0CmpOp cc) {
     switch (cc) {
         case P0_CC_EQ:  return 0x84;
@@ -835,6 +860,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
     int patch_cnt = 0;
 
     bool last_was_ret = false;
+    bool used_avx2 = false;
     int rax_vreg = -1;
 
     for (int i = 0; i < fn->inst_count; i++) {
@@ -1297,6 +1323,55 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 break;
             }
 
+            case P0_VF32_LOAD_IDX: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                evex3(t, yd >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 1, 0);
+                eb(t, 0x10);
+                emodrm_sib_disp(t, yd, s0, s1, 2, (int32_t)in->imm);
+                break;
+            }
+
+            case P0_VF32_STORE_IDX: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int ys = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
+                evex3(t, ys >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 1, 0);
+                eb(t, 0x11);
+                emodrm_sib_disp(t, ys, s0, s1, 2, (int32_t)in->imm);
+                break;
+            }
+
+            case P0_VF32_SPLAT: {
+                used_avx2 = true;
+                int xs = load_f32_xmm(t, fn, callee_cnt, in->src0, 0);
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vbroadcastss yd, xs */
+                evex3(t, yd >> 3, 0, xs >> 3, 2, 0, 0, 1, 1);
+                eb(t, 0x18);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (xs & 7)));
+                break;
+            }
+
+            case P0_VF32_ADD:
+            case P0_VF32_SUB:
+            case P0_VF32_MUL:
+            case P0_VF32_DIV: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                uint8_t fop = (in->op == P0_VF32_ADD) ? 0x58 : (in->op == P0_VF32_SUB) ? 0x5C :
+                              (in->op == P0_VF32_MUL) ? 0x59 : 0x5E;
+                evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 0);
+                eb(t, fop);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                break;
+            }
+
             case P0_LOAD8:
             case P0_LOAD16:
             case P0_LOAD32:
@@ -1521,6 +1596,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             }
 
             case P0_RET:
+                if (used_avx2) { eb(t, 0xC5); eb(t, 0xF8); eb(t, 0x77); /* vzeroupper */ }
                 if (in->src0 >= 0) {
                     int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                     emov_rr(t, G_RAX, s0);
