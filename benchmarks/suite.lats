@@ -1,0 +1,238 @@
+; =============================================================================
+; Lattice Unified `.lats` Benchmark Suite
+;   1. 4K 8-bit Video Brightness/Contrast (3840x2160 x 60 frames): Scalar vs AVX2 1T vs AVX2 8T
+;   2. 1080p 2D 3x3 Stencil Box Blur (1920x1080 x 30 frames): AVX2 1T vs AVX2 8T
+;   3. Hardware SSE4.2 crc32q Throughput (64M x 8B = 512 MB)
+;   4. RTX 5070 Ti GPU STREAM Triad (v4.f32 + ld.global.nc + st.global.cs, 16M floats x 50 async passes)
+;   5. RTX 5070 Ti Pinned DMA + 2-Stream Async Overlapped Round-Trip (128 MiB PCIe + compute)
+; =============================================================================
+
+(extern malloc (sz))
+(extern free (ptr))
+(extern clock_gettime (clk ts))
+(extern printf (fmt))
+(extern gpu_alloc (bytes))
+(extern gpu_free (ptr))
+(extern gpu_alloc_pinned (bytes))
+(extern gpu_free_pinned (ptr))
+(extern gpu_h2d_async (dst src bytes stream))
+(extern gpu_d2h_async (dst src bytes stream))
+(extern gpu_stream_create ())
+(extern gpu_stream_destroy (stream))
+(extern gpu_stream_sync (stream))
+(extern gpu_set_stream (stream))
+(extern gpu_sync ())
+
+; --- 1. 4K 8-bit Video Filter ---
+(table YuvPlane (y_in u8) (y_out u8))
+(kernel eq_u8 ((p table YuvPlane) (gain f32) (bias f32))
+    (set (field p y_out) (+ (* (field p y_in) gain) bias)))
+
+(plan yuv_scalar eq_u8 (layout p soa) (vectorize scalar) (fma on))
+(plan yuv_avx2   eq_u8 (layout p soa) (vectorize avx2)   (fma on))
+(plan yuv_avx2_8 eq_u8 (layout p soa) (vectorize avx2)   (fma on) (parallel 8))
+
+; --- 2. 1080p 2D 3x3 Stencil Blur ---
+(table Img2D (src f32) (dst f32))
+(kernel blur3x3 ((img table Img2D))
+    (set (field img dst)
+        (* (+ (field img src -1 -1) (field img src 0 -1) (field img src 1 -1)
+              (field img src -1  0) (field img src 0  0) (field img src 1  0)
+              (field img src -1  1) (field img src 0  1) (field img src 1  1))
+           0.11111111)))
+
+(plan blur_1t blur3x3 (layout img soa) (vectorize avx2) (fma on))
+(plan blur_8t blur3x3 (layout img soa) (vectorize avx2) (fma on) (parallel 8))
+
+; --- 3. RTX 5070 Ti GPU Triad & Pinned Async ---
+(table Triad (a f32) (b f32) (c f32))
+(kernel triad_k ((t table Triad) (k f32))
+    (set (field t c) (+ (field t a) (* (field t b) k))))
+
+(plan gpu_triad triad_k (layout t soa) (target ptx) (workgroup 256) (fma on) (fast_math on) (stream_store on))
+
+(table FBuf (a f32) (b f32))
+(kernel f_eq ((f table FBuf) (g f32) (b f32))
+    (set (field f b) (+ (* (field f a) g) b)))
+
+(plan gpu_feq f_eq (layout f soa) (target ptx) (workgroup 256) (fma on) (stream_store on))
+
+(fn now_ns ()
+    (let ts (array 2 i64))
+    (clock_gettime 1 ts)
+    (return (+ (* (idx ts 0) 1000000000) (idx ts 1))))
+
+(fn main ()
+    ; =========================================================================
+    ; Benchmark 1: 4K 8-bit Video Filter (3840x2160 = 8,294,400 px x 60 frames)
+    ; =========================================================================
+    (let npix 8294400)
+    (let yin  (malloc (+ npix 64)))
+    (let yout (malloc (+ npix 64)))
+    (let yin_a  (& (+ yin 31) -32))
+    (let yout_a (& (+ yout 31) -32))
+    (let i 0)
+    (while (< i npix)
+        (store8 (+ yin_a i) (& i 255))
+        (set i (+ i 1)))
+    (let yst (array 2 i64))
+    (set (idx yst 0) yin_a)
+    (set (idx yst 1) yout_a)
+    (let ysc (array 2 u32))
+    (store32 (+ ysc 0) 1.15)
+    (store32 (+ ysc 4) 12.0)
+
+    ; Warmup
+    (yuv_scalar yst ysc 0 npix)
+    (yuv_avx2   yst ysc 0 npix)
+    (yuv_avx2_8 yst ysc 0 npix)
+
+    (let t0 (now_ns))
+    (let f 0)
+    (while (< f 10) (yuv_scalar yst ysc 0 npix) (set f (+ f 1)))
+    (let dt_s (- (now_ns) t0))
+    (let fps_s (/ (* 10 1000000000) dt_s))
+
+    (set t0 (now_ns))
+    (set f 0)
+    (while (< f 60) (yuv_avx2 yst ysc 0 npix) (set f (+ f 1)))
+    (let dt_v1 (- (now_ns) t0))
+    (let fps_v1 (/ (* 60 1000000000) dt_v1))
+
+    (set t0 (now_ns))
+    (set f 0)
+    (while (< f 60) (yuv_avx2_8 yst ysc 0 npix) (set f (+ f 1)))
+    (let dt_v8 (- (now_ns) t0))
+    (let fps_v8 (/ (* 60 1000000000) dt_v8))
+    (let gb_v8 (/ (* 60 (* npix 2)) dt_v8))
+
+    (printf "1. 4K 8-bit Video Filter (3840x2160 u8 -> AVX2 vpmovzxbd/vpackuswb):\n")
+    (printf "   Scalar 1T:   %4ld FPS\n" fps_s)
+    (printf "   AVX2   1T:   %4ld FPS\n" fps_v1)
+    (printf "   AVX2   8T:   %4ld FPS (~%ld GB/s, persistent futex pool)\n" fps_v8 gb_v8)
+    (free yin)
+    (free yout)
+
+    ; =========================================================================
+    ; Benchmark 2: 1080p 2D 3x3 Stencil Blur (1920x1080 x 30 frames)
+    ; =========================================================================
+    (let w 1920)
+    (let h 1080)
+    (let ipix (* w h))
+    (let isrc (malloc (+ (* ipix 4) 64)))
+    (let idst (malloc (+ (* ipix 4) 64)))
+    (let isrc_a (& (+ isrc 31) -32))
+    (let idst_a (& (+ idst 31) -32))
+    (let ist (array 2 i64))
+    (set (idx ist 0) isrc_a)
+    (set (idx ist 1) idst_a)
+
+    (blur_1t ist 0 w h w)
+    (blur_8t ist 0 w h w)
+
+    (set t0 (now_ns))
+    (set f 0)
+    (while (< f 30) (blur_1t ist 0 w h w) (set f (+ f 1)))
+    (let dt_b1 (- (now_ns) t0))
+    (let fps_b1 (/ (* 30 1000000000) dt_b1))
+
+    (set t0 (now_ns))
+    (set f 0)
+    (while (< f 30) (blur_8t ist 0 w h w) (set f (+ f 1)))
+    (let dt_b8 (- (now_ns) t0))
+    (let fps_b8 (/ (* 30 1000000000) dt_b8))
+
+    (printf "2. 1080p 2D 3x3 Stencil Blur (1920x1080 f32, clamped edges + AVX2 interior):\n")
+    (printf "   AVX2 1T:     %4ld FPS\n" fps_b1)
+    (printf "   AVX2 8T:     %4ld FPS (row-parallel futex pool)\n" fps_b8)
+    (free isrc)
+    (free idst)
+
+    ; =========================================================================
+    ; Benchmark 3: Hardware SSE4.2 crc32q (64M x 8B = 512 MB)
+    ; =========================================================================
+    (let acc 0)
+    (set t0 (now_ns))
+    (set i 0)
+    (while (< i 67108864)
+        (set acc (crc32q acc i))
+        (set i (+ i 1)))
+    (let dt_crc (- (now_ns) t0))
+    (let gb_crc (/ (* 67108864 8) dt_crc))
+    (printf "3. Hardware SSE4.2 crc32q (512 MB): %ld ms (~%ld GB/s, checksum=%ld)\n"
+            (/ dt_crc 1000000) gb_crc (& acc 255))
+
+    ; =========================================================================
+    ; Benchmark 4: GPU STREAM Triad (16M floats x 50 async passes, zero nvcc)
+    ; =========================================================================
+    (let gn 16777216)
+    (let gbytes (* gn 4))
+    (let da (gpu_alloc gbytes))
+    (let db (gpu_alloc gbytes))
+    (let dc (gpu_alloc gbytes))
+    (let gst (array 3 i64))
+    (set (idx gst 0) da)
+    (set (idx gst 1) db)
+    (set (idx gst 2) dc)
+    (let gsc (array 1 u32))
+    (store32 gsc 3.0)
+
+    (gpu_triad gst gsc 1 gn)
+    (gpu_sync)
+    (set t0 (now_ns))
+    (set f 0)
+    (while (< f 50) (gpu_triad gst gsc 1 gn) (set f (+ f 1)))
+    (gpu_sync)
+    (let dt_g (- (now_ns) t0))
+    (let gb_g (/ (* 50 (* gn 12)) dt_g))
+    (printf "4. GPU STREAM Triad (PTX v4.f32+nc+cs, 50x 16M floats): %ld ms (~%ld GB/s)\n"
+            (/ dt_g 1000000) gb_g)
+    (gpu_free da) (gpu_free db) (gpu_free dc)
+
+    ; =========================================================================
+    ; Benchmark 5: Pinned Host DMA + 2-Stream Async Overlapped GPU Pipeline (128 MiB)
+    ; =========================================================================
+    (let chunks 16)
+    (let celems 1048576)
+    (let cbytes (* celems 4))
+    (let hin  (gpu_alloc_pinned (* chunks cbytes)))
+    (let hout (gpu_alloc_pinned (* chunks cbytes)))
+    (let di0 (gpu_alloc cbytes)) (let do0 (gpu_alloc cbytes))
+    (let di1 (gpu_alloc cbytes)) (let do1 (gpu_alloc cbytes))
+    (let s0 (gpu_stream_create)) (let s1 (gpu_stream_create))
+    (let ps0 (array 2 i64)) (set (idx ps0 0) di0) (set (idx ps0 1) do0)
+    (let ps1 (array 2 i64)) (set (idx ps1 0) di1) (set (idx ps1 1) do1)
+
+    ; Warmup
+    (gpu_h2d_async di0 hin cbytes s0)
+    (gpu_set_stream s0)
+    (gpu_feq ps0 ysc 1 celems)
+    (gpu_d2h_async hout do0 cbytes s0)
+    (gpu_stream_sync s0)
+
+    (set t0 (now_ns))
+    (let ch 0)
+    (while (< ch chunks)
+        (let off (* ch cbytes))
+        (if (== (& ch 1) 0)
+            (do (gpu_h2d_async di0 (+ hin off) cbytes s0)
+                (gpu_set_stream s0)
+                (gpu_feq ps0 ysc 1 celems)
+                (gpu_d2h_async (+ hout off) do0 cbytes s0))
+            (do (gpu_h2d_async di1 (+ hin off) cbytes s1)
+                (gpu_set_stream s1)
+                (gpu_feq ps1 ysc 1 celems)
+                (gpu_d2h_async (+ hout off) do1 cbytes s1)))
+        (set ch (+ ch 1)))
+    (gpu_stream_sync s0)
+    (gpu_stream_sync s1)
+    (let dt_p (- (now_ns) t0))
+    (let gb_p (/ (* chunks (* cbytes 2)) dt_p))
+    (printf "5. Pinned DMA + 2-Stream Async GPU Round-Trip (128 MiB): %ld us (~%ld GB/s end-to-end)\n"
+            (/ dt_p 1000) gb_p)
+
+    (gpu_set_stream 0)
+    (gpu_stream_destroy s0) (gpu_stream_destroy s1)
+    (gpu_free di0) (gpu_free do0) (gpu_free di1) (gpu_free do1)
+    (gpu_free_pinned hin) (gpu_free_pinned hout)
+    (return 0))
