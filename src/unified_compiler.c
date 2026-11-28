@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "lattice.h"
 #include "lattice_sys.h"
+#include "p0_ir.h"
 
 #include <ctype.h>
 #include <elf.h>
@@ -221,6 +222,9 @@ typedef struct {
     ULoop loops[U_MAX_LOOPS];
     int loop_depth;
     int parse_depth;
+
+    /* Plane-0 Optimizing IR module (inlining + constfold + rotates + BCE + unroll4 + regalloc) */
+    P0Module p0_mod;
 } UComp;
 
 static double now_ms(void) {
@@ -1747,17 +1751,20 @@ static void parse_primary(UComp *c) {
                 }
                 return;
             }
-            /* 32-bit rotates: ror32(x, n), rol32(x, n) (ChaCha20 / SHA-256) */
-            if (strcmp(name, "ror32") == 0 || strcmp(name, "rol32") == 0) {
+            /* 32-bit & 64-bit rotates: ror32/rol32/ror64/rol64 (ChaCha20 / SHA-256 / xxHash) */
+            if (strcmp(name, "ror32") == 0 || strcmp(name, "rol32") == 0 ||
+                strcmp(name, "ror64") == 0 || strcmp(name, "rol64") == 0) {
+                bool is64 = (name[3] == '6');
                 parse_expr(c);
                 emit_push_reg(c, REG_RAX);
                 expect_tok(c, UTOK_COMMA, "expected ','");
                 parse_expr(c);
                 expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_pop_reg(c, REG_RCX);
-                emit_b(c, 0x48); emit_b(c, 0x91); /* xchg rax, rcx => eax=x, cl=n */
+                emit_b(c, 0x48); emit_b(c, 0x91); /* xchg rax, rcx => eax/rax=x, cl=n */
+                if (is64) emit_b(c, 0x48);
                 emit_b(c, 0xD3);
-                emit_b(c, name[2] == 'r' ? 0xC8 : 0xC0); /* ror/rol eax, cl (zero-extends to rax) */
+                emit_b(c, name[2] == 'r' ? 0xC8 : 0xC0);
                 return;
             }
             /* Atomic 64-bit CAS: atomic_cas64(ptr, expected, desired) -> old value */
@@ -2913,6 +2920,657 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
     *out_has_cf = cf;
 }
 
+/* ============================================================================
+ * Plane-0 Token-to-Optimizing-IR Lowerer (feeds p0_opt.c + p0_x64.c)
+ * ============================================================================ */
+
+typedef struct {
+    char    name[64];
+    int32_t vreg;
+    int     struct_idx;
+    int     arr_elem_sz;
+    int64_t arr_len;
+} P0Loc;
+
+typedef struct {
+    UComp  *c;
+    P0Func *fn;
+    P0Loc   locs[128];
+    int     loc_cnt;
+    int32_t loop_cont[32];
+    int32_t loop_brk[32];
+    int     loop_depth;
+    int     depth;
+    bool    abort;
+} P0Build;
+
+static int p0b_find_loc(const P0Build *b, const char *name) {
+    for (int i = b->loc_cnt - 1; i >= 0; i--) {
+        if (strcmp(b->locs[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int64_t arr_len) {
+    if (b->loc_cnt >= 128) { b->abort = true; return 0; }
+    int idx = b->loc_cnt++;
+    copy_str64(b->locs[idx].name, name);
+    b->locs[idx].vreg = p0_new_vreg(b->fn, true);
+    b->locs[idx].struct_idx = sidx;
+    b->locs[idx].arr_elem_sz = elem_sz;
+    b->locs[idx].arr_len = arr_len;
+    return idx;
+}
+
+static P0Inst p0_mk(P0Op op, int32_t dst, int32_t s0, int32_t s1, int64_t imm, int32_t aux) {
+    P0Inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = op; in.dst = dst; in.src0 = s0; in.src1 = s1; in.src2 = -1;
+    in.imm = imm; in.aux = aux;
+    return in;
+}
+
+static int32_t p0b_expr(P0Build *b);
+
+static int32_t p0b_primary(P0Build *b) {
+    UComp *c = b->c;
+    if (b->abort || ++b->depth > 128) { b->abort = true; return -1; }
+    int32_t res = -1;
+    int cur_sidx = -1, cur_esz = 8;
+    int64_t cur_alen = 0;
+
+    if (c->cur.kind == UTOK_INT) {
+        res = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->cur.ival, 0));
+        next_tok(c);
+    } else if (c->cur.kind == UTOK_STR) {
+        size_t ro = add_rodata_str(c, c->cur.text, (size_t)c->cur.ival);
+        res = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_LEA_SYM, res, -1, -1, (int64_t)ro, -1));
+        next_tok(c);
+    } else if (c->cur.kind == UTOK_LPAREN) {
+        next_tok(c);
+        res = p0b_expr(b);
+        if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+        next_tok(c);
+    } else if (c->cur.kind == UTOK_IDENT) {
+        char name[64];
+        copy_str64(name, c->cur.text);
+        next_tok(c);
+        if (c->cur.kind == UTOK_LPAREN) {
+            next_tok(c);
+            /* Builtins supported directly in Plane-0 IR */
+            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t addr = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[4] == '8') ? P0_LOAD8 : (name[4] == '1') ? P0_LOAD16 : (name[4] == '3') ? P0_LOAD32 : P0_LOAD64;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, addr, -1, 0, 0));
+            } else if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                       strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t addr = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t val = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[5] == '8') ? P0_STORE8 : (name[5] == '1') ? P0_STORE16 : (name[5] == '3') ? P0_STORE32 : P0_STORE64;
+                p0_emit(b->fn, p0_mk(op, -1, addr, val, 0, 0));
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
+            } else if (strcmp(name, "rol32") == 0 || strcmp(name, "ror32") == 0 ||
+                       strcmp(name, "rol64") == 0 || strcmp(name, "ror64") == 0 ||
+                       strcmp(name, "crc32q") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (strcmp(name, "rol32") == 0) ? P0_ROL32 :
+                          (strcmp(name, "ror32") == 0) ? P0_ROR32 :
+                          (strcmp(name, "rol64") == 0) ? P0_ROL64 :
+                          (strcmp(name, "ror64") == 0) ? P0_ROR64 : P0_CRC32Q;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, 0));
+            } else if (strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 ||
+                       strcmp(name, "popcnt64") == 0 || strcmp(name, "bswap32") == 0 ||
+                       strcmp(name, "bswap64") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (strcmp(name, "clz64") == 0) ? P0_CLZ64 :
+                          (strcmp(name, "ctz64") == 0) ? P0_CTZ64 :
+                          (strcmp(name, "popcnt64") == 0) ? P0_POPCNT64 :
+                          (strcmp(name, "bswap32") == 0) ? P0_BSWAP32 : P0_BSWAP64;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, -1, 0, 0));
+            } else if (strcmp(name, "sizeof") == 0) {
+                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                int sidx = find_struct(c, c->cur.text);
+                if (sidx < 0) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->structs[sidx].total_size, 0));
+            } else if (strcmp(name, "assert") == 0 || strcmp(name, "call_fn") == 0 ||
+                       strcmp(name, "fn_addr") == 0 || strcmp(name, "va_arg") == 0 ||
+                       strncmp(name, "syscall", 7) == 0 || strncmp(name, "f32_", 4) == 0 ||
+                       strncmp(name, "f64_", 4) == 0 || strncmp(name, "atomic_", 7) == 0 ||
+                       strcmp(name, "cas64") == 0 || strcmp(name, "prefetch") == 0 ||
+                       strcmp(name, "mfence") == 0 || strcmp(name, "pause") == 0 ||
+                       strcmp(name, "pext64") == 0 || strcmp(name, "bzhi64") == 0 ||
+                       strcmp(name, "bswap16") == 0 || strcmp(name, "bounds_check") == 0 ||
+                       strcmp(name, "inb") == 0 || strcmp(name, "outb") == 0 ||
+                       strcmp(name, "rdmsr") == 0 || strcmp(name, "wrmsr") == 0 ||
+                       strcmp(name, "rdtsc") == 0 || strncmp(name, "read_cr", 7) == 0 ||
+                       strncmp(name, "write_cr", 8) == 0 || strcmp(name, "cli") == 0 ||
+                       strcmp(name, "sti") == 0 || strcmp(name, "hlt") == 0 ||
+                       strcmp(name, "invlpg") == 0 || strcmp(name, "lgdt") == 0 ||
+                       strcmp(name, "lidt") == 0 || strcmp(name, "ltr") == 0 ||
+                       strcmp(name, "swapgs") == 0 || strcmp(name, "vmrun") == 0) {
+                b->abort = true; b->depth--; return -1;
+            } else {
+                /* Direct function call (up to 8 i64 args) */
+                int fidx = find_or_add_func(c, name, true);
+                if (c->func_sigs[fidx].has_sig) { b->abort = true; b->depth--; return -1; }
+                P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, fidx);
+                int na = 0;
+                while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !b->abort) {
+                    if (na >= 8) { b->abort = true; b->depth--; return -1; }
+                    call.call_args[na++] = p0b_expr(b);
+                    if (c->cur.kind == UTOK_COMMA) next_tok(c);
+                }
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                call.imm = na;
+                res = p0_new_vreg(b->fn, false);
+                call.dst = res;
+                p0_emit(b->fn, call);
+                b->fn->has_calls = true;
+            }
+        } else {
+            int lidx = p0b_find_loc(b, name);
+            if (lidx >= 0) {
+                res = b->locs[lidx].vreg;
+                cur_sidx = b->locs[lidx].struct_idx;
+                cur_esz = b->locs[lidx].arr_elem_sz;
+                cur_alen = b->locs[lidx].arr_len;
+            } else {
+                int cidx = find_const(c, name);
+                if (cidx >= 0) {
+                    res = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->consts[cidx].val, 0));
+                } else {
+                    int gidx = find_global(c, name);
+                    if (gidx >= 0 && c->globals[gidx].extern_sym < 0) {
+                        res = p0_new_vreg(b->fn, false);
+                        p0_emit(b->fn, p0_mk(P0_LEA_SYM, res, -1, -1, (int64_t)c->globals[gidx].offset,
+                                             c->globals[gidx].is_rodata ? -1 : -2));
+                        cur_sidx = c->globals[gidx].struct_idx;
+                        cur_esz = c->globals[gidx].elem_size > 0 ? c->globals[gidx].elem_size : 8;
+                        cur_alen = c->globals[gidx].arr_len;
+                    } else {
+                        b->abort = true; b->depth--; return -1;
+                    }
+                }
+            }
+        }
+    } else {
+        b->abort = true; b->depth--; return -1;
+    }
+
+    /* Postfix: ->field and [idx] */
+    while (!b->abort && (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK)) {
+        if (c->cur.kind == UTOK_ARROW) {
+            next_tok(c);
+            if (cur_sidx < 0 || c->cur.kind != UTOK_IDENT) { b->abort = true; break; }
+            int fidx = find_struct_field(&c->structs[cur_sidx], c->cur.text);
+            if (fidx < 0) { b->abort = true; break; }
+            const UStructField *sf = &c->structs[cur_sidx].fields[fidx];
+            next_tok(c);
+            if (sf->is_array) {
+                int32_t ptr = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_ADD_IMM, ptr, res, -1, sf->offset, 0));
+                res = ptr;
+                cur_sidx = sf->elem_struct;
+                cur_esz = sf->elem_size;
+                cur_alen = sf->elem_size > 0 ? (int64_t)(sf->size / sf->elem_size) : 0;
+            } else {
+                int32_t out = p0_new_vreg(b->fn, false);
+                P0Op op = (sf->size == 1) ? P0_LOAD8 : (sf->size == 2) ? P0_LOAD16 : (sf->size == 4) ? P0_LOAD32 : P0_LOAD64;
+                p0_emit(b->fn, p0_mk(op, out, res, -1, sf->offset, 0));
+                res = out;
+                cur_sidx = sf->elem_struct;
+                cur_esz = 8; cur_alen = 0;
+            }
+        } else {
+            next_tok(c);
+            int32_t idx = p0b_expr(b);
+            if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
+            next_tok(c);
+            if (b->fn->is_safe && cur_alen > 0) {
+                p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, cur_alen, 0));
+            }
+            if (cur_sidx >= 0) { b->abort = true; break; } /* struct-array element ptr: use fallback */
+            if (cur_esz != 1 && cur_esz != 2 && cur_esz != 4 && cur_esz != 8) { b->abort = true; break; }
+            int32_t out = p0_new_vreg(b->fn, false);
+            p0_emit(b->fn, p0_mk(P0_LOAD_IDX, out, res, idx, 0, cur_esz));
+            res = out;
+            cur_sidx = -1; cur_esz = 8; cur_alen = 0;
+        }
+    }
+
+    b->depth--;
+    return res;
+}
+
+static int32_t p0b_unary(P0Build *b) {
+    UComp *c = b->c;
+    if (b->abort) return -1;
+    if (c->cur.kind == UTOK_MINUS) {
+        next_tok(c);
+        int32_t v = p0b_unary(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_NEG, d, v, -1, 0, 0));
+        return d;
+    }
+    if (c->cur.kind == UTOK_TILDE) {
+        next_tok(c);
+        int32_t v = p0b_unary(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_NOT, d, v, -1, 0, 0));
+        return d;
+    }
+    if (c->cur.kind == UTOK_BANG) {
+        next_tok(c);
+        int32_t v = p0b_unary(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_LNOT, d, v, -1, 0, 0));
+        return d;
+    }
+    if (c->cur.kind == UTOK_AMP) { b->abort = true; return -1; }
+    return p0b_primary(b);
+}
+
+static int32_t p0b_mul(P0Build *b) {
+    int32_t lhs = p0b_unary(b);
+    while (!b->abort && (b->c->cur.kind == UTOK_STAR || b->c->cur.kind == UTOK_SLASH || b->c->cur.kind == UTOK_MOD)) {
+        UTokKind k = b->c->cur.kind; next_tok(b->c);
+        int32_t rhs = p0b_unary(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(k == UTOK_STAR ? P0_MUL : k == UTOK_SLASH ? P0_SDIV : P0_SREM, d, lhs, rhs, 0, 0));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_add(P0Build *b) {
+    int32_t lhs = p0b_mul(b);
+    while (!b->abort && (b->c->cur.kind == UTOK_PLUS || b->c->cur.kind == UTOK_MINUS)) {
+        UTokKind k = b->c->cur.kind; next_tok(b->c);
+        int32_t rhs = p0b_mul(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(k == UTOK_PLUS ? P0_ADD : P0_SUB, d, lhs, rhs, 0, 0));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_shift(P0Build *b) {
+    int32_t lhs = p0b_add(b);
+    while (!b->abort && (b->c->cur.kind == UTOK_SHL || b->c->cur.kind == UTOK_SHR || b->c->cur.kind == UTOK_USHR)) {
+        UTokKind k = b->c->cur.kind; next_tok(b->c);
+        int32_t rhs = p0b_add(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(k == UTOK_SHL ? P0_SHL : k == UTOK_USHR ? P0_LSHR : P0_ASHR, d, lhs, rhs, 0, 0));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_bitand(P0Build *b) {
+    int32_t lhs = p0b_shift(b);
+    while (!b->abort && b->c->cur.kind == UTOK_AMP) {
+        next_tok(b->c);
+        int32_t rhs = p0b_shift(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_AND, d, lhs, rhs, 0, 0));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_bitxor(P0Build *b) {
+    int32_t lhs = p0b_bitand(b);
+    while (!b->abort && b->c->cur.kind == UTOK_CARET) {
+        next_tok(b->c);
+        int32_t rhs = p0b_bitand(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_XOR, d, lhs, rhs, 0, 0));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_bitor(P0Build *b) {
+    int32_t lhs = p0b_bitxor(b);
+    while (!b->abort && b->c->cur.kind == UTOK_PIPE) {
+        next_tok(b->c);
+        int32_t rhs = p0b_bitxor(b);
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_OR, d, lhs, rhs, 0, 0));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_cmp(P0Build *b) {
+    int32_t lhs = p0b_bitor(b);
+    while (!b->abort && (b->c->cur.kind == UTOK_EQEQ || b->c->cur.kind == UTOK_NE ||
+                         b->c->cur.kind == UTOK_LT || b->c->cur.kind == UTOK_LE ||
+                         b->c->cur.kind == UTOK_GT || b->c->cur.kind == UTOK_GE)) {
+        UTokKind k = b->c->cur.kind; next_tok(b->c);
+        int32_t rhs = p0b_bitor(b);
+        P0CmpOp cc = (k == UTOK_EQEQ) ? P0_CC_EQ : (k == UTOK_NE) ? P0_CC_NE :
+                     (k == UTOK_LT) ? P0_CC_LT : (k == UTOK_LE) ? P0_CC_LE :
+                     (k == UTOK_GT) ? P0_CC_GT : P0_CC_GE;
+        int32_t d = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CMP, d, lhs, rhs, 0, (int32_t)cc));
+        lhs = d;
+    }
+    return lhs;
+}
+
+static int32_t p0b_logand(P0Build *b) {
+    int32_t lhs = p0b_cmp(b);
+    while (!b->abort && b->c->cur.kind == UTOK_AMPAMP) {
+        next_tok(b->c);
+        int32_t res = p0_new_vreg(b->fn, true);
+        int32_t lf = p0_new_label(b->fn), le = p0_new_label(b->fn);
+        p0_emit(b->fn, p0_mk(P0_CBR_ZERO, -1, lhs, -1, 0, lf));
+        int32_t rhs = p0b_cmp(b);
+        int32_t nz = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CMP_IMM, nz, rhs, -1, 0, P0_CC_NE));
+        p0_emit(b->fn, p0_mk(P0_MOV, res, nz, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, le));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, lf));
+        p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, le));
+        lhs = res;
+    }
+    return lhs;
+}
+
+static int32_t p0b_expr(P0Build *b) {
+    int32_t lhs = p0b_logand(b);
+    while (!b->abort && b->c->cur.kind == UTOK_PIPEPIPE) {
+        next_tok(b->c);
+        int32_t res = p0_new_vreg(b->fn, true);
+        int32_t lt = p0_new_label(b->fn), le = p0_new_label(b->fn);
+        p0_emit(b->fn, p0_mk(P0_CBR_NONZERO, -1, lhs, -1, 0, lt));
+        int32_t rhs = p0b_logand(b);
+        int32_t nz = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CMP_IMM, nz, rhs, -1, 0, P0_CC_NE));
+        p0_emit(b->fn, p0_mk(P0_MOV, res, nz, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, le));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, lt));
+        p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 1, 0));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, le));
+        lhs = res;
+    }
+    return lhs;
+}
+
+static void p0b_block(P0Build *b);
+
+static void p0b_stmt(P0Build *b) {
+    UComp *c = b->c;
+    if (b->abort || ++b->depth > 128) { b->abort = true; return; }
+
+    if (accept_kw(c, "let")) {
+        if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        char name[64]; copy_str64(name, c->cur.text); next_tok(c);
+        int sidx = -1;
+        if (c->cur.kind == UTOK_COLON) {
+            next_tok(c);
+            if (c->cur.kind == UTOK_LBRACK) {
+                /* Stack array: let arr: [N]T */
+                next_tok(c);
+                int64_t cnt = parse_const_size(c);
+                if (c->err || c->cur.kind != UTOK_RBRACK || cnt <= 0 || cnt > 65536) { b->abort = true; b->depth--; return; }
+                next_tok(c);
+                int esz = 8;
+                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+                if (strcmp(c->cur.text, "u8") == 0 || strcmp(c->cur.text, "i8") == 0) esz = 1;
+                else if (strcmp(c->cur.text, "u16") == 0 || strcmp(c->cur.text, "i16") == 0) esz = 2;
+                else if (strcmp(c->cur.text, "u32") == 0 || strcmp(c->cur.text, "i32") == 0) esz = 4;
+                else if (strcmp(c->cur.text, "i64") == 0 || strcmp(c->cur.text, "u64") == 0) esz = 8;
+                else { b->abort = true; b->depth--; return; }
+                next_tok(c);
+                int32_t bytes = (int32_t)(((cnt * esz) + 7) & ~7LL);
+                b->fn->stack_buf_bytes += bytes;
+                int lidx = p0b_add_loc(b, name, -1, esz, cnt);
+                p0_emit(b->fn, p0_mk(P0_LEA_FRAME, b->locs[lidx].vreg, -1, -1, b->fn->stack_buf_bytes, 0));
+                b->depth--;
+                return;
+            }
+            sidx = find_struct(c, c->cur.text);
+            next_tok(c);
+            if (c->cur.kind != UTOK_EQ && sidx >= 0) {
+                int32_t bytes = (c->structs[sidx].total_size + 7) & ~7;
+                if (bytes < 8) bytes = 8;
+                b->fn->stack_buf_bytes += bytes;
+                int lidx = p0b_add_loc(b, name, sidx, 8, 0);
+                p0_emit(b->fn, p0_mk(P0_LEA_FRAME, b->locs[lidx].vreg, -1, -1, b->fn->stack_buf_bytes, 0));
+                b->depth--;
+                return;
+            }
+        }
+        if (c->cur.kind != UTOK_EQ) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        int32_t val = p0b_expr(b);
+        int lidx = p0b_add_loc(b, name, sidx, 8, 0);
+        p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "return")) {
+        int32_t val = -1;
+        if (c->cur.kind != UTOK_RBRACE) val = p0b_expr(b);
+        p0_emit(b->fn, p0_mk(P0_RET, -1, val, -1, 0, 0));
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "if")) {
+        int32_t cond = p0b_expr(b);
+        int32_t l_else = p0_new_label(b->fn);
+        p0_emit(b->fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_else));
+        p0b_block(b);
+        if (accept_kw(c, "else")) {
+            int32_t l_end = p0_new_label(b->fn);
+            p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
+            p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_else));
+            if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "if") == 0) p0b_stmt(b);
+            else p0b_block(b);
+            p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
+        } else {
+            p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_else));
+        }
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "while")) {
+        if (b->loop_depth >= 32) { b->abort = true; b->depth--; return; }
+        int32_t l_top = p0_new_label(b->fn);
+        int32_t l_exit = p0_new_label(b->fn);
+        b->loop_cont[b->loop_depth] = l_top;
+        b->loop_brk[b->loop_depth] = l_exit;
+        b->loop_depth++;
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
+        int32_t cond = p0b_expr(b);
+        p0_emit(b->fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_exit));
+        p0b_block(b);
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
+        b->loop_depth--;
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "break")) {
+        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_brk[b->loop_depth - 1]));
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "continue")) {
+        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_cont[b->loop_depth - 1]));
+        b->depth--;
+        return;
+    }
+
+    if (c->cur.kind == UTOK_IDENT && (strcmp(c->cur.text, "switch") == 0 || strcmp(c->cur.text, "match") == 0)) {
+        b->abort = true; b->depth--; return;
+    }
+
+    /* Assignments: x = expr, arr[i] = expr, p->field = expr */
+    if (c->cur.kind == UTOK_IDENT) {
+        size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+        char name[64]; copy_str64(name, c->cur.text); next_tok(c);
+
+        if (c->cur.kind == UTOK_EQ) {
+            int lidx = p0b_find_loc(b, name);
+            if (lidx < 0) { b->abort = true; b->depth--; return; }
+            next_tok(c);
+            int32_t val = p0b_expr(b);
+            p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
+            b->depth--;
+            return;
+        }
+        if (c->cur.kind == UTOK_LBRACK) {
+            int lidx = p0b_find_loc(b, name);
+            int gidx = (lidx < 0) ? find_global(c, name) : -1;
+            int32_t base = -1; int esz = 8; int64_t alen = 0; int sidx = -1;
+            if (lidx >= 0) {
+                base = b->locs[lidx].vreg; esz = b->locs[lidx].arr_elem_sz;
+                alen = b->locs[lidx].arr_len; sidx = b->locs[lidx].struct_idx;
+            } else if (gidx >= 0 && c->globals[gidx].extern_sym < 0 && !c->globals[gidx].is_rodata) {
+                base = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_LEA_SYM, base, -1, -1, (int64_t)c->globals[gidx].offset, -2));
+                esz = c->globals[gidx].elem_size > 0 ? c->globals[gidx].elem_size : 8;
+                alen = c->globals[gidx].arr_len; sidx = c->globals[gidx].struct_idx;
+            }
+            if (base >= 0 && sidx < 0 && (esz == 1 || esz == 2 || esz == 4 || esz == 8)) {
+                next_tok(c);
+                int32_t idx = p0b_expr(b);
+                if (c->cur.kind == UTOK_RBRACK) {
+                    next_tok(c);
+                    if (c->cur.kind == UTOK_EQ) {
+                        next_tok(c);
+                        int32_t val = p0b_expr(b);
+                        if (b->fn->is_safe && alen > 0) {
+                            p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, alen, 0));
+                        }
+                        P0Inst si = p0_mk(P0_STORE_IDX, -1, base, idx, 0, esz);
+                        si.src2 = val;
+                        p0_emit(b->fn, si);
+                        b->depth--;
+                        return;
+                    }
+                }
+            }
+            c->pos = sp; c->line = sl; c->cur = st;
+            b->abort = true; b->depth--; return;
+        }
+        if (c->cur.kind == UTOK_ARROW) {
+            int lidx = p0b_find_loc(b, name);
+            if (lidx >= 0 && b->locs[lidx].struct_idx >= 0) {
+                next_tok(c);
+                if (c->cur.kind == UTOK_IDENT) {
+                    int fidx = find_struct_field(&c->structs[b->locs[lidx].struct_idx], c->cur.text);
+                    if (fidx >= 0 && !c->structs[b->locs[lidx].struct_idx].fields[fidx].is_array) {
+                        const UStructField *sf = &c->structs[b->locs[lidx].struct_idx].fields[fidx];
+                        next_tok(c);
+                        if (c->cur.kind == UTOK_EQ) {
+                            next_tok(c);
+                            int32_t val = p0b_expr(b);
+                            P0Op op = (sf->size == 1) ? P0_STORE8 : (sf->size == 2) ? P0_STORE16 :
+                                      (sf->size == 4) ? P0_STORE32 : P0_STORE64;
+                            p0_emit(b->fn, p0_mk(op, -1, b->locs[lidx].vreg, val, sf->offset, 0));
+                            b->depth--;
+                            return;
+                        }
+                    }
+                }
+            }
+            c->pos = sp; c->line = sl; c->cur = st;
+            b->abort = true; b->depth--; return;
+        }
+
+        c->pos = sp; c->line = sl; c->cur = st;
+    }
+
+    p0b_expr(b);
+    b->depth--;
+}
+
+static void p0b_block(P0Build *b) {
+    UComp *c = b->c;
+    if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; return; }
+    next_tok(c);
+    while (!b->abort && c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) {
+        p0b_stmt(b);
+    }
+    if (c->cur.kind != UTOK_RBRACE) { b->abort = true; return; }
+    next_tok(c);
+}
+
+static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx,
+                                  char param_names[][64], const int *param_structs, int param_count) {
+    if (c->win64 || c->sanitize || c->return_thunk || c->no_red_zone || c->mcmodel_kernel || param_count > 16) {
+        return NULL;
+    }
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    int saved_fcnt = c->func_count;
+    P0Func *fn = p0_func_new(name, fidx, param_count, c->fn_is_safe);
+    if (!fn) return NULL;
+
+    P0Build b;
+    memset(&b, 0, sizeof(b));
+    b.c = c;
+    b.fn = fn;
+
+    for (int i = 0; i < param_count; i++) {
+        int lidx = p0b_add_loc(&b, param_names[i], param_structs[i], 8, 0);
+        p0_emit(fn, p0_mk(P0_PARAM, b.locs[lidx].vreg, -1, -1, i, 0));
+    }
+
+    p0b_block(&b);
+    if (b.abort || c->err) {
+        p0_func_free(fn);
+        c->pos = sp; c->line = sl; c->cur = st;
+        c->func_count = saved_fcnt;
+        c->err = false;
+        return NULL;
+    }
+    return fn;
+}
+
+static void p0_reloc_cb(void *ctx, size_t text_off, int sym_idx, uint32_t rtype, int64_t addend) {
+    add_reloc((UComp *)ctx, text_off, sym_idx, rtype, addend);
+}
+
 static void parse_fn(UComp *c) {
     char name[64];
     copy_str64(name, c->cur.text);
@@ -2944,6 +3602,13 @@ static void parse_fn(UComp *c) {
         if (c->cur.kind == UTOK_COMMA) next_tok(c);
     }
     expect_tok(c, UTOK_RPAREN, "expected ')'");
+
+    /* Route eligible Plane-0 functions through the optimizing IR + linear-scan regalloc backend */
+    P0Func *p0_fn = try_lower_fn_to_p0(c, name, fidx, param_names, param_structs, param_count);
+    if (p0_fn) {
+        p0_mod_add(&c->p0_mod, p0_fn);
+        return;
+    }
 
     /* Pre-scan body to pick optimal register pool & minimal prologue! */
     bool is_leaf = false, has_stack_buf = false, has_cf = false;
@@ -3359,9 +4024,31 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     c->safe_default   = opts->safe_default;
 
     if (!parse_file_into(c, in_path)) {
+        p0_mod_free(&c->p0_mod);
         free(c->text); free(c->rodata); free(c->plane12_src); free(c);
         return false;
     }
+
+    /* Optimize, register-allocate, and emit all Plane-0 IR functions (with cross-function inlining!) */
+    if (c->p0_mod.func_count > 0) {
+        P0EmitTarget tgt;
+        tgt.text = &c->text;
+        tgt.text_len = &c->text_len;
+        tgt.text_cap = &c->text_cap;
+        tgt.reloc_ctx = c;
+        tgt.add_reloc = p0_reloc_cb;
+        tgt.return_thunk = c->return_thunk;
+        for (int i = 0; i < c->p0_mod.func_count; i++) {
+            P0Func *fn = c->p0_mod.funcs[i];
+            p0_optimize_func(&c->p0_mod, fn);
+            p0_regalloc(fn);
+            size_t foff = 0, fsz = 0;
+            p0_emit_x64(fn, &tgt, &foff, &fsz);
+            c->funcs[fn->fidx].offset = foff;
+            c->funcs[fn->fidx].size = fsz;
+        }
+    }
+    p0_mod_free(&c->p0_mod);
 
     /* Compile all Plane 1/2 plans directly into the SAME .text section as Plane 0! */
     int plans_compiled = 0;

@@ -1,0 +1,167 @@
+#ifndef LATTICE_P0_IR_H
+#define LATTICE_P0_IR_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Lattice Plane-0 Optimizing 3-Address IR, Pass Pipeline, Linear-Scan RegAlloc & x86-64 Emitter
+ *
+ * Optimization pipeline:
+ *   1. IR-level function inlining (remaps vregs & labels; enables cross-call opt)
+ *   2. Constant folding & algebraic simplification (x+0, x*2^k -> x<<k, x^x -> 0, ...)
+ *   3. Rotate idiom selection ((x << k) | (x >>> (W - k)) -> rol32/ror32/rol64/ror64)
+ *   4. Copy propagation & local Value Numbering (CSE)
+ *   5. Bounds-check elimination (proves 0 <= i < len in counted @safe loops)
+ *   6. Loop-Invariant Code Motion (LICM) + 4x counted loop unrolling + loop rotation
+ *   7. Dead Code Elimination (DCE)
+ *   8. Global linear-scan register allocation over 13 x86-64 GPRs (callee-saved aware)
+ *   9. Direct x86-64 machine code emission (fused cmp+jcc, lea, rol/ror, minimal prologue)
+ */
+
+typedef enum {
+    P0_NOP = 0,
+    P0_CONST,       /* dst = imm64 */
+    P0_PARAM,       /* dst = incoming arg[imm] */
+    P0_MOV,         /* dst = src0 */
+    P0_ADD,         /* dst = src0 + src1 */
+    P0_SUB,         /* dst = src0 - src1 */
+    P0_MUL,         /* dst = src0 * src1 */
+    P0_SDIV,        /* dst = src0 / src1 */
+    P0_SREM,        /* dst = src0 % src1 */
+    P0_AND,         /* dst = src0 & src1 */
+    P0_OR,          /* dst = src0 | src1 */
+    P0_XOR,         /* dst = src0 ^ src1 */
+    P0_SHL,         /* dst = src0 << src1 */
+    P0_ASHR,        /* dst = src0 >> src1 (signed) */
+    P0_LSHR,        /* dst = src0 >>> src1 (unsigned) */
+    P0_ADD_IMM,     /* dst = src0 + imm32 */
+    P0_SUB_IMM,     /* dst = src0 - imm32 */
+    P0_AND_IMM,     /* dst = src0 & imm32 */
+    P0_OR_IMM,      /* dst = src0 | imm32 */
+    P0_XOR_IMM,     /* dst = src0 ^ imm32 */
+    P0_SHL_IMM,     /* dst = src0 << imm */
+    P0_ASHR_IMM,    /* dst = src0 >> imm */
+    P0_LSHR_IMM,    /* dst = src0 >>> imm */
+    P0_ROL32,       /* dst = rol32(src0, src1) or imm if src1 < 0 */
+    P0_ROR32,       /* dst = ror32(src0, src1) or imm if src1 < 0 */
+    P0_ROL64,       /* dst = rol64(src0, src1) or imm if src1 < 0 */
+    P0_ROR64,       /* dst = ror64(src0, src1) or imm if src1 < 0 */
+    P0_NEG,         /* dst = -src0 */
+    P0_NOT,         /* dst = ~src0 */
+    P0_LNOT,        /* dst = !src0 */
+    P0_CLZ64,       /* dst = lzcnt(src0) */
+    P0_CTZ64,       /* dst = tzcnt(src0) */
+    P0_POPCNT64,    /* dst = popcnt(src0) */
+    P0_BSWAP32,     /* dst = bswap32(src0) */
+    P0_BSWAP64,     /* dst = bswap64(src0) */
+    P0_CRC32Q,      /* dst = crc32q(src0, src1) */
+    P0_CMP,         /* dst = (src0 <cc> src1) ? 1 : 0; aux = P0CmpOp */
+    P0_CMP_IMM,     /* dst = (src0 <cc> imm32) ? 1 : 0; aux = P0CmpOp */
+    P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */
+    P0_LOAD16,      /* dst = *(uint16_t*)(src0 + imm) */
+    P0_LOAD32,      /* dst = *(uint32_t*)(src0 + imm) */
+    P0_LOAD64,      /* dst = *(uint64_t*)(src0 + imm) */
+    P0_LOAD_IDX,    /* dst = *(T*)(src0 + src1 * scale + disp); aux = elem_sz (1,2,4,8) */
+    P0_STORE8,      /* *(uint8_t*)(src0 + imm) = src1 */
+    P0_STORE16,     /* *(uint16_t*)(src0 + imm) = src1 */
+    P0_STORE32,     /* *(uint32_t*)(src0 + imm) = src1 */
+    P0_STORE64,     /* *(uint64_t*)(src0 + imm) = src1 */
+    P0_STORE_IDX,   /* *(T*)(src0 + src1 * scale + disp) = src2; aux = elem_sz (1,2,4,8) */
+    P0_BOUNDS_CHK,  /* if ((uint64_t)src0 >= (uint64_t)imm) ud2; */
+    P0_LEA_SYM,     /* dst = &sym + imm; aux = sym_idx (-1=.rodata, -2=.bss) */
+    P0_LEA_FRAME,   /* dst = rbp + imm (stack array/struct base) */
+    P0_CALL,        /* dst = call func_idx (aux = fidx, imm = nargs, args in call_args[]) */
+    P0_LABEL,       /* label_id = aux */
+    P0_BR,          /* goto label aux */
+    P0_CBR_CMP,     /* if (src0 <cc> src1) goto label_true (aux & 0xFFFF) else fallthrough; cc = aux >> 16 */
+    P0_CBR_CMP_IMM, /* if (src0 <cc> imm32) goto label_true (aux & 0xFFFF); cc = aux >> 16 */
+    P0_CBR_ZERO,    /* if (src0 == 0) goto label aux */
+    P0_CBR_NONZERO, /* if (src0 != 0) goto label aux */
+    P0_RET,         /* return src0 (or 0 if src0 < 0) */
+} P0Op;
+
+typedef enum {
+    P0_CC_EQ = 0,
+    P0_CC_NE = 1,
+    P0_CC_LT = 2,
+    P0_CC_LE = 3,
+    P0_CC_GT = 4,
+    P0_CC_GE = 5,
+} P0CmpOp;
+
+typedef struct {
+    P0Op    op;
+    int32_t dst;          /* destination vreg or -1 */
+    int32_t src0;         /* operand 0 vreg or -1 */
+    int32_t src1;         /* operand 1 vreg or -1 */
+    int32_t src2;         /* operand 2 vreg or -1 (for STORE_IDX) */
+    int64_t imm;          /* immediate / offset / bounds length / nargs */
+    int32_t aux;          /* cc / label / elem_sz / sym_idx / fidx */
+    int32_t call_args[8]; /* vregs for P0_CALL (up to 8 args) */
+    bool    dead;
+} P0Inst;
+
+typedef struct {
+    char    name[64];
+    int     fidx;         /* index in UComp->funcs */
+    int     param_count;
+    int     vreg_count;
+    int     label_count;
+    int     stack_buf_bytes; /* extra stack space for local arrays/structs */
+    bool    is_safe;
+    bool    has_calls;
+    bool    emitted;
+
+    P0Inst *insts;
+    int     inst_count;
+    int     inst_cap;
+
+    /* Per-vreg register allocation results (filled by p0_regalloc) */
+    int    *vreg_reg;     /* physical x64 GPR (0..15) or -1 if spilled */
+    int    *vreg_spill;   /* 1-based spill slot if vreg_reg < 0 */
+    bool   *vreg_is_local;/* true for mutable locals (cannot be blindly copy-propagated across stores/loops) */
+    int     spill_count;
+    uint16_t used_callee_mask; /* bitmask of callee-saved regs (RBX, R12..R15) used */
+} P0Func;
+
+typedef struct {
+    P0Func **funcs;
+    int      func_count;
+    int      func_cap;
+} P0Module;
+
+/* Reloc callback for emitter so p0_x64.c stays decoupled from UComp internals */
+typedef void (*P0EmitRelocFn)(void *ctx, size_t text_off, int sym_idx, uint32_t rtype, int64_t addend);
+
+typedef struct {
+    uint8_t      **text;
+    size_t        *text_len;
+    size_t        *text_cap;
+    void          *reloc_ctx;
+    P0EmitRelocFn  add_reloc;
+    bool           return_thunk;
+} P0EmitTarget;
+
+/* IR construction */
+P0Func *p0_func_new(const char *name, int fidx, int param_count, bool is_safe);
+void    p0_func_free(P0Func *fn);
+int32_t p0_new_vreg(P0Func *fn, bool is_local);
+int32_t p0_new_label(P0Func *fn);
+int     p0_emit(P0Func *fn, P0Inst in);
+
+void    p0_mod_init(P0Module *m);
+void    p0_mod_add(P0Module *m, P0Func *fn);
+P0Func *p0_mod_find(const P0Module *m, int fidx);
+void    p0_mod_free(P0Module *m);
+
+/* Optimization passes (p0_opt.c) */
+void p0_inline_calls(P0Module *mod, P0Func *fn);
+void p0_optimize_func(P0Module *mod, P0Func *fn);
+
+/* Global linear-scan register allocation & x86-64 emission (p0_x64.c) */
+void p0_regalloc(P0Func *fn);
+bool p0_emit_x64(P0Func *fn, P0EmitTarget *tgt, size_t *out_off, size_t *out_size);
+
+#endif /* LATTICE_P0_IR_H */
