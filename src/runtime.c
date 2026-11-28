@@ -125,6 +125,46 @@ static void *worker_entry(void *arg) {
     return NULL;
 }
 
+static size_t field_elem_bytes(LatScalarType t) {
+    if (t == LAT_TYPE_U8) return 1;
+    if (t == LAT_TYPE_U16 || t == LAT_TYPE_I16) return 2;
+    return 4;
+}
+
+static void *alloc_aligned_bytes(size_t nbytes) {
+    size_t bytes = (nbytes + 31) & ~(size_t)31;
+    if (bytes == 0) bytes = 32;
+    void *p = NULL;
+    if (posix_memalign(&p, 32, bytes) != 0) return NULL;
+    memset(p, 0, bytes);
+    return p;
+}
+
+static float clamp_to_field_type(float v, LatScalarType t) {
+    if (t == LAT_TYPE_U8) {
+        int iv = (int)lrintf(v);
+        if (iv < 0) iv = 0;
+        if (iv > 255) iv = 255;
+        return (float)iv;
+    }
+    if (t == LAT_TYPE_U16) {
+        int iv = (int)lrintf(v);
+        if (iv < 0) iv = 0;
+        if (iv > 65535) iv = 65535;
+        return (float)iv;
+    }
+    if (t == LAT_TYPE_I16) {
+        int iv = (int)lrintf(v);
+        if (iv < -32768) iv = -32768;
+        if (iv > 32767) iv = 32767;
+        return (float)iv;
+    }
+    if (t == LAT_TYPE_I32) {
+        return (float)(int32_t)lrintf(v);
+    }
+    return v;
+}
+
 /* Execute a compiled plan, automatically fanning out across pthreads when plan.parallel > 1 */
 void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompiled *comp,
                    float **streams, const float *scalars, float *reductions, int64_t count) {
@@ -154,14 +194,17 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
 
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
-            int nf = mod->tables[k->params[p].table_idx].field_count;
+            const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+            int nf = tbl->field_count;
             int sbase = low->table_stream_base[p];
             if (pl->layouts[p] == LAT_LAYOUT_SOA) {
                 for (int f = 0; f < nf; f++) {
-                    sliced_streams[t][sbase + f] = streams[sbase + f] + start;
+                    size_t esz = field_elem_bytes(tbl->fields[f].type);
+                    sliced_streams[t][sbase + f] = (float *)((uint8_t *)streams[sbase + f] + (size_t)start * esz);
                 }
             } else {
-                sliced_streams[t][sbase] = streams[sbase] + start * nf;
+                size_t esz = field_elem_bytes(tbl->fields[0].type);
+                sliced_streams[t][sbase] = (float *)((uint8_t *)streams[sbase] + (size_t)start * (size_t)nf * esz);
             }
         }
 
@@ -237,10 +280,22 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
         }
 
         float **ref_cols = (float **)calloc((size_t)total_soa_cols, sizeof(float *));
-        for (int c = 0; c < total_soa_cols; c++) {
-            ref_cols[c] = alloc_f32((size_t)count);
-            for (int64_t idx = 0; idx < count; idx++) {
-                ref_cols[c][idx] = rand_pos_f32(&rng);
+        int col_i = 0;
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+            const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+            for (int f = 0; f < tbl->field_count; f++) {
+                LatScalarType ft = tbl->fields[f].type;
+                ref_cols[col_i] = alloc_f32((size_t)count);
+                for (int64_t idx = 0; idx < count; idx++) {
+                    float v = rand_pos_f32(&rng);
+                    if (ft == LAT_TYPE_U8) v = (float)((int)(v * 20.0f) & 255);
+                    else if (ft == LAT_TYPE_U16) v = (float)((int)(v * 1000.0f) & 65535);
+                    else if (ft == LAT_TYPE_I16) v = (float)((int)(v * 1000.0f) - 5000);
+                    else if (ft == LAT_TYPE_I32) v = (float)((int)(v * 1000.0f) - 5000);
+                    ref_cols[col_i][idx] = v;
+                }
+                col_i++;
             }
         }
 
@@ -248,22 +303,47 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
         int ref_col_off = 0;
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
-            int nf = mod->tables[k->params[p].table_idx].field_count;
+            const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+            int nf = tbl->field_count;
             int sbase = low.table_stream_base[p];
             if (pl->layouts[p] == LAT_LAYOUT_SOA) {
                 for (int f = 0; f < nf; f++) {
-                    plan_streams[sbase + f] = alloc_f32((size_t)count);
-                    memcpy(plan_streams[sbase + f], ref_cols[ref_col_off + f],
-                           (size_t)count * sizeof(float));
+                    LatScalarType ft = tbl->fields[f].type;
+                    size_t esz = field_elem_bytes(ft);
+                    void *buf = alloc_aligned_bytes((size_t)count * esz);
+                    if (ft == LAT_TYPE_U8) {
+                        uint8_t *b = (uint8_t *)buf;
+                        for (int64_t idx = 0; idx < count; idx++) b[idx] = (uint8_t)ref_cols[ref_col_off + f][idx];
+                    } else if (ft == LAT_TYPE_U16) {
+                        uint16_t *b = (uint16_t *)buf;
+                        for (int64_t idx = 0; idx < count; idx++) b[idx] = (uint16_t)ref_cols[ref_col_off + f][idx];
+                    } else if (ft == LAT_TYPE_I16) {
+                        int16_t *b = (int16_t *)buf;
+                        for (int64_t idx = 0; idx < count; idx++) b[idx] = (int16_t)ref_cols[ref_col_off + f][idx];
+                    } else if (ft == LAT_TYPE_I32) {
+                        int32_t *b = (int32_t *)buf;
+                        for (int64_t idx = 0; idx < count; idx++) b[idx] = (int32_t)ref_cols[ref_col_off + f][idx];
+                    } else {
+                        memcpy(buf, ref_cols[ref_col_off + f], (size_t)count * sizeof(float));
+                    }
+                    plan_streams[sbase + f] = (float *)buf;
                 }
             } else {
-                float *aos = alloc_f32((size_t)count * (size_t)nf);
-                for (int64_t idx = 0; idx < count; idx++) {
-                    for (int f = 0; f < nf; f++) {
-                        aos[idx * nf + f] = ref_cols[ref_col_off + f][idx];
+                LatScalarType ft0 = tbl->fields[0].type;
+                size_t esz = field_elem_bytes(ft0);
+                void *aos = alloc_aligned_bytes((size_t)count * (size_t)nf * esz);
+                if (ft0 == LAT_TYPE_U8) {
+                    uint8_t *b = (uint8_t *)aos;
+                    for (int64_t idx = 0; idx < count; idx++) {
+                        for (int f = 0; f < nf; f++) b[idx * nf + f] = (uint8_t)ref_cols[ref_col_off + f][idx];
+                    }
+                } else {
+                    float *b = (float *)aos;
+                    for (int64_t idx = 0; idx < count; idx++) {
+                        for (int f = 0; f < nf; f++) b[idx * nf + f] = ref_cols[ref_col_off + f][idx];
                     }
                 }
-                plan_streams[sbase] = aos;
+                plan_streams[sbase] = (float *)aos;
             }
             ref_col_off += nf;
         }
@@ -279,19 +359,30 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
         ref_col_off = 0;
         for (int p = 0; p < k->param_count && out->passed; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
-            int nf = mod->tables[k->params[p].table_idx].field_count;
+            const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+            int nf = tbl->field_count;
             int sbase = low.table_stream_base[p];
             for (int f = 0; f < nf && out->passed; f++) {
+                LatScalarType ft = tbl->fields[f].type;
                 for (int64_t idx = 0; idx < count; idx++) {
-                    float exp = ref_cols[ref_col_off + f][idx];
-                    float act = (pl->layouts[p] == LAT_LAYOUT_SOA)
-                                    ? plan_streams[sbase + f][idx]
-                                    : plan_streams[sbase][idx * nf + f];
+                    float exp = clamp_to_field_type(ref_cols[ref_col_off + f][idx], ft);
+                    float act;
+                    if (pl->layouts[p] == LAT_LAYOUT_SOA) {
+                        if (ft == LAT_TYPE_U8) act = (float)((uint8_t *)plan_streams[sbase + f])[idx];
+                        else if (ft == LAT_TYPE_U16) act = (float)((uint16_t *)plan_streams[sbase + f])[idx];
+                        else if (ft == LAT_TYPE_I16) act = (float)((int16_t *)plan_streams[sbase + f])[idx];
+                        else if (ft == LAT_TYPE_I32) act = (float)((int32_t *)plan_streams[sbase + f])[idx];
+                        else act = plan_streams[sbase + f][idx];
+                    } else {
+                        if (ft == LAT_TYPE_U8) act = (float)((uint8_t *)plan_streams[sbase])[idx * nf + f];
+                        else act = plan_streams[sbase][idx * nf + f];
+                    }
+                    double field_tol = (ft != LAT_TYPE_F32) ? 1.0 : tol;
                     double abs_err = fabs((double)exp - (double)act);
                     double rel_err = abs_err / (fabs((double)exp) + 1e-12);
                     if (abs_err > out->max_abs_err) out->max_abs_err = abs_err;
                     if (rel_err > out->max_rel_err) out->max_rel_err = rel_err;
-                    if (isnan(act) || (abs_err > tol && rel_err > tol)) {
+                    if (isnan(act) || (abs_err > field_tol && rel_err > field_tol)) {
                         out->passed = false;
                         out->fail_table = p;
                         out->fail_field = f;

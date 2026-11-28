@@ -15,6 +15,8 @@
 (extern gpu_free (ptr))
 (extern gpu_alloc_pinned (bytes))
 (extern gpu_free_pinned (ptr))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
 (extern gpu_h2d_async (dst src bytes stream))
 (extern gpu_d2h_async (dst src bytes stream))
 (extern gpu_stream_create ())
@@ -105,6 +107,9 @@
     (let dt_v8 (- (now_ns) t0))
     (let fps_v8 (/ (* 60 1000000000) dt_v8))
     (let gb_v8 (/ (* 60 (* npix 2)) dt_v8))
+    ; Verify output: 100 * 1.15 + 12 = 127, 250 * 1.15 + 12 = 255 (clamped)
+    (assert (== (load8 (+ yout_a 100)) 127))
+    (assert (== (load8 (+ yout_a 250)) 255))
 
     (printf "1. 4K 8-bit Video Filter (3840x2160 u8 -> AVX2 vpmovzxbd/vpackuswb):\n")
     (printf "   Scalar 1T:   %4ld FPS\n" fps_s)
@@ -123,12 +128,21 @@
     (let idst (malloc (+ (* ipix 4) 64)))
     (let isrc_a (& (+ isrc 31) -32))
     (let idst_a (& (+ idst 31) -32))
+    (set i 0)
+    (while (< i ipix)
+        (store32 (+ isrc_a (* i 4)) 100.0)
+        (set i (+ i 1)))
     (let ist (array 2 i64))
     (set (idx ist 0) isrc_a)
     (set (idx ist 1) idst_a)
 
     (blur_1t ist 0 w h w)
     (blur_8t ist 0 w h w)
+    ; Verify center & corner pixel == ~100.0f (IEEE754 [99.5, 100.5] = [0x42C70000, 0x42C90000])
+    (let b_mid (load32 (+ idst_a (* (+ (* 500 w) 500) 4))))
+    (assert (&& (>= b_mid 0x42C70000) (<= b_mid 0x42C90000)))
+    (let b_cor (load32 idst_a))
+    (assert (&& (>= b_cor 0x42C70000) (<= b_cor 0x42C90000)))
 
     (set t0 (now_ns))
     (set f 0)
@@ -159,6 +173,7 @@
         (set i (+ i 1)))
     (let dt_crc (- (now_ns) t0))
     (let gb_crc (/ (* 67108864 8) dt_crc))
+    (assert (!= acc 0))
     (printf "3. Hardware SSE4.2 crc32q (512 MB): %ld ms (~%ld GB/s, checksum=%ld)\n"
             (/ dt_crc 1000000) gb_crc (& acc 255))
 
@@ -170,6 +185,12 @@
     (let da (gpu_alloc gbytes))
     (let db (gpu_alloc gbytes))
     (let dc (gpu_alloc gbytes))
+    ; Initialize first & last elements for output verification (1.0 + 2.0 * 3.0 = 7.0)
+    (let hchk (array 4 u32))
+    (store32 (+ hchk 0) 1.0)
+    (store32 (+ hchk 4) 2.0)
+    (gpu_h2d da (+ hchk 0) 4)
+    (gpu_h2d db (+ hchk 4) 4)
     (let gst (array 3 i64))
     (set (idx gst 0) da)
     (set (idx gst 1) db)
@@ -185,6 +206,8 @@
     (gpu_sync)
     (let dt_g (- (now_ns) t0))
     (let gb_g (/ (* 50 (* gn 12)) dt_g))
+    (gpu_d2h (+ hchk 8) dc 4)
+    (assert (== (load32 (+ hchk 8)) 0x40E00000)) ; 7.0f
     (printf "4. GPU STREAM Triad (PTX v4.f32+nc+cs, 50x 16M floats): %ld ms (~%ld GB/s)\n"
             (/ dt_g 1000000) gb_g)
     (gpu_free da) (gpu_free db) (gpu_free dc)
@@ -197,6 +220,8 @@
     (let cbytes (* celems 4))
     (let hin  (gpu_alloc_pinned (* chunks cbytes)))
     (let hout (gpu_alloc_pinned (* chunks cbytes)))
+    (store32 hin 10.0)
+    (store32 (+ hin (* (- (* chunks celems) 1) 4)) 10.0)
     (let di0 (gpu_alloc cbytes)) (let do0 (gpu_alloc cbytes))
     (let di1 (gpu_alloc cbytes)) (let do1 (gpu_alloc cbytes))
     (let s0 (gpu_stream_create)) (let s1 (gpu_stream_create))
@@ -228,7 +253,10 @@
     (gpu_stream_sync s1)
     (let dt_p (- (now_ns) t0))
     (let gb_p (/ (* chunks (* cbytes 2)) dt_p))
-    (printf "5. Pinned DMA + 2-Stream Async GPU Round-Trip (128 MiB): %ld us (~%ld GB/s end-to-end)\n"
+    ; Verify 10.0 * 1.15 + 12.0 = 23.5f (0x41BC0000)
+    (assert (== (load32 hout) 0x41BC0000))
+    (assert (== (load32 (+ hout (* (- (* chunks celems) 1) 4))) 0x41BC0000))
+    (printf "5. Pinned DMA + 2-Stream Async GPU Round-Trip (128 MiB): %ld us (~%ld GB/s end-to-end) [verified]\n"
             (/ dt_p 1000) gb_p)
 
     (gpu_set_stream 0)

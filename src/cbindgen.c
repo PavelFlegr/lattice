@@ -12,11 +12,37 @@
  * emits typed Lattice `extern fn` declarations with exact f32/f64/i64/ptr ABI types.
  */
 
+static bool has_c_word(const char *s, const char *w) {
+    size_t wl = strlen(w);
+    const char *p = s;
+    while ((p = strstr(p, w)) != NULL) {
+        bool left_ok = (p == s) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+        bool right_ok = !(isalnum((unsigned char)p[wl]) || p[wl] == '_');
+        if (left_ok && right_ok) return true;
+        p += wl;
+    }
+    return false;
+}
+
 static const char *map_c_type(const char *t) {
     if (strchr(t, '*')) return "ptr";
-    if (strstr(t, "double")) return "f64";
-    if (strstr(t, "float")) return "f32";
-    if (strstr(t, "void")) return "i64";
+    /* Strip trailing parameter name if present (keep only type specifiers) */
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%.255s", t);
+    size_t len = strlen(buf);
+    while (len > 0 && isspace((unsigned char)buf[len - 1])) buf[--len] = '\0';
+    char *last = buf + len;
+    while (last > buf && (isalnum((unsigned char)last[-1]) || last[-1] == '_')) last--;
+    if (last > buf && isspace((unsigned char)last[-1])) {
+        if (strcmp(last, "int") != 0 && strcmp(last, "long") != 0 && strcmp(last, "short") != 0 &&
+            strcmp(last, "char") != 0 && strcmp(last, "float") != 0 && strcmp(last, "double") != 0 &&
+            strcmp(last, "void") != 0 && strcmp(last, "signed") != 0 && strcmp(last, "unsigned") != 0 &&
+            strcmp(last, "const") != 0) {
+            *last = '\0';
+        }
+    }
+    if (has_c_word(buf, "double")) return "f64";
+    if (has_c_word(buf, "float")) return "f32";
     return "i64";
 }
 

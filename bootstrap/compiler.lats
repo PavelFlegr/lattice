@@ -353,6 +353,8 @@
             (next_tok c)
             (compile_expr c)
             (let off (find_loc c vn))
+            (if (== off 0)
+                (do (printf "error: set on undeclared variable '%s'\n" vn 0 0 0 0) (exit 1)))
             (free vn)
             (emit_store_loc c off)
             (next_tok c) ; ')'
@@ -454,11 +456,11 @@
     (if (== (strcmp op "load64") 0)
         (do (free op) (compile_expr c) (eb c 72) (eb c 139) (eb c 0) (next_tok c) (return 0)))
     (if (== (strcmp op "store8") 0)
-        (do (free op) (compile_expr c) (eb c 80) (compile_expr c) (eb c 89) (eb c 136) (eb c 1) (next_tok c) (return 0)))
+        (do (free op) (compile_expr c) (eb c 72) (eb c 131) (eb c 236) (eb c 8) (eb c 80) (compile_expr c) (eb c 89) (eb c 72) (eb c 131) (eb c 196) (eb c 8) (eb c 136) (eb c 1) (next_tok c) (return 0)))
     (if (== (strcmp op "store32") 0)
-        (do (free op) (compile_expr c) (eb c 80) (compile_expr c) (eb c 89) (eb c 137) (eb c 1) (next_tok c) (return 0)))
+        (do (free op) (compile_expr c) (eb c 72) (eb c 131) (eb c 236) (eb c 8) (eb c 80) (compile_expr c) (eb c 89) (eb c 72) (eb c 131) (eb c 196) (eb c 8) (eb c 137) (eb c 1) (next_tok c) (return 0)))
     (if (== (strcmp op "store64") 0)
-        (do (free op) (compile_expr c) (eb c 80) (compile_expr c) (eb c 89) (eb c 72) (eb c 137) (eb c 1) (next_tok c) (return 0)))
+        (do (free op) (compile_expr c) (eb c 72) (eb c 131) (eb c 236) (eb c 8) (eb c 80) (compile_expr c) (eb c 89) (eb c 72) (eb c 131) (eb c 196) (eb c 8) (eb c 72) (eb c 137) (eb c 1) (next_tok c) (return 0)))
 
     ; --- Binary Arithmetic / Bitwise / Compare ---
     (if (|| (== (strcmp op "+") 0) (|| (== (strcmp op "-") 0) (|| (== (strcmp op "*") 0)
@@ -469,9 +471,11 @@
             (== (strcmp op ">=") 0))))))))))))))))
         (do
             (compile_expr c)
-            (eb c 80) ; push rax
+            (eb c 72) (eb c 131) (eb c 236) (eb c 8) ; sub rsp, 8 (preserve 16B stack alignment!)
+            (eb c 80)                               ; push rax
             (compile_expr c)
-            (eb c 89) ; pop rcx (lhs=rcx, rhs=rax)
+            (eb c 89)                               ; pop rcx (lhs=rcx, rhs=rax)
+            (eb c 72) (eb c 131) (eb c 196) (eb c 8) ; add rsp, 8
             (if (== (strcmp op "+") 0)  (do (eb c 72) (eb c 1) (eb c 200)))
             (if (== (strcmp op "-") 0)  (do (eb c 72) (eb c 41) (eb c 193) (eb c 72) (eb c 137) (eb c 200)))
             (if (== (strcmp op "*") 0)  (do (eb c 72) (eb c 15) (eb c 175) (eb c 193)))
@@ -495,8 +499,11 @@
     ; --- Function Call (up to 6 args in rdi, rsi, rdx, rcx, r8, r9) ---
     (let argc 0)
     (while (!= (load64 (+ c C_TKIND)) T_RPAREN)
+        (if (>= argc 6)
+            (do (printf "error: call to '%s' exceeds 6 arguments\n" op 0 0 0 0) (exit 1)))
         (compile_expr c)
-        (eb c 80) ; push rax
+        (eb c 72) (eb c 131) (eb c 236) (eb c 8) ; sub rsp, 8 (keep 16B alignment)
+        (eb c 80)                               ; push rax
         (set argc (+ argc 1)))
     (next_tok c) ; ')'
     (let i (- argc 1))
@@ -507,6 +514,7 @@
         (if (== i 3) (eb c 89))                      ; pop rcx
         (if (== i 4) (do (eb c 65) (eb c 88)))       ; pop r8
         (if (== i 5) (do (eb c 65) (eb c 89)))       ; pop r9
+        (eb c 72) (eb c 131) (eb c 196) (eb c 8)     ; add rsp, 8
         (set i (- i 1)))
     (let fi (find_fn c op 1))
     (free op)

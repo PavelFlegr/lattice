@@ -58,6 +58,7 @@ typedef struct {
     size_t pos;
     int line;
     int col;
+    int depth;
     Token cur;
     LatModule *mod;
 } Parser;
@@ -278,6 +279,10 @@ static int32_t parse_expr(Parser *p, LatKernel *k, LocalScope *scope);
 
 static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
     int line = p->cur.line;
+    if (p->depth >= 256) {
+        lat_add_diag(p->mod, line, 1, "expression nesting depth limit exceeded");
+        return -1;
+    }
     if (p->cur.kind == TOK_NUMBER) {
         float v = (float)p->cur.num_val;
         next_token(p);
@@ -285,8 +290,10 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
     }
 
     if (p->cur.kind == TOK_LPAREN) {
+        p->depth++;
         next_token(p);
         int32_t v = parse_expr(p, k, scope);
+        p->depth--;
         if (!expect_tok(p, TOK_RPAREN, "')'")) return -1;
         return v;
     }
@@ -390,8 +397,14 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
 static int32_t parse_unary(Parser *p, LatKernel *k, LocalScope *scope) {
     if (p->cur.kind == TOK_MINUS) {
         int line = p->cur.line;
+        if (++p->depth > 256) {
+            lat_add_diag(p->mod, line, 1, "expression nesting depth limit exceeded");
+            p->depth--;
+            return -1;
+        }
         next_token(p);
         int32_t v = parse_unary(p, k, scope);
+        p->depth--;
         if (v < 0) return -1;
         return emit_inst(p, k, LAT_OP_NEG, v, 0, 0, 0.0f, line);
     }
@@ -937,6 +950,11 @@ static bool parse_pipeline(Parser *p) {
             pm->table_idx = tidx;
             k->table_param_count++;
         } else if (accept_kw(p, "reduce")) {
+            if (k->reduce_param_count >= LAT_MAX_REDUCTIONS) {
+                lat_add_diag(p->mod, p->cur.line, 1, "pipeline '%s' exceeds max reduction parameters (%d)",
+                             k->name, LAT_MAX_REDUCTIONS);
+                return false;
+            }
             char rop[LAT_MAX_NAME];
             if (!expect_ident(p, rop, "reduce op")) return false;
             pm->kind = LAT_PARAM_REDUCE;
@@ -991,6 +1009,25 @@ static bool parse_pipeline(Parser *p) {
         if (nargs != sk->param_count) {
             lat_add_diag(p->mod, line, 1, "stage '%s' expects %d args, got %d", sname, sk->param_count, nargs);
             return false;
+        }
+        for (int a = 0; a < nargs; a++) {
+            const LatParam *actual = &k->params[arg_map[a]];
+            const LatParam *formal = &sk->params[a];
+            if (actual->kind != formal->kind) {
+                lat_add_diag(p->mod, line, 1, "stage '%s' arg %d ('%s') kind mismatch",
+                             sname, a + 1, actual->name);
+                return false;
+            }
+            if (actual->kind == LAT_PARAM_TABLE && actual->table_idx != formal->table_idx) {
+                lat_add_diag(p->mod, line, 1, "stage '%s' arg %d ('%s') table type mismatch",
+                             sname, a + 1, actual->name);
+                return false;
+            }
+            if (actual->kind == LAT_PARAM_REDUCE && actual->reduce_op != formal->reduce_op) {
+                lat_add_diag(p->mod, line, 1, "stage '%s' arg %d ('%s') reduce op mismatch",
+                             sname, a + 1, actual->name);
+                return false;
+            }
         }
 
         /* Inline & fuse stage instructions with Store-to-Load forwarding! */
@@ -1104,17 +1141,42 @@ bool lat_parse_file(const char *path, LatModule *out_mod) {
         lat_add_diag(out_mod, 0, 0, "cannot open file '%s'", path);
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path);
-        return false;
+    char *buf = NULL;
+    size_t nread = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+            buf = (char *)malloc((size_t)sz + 1);
+            if (!buf) {
+                fclose(f);
+                lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path);
+                return false;
+            }
+            nread = fread(buf, 1, (size_t)sz, f);
+            buf[nread] = '\0';
+        }
     }
-    size_t nread = fread(buf, 1, (size_t)sz, f);
-    buf[nread] = '\0';
+    if (!buf) {
+        size_t cap = 4096;
+        buf = (char *)malloc(cap);
+        if (!buf) {
+            fclose(f);
+            lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path);
+            return false;
+        }
+        for (;;) {
+            if (nread + 4096 + 1 > cap) {
+                cap *= 2;
+                char *nb = (char *)realloc(buf, cap);
+                if (!nb) { free(buf); fclose(f); lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path); return false; }
+                buf = nb;
+            }
+            size_t got = fread(buf + nread, 1, 4096, f);
+            nread += got;
+            if (got < 4096) break;
+        }
+        buf[nread] = '\0';
+    }
     fclose(f);
 
     size_t plen = strlen(path);

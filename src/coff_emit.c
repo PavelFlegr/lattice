@@ -38,6 +38,14 @@ static void put_u32(uint8_t *p, uint32_t v) {
 
 static size_t align16(size_t v) { return (v + 15) & ~(size_t)15; }
 
+static uint32_t coff_align_flag(size_t align) {
+    if (align <= 16) return IMAGE_SCN_ALIGN_16BYTES;
+    uint32_t p = 5; /* 16 = 2^4 -> 5 << 20 */
+    size_t a = 16;
+    while (a < align && p < 14) { a <<= 1; p++; }
+    return p << 20;
+}
+
 bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj) {
     /* Sections:
      *   [1] .text
@@ -169,7 +177,7 @@ bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj) {
     uint8_t *sh3 = filebuf + 100;
     memcpy(sh3, ".bss", 4);
     put_u32(sh3 + 16, (uint32_t)obj->bss_size);
-    put_u32(sh3 + 36, IMAGE_SCN_CNT_UNINIT | IMAGE_SCN_ALIGN_16BYTES |
+    put_u32(sh3 + 36, IMAGE_SCN_CNT_UNINIT | coff_align_flag(obj->bss_align) |
                       IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
 
     memcpy(filebuf + text_off, text_copy, text_sz);

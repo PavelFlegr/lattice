@@ -653,7 +653,14 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
     bool use_v4 = (all_f32 && low->where_inst < 0);
     const char *st_hint = pl->stream_store ? ".cs" : "";
 
-    fprintf(f, "    .reg .pred %%p<64>;\n");
+    int num_preds = 4;
+    for (int i = 0; i < low->inst_count; i++) {
+        if (!low->insts[i].dead && (low->insts[i].op == LAT_OP_CMP ||
+            low->insts[i].op == LAT_OP_MASK_AND || low->insts[i].op == LAT_OP_MASK_OR)) {
+            num_preds++;
+        }
+    }
+    fprintf(f, "    .reg .pred %%p<%d>;\n", num_preds);
     fprintf(f, "    .reg .b32  %%r<16>;\n");
     fprintf(f, "    .reg .u32  %%u<8>;\n");
     fprintf(f, "    .reg .s32  %%s<8>;\n");

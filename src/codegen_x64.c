@@ -51,7 +51,7 @@ typedef struct {
     size_t cap;
     bool oom;
 
-    uint32_t consts[512];
+    uint32_t consts[2048];
     int const_count;
 } CodeBuf;
 
@@ -110,11 +110,12 @@ static int add_const_f32(CodeBuf *cb, float f) {
     for (int i = CPOOL_ZERO; i < cb->const_count; i++) {
         if (cb->consts[i] == bits) return i;
     }
-    if (cb->const_count < 512) {
+    if (cb->const_count < 2048) {
         int idx = cb->const_count++;
         cb->consts[idx] = bits;
         return idx;
     }
+    cb->oom = true;
     return CPOOL_ZERO;
 }
 
@@ -364,7 +365,10 @@ static void emit_vstore_f32_u8(CodeBuf *cb, int base, int index, int32_t disp, i
         emit8(cb, 0xD6);
         emit_modrm_sib_disp32(cb, 15, base, index, 0, disp);
     } else {
-        /* vcvtss2si eax, xmm_src; clamp [0, 255] without clobbering RCX; mov [base+index+disp], al */
+        /* lea rcx, [base + index*1 + disp]; vcvtss2si eax, xmm_src; clamp [0, 255]; mov [rcx], al */
+        emit_rex(cb, 1, 0, index >> 3, base >> 3);
+        emit8(cb, 0x8D);
+        emit_modrm_sib_disp32(cb, RCX, base, index, 0, disp);
         emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
         emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
         emit8(cb, 0x85); emit8(cb, 0xC0);                   /* test eax, eax */
@@ -373,9 +377,7 @@ static void emit_vstore_f32_u8(CodeBuf *cb, int base, int index, int32_t disp, i
         emit8(cb, 0x3D); emit32(cb, 255);                   /* cmp eax, 255 */
         emit8(cb, 0x7E); emit8(cb, 0x05);                   /* jle +5 */
         emit8(cb, 0xB8); emit32(cb, 255);                   /* mov eax, 255 */
-        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
-        emit8(cb, 0x88);
-        emit_modrm_sib_disp32(cb, RAX, base, index, 0, disp);
+        emit8(cb, 0x88); emit8(cb, 0x01);                   /* mov byte [rcx], al */
     }
 }
 
@@ -392,6 +394,9 @@ static void emit_vstore_f32_u16(CodeBuf *cb, int base, int index, int32_t disp, 
         emit8(cb, 0x7F);
         emit_modrm_sib_disp32(cb, 15, base, index, 1, disp);
     } else {
+        emit_rex(cb, 1, 0, index >> 3, base >> 3);
+        emit8(cb, 0x8D);
+        emit_modrm_sib_disp32(cb, RCX, base, index, 1, disp);
         emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
         emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
         emit8(cb, 0x85); emit8(cb, 0xC0);
@@ -400,10 +405,7 @@ static void emit_vstore_f32_u16(CodeBuf *cb, int base, int index, int32_t disp, 
         emit8(cb, 0x3D); emit32(cb, 65535);
         emit8(cb, 0x7E); emit8(cb, 0x05);
         emit8(cb, 0xB8); emit32(cb, 65535);
-        emit8(cb, 0x66);
-        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
-        emit8(cb, 0x89);
-        emit_modrm_sib_disp32(cb, RAX, base, index, 1, disp);
+        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01);  /* mov word [rcx], ax */
     }
 }
 
@@ -456,6 +458,9 @@ static void emit_vstore_f32_i16(CodeBuf *cb, int base, int index, int32_t disp, 
         emit8(cb, 0x7F);
         emit_modrm_sib_disp32(cb, 15, base, index, 1, disp);
     } else {
+        emit_rex(cb, 1, 0, index >> 3, base >> 3);
+        emit8(cb, 0x8D);
+        emit_modrm_sib_disp32(cb, RCX, base, index, 1, disp);
         emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
         emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
         emit8(cb, 0x3D); emit32(cb, (uint32_t)-32768);
@@ -464,10 +469,7 @@ static void emit_vstore_f32_i16(CodeBuf *cb, int base, int index, int32_t disp, 
         emit8(cb, 0x3D); emit32(cb, 32767);
         emit8(cb, 0x7E); emit8(cb, 0x05); /* jle +5 */
         emit8(cb, 0xB8); emit32(cb, 32767);
-        emit8(cb, 0x66);
-        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
-        emit8(cb, 0x89);
-        emit_modrm_sib_disp32(cb, RAX, base, index, 1, disp);
+        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01);
     }
 }
 
@@ -480,11 +482,12 @@ static void emit_vstore_f32_i32(CodeBuf *cb, int base, int index, int32_t disp, 
         emit8(cb, 0x7F);
         emit_modrm_sib_disp32(cb, 15, base, index, 2, disp);
     } else {
+        emit_rex(cb, 1, 0, index >> 3, base >> 3);
+        emit8(cb, 0x8D);
+        emit_modrm_sib_disp32(cb, RCX, base, index, 2, disp);
         emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
         emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
-        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
-        emit8(cb, 0x89);
-        emit_modrm_sib_disp32(cb, RAX, base, index, 2, disp);
+        emit8(cb, 0x89); emit8(cb, 0x01);
     }
 }
 
@@ -495,11 +498,12 @@ static int add_const_128(CodeBuf *cb, const uint8_t bytes[16]) {
         if (cb->consts[i] == w[0] && cb->consts[i+1] == w[1] &&
             cb->consts[i+2] == w[2] && cb->consts[i+3] == w[3]) return i;
     }
-    if (cb->const_count + 4 <= 512) {
+    if (cb->const_count + 4 <= 2048) {
         int idx = cb->const_count;
         for (int k = 0; k < 4; k++) cb->consts[cb->const_count++] = w[k];
         return idx;
     }
+    cb->oom = true;
     return CPOOL_ZERO;
 }
 
@@ -550,6 +554,15 @@ static void emit_vblendvps(CodeBuf *cb, int dst, int false_src, int true_src, in
     emit_vex3(cb, dst, 0, true_src, 3, 0, false_src, L, 1);
     emit8(cb, 0x4A);
     emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (true_src & 7)));
+    emit8(cb, (uint8_t)((mask_reg & 0xF) << 4));
+}
+
+/* vblendvps dst, false_src, [rbp + disp], mask_reg */
+static void emit_vblendvps_mem_rbp(CodeBuf *cb, int dst, int false_src, int32_t disp, int mask_reg, bool avx2) {
+    int L = avx2 ? 1 : 0;
+    emit_vex3(cb, dst, 0, RBP, 3, 0, false_src, L, 1);
+    emit8(cb, 0x4A);
+    emit_modrm_base_disp32(cb, dst, RBP, disp);
     emit8(cb, (uint8_t)((mask_reg & 0xF) << 4));
 }
 
@@ -636,11 +649,12 @@ static int add_const_u32(CodeBuf *cb, uint32_t bits) {
     for (int i = CPOOL_ZERO; i < cb->const_count; i++) {
         if (cb->consts[i] == bits) return i;
     }
-    if (cb->const_count < 512) {
+    if (cb->const_count < 2048) {
         int idx = cb->const_count++;
         cb->consts[idx] = bits;
         return idx;
     }
+    cb->oom = true;
     return CPOOL_ZERO;
 }
 
@@ -745,6 +759,78 @@ static int reduce_identity_cpool(LatReduceOp rop) {
     return CPOOL_ZERO;
 }
 
+/* Blend reg 14 (false_src) with val_inst (true_src, reg or spill) under mask_reg -> reg 14 */
+static void emit_blend_val(CodeBuf *cb, const LatLowered *low, int val_inst,
+                           int bank_off, int mask_reg, int lane, bool avx2) {
+    if (low->reg_of[val_inst] >= 0) {
+        int val = reg_for_inst(low, val_inst, bank_off);
+        emit_vblendvps(cb, 14, 14, val, mask_reg, avx2);
+    } else {
+        int red_count = low->mod->kernels[low->kernel_idx].reduce_param_count;
+        int32_t off = spill_offset(red_count, low->spill_of[val_inst], lane, low->spill_count);
+        emit_vblendvps_mem_rbp(cb, 14, 14, off, mask_reg, avx2);
+    }
+}
+
+/* Load one AoS field into dst (may clobber xmm/ymm 14, 15, and RCX; preserves base even if base == RAX) */
+static void emit_load_aos_field(CodeBuf *cb, int dst, int base, LatScalarType ftype,
+                                int nfields, int fidx, int lane, bool avx2) {
+    if (avx2 && ftype == LAT_TYPE_F32 && nfields == 2) {
+        int32_t disp = lane * 64;
+        emit_vload_sib_disp32(cb, 14, base, RBX, 3, disp, true);
+        emit_vload_sib_disp32(cb, 15, base, RBX, 3, disp + 32, true);
+        emit_vshufps_256(cb, dst, 14, 15, fidx == 0 ? 0x88 : 0xDD);
+        emit_vpermq_256(cb, dst, dst, 0xD8);
+    } else if (avx2 && ftype == LAT_TYPE_F32 && nfields == 4) {
+        int32_t disp = lane * 128;
+        uint8_t imm4 = (uint8_t)(fidx | (fidx << 2) | (fidx << 4) | (fidx << 6));
+        emit_imul_rri32(cb, RCX, RBX, 16);
+        emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 0, true);
+        emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 32, true);
+        emit_vshufps_256(cb, dst, 14, 15, imm4);
+        emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 64, true);
+        emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 96, true);
+        emit_vshufps_256(cb, 14, 14, 15, imm4);
+        emit_vperm2f128(cb, 15, dst, 14, 0x20);
+        emit_vperm2f128(cb, 14, dst, 14, 0x31);
+        emit_vshufps_256(cb, dst, 15, 14, 0x88);
+        emit_vshufps_256(cb, dst, dst, dst, 0xD8);
+    } else if (avx2 && ftype == LAT_TYPE_U8 && nfields == 3) {
+        int32_t disp = lane * 24;
+        uint8_t mlo[16] = { (uint8_t)(0+fidx),0x80,0x80,0x80, (uint8_t)(3+fidx),0x80,0x80,0x80,
+                            (uint8_t)(6+fidx),0x80,0x80,0x80, (uint8_t)(9+fidx),0x80,0x80,0x80 };
+        uint8_t mhi[16] = { (uint8_t)(4+fidx),0x80,0x80,0x80, (uint8_t)(7+fidx),0x80,0x80,0x80,
+                            (uint8_t)(10+fidx),0x80,0x80,0x80,(uint8_t)(13+fidx),0x80,0x80,0x80 };
+        int clo = add_const_128(cb, mlo);
+        int chi = add_const_128(cb, mhi);
+        emit_imul_rri32(cb, RCX, RBX, 3);
+        emit_vex3(cb, 14, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x6F); emit_modrm_sib_disp32(cb, 14, base, RCX, 0, disp);
+        emit_vex3(cb, 15, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x6F); emit_modrm_sib_disp32(cb, 15, base, RCX, 0, disp + 8);
+        emit_vex3(cb, 14, 0, R11, 2, 0, 14, 0, 1); emit8(cb, 0x00); emit_modrm_base_disp32(cb, 14, R11, clo * 4);
+        emit_vex3(cb, 15, 0, R11, 2, 0, 15, 0, 1); emit8(cb, 0x00); emit_modrm_base_disp32(cb, 15, R11, chi * 4);
+        emit_vex3(cb, dst, 0, 15, 3, 0, 14, 1, 1); emit8(cb, 0x38);
+        emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | 7)); emit8(cb, 1);
+        emit_vex3(cb, dst, 0, dst, 1, 0, 0, 1, 0); emit8(cb, 0x5B);
+        emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (dst & 7)));
+    } else if (avx2 && ftype == LAT_TYPE_U8 && nfields == 4) {
+        int32_t disp = lane * 32;
+        emit_vload_sib_disp32(cb, dst, base, RBX, 2, disp, true);
+        if (fidx < 3) emit_vpslld_imm_256(cb, dst, dst, (uint8_t)((3 - fidx) * 8));
+        emit_vpsrld_imm_256(cb, dst, dst, 24);
+        emit_vex3(cb, dst, 0, dst, 1, 0, 0, 1, 0);
+        emit8(cb, 0x5B);
+        emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (dst & 7)));
+    } else if (ftype == LAT_TYPE_U8) {
+        int stride = nfields;
+        emit_imul_rri32(cb, RCX, RBX, stride);
+        emit_vload_u8_f32(cb, dst, base, RCX, lane * stride + fidx, false);
+    } else {
+        int stride = nfields * 4;
+        emit_imul_rri32(cb, RCX, RBX, stride);
+        emit_vload_sib_disp32(cb, dst, base, RCX, 0, lane * stride + fidx * 4, false);
+    }
+}
+
 static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                              int lane, int vec_width, int bank_off, bool avx2) {
     const LatInst *in = &low->insts[i];
@@ -790,68 +876,7 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 const LatTable *tbl = &low->mod->tables[k->params[pidx].table_idx];
                 int nfields = tbl->field_count;
                 int base = get_stream_base_gpr(cb, low, sslot);
-                if (avx2 && ftype == LAT_TYPE_F32 && nfields == 2) {
-                    /* Vectorized 2-channel f32 AoS (stereo PCM): 2x vmovups + vshufps + vpermq */
-                    int32_t disp = lane * 64;
-                    emit_vload_sib_disp32(cb, 14, base, RBX, 3, disp, true);
-                    emit_vload_sib_disp32(cb, 15, base, RBX, 3, disp + 32, true);
-                    emit_vshufps_256(cb, dst, 14, 15, fidx == 0 ? 0x88 : 0xDD);
-                    emit_vpermq_256(cb, dst, dst, 0xD8);
-                } else if (avx2 && ftype == LAT_TYPE_F32 && nfields == 4) {
-                    /* Vectorized 4-channel f32 AoS (RGBA float): 4x vmovups + vshufps + vperm2f128 */
-                    int32_t disp = lane * 128;
-                    uint8_t imm4 = (uint8_t)(fidx | (fidx << 2) | (fidx << 4) | (fidx << 6));
-                    emit_imul_rri32(cb, RCX, RBX, 16);
-                    emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 0, true);
-                    emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 32, true);
-                    emit_vshufps_256(cb, dst, 14, 15, imm4);
-                    emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 64, true);
-                    emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 96, true);
-                    emit_vshufps_256(cb, 14, 14, 15, imm4);
-                    emit_vperm2f128(cb, 15, dst, 14, 0x20);
-                    emit_vperm2f128(cb, 14, dst, 14, 0x31);
-                    emit_vshufps_256(cb, dst, 15, 14, 0x88);
-                    emit_vshufps_256(cb, dst, dst, dst, 0xD8);
-                } else if (avx2 && ftype == LAT_TYPE_U8 && nfields == 3) {
-                    /* Vectorized 3-channel u8 AoS (packed RGB24): 2x16B exact 24B load + vpshufb + vinserti128 */
-                    int32_t disp = lane * 24;
-                    uint8_t mlo[16] = { (uint8_t)(0+fidx),0x80,0x80,0x80, (uint8_t)(3+fidx),0x80,0x80,0x80,
-                                        (uint8_t)(6+fidx),0x80,0x80,0x80, (uint8_t)(9+fidx),0x80,0x80,0x80 };
-                    uint8_t mhi[16] = { (uint8_t)(4+fidx),0x80,0x80,0x80, (uint8_t)(7+fidx),0x80,0x80,0x80,
-                                        (uint8_t)(10+fidx),0x80,0x80,0x80,(uint8_t)(13+fidx),0x80,0x80,0x80 };
-                    int clo = add_const_128(cb, mlo);
-                    int chi = add_const_128(cb, mhi);
-                    emit_imul_rri32(cb, RCX, RBX, 3);
-                    /* vmovdqu xmm14, [base+rcx+disp+0]; vmovdqu xmm15, [base+rcx+disp+8] */
-                    emit_vex3(cb, 14, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x6F); emit_modrm_sib_disp32(cb, 14, base, RCX, 0, disp);
-                    emit_vex3(cb, 15, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x6F); emit_modrm_sib_disp32(cb, 15, base, RCX, 0, disp + 8);
-                    /* vpshufb xmm14, xmm14, [r11 + clo*4] (VEX.128.66.0F38.WIG 00) */
-                    emit_vex3(cb, 14, 0, R11, 2, 0, 14, 0, 1); emit8(cb, 0x00); emit_modrm_base_disp32(cb, 14, R11, clo * 4);
-                    emit_vex3(cb, 15, 0, R11, 2, 0, 15, 0, 1); emit8(cb, 0x00); emit_modrm_base_disp32(cb, 15, R11, chi * 4);
-                    /* vinserti128 ymm_dst, ymm14, xmm15, 1 (VEX.256.66.0F3A.W0 38) */
-                    emit_vex3(cb, dst, 0, 15, 3, 0, 14, 1, 1); emit8(cb, 0x38);
-                    emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | 7)); emit8(cb, 1);
-                    /* vcvtdq2ps ymm_dst, ymm_dst */
-                    emit_vex3(cb, dst, 0, dst, 1, 0, 0, 1, 0); emit8(cb, 0x5B);
-                    emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (dst & 7)));
-                } else if (avx2 && ftype == LAT_TYPE_U8 && nfields == 4) {
-                    /* Vectorized 4-channel u8 AoS (packed RGBA8): vmovups + shift + vcvtdq2ps */
-                    int32_t disp = lane * 32;
-                    emit_vload_sib_disp32(cb, dst, base, RBX, 2, disp, true);
-                    if (fidx < 3) emit_vpslld_imm_256(cb, dst, dst, (uint8_t)((3 - fidx) * 8));
-                    emit_vpsrld_imm_256(cb, dst, dst, 24);
-                    emit_vex3(cb, dst, 0, dst, 1, 0, 0, 1, 0);
-                    emit8(cb, 0x5B);
-                    emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (dst & 7)));
-                } else if (ftype == LAT_TYPE_U8) {
-                    int stride = nfields;
-                    emit_imul_rri32(cb, RCX, RBX, stride);
-                    emit_vload_u8_f32(cb, dst, base, RCX, lane * stride + fidx, false);
-                } else {
-                    int stride = nfields * 4;
-                    emit_imul_rri32(cb, RCX, RBX, stride);
-                    emit_vload_sib_disp32(cb, dst, base, RCX, 0, lane * stride + fidx * 4, false);
-                }
+                emit_load_aos_field(cb, dst, base, ftype, nfields, fidx, lane, avx2);
             }
             store_result(cb, low, i, dst, lane, avx2);
             break;
@@ -860,7 +885,6 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
             int pidx = in->arg0;
             int fidx = in->arg1;
             LatScalarType ftype = low->mod->tables[k->params[pidx].table_idx].fields[fidx].type;
-            int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
 
             if (pl->layouts[pidx] == LAT_LAYOUT_SOA) {
                 int sslot = low->table_stream_base[pidx] + fidx;
@@ -870,9 +894,11 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     if (low->where_inst >= 0) {
                         int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                         emit_vload_u8_f32(cb, 14, base, RBX, disp, avx2);
-                        emit_vblendvps(cb, 14, 14, val, mask, avx2);
+                        emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
+                        base = get_stream_base_gpr(cb, low, sslot);
                         emit_vstore_f32_u8(cb, base, RBX, disp, 14, avx2);
                     } else {
+                        int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
                         emit_vstore_f32_u8(cb, base, RBX, disp, val, avx2);
                     }
                 } else if (ftype == LAT_TYPE_U16) {
@@ -880,9 +906,11 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     if (low->where_inst >= 0) {
                         int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                         emit_vload_u16_f32(cb, 14, base, RBX, disp, avx2);
-                        emit_vblendvps(cb, 14, 14, val, mask, avx2);
+                        emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
+                        base = get_stream_base_gpr(cb, low, sslot);
                         emit_vstore_f32_u16(cb, base, RBX, disp, 14, avx2);
                     } else {
+                        int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
                         emit_vstore_f32_u16(cb, base, RBX, disp, val, avx2);
                     }
                 } else if (ftype == LAT_TYPE_I16) {
@@ -890,9 +918,11 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     if (low->where_inst >= 0) {
                         int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                         emit_vload_i16_f32(cb, 14, base, RBX, disp, avx2);
-                        emit_vblendvps(cb, 14, 14, val, mask, avx2);
+                        emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
+                        base = get_stream_base_gpr(cb, low, sslot);
                         emit_vstore_f32_i16(cb, base, RBX, disp, 14, avx2);
                     } else {
+                        int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
                         emit_vstore_f32_i16(cb, base, RBX, disp, val, avx2);
                     }
                 } else if (ftype == LAT_TYPE_I32) {
@@ -900,9 +930,10 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     if (low->where_inst >= 0) {
                         int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                         emit_vload_i32_f32(cb, 14, base, RBX, disp, avx2);
-                        emit_vblendvps(cb, 14, 14, val, mask, avx2);
+                        emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
                         emit_vstore_f32_i32(cb, base, RBX, disp, 14, avx2);
                     } else {
+                        int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
                         emit_vstore_f32_i32(cb, base, RBX, disp, val, avx2);
                     }
                 } else {
@@ -911,10 +942,11 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                         /* Branchless predicated store: blend old with new under where mask */
                         int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                         emit_vload_sib_disp32(cb, 14, base, RBX, 2, disp, avx2);
-                        emit_vblendvps(cb, 14, 14, val, mask, avx2);
+                        emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
                         if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RBX, 2, disp, 14);
                         else emit_vstore_sib_disp32(cb, base, RBX, 2, disp, 14, avx2);
                     } else {
+                        int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
                         if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RBX, 2, disp, val);
                         else emit_vstore_sib_disp32(cb, base, RBX, 2, disp, val, avx2);
                     }
@@ -924,6 +956,17 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 const LatTable *tbl = &low->mod->tables[k->params[pidx].table_idx];
                 int nfields = tbl->field_count;
                 int base = get_stream_base_gpr(cb, low, sslot);
+                int val;
+                if (low->where_inst >= 0) {
+                    /* Predicated AoS store: load existing AoS field into 14, blend with val under where mask */
+                    emit_load_aos_field(cb, 14, base, ftype, nfields, fidx, lane, avx2);
+                    int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
+                    emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
+                    base = get_stream_base_gpr(cb, low, sslot);
+                    val = 14;
+                } else {
+                    val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
+                }
                 if (avx2 && ftype == LAT_TYPE_F32 && nfields == 2) {
                     /* Vectorized 2-channel f32 AoS store: vpermq + vunpck + vblendps + vmovups */
                     int32_t disp = lane * 64;
@@ -939,6 +982,7 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     /* Vectorized 4-channel f32 AoS store: vunpck + vpermq + vblendps + vmovups */
                     int32_t disp = lane * 128;
                     uint8_t inv_mask = (uint8_t)(~((1u << fidx) | (1u << (fidx + 4))));
+                    if (val == 14) emit_vstore_base_disp32(cb, RSP, 0, 14, true);
                     emit_imul_rri32(cb, RCX, RBX, 16);
                     emit_vunpcklps_256(cb, 14, val, val);
                     emit_vpermq_256(cb, 15, 14, 0x50);
@@ -947,7 +991,7 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     emit_vpermq_256(cb, 15, 14, 0xFA);
                     emit_vblendps_mem_sib(cb, 15, 15, base, RCX, 0, disp + 64, inv_mask);
                     emit_vstore_sib_disp32(cb, base, RCX, 0, disp + 64, 15, true);
-                    if (val == 14) val = load_operand(cb, low, in->arg2, bank_off, 14, lane, true);
+                    if (val == 14) emit_vload_base_disp32(cb, 14, RSP, 0, true);
                     emit_vunpckhps_256(cb, 14, val, val);
                     emit_vpermq_256(cb, 15, 14, 0x50);
                     emit_vblendps_mem_sib(cb, 15, 15, base, RCX, 0, disp + 32, inv_mask);
@@ -974,18 +1018,18 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     emit_vex3(cb, 14, 0, 14, 2, 0, 14, 1, 1); emit8(cb, 0x2B); emit8(cb, 0xF6);
                     emit_vpermq_256(cb, 14, 14, 0xD8);
                     emit_vex3(cb, 14, 0, 14, 1, 0, 14, 0, 1); emit8(cb, 0x67); emit8(cb, 0xF6);
-                    /* Save 8 packed bytes in RAX (only if base != RAX; note base is hoisted or RAX so recompute after) */
+                    /* Save 8 packed bytes in [rsp+0] scratch slot (preserves base even if base == RAX) */
                     emit_imul_rri32(cb, RCX, RBX, 3);
-                    /* vmovq rax, xmm14 (VEX.128.66.0F.W1 7E /r) */
-                    emit_vex3(cb, 14, 0, RAX, 1, 1, 0, 0, 1); emit8(cb, 0x7E); emit8(cb, 0xF0);
+                    /* vmovq [rsp+0], xmm14 (VEX.128.66.0F.WIG D6 /r) */
+                    emit_vex3(cb, 14, 0, RSP, 1, 0, 0, 0, 1); emit8(cb, 0xD6); emit_modrm_base_disp32(cb, 14, RSP, 0);
                     /* Low 16 bytes [disp+0..15] */
                     emit_vex3(cb, 15, 0, R11, 2, 0, 14, 0, 1); emit8(cb, 0x00); emit_modrm_base_disp32(cb, 15, R11, c_slo * 4);
                     emit_vex3(cb, 14, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x6F); emit_modrm_sib_disp32(cb, 14, base, RCX, 0, disp);
                     emit_vex3(cb, 14, 0, R11, 1, 0, 14, 0, 1); emit8(cb, 0xDB); emit_modrm_base_disp32(cb, 14, R11, c_klo * 4);
                     emit_vex3(cb, 14, 0, 15, 1, 0, 14, 0, 1); emit8(cb, 0xEB); emit8(cb, 0xF7);
                     emit_vex3(cb, 14, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x7F); emit_modrm_sib_disp32(cb, 14, base, RCX, 0, disp);
-                    /* High 16 bytes [disp+8..23]: reload xmm14 from rax (VEX.128.66.0F.W1 6E /r) */
-                    emit_vex3(cb, 14, 0, RAX, 1, 1, 0, 0, 1); emit8(cb, 0x6E); emit8(cb, 0xF0);
+                    /* High 16 bytes [disp+8..23]: reload xmm14 from [rsp+0] (VEX.128.F3.0F.WIG 7E /r) */
+                    emit_vex3(cb, 14, 0, RSP, 1, 0, 0, 0, 2); emit8(cb, 0x7E); emit_modrm_base_disp32(cb, 14, RSP, 0);
                     emit_vex3(cb, 15, 0, R11, 2, 0, 14, 0, 1); emit8(cb, 0x00); emit_modrm_base_disp32(cb, 15, R11, c_shi * 4);
                     emit_vex3(cb, 14, RCX, base, 1, 0, 0, 0, 2); emit8(cb, 0x6F); emit_modrm_sib_disp32(cb, 14, base, RCX, 0, disp + 8);
                     emit_vex3(cb, 14, 0, R11, 1, 0, 14, 0, 1); emit8(cb, 0xDB); emit_modrm_base_disp32(cb, 14, R11, c_khi * 4);
@@ -1025,14 +1069,7 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     int stride = nfields * 4;
                     int32_t disp = lane * stride + fidx * 4;
                     emit_imul_rri32(cb, RCX, RBX, stride);
-                    if (low->where_inst >= 0) {
-                        int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, false);
-                        emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp, false);
-                        emit_vblendvps(cb, 14, 14, val, mask, false);
-                        emit_vstore_sib_disp32(cb, base, RCX, 0, disp, 14, false);
-                    } else {
-                        emit_vstore_sib_disp32(cb, base, RCX, 0, disp, val, false);
-                    }
+                    emit_vstore_sib_disp32(cb, base, RCX, 0, disp, val, false);
                 }
             }
             break;
@@ -1040,15 +1077,17 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
         case LAT_OP_EMIT_REDUCE: {
             int rslot = in->arg0;
             LatReduceOp rop = (LatReduceOp)in->arg1;
-            int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
             int32_t acc_off = red_acc_offset(rslot);
+            int val;
 
             if (low->where_inst >= 0) {
                 /* Masked reduction: replace inactive lanes with reduction identity */
                 int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                 emit_vbroadcast_or_vmovss(cb, 14, R11, reduce_identity_cpool(rop) * 4, avx2);
-                emit_vblendvps(cb, 14, 14, val, mask, avx2);
+                emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
                 val = 14;
+            } else {
+                val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
             }
             emit_vload_base_disp32(cb, 15, RBP, acc_off, avx2);
             emit_vbinop(cb, reduce_opcode(rop), 15, 15, val, avx2);
@@ -1112,16 +1151,24 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
         case LAT_OP_FMA: {
             int a = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
             int b = load_operand(cb, low, in->arg1, bank_off, 15, lane, avx2);
-            int c;
             if (low->reg_of[in->arg2] >= 0) {
-                c = reg_for_inst(low, in->arg2, bank_off);
+                int c = reg_for_inst(low, in->arg2, bank_off);
+                emit_vfma(cb, dst, a, b, c, avx2);
             } else {
                 int red_count = k->reduce_param_count;
                 int32_t off = spill_offset(red_count, low->spill_of[in->arg2], lane, low->spill_count);
-                emit_vload_base_disp32(cb, dst, RBP, off, avx2);
-                c = dst;
+                if (dst != a && dst != b) {
+                    emit_vload_base_disp32(cb, dst, RBP, off, avx2);
+                    emit_vfma(cb, dst, a, b, dst, avx2);
+                } else {
+                    int other = (dst == a) ? b : a;
+                    int L = avx2 ? 1 : 0;
+                    uint8_t op213 = avx2 ? 0xA8 : 0xA9;
+                    emit_vex3(cb, dst, 0, RBP, 2, 0, other, L, 1);
+                    emit8(cb, op213);
+                    emit_modrm_base_disp32(cb, dst, RBP, off);
+                }
             }
-            emit_vfma(cb, dst, a, b, c, avx2);
             store_result(cb, low, i, dst, lane, avx2);
             break;
         }
@@ -1216,6 +1263,8 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
             int32_t disp = (int32_t)in->off_x * elem_sz;
             if (ftype == LAT_TYPE_U8) emit_vload_u8_f32(cb, dst, base, RCX, disp, avx2);
             else if (ftype == LAT_TYPE_U16) emit_vload_u16_f32(cb, dst, base, RCX, disp, avx2);
+            else if (ftype == LAT_TYPE_I16) emit_vload_i16_f32(cb, dst, base, RCX, disp, avx2);
+            else if (ftype == LAT_TYPE_I32) emit_vload_i32_f32(cb, dst, base, RCX, disp, avx2);
             else emit_vload_sib_disp32(cb, dst, base, RCX, 2, disp, avx2);
         } else {
             /* Clamped cy = clamp(y + off_y, 0, height - 1) */
@@ -1248,6 +1297,8 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
             int base = get_stream_base_gpr(cb, low, sslot);
             if (ftype == LAT_TYPE_U8) emit_vload_u8_f32(cb, dst, base, RCX, 0, false);
             else if (ftype == LAT_TYPE_U16) emit_vload_u16_f32(cb, dst, base, RCX, 0, false);
+            else if (ftype == LAT_TYPE_I16) emit_vload_i16_f32(cb, dst, base, RCX, 0, false);
+            else if (ftype == LAT_TYPE_I32) emit_vload_i32_f32(cb, dst, base, RCX, 0, false);
             else emit_vload_sib_disp32(cb, dst, base, RCX, 2, 0, false);
         }
         store_result(cb, low, i, dst, 0, avx2);
@@ -1258,17 +1309,32 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
         int pidx = in->arg0;
         int fidx = in->arg1;
         LatScalarType ftype = low->mod->tables[k->params[pidx].table_idx].fields[fidx].type;
-        int val = load_operand(cb, low, in->arg2, 0, 14, 0, avx2);
         int sslot = low->table_stream_base[pidx] + fidx;
         emit_mov_rr(cb, RCX, R15);
         emit_add_rr(cb, RCX, RBX);
         int base = get_stream_base_gpr(cb, low, sslot);
-        if (ftype == LAT_TYPE_U8) {
-            emit_vstore_f32_u8(cb, base, RCX, 0, val, avx2);
-        } else if (ftype == LAT_TYPE_U16) {
-            emit_vstore_f32_u16(cb, base, RCX, 0, val, avx2);
+        if (low->where_inst >= 0) {
+            int mask = load_operand(cb, low, low->where_inst, 0, 15, 0, avx2);
+            if (ftype == LAT_TYPE_U8) emit_vload_u8_f32(cb, 14, base, RCX, 0, avx2);
+            else if (ftype == LAT_TYPE_U16) emit_vload_u16_f32(cb, 14, base, RCX, 0, avx2);
+            else if (ftype == LAT_TYPE_I16) emit_vload_i16_f32(cb, 14, base, RCX, 0, avx2);
+            else if (ftype == LAT_TYPE_I32) emit_vload_i32_f32(cb, 14, base, RCX, 0, avx2);
+            else emit_vload_sib_disp32(cb, 14, base, RCX, 2, 0, avx2);
+            emit_blend_val(cb, low, in->arg2, 0, mask, 0, avx2);
+            base = get_stream_base_gpr(cb, low, sslot);
+            if (ftype == LAT_TYPE_U8) emit_vstore_f32_u8(cb, base, RCX, 0, 14, avx2);
+            else if (ftype == LAT_TYPE_U16) emit_vstore_f32_u16(cb, base, RCX, 0, 14, avx2);
+            else if (ftype == LAT_TYPE_I16) emit_vstore_f32_i16(cb, base, RCX, 0, 14, avx2);
+            else if (ftype == LAT_TYPE_I32) emit_vstore_f32_i32(cb, base, RCX, 0, 14, avx2);
+            else if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RCX, 2, 0, 14);
+            else emit_vstore_sib_disp32(cb, base, RCX, 2, 0, 14, avx2);
         } else {
-            if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RCX, 2, 0, val);
+            int val = load_operand(cb, low, in->arg2, 0, 14, 0, avx2);
+            if (ftype == LAT_TYPE_U8) emit_vstore_f32_u8(cb, base, RCX, 0, val, avx2);
+            else if (ftype == LAT_TYPE_U16) emit_vstore_f32_u16(cb, base, RCX, 0, val, avx2);
+            else if (ftype == LAT_TYPE_I16) emit_vstore_f32_i16(cb, base, RCX, 0, val, avx2);
+            else if (ftype == LAT_TYPE_I32) emit_vstore_f32_i32(cb, base, RCX, 0, val, avx2);
+            else if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RCX, 2, 0, val);
             else emit_vstore_sib_disp32(cb, base, RCX, 2, 0, val, avx2);
         }
         return;
@@ -1352,14 +1418,21 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
         }
     }
 
-    /* Precompute x_vec_end = max_dx + (((width - 2*max_dx) > 0) ? ((width - 2*max_dx) & ~7) : 0) */
+    /* Precompute x_vec_end: if (width - 2*max_dx) >= 8 then max_dx + ((width - 2*max_dx) & ~7) else 0 */
     emit_mov_rm_disp32(&cb, RAX, RSP, 0); /* width */
     if (max_dx > 0) emit_sub_ri32(&cb, RAX, 2 * max_dx);
     emit_xor_rr32(&cb, RCX, RCX);
     emit_test_rr(&cb, RAX, RAX);
     emit_cmovs_rr(&cb, RAX, RCX);
     emit_and_ri32(&cb, RAX, ~7);
-    if (max_dx > 0) emit_add_ri32(&cb, RAX, max_dx);
+    if (max_dx > 0) {
+        emit_mov_rr(&cb, RCX, RAX);
+        emit_add_ri32(&cb, RCX, max_dx);
+        emit_test_rr(&cb, RAX, RAX);
+        emit_rex(&cb, 1, RAX >> 3, 0, RCX >> 3);
+        emit8(&cb, 0x0F); emit8(&cb, 0x45); /* cmovnz rax, rcx */
+        emit8(&cb, (uint8_t)(0xC0 | ((RAX & 7) << 3) | (RCX & 7)));
+    }
     emit_mov_mr_disp32(&cb, RSP, 32, RAX); /* [rsp+32] = x_vec_end */
 
     /* Outer loop: y = R14 .. [rsp+40] (y_end); R15 = y * stride */
@@ -1693,8 +1766,8 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     emit_push(&cb, R14);
     emit_push(&cb, R15);
 
-    int total_spill_slots = low->spill_count * (interleave ? unroll : 1);
-    int frame_bytes = 8 + (k->reduce_param_count + total_spill_slots) * 32;
+    int total_spill_slots = low->spill_count * unroll;
+    int frame_bytes = 8 + 32 + (k->reduce_param_count + total_spill_slots) * 32;
     /* Keep RSP 16-byte aligned (5 pushes = 40 bytes => frame_bytes % 16 == 8) */
     frame_bytes = ((frame_bytes + 15) & ~15) + 8;
     emit_sub_ri32(&cb, RSP, frame_bytes);

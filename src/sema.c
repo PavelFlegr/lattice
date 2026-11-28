@@ -75,6 +75,11 @@ bool lat_verify_and_hash(LatModule *mod) {
     /* 1. Verify tables & compute canonical hashes */
     for (int i = 0; i < mod->table_count; i++) {
         LatTable *t = &mod->tables[i];
+        for (int j = 0; j < i; j++) {
+            if (strcmp(mod->tables[j].name, t->name) == 0) {
+                lat_add_diag(mod, t->line, 1, "duplicate table name '%s'", t->name);
+            }
+        }
         if (t->field_count == 0) {
             lat_add_diag(mod, t->line, 1, "table '%s' has no fields", t->name);
         }
@@ -96,6 +101,11 @@ bool lat_verify_and_hash(LatModule *mod) {
     /* 2. Verify kernels & compute canonical hashes */
     for (int i = 0; i < mod->kernel_count; i++) {
         LatKernel *k = &mod->kernels[i];
+        for (int j = 0; j < i; j++) {
+            if (strcmp(mod->kernels[j].name, k->name) == 0) {
+                lat_add_diag(mod, k->line, 1, "duplicate kernel name '%s'", k->name);
+            }
+        }
         if (k->table_param_count == 0) {
             lat_add_diag(mod, k->line, 1, "kernel '%s' must take at least one table parameter", k->name);
         }
@@ -133,6 +143,11 @@ bool lat_verify_and_hash(LatModule *mod) {
     /* 3. Verify plans against target kernels */
     for (int i = 0; i < mod->plan_count; i++) {
         LatPlan *pl = &mod->plans[i];
+        for (int j = 0; j < i; j++) {
+            if (strcmp(mod->plans[j].name, pl->name) == 0) {
+                lat_add_diag(mod, pl->line, 1, "duplicate plan name '%s'", pl->name);
+            }
+        }
         int kidx = lat_find_kernel(mod, pl->kernel_name);
         if (kidx < 0) {
             lat_add_diag(mod, pl->line, 1, "plan '%s' targets unknown kernel '%s'",

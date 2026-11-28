@@ -37,6 +37,7 @@ typedef struct {
     const char *src;
     size_t pos;
     int line;
+    int depth;
     bool err;
     char err_msg[256];
 } SxParser;
@@ -82,6 +83,12 @@ static SxNode *sx_parse_one(SxParser *p) {
     int line = p->line;
 
     if (c == '(') {
+        if (++p->depth > 256) {
+            snprintf(p->err_msg, sizeof(p->err_msg), "line %d: maximum nesting depth exceeded", line);
+            p->err = true;
+            p->depth--;
+            return NULL;
+        }
         p->pos++;
         SxNode *list = sx_new(SX_LIST, line);
         list->src_start = start;
@@ -90,16 +97,18 @@ static SxNode *sx_parse_one(SxParser *p) {
             if (!p->src[p->pos]) {
                 snprintf(p->err_msg, sizeof(p->err_msg), "line %d: unterminated '('", line);
                 p->err = true;
+                p->depth--;
                 return list;
             }
             if (p->src[p->pos] == ')') {
                 p->pos++;
                 list->src_end = p->pos;
+                p->depth--;
                 return list;
             }
             SxNode *ch = sx_parse_one(p);
             if (ch) sx_push(list, ch);
-            if (p->err) return list;
+            if (p->err) { p->depth--; return list; }
         }
     }
 
@@ -114,7 +123,13 @@ static SxNode *sx_parse_one(SxParser *p) {
             }
         }
         size_t len = p->pos - s0;
-        if (p->src[p->pos] == '"') p->pos++;
+        if (p->src[p->pos] == '"') {
+            p->pos++;
+        } else {
+            snprintf(p->err_msg, sizeof(p->err_msg), "line %d: unterminated string literal", line);
+            p->err = true;
+            return NULL;
+        }
         SxNode *n = sx_new(SX_STR, line);
         n->text = (char *)malloc(len + 1);
         memcpy(n->text, p->src + s0, len);
@@ -157,15 +172,27 @@ typedef struct {
     SxNode *body;
 } SxMacro;
 
-static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc) {
-    if (!n) return NULL;
+typedef struct {
+    int nodes_created;
+    const char *active[64];
+    int active_n;
+    bool err;
+    char err_msg[256];
+} SxMacroCtx;
+
+static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc, SxMacroCtx *ctx) {
+    if (!n || ctx->err) return NULL;
+    if (++ctx->nodes_created > 65536) {
+        ctx->err = true;
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: macro expansion exceeded maximum node limit (65536)", n->line);
+        return NULL;
+    }
     if (n->kind == SX_ATOM) {
         for (int i = 0; i < m->param_count && i < argc; i++) {
             if (strcmp(n->text, m->params[i]) == 0) {
-                /* Deep clone arg */
                 SxMacro empty;
                 memset(&empty, 0, sizeof(empty));
-                return sx_clone_subst(args[i], &empty, NULL, 0);
+                return sx_clone_subst(args[i], &empty, NULL, 0, ctx);
             }
         }
     }
@@ -176,23 +203,48 @@ static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, 
         memcpy(c->text, n->text, l + 1);
     }
     for (int i = 0; i < n->count; i++) {
-        sx_push(c, sx_clone_subst(n->items[i], m, args, argc));
+        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, ctx);
+        if (ctx->err) { sx_free(ch); sx_free(c); return NULL; }
+        sx_push(c, ch);
     }
     return c;
 }
 
-static SxNode *sx_expand_macros(SxNode *n, SxMacro *macros, int mcnt, int depth) {
-    if (!n || n->kind != SX_LIST || n->count == 0 || depth > 32) return n;
+static SxNode *sx_expand_macros(SxNode *n, SxMacro *macros, int mcnt, int depth, SxMacroCtx *ctx) {
+    if (!n || ctx->err || n->kind != SX_LIST || n->count == 0) return n;
     for (int i = 0; i < n->count; i++) {
-        n->items[i] = sx_expand_macros(n->items[i], macros, mcnt, depth + 1);
+        n->items[i] = sx_expand_macros(n->items[i], macros, mcnt, depth, ctx);
+        if (ctx->err) return n;
     }
     if (n->items[0]->kind == SX_ATOM) {
         const char *hd = n->items[0]->text;
         for (int i = mcnt - 1; i >= 0; i--) {
             if (strcmp(macros[i].name, hd) == 0) {
-                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1);
+                for (int a = 0; a < ctx->active_n; a++) {
+                    if (strcmp(ctx->active[a], hd) == 0) {
+                        ctx->err = true;
+                        snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: recursive macro expansion of '%s'", n->line, hd);
+                        return n;
+                    }
+                }
+                if (depth >= 32 || ctx->active_n >= 64) {
+                    ctx->err = true;
+                    snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: macro expansion depth limit exceeded for '%s'", n->line, hd);
+                    return n;
+                }
+                if (n->count - 1 != macros[i].param_count) {
+                    ctx->err = true;
+                    snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: macro '%s' expects %d args, got %d",
+                             n->line, hd, macros[i].param_count, n->count - 1);
+                    return n;
+                }
+                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1, ctx);
                 sx_free(n);
-                return sx_expand_macros(exp, macros, mcnt, depth + 1);
+                if (ctx->err) { sx_free(exp); return NULL; }
+                ctx->active[ctx->active_n++] = macros[i].name;
+                exp = sx_expand_macros(exp, macros, mcnt, depth + 1, ctx);
+                ctx->active_n--;
+                return exp;
             }
         }
     }
@@ -432,42 +484,68 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
 
     SxMacro macros[64];
     int mcnt = 0;
+    SxMacroCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    bool failed = false;
 
     for (;;) {
         SxNode *top = sx_parse_one(&p);
-        if (!top) break;
         if (p.err) {
             fprintf(stderr, "%s: .lats parse error: %s\n", path, p.err_msg);
             sx_free(top);
-            for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
-            fclose(flat);
-            free(*out_lat_src);
-            *out_lat_src = NULL;
-            return false;
+            failed = true;
+            break;
         }
+        if (!top) break;
         if (top->kind != SX_LIST || top->count == 0 || top->items[0]->kind != SX_ATOM) {
+            fprintf(stderr, "%s:%d: .lats error: expected top-level S-expression form\n", path, top->line);
             sx_free(top);
-            continue;
+            failed = true;
+            break;
         }
-        if (strcmp(top->items[0]->text, "defmacro") == 0 && top->count == 4 &&
-            top->items[1]->kind == SX_ATOM && top->items[2]->kind == SX_LIST) {
-            if (mcnt < 64) {
-                SxMacro *m = &macros[mcnt++];
-                memset(m, 0, sizeof(*m));
-                snprintf(m->name, sizeof(m->name), "%s", top->items[1]->text);
-                for (int i = 0; i < top->items[2]->count && i < 16; i++) {
-                    snprintf(m->params[m->param_count++], 64, "%s", top->items[2]->items[i]->text);
-                }
-                m->body = top->items[3];
-                top->items[3] = NULL;
+        if (strcmp(top->items[0]->text, "defmacro") == 0) {
+            if (top->count != 4 || top->items[1]->kind != SX_ATOM || top->items[2]->kind != SX_LIST) {
+                fprintf(stderr, "%s:%d: .lats error: malformed defmacro\n", path, top->line);
+                sx_free(top);
+                failed = true;
+                break;
             }
+            if (mcnt >= 64) {
+                fprintf(stderr, "%s:%d: .lats error: too many macros (max 64)\n", path, top->line);
+                sx_free(top);
+                failed = true;
+                break;
+            }
+            SxMacro *m = &macros[mcnt++];
+            memset(m, 0, sizeof(*m));
+            snprintf(m->name, sizeof(m->name), "%s", top->items[1]->text);
+            for (int i = 0; i < top->items[2]->count && i < 16; i++) {
+                if (top->items[2]->items[i]->kind != SX_ATOM) {
+                    fprintf(stderr, "%s:%d: .lats error: macro parameter must be an identifier\n", path, top->line);
+                    sx_free(top);
+                    failed = true;
+                    break;
+                }
+                snprintf(m->params[m->param_count++], 64, "%s", top->items[2]->items[i]->text);
+            }
+            if (failed) break;
+            m->body = top->items[3];
+            top->items[3] = NULL;
             sx_free(top);
             continue;
         }
-        top = sx_expand_macros(top, macros, mcnt, 0);
-        if (!top || top->kind != SX_LIST || top->count == 0 || top->items[0]->kind != SX_ATOM) {
+        top = sx_expand_macros(top, macros, mcnt, 0, &mctx);
+        if (mctx.err) {
+            fprintf(stderr, "%s: .lats macro error: %s\n", path, mctx.err_msg);
             sx_free(top);
-            continue;
+            failed = true;
+            break;
+        }
+        if (!top || top->kind != SX_LIST || top->count == 0 || top->items[0]->kind != SX_ATOM) {
+            fprintf(stderr, "%s:%d: .lats error: macro expanded to invalid top-level form\n", path, top ? top->line : p.line);
+            sx_free(top);
+            failed = true;
+            break;
         }
         const char *hd = top->items[0]->text;
 
@@ -555,6 +633,12 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
                 fprintf(flat, "%s ", top->items[idx]->text);
                 idx++;
             }
+            if (idx + 2 > top->count || top->items[idx]->kind != SX_ATOM || top->items[idx + 1]->kind != SX_LIST) {
+                fprintf(stderr, "%s:%d: .lats error: malformed 'fn' (expected name and parameter list)\n", path, top->line);
+                sx_free(top);
+                failed = true;
+                break;
+            }
             const char *fname = top->items[idx++]->text;
             const SxNode *pl = top->items[idx++];
             fprintf(flat, "fn %s(", fname);
@@ -602,11 +686,21 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
                 }
             }
             fprintf(flat, "}\n");
+        } else {
+            fprintf(stderr, "%s:%d: .lats error: unknown or malformed top-level form '%s'\n", path, top->line, hd);
+            sx_free(top);
+            failed = true;
+            break;
         }
         sx_free(top);
     }
 
     for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
     fclose(flat);
+    if (failed) {
+        free(*out_lat_src);
+        *out_lat_src = NULL;
+        return false;
+    }
     return true;
 }

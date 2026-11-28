@@ -30,7 +30,7 @@ typedef struct {
     uint32_t *words;
     size_t len;
     size_t cap;
-    uint32_t consts[512];
+    uint32_t consts[1023];
     int const_count;
     bool oom;
 } ArmBuf;
@@ -60,10 +60,11 @@ static int ab_add_f32(ArmBuf *b, float f) {
     for (int i = 0; i < b->const_count; i++) {
         if (b->consts[i] == bits) return i;
     }
-    if (b->const_count < 512) {
+    if (b->const_count < 1023) {
         b->consts[b->const_count] = bits;
         return b->const_count++;
     }
+    b->oom = true;
     return 0;
 }
 
@@ -195,11 +196,49 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
             int shift = (ft == LAT_TYPE_U8) ? 0 : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 1 : 2;
             ab_emit(b, a64_add_x_lsl(7, base, 4, shift));
 
-            if (low->where_inst >= 0 && ft == LAT_TYPE_F32) {
+            if (low->where_inst >= 0) {
                 int mask = map_vreg(low->reg_of[low->where_inst]);
                 ab_emit(b, a64_mov_v16b(31, mask));
-                if (neon) ab_emit(b, 0x3DC00000u | (7u << 5) | 30u);
-                else ab_emit(b, 0xBD400000u | (7u << 5) | 30u);
+                if (ft == LAT_TYPE_U8) {
+                    if (neon) {
+                        ab_emit(b, 0xBD400000u | (7u << 5) | 30u);
+                        ab_emit(b, 0x2F08A400u | (30u << 5) | 30u);
+                        ab_emit(b, 0x2F10A400u | (30u << 5) | 30u);
+                        ab_emit(b, 0x6E21D800u | (30u << 5) | 30u);
+                    } else {
+                        ab_emit(b, 0x39400000u | (7u << 5) | 16u);
+                        ab_emit(b, 0x1E230000u | (16u << 5) | 30u);
+                    }
+                } else if (ft == LAT_TYPE_U16) {
+                    if (neon) {
+                        ab_emit(b, 0xFD400000u | (7u << 5) | 30u);
+                        ab_emit(b, 0x2F10A400u | (30u << 5) | 30u);
+                        ab_emit(b, 0x6E21D800u | (30u << 5) | 30u);
+                    } else {
+                        ab_emit(b, 0x79400000u | (7u << 5) | 16u);
+                        ab_emit(b, 0x1E230000u | (16u << 5) | 30u);
+                    }
+                } else if (ft == LAT_TYPE_I16) {
+                    if (neon) {
+                        ab_emit(b, 0xFD400000u | (7u << 5) | 30u);
+                        ab_emit(b, 0x0F10A400u | (30u << 5) | 30u);
+                        ab_emit(b, 0x4E21D800u | (30u << 5) | 30u);
+                    } else {
+                        ab_emit(b, 0x79C00000u | (7u << 5) | 16u);
+                        ab_emit(b, 0x1E220000u | (16u << 5) | 30u);
+                    }
+                } else if (ft == LAT_TYPE_I32) {
+                    if (neon) {
+                        ab_emit(b, 0x3DC00000u | (7u << 5) | 30u);
+                        ab_emit(b, 0x4E21D800u | (30u << 5) | 30u);
+                    } else {
+                        ab_emit(b, 0xB9400000u | (7u << 5) | 16u);
+                        ab_emit(b, 0x1E220000u | (16u << 5) | 30u);
+                    }
+                } else {
+                    if (neon) ab_emit(b, 0x3DC00000u | (7u << 5) | 30u);
+                    else ab_emit(b, 0xBD400000u | (7u << 5) | 30u);
+                }
                 /* bsl v31.16b, val.16b, v30.16b */
                 ab_emit(b, 0x6E601C00u | (30u << 16) | ((uint32_t)val << 5) | 31u);
                 val = 31;
@@ -329,7 +368,32 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
     double t0 = arm_now_us();
     memset(out, 0, sizeof(*out));
 
+    const LatKernel *k = &low->mod->kernels[low->kernel_idx];
     const LatPlan *pl = &low->mod->plans[low->plan_idx];
+    if (k->is_2d) {
+        fprintf(stderr, "arm64 backend error: 2D stencil kernels are not yet supported on arm64\n");
+        return false;
+    }
+    if (pl->block_size > 0) {
+        fprintf(stderr, "arm64 backend error: block kernels are not yet supported on arm64\n");
+        return false;
+    }
+    if (k->reduce_param_count > 0) {
+        fprintf(stderr, "arm64 backend error: reductions are not yet supported on arm64\n");
+        return false;
+    }
+    if (low->spill_count > 0) {
+        fprintf(stderr, "arm64 backend error: kernel '%s' requires %d register spills (arm64 supports <= 14 live values)\n",
+                k->name, low->spill_count);
+        return false;
+    }
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
+            fprintf(stderr, "arm64 backend error: AoS layout on parameter '%s' is not yet supported on arm64\n",
+                    k->params[p].name);
+            return false;
+        }
+    }
     bool neon = (pl->vec_mode == LAT_VEC_AVX2); /* vectorize = avx2|neon -> 4-wide NEON */
 
     ArmBuf b;

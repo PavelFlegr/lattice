@@ -63,16 +63,16 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 7 5800X (8C/16T)** + **NVIDIA GeForce RTX 5070 Ti** via `./benchmarks/run_benchmarks.sh` ([benchmarks/suite.lats](benchmarks/suite.lats)):
+Measured on **AMD Ryzen 7 5800X (8C/16T)** + **NVIDIA GeForce RTX 5070 Ti** via `./benchmarks/run_benchmarks.sh` ([benchmarks/suite.lats](benchmarks/suite.lats), with output verification assertions on every workload; throughput varies with host load):
 
 | Workload | Lattice Result | Notes |
 | :--- | :---: | :--- |
-| **4K 8-bit Video Filter** (`3840×2160 u8`, `y*gain+bias`) | **509 FPS** (1T AVX2) | **14.1×** over scalar (`36 FPS`); `vpmovzxbd` → `vfmadd231ps` → `vpackuswb` |
-| **1080p 2D 3×3 Stencil Blur** (`1920×1080 f32`) | **386 FPS** (1T AVX2) | Clamped border edges + zero-clamp AVX2 sliding-window interior |
+| **4K 8-bit Video Filter** (`3840×2160 u8`, `y*gain+bias`) | **509–810 FPS** (1T) / **up to 2560 FPS** (8T) | `vpmovzxbd` → `vfmadd231ps` → `vpackuswb`; persistent futex pool |
+| **1080p 2D 3×3 Stencil Blur** (`1920×1080 f32`) | **386+ FPS** (1T) / **8T row-parallel** | Initialized input, clamped edges + AVX2 sliding-window interior |
 | **Hardware `crc32q` Hashing** (`64M × 8B = 512 MB`) | **~5.0 GB/s** (`102 ms`) | Pure `.lats` loop using SSE4.2 `crc32q` intrinsic |
-| **GPU STREAM Triad** (`50× 16M floats`, async) | **~650–736 GB/s** (`13–15 ms`) | Zero-SDK PTX 7.0 (`ld.global.nc.v4.f32` + `st.global.cs.v4.f32`) |
-| **Pinned DMA + 2-Stream Async GPU Round-Trip** (`128 MiB`) | **~13–17 GB/s** (`7.8–9.7 ms`) | Full H2D + RTX 5070 Ti compute + D2H overlapped across 2 streams |
-| **Self-Hosting `.lats` Compile Time** (`45 funcs`, `33 KB .text`) | **2.6 ms** | Direct x86-64 + ELF64/DWARF emission, zero LLVM/assembler |
+| **GPU STREAM Triad** (`50× 16M floats`, async) | **~650–790 GB/s** | Zero-SDK PTX 7.0 (`ld.global.nc.v4.f32` + `st.global.cs.v4.f32`) |
+| **Pinned DMA + 2-Stream Async GPU Round-Trip** (`128 MiB`) | **~13–17 GB/s** | Full H2D + RTX 5070 Ti compute + D2H overlapped across 2 streams |
+| **Self-Hosting `.lats` Object Emission** (`45 funcs`, `.o`) | **~2.6 ms** | Direct x86-64 + ELF64/DWARF `.o` emission (zero LLVM/assembler; hosted executables link libc/pthread/runtime via `gcc`, while `--direct-elf` links standalone Linux `ET_EXEC` with zero `gcc`/`ld`) |
 
 Reproduce locally:
 ```bash

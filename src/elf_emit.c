@@ -53,7 +53,9 @@ static size_t put_sleb128(uint8_t *dst, int64_t v) {
 static uint8_t *build_dwarf_debug_line(const char *source_file,
                                        const LatLineEntry *lines, int line_count,
                                        size_t text_size, size_t *out_len) {
-    size_t cap = 512 + (size_t)line_count * 16;
+    const char *fname = source_file ? source_file : "input.lat";
+    size_t flen = strlen(fname);
+    size_t cap = 512 + flen + 32 + (size_t)line_count * 16;
     uint8_t *buf = (uint8_t *)calloc(1, cap);
     if (!buf) return NULL;
     size_t p = 0;
@@ -82,8 +84,6 @@ static uint8_t *build_dwarf_debug_line(const char *source_file,
     buf[p++] = 0;
 
     /* file_names: "<source_file>\0", dir=0, mtime=0, size=0, then NUL */
-    const char *fname = source_file ? source_file : "input.lat";
-    size_t flen = strlen(fname);
     memcpy(buf + p, fname, flen + 1);
     p += flen + 1;
     buf[p++] = 0; /* dir_index */
@@ -408,7 +408,8 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     const size_t TEXT_OFF = STUB_OFF + STUB_LEN;
     const size_t RODATA_OFF = align_up(TEXT_OFF + obj->text_size, 16);
     const size_t FILESZ = RODATA_OFF + (obj->rodata_size > 0 ? obj->rodata_size : 1);
-    const size_t BSS_OFF = align_up(FILESZ, 16);
+    const size_t bss_align = obj->bss_align > 16 ? obj->bss_align : 16;
+    const size_t BSS_OFF = align_up(FILESZ, bss_align);
     const size_t MEMSZ = BSS_OFF + obj->bss_size;
 
     uint8_t *buf = (uint8_t *)calloc(1, FILESZ);

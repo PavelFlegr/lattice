@@ -25,13 +25,29 @@ static void print_usage(void) {
         "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n");
 }
 
+static void print_json_str(const char *s) {
+    putchar('"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"') fputs("\\\"", stdout);
+        else if (c == '\\') fputs("\\\\", stdout);
+        else if (c == '\n') fputs("\\n", stdout);
+        else if (c == '\r') fputs("\\r", stdout);
+        else if (c == '\t') fputs("\\t", stdout);
+        else if (c < 0x20) printf("\\u%04x", c);
+        else putchar(c);
+    }
+    putchar('"');
+}
+
 static void print_diags(const LatModule *mod, bool as_json) {
     if (as_json) {
         printf("{\"ok\":false,\"diagnostics\":[");
         for (int i = 0; i < mod->diag_count; i++) {
             if (i > 0) printf(",");
-            printf("{\"line\":%d,\"col\":%d,\"message\":\"%s\"}",
-                   mod->diags[i].line, mod->diags[i].col, mod->diags[i].message);
+            printf("{\"line\":%d,\"col\":%d,\"message\":", mod->diags[i].line, mod->diags[i].col);
+            print_json_str(mod->diags[i].message);
+            putchar('}');
         }
         printf("]}\n");
     } else {

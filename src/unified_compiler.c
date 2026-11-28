@@ -136,8 +136,9 @@ typedef struct {
 
 typedef struct {
     size_t continue_target;
-    size_t break_patches[U_MAX_BREAKS];
+    size_t *break_patches;
     int break_count;
+    int break_cap;
 } ULoop;
 
 typedef struct {
@@ -219,6 +220,7 @@ typedef struct {
 
     ULoop loops[U_MAX_LOOPS];
     int loop_depth;
+    int parse_depth;
 } UComp;
 
 static double now_ms(void) {
@@ -703,11 +705,15 @@ static void next_tok(UComp *c) {
     if (ch == '"') {
         c->pos++;
         size_t n = 0;
+        bool truncated = false;
         while (c->src[c->pos] && c->src[c->pos] != '"') {
             char v = (c->src[c->pos] == '\\') ? (c->pos++, read_escape(c)) : c->src[c->pos++];
             if (n < 255) t->text[n++] = v;
+            else truncated = true;
         }
         if (c->src[c->pos] == '"') c->pos++;
+        else u_err(c, "unterminated string literal");
+        if (truncated) u_err(c, "string literal exceeds maximum length (255)");
         t->text[n] = '\0';
         t->ival = (int64_t)n;
         t->kind = UTOK_STR;
@@ -851,6 +857,7 @@ static void emit_call(UComp *c, const char *name, int nargs) {
                         overflow_args[overflow_cnt++] = k;
                     }
                 } else if (ak == UARG_VAL_F32X2) {
+                    if (xmm_i >= 8) { u_err(c, "too many XMM arguments for val_f32x2"); break; }
                     /* Pointer to 8-byte float pair -> mov rax, [rsp+disp]; movq xmmN, [rax] */
                     emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
                     emit_u32(c, (uint32_t)disp);
@@ -858,6 +865,7 @@ static void emit_call(UComp *c, const char *name, int nargs) {
                     emit_b(c, (uint8_t)((xmm_i & 7) << 3)); /* [rax] */
                     xmm_i++;
                 } else if (ak == UARG_VAL_F32X4) {
+                    if (xmm_i + 2 > 8) { u_err(c, "too many XMM arguments for val_f32x4"); break; }
                     /* Pointer to 16-byte float quad (SDL_FRect) -> xmmN = [rax], xmmN+1 = [rax+8] */
                     emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
                     emit_u32(c, (uint32_t)disp);
@@ -868,13 +876,21 @@ static void emit_call(UComp *c, const char *name, int nargs) {
                     emit_b(c, (uint8_t)(0x40 | ((xmm_i & 7) << 3))); emit_b(c, 0x08);
                     xmm_i++;
                 } else if (ak == UARG_VAL_I64X2) {
-                    /* Pointer to 16-byte int pair -> 2 GPRs */
-                    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
-                    emit_u32(c, (uint32_t)disp);
-                    int r0 = sysv_gprs[gpr_i++], r1 = sysv_gprs[gpr_i++];
-                    emit_rex(c, 1, r0 >> 3, 0, 0); emit_b(c, 0x8B); emit_b(c, (uint8_t)((r0 & 7) << 3));
-                    emit_rex(c, 1, r1 >> 3, 0, 0); emit_b(c, 0x8B);
-                    emit_b(c, (uint8_t)(0x40 | ((r1 & 7) << 3))); emit_b(c, 0x08);
+                    if (gpr_i + 2 <= 6) {
+                        /* Pointer to 16-byte int pair -> 2 GPRs */
+                        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24);
+                        emit_u32(c, (uint32_t)disp);
+                        int r0 = sysv_gprs[gpr_i++], r1 = sysv_gprs[gpr_i++];
+                        emit_rex(c, 1, r0 >> 3, 0, 0); emit_b(c, 0x8B); emit_b(c, (uint8_t)((r0 & 7) << 3));
+                        emit_rex(c, 1, r1 >> 3, 0, 0); emit_b(c, 0x8B);
+                        emit_b(c, (uint8_t)(0x40 | ((r1 & 7) << 3))); emit_b(c, 0x08);
+                    } else if (overflow_cnt + 2 <= 32) {
+                        /* SysV AMD64: 16-byte aggregate that doesn't fit in remaining GPRs goes entirely on stack */
+                        overflow_args[overflow_cnt++] = -(k + 1);
+                        overflow_args[overflow_cnt++] = -(k + 1001);
+                    } else {
+                        u_err(c, "too many stack overflow arguments");
+                    }
                 } else {
                     if (gpr_i < 6) {
                         int reg = sysv_gprs[gpr_i++];
@@ -884,6 +900,8 @@ static void emit_call(UComp *c, const char *name, int nargs) {
                         emit_u32(c, (uint32_t)disp);
                     } else if (overflow_cnt < 32) {
                         overflow_args[overflow_cnt++] = k;
+                    } else {
+                        u_err(c, "too many stack overflow arguments");
                     }
                 }
             }
@@ -893,14 +911,27 @@ static void emit_call(UComp *c, const char *name, int nargs) {
         if (need_pad) {
             emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 0x08);
         }
-        /* Push overflow args right-to-left via r10 so 7th+ GPR / 9th+ XMM args reach callee! */
+        /* Push overflow args right-to-left via r10 so 7th+ GPR / 9th+ XMM / spilled aggregates reach callee! */
         for (int m = overflow_cnt - 1; m >= 0; m--) {
-            int k = overflow_args[m];
+            int entry = overflow_args[m];
             int pushed_so_far = (overflow_cnt - 1 - m) + need_pad;
-            int32_t disp = (nargs - 1 - k + pushed_so_far) * 8;
-            emit_rex(c, 1, 1, 0, 0); /* mov r10, [rsp + disp32] */
-            emit_b(c, 0x8B); emit_b(c, 0x94); emit_b(c, 0x24); emit_u32(c, (uint32_t)disp);
-            emit_b(c, 0x41); emit_b(c, 0x52); /* push r10 */
+            if (entry >= 0) {
+                int k = entry;
+                int32_t disp = (nargs - 1 - k + pushed_so_far) * 8;
+                emit_rex(c, 1, 1, 0, 0); /* mov r10, [rsp + disp32] */
+                emit_b(c, 0x8B); emit_b(c, 0x94); emit_b(c, 0x24); emit_u32(c, (uint32_t)disp);
+                emit_b(c, 0x41); emit_b(c, 0x52); /* push r10 */
+            } else {
+                int is_hi = (entry <= -1001) ? 1 : 0;
+                int k = is_hi ? (-entry - 1001) : (-entry - 1);
+                int32_t disp = (nargs - 1 - k + pushed_so_far) * 8;
+                emit_rex(c, 1, 1, 0, 0); /* mov r10, [rsp + disp32] */
+                emit_b(c, 0x8B); emit_b(c, 0x94); emit_b(c, 0x24); emit_u32(c, (uint32_t)disp);
+                emit_rex(c, 1, 1, 0, 1); emit_b(c, 0x8B); /* mov r10, [r10 + 0 or 8] */
+                if (is_hi) { emit_b(c, 0x52); emit_b(c, 0x08); }
+                else { emit_b(c, 0x12); }
+                emit_b(c, 0x41); emit_b(c, 0x52); /* push r10 */
+            }
         }
         int shadow_sub = c->win64 ? 32 : 0;
         if (shadow_sub > 0) {
@@ -1285,9 +1316,11 @@ static void parse_primary(UComp *c) {
         return;
     }
     if (c->cur.kind == UTOK_LPAREN) {
+        if (++c->parse_depth > 256) { u_err(c, "maximum nesting depth exceeded"); c->parse_depth--; return; }
         next_tok(c);
         parse_expr(c);
         expect_tok(c, UTOK_RPAREN, "expected ')'");
+        c->parse_depth--;
         return;
     }
     if (c->cur.kind == UTOK_IDENT) {
@@ -2403,6 +2436,7 @@ static size_t emit_cond_jump_false(UComp *c) {
 }
 
 static void parse_stmt(UComp *c) {
+    if (c->parse_depth >= 256) { u_err(c, "maximum nesting depth exceeded"); return; }
     record_line(c);
     if (accept_kw(c, "let")) {
         char name[64];
@@ -2466,8 +2500,8 @@ static void parse_stmt(UComp *c) {
         int disc_slot = add_local(c, "__switch_disc", -1);
         emit_store_local(c, disc_slot);
         expect_tok(c, UTOK_LBRACE, "expected '{'");
-        size_t end_jmps[128];
-        int end_cnt = 0;
+        size_t *end_jmps = NULL;
+        int end_cnt = 0, end_cap = 0;
         while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
             if (accept_kw(c, "case")) {
                 int64_t val = 0;
@@ -2490,16 +2524,24 @@ static void parse_stmt(UComp *c) {
                 emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1); /* cmp rcx, rax */
                 emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jne next_case */
                 size_t jne_off = c->text_len; emit_u32(c, 0);
+                c->parse_depth++;
                 if (c->cur.kind == UTOK_LBRACE) parse_block(c);
                 else parse_stmt(c);
+                c->parse_depth--;
                 emit_b(c, 0xE9);
-                if (end_cnt < 128) end_jmps[end_cnt++] = c->text_len;
+                if (end_cnt >= end_cap) {
+                    end_cap = end_cap ? end_cap * 2 : 64;
+                    end_jmps = (size_t *)realloc(end_jmps, (size_t)end_cap * sizeof(size_t));
+                }
+                end_jmps[end_cnt++] = c->text_len;
                 emit_u32(c, 0);
                 patch_i32(c, jne_off, (int32_t)(c->text_len - (jne_off + 4)));
             } else if (accept_kw(c, "default")) {
                 expect_tok(c, UTOK_COLON, "expected ':' after default");
+                c->parse_depth++;
                 if (c->cur.kind == UTOK_LBRACE) parse_block(c);
                 else parse_stmt(c);
+                c->parse_depth--;
             } else {
                 u_err(c, "expected 'case' or 'default' in switch");
                 break;
@@ -2509,10 +2551,12 @@ static void parse_stmt(UComp *c) {
         for (int i = 0; i < end_cnt; i++) {
             patch_i32(c, end_jmps[i], (int32_t)(c->text_len - (end_jmps[i] + 4)));
         }
+        free(end_jmps);
         return;
     }
     if (accept_kw(c, "if")) {
         size_t jz_off = emit_cond_jump_false(c);
+        c->parse_depth++;
         parse_block(c);
         if (accept_kw(c, "else")) {
             emit_b(c, 0xE9);
@@ -2524,16 +2568,22 @@ static void parse_stmt(UComp *c) {
         } else {
             patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
         }
+        c->parse_depth--;
         return;
     }
     if (accept_kw(c, "while")) {
+        if (c->loop_depth >= U_MAX_LOOPS) { u_err(c, "loop nesting limit exceeded"); return; }
         ULoop *lp = &c->loops[c->loop_depth++];
         lp->continue_target = c->text_len;
+        lp->break_patches = NULL;
         lp->break_count = 0;
+        lp->break_cap = 0;
 
         size_t exit_jz = emit_cond_jump_false(c);
 
+        c->parse_depth++;
         parse_block(c);
+        c->parse_depth--;
 
         emit_b(c, 0xE9);
         int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
@@ -2544,12 +2594,18 @@ static void parse_stmt(UComp *c) {
         for (int i = 0; i < lp->break_count; i++) {
             patch_i32(c, lp->break_patches[i], (int32_t)(end_pos - (lp->break_patches[i] + 4)));
         }
+        free(lp->break_patches);
+        lp->break_patches = NULL;
         c->loop_depth--;
         return;
     }
     if (accept_kw(c, "break")) {
         if (c->loop_depth <= 0) { u_err(c, "break outside loop"); return; }
         ULoop *lp = &c->loops[c->loop_depth - 1];
+        if (lp->break_count >= lp->break_cap) {
+            lp->break_cap = lp->break_cap ? lp->break_cap * 2 : 64;
+            lp->break_patches = (size_t *)realloc(lp->break_patches, (size_t)lp->break_cap * sizeof(size_t));
+        }
         emit_b(c, 0xE9);
         lp->break_patches[lp->break_count++] = c->text_len;
         emit_u32(c, 0);
@@ -3017,13 +3073,34 @@ static bool parse_file_into(UComp *c, const char *path) {
         fprintf(stderr, "error: cannot open '%s'\n", path);
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *src = (char *)malloc((size_t)sz + 1);
-    if (!src) { fclose(f); return false; }
-    size_t nr = fread(src, 1, (size_t)sz, f);
-    src[nr] = '\0';
+    char *src = NULL;
+    size_t nr = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+            src = (char *)malloc((size_t)sz + 1);
+            if (!src) { fclose(f); return false; }
+            nr = fread(src, 1, (size_t)sz, f);
+            src[nr] = '\0';
+        }
+    }
+    if (!src) {
+        size_t cap = 4096;
+        src = (char *)malloc(cap);
+        if (!src) { fclose(f); return false; }
+        for (;;) {
+            if (nr + 4096 + 1 > cap) {
+                cap *= 2;
+                char *ns = (char *)realloc(src, cap);
+                if (!ns) { free(src); fclose(f); return false; }
+                src = ns;
+            }
+            size_t got = fread(src + nr, 1, 4096, f);
+            nr += got;
+            if (got < 4096) break;
+        }
+        src[nr] = '\0';
+    }
     fclose(f);
 
     /* Unified .lats S-expression frontend (Plane 0 + Plane 1/2 + compile-time defmacro) */
@@ -3327,7 +3404,12 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 size_t ent_ro = add_rodata_str(c, k->name, strlen(k->name));
                 free(ptx_str);
 
-                uint32_t nbufs = 0, rmask = 0, wmask = 0, esz_pack = 0;
+                struct {
+                    uint32_t nbufs, nsc, wg, flags;
+                    uint64_t rmask, wmask;
+                    uint8_t  esz[64];
+                } meta;
+                memset(&meta, 0, sizeof(meta));
                 bool all_f32 = true;
                 for (int p = 0; p < k->param_count; p++) {
                     if (k->params[p].kind != LAT_PARAM_TABLE) continue;
@@ -3335,23 +3417,28 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                     for (int fi = 0; fi < tbl->field_count; fi++) {
                         uint32_t bit = 1u << fi;
                         if (!((k->reads_mask[p] | k->writes_mask[p]) & bit)) continue;
-                        if (k->reads_mask[p] & bit)  rmask |= (1u << nbufs);
-                        if (k->writes_mask[p] & bit) wmask |= (1u << nbufs);
+                        if (meta.nbufs >= 64) {
+                            fprintf(stderr, "error: GPU plan '%s' exceeds maximum 64 buffer arguments\n", pl->name);
+                            free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                            return false;
+                        }
+                        if (k->reads_mask[p] & bit)  meta.rmask |= (1ULL << meta.nbufs);
+                        if (k->writes_mask[p] & bit) meta.wmask |= (1ULL << meta.nbufs);
                         LatScalarType ft = tbl->fields[fi].type;
                         if (ft != LAT_TYPE_F32) all_f32 = false;
-                        uint32_t code = (ft == LAT_TYPE_U8) ? 1u : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 2u : 0u;
-                        if (nbufs < 7) esz_pack |= (code << (nbufs * 2));
-                        nbufs++;
+                        meta.esz[meta.nbufs] = (ft == LAT_TYPE_U8) ? 1 : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 2 : 4;
+                        meta.nbufs++;
                     }
                 }
-                bool is_v4 = (all_f32 && low.where_inst < 0);
-                uint64_t meta = (uint64_t)(nbufs & 0x3F)
-                              | ((uint64_t)(k->scalar_param_count & 0x3F) << 6)
-                              | ((uint64_t)(pl->workgroup_size & 0xFFF) << 12)
-                              | ((uint64_t)(rmask & 0xFFF) << 24)
-                              | ((uint64_t)(wmask & 0xFFF) << 36)
-                              | ((uint64_t)(esz_pack & 0x3FFF) << 48)
-                              | ((uint64_t)(is_v4 ? 1 : 0) << 62);
+                if (k->scalar_param_count > 32) {
+                    fprintf(stderr, "error: GPU plan '%s' exceeds maximum 32 scalar arguments\n", pl->name);
+                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                    return false;
+                }
+                meta.nsc = (uint32_t)k->scalar_param_count;
+                meta.wg = (uint32_t)pl->workgroup_size;
+                meta.flags = (all_f32 && low.where_inst < 0) ? 1u : 0u;
+                size_t meta_ro = add_rodata_bytes(c, &meta, sizeof(meta), 8);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);
@@ -3361,15 +3448,17 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 int fn_cuda = find_or_add_func(c, "__lat_cuda_launch", true);
 
                 /* rdi=streams, rsi=scalars, rdx=flags(1=dev_ptrs), rcx=count
-                 * -> __lat_cuda_launch(rdi=ptx, rsi=entry, rdx=meta|(flags?1<<63:0), rcx=streams, r8=scalars, r9=count) */
+                 * -> __lat_cuda_launch(rdi=ptx, rsi=entry, rdx=&meta|(flags?1:0), rcx=streams, r8=scalars, r9=count) */
                 emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov rax, rdx */
                 emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xC9); /* mov r9, rcx */
                 emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xF0); /* mov r8, rsi */
                 emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xF9); /* mov rcx, rdi */
-                emit_b(c, 0x48); emit_b(c, 0xBA); emit_u64(c, meta);/* movabs rdx, meta */
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x15); /* lea rdx, [rip+meta_ro] */
+                add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)meta_ro - 4);
+                emit_u32(c, 0);
                 emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
-                emit_b(c, 0x74); emit_b(c, 0x05);                  /* jz +5 */
-                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xBA); emit_b(c, 0xEA); emit_b(c, 63); /* bts rdx, 63 */
+                emit_b(c, 0x74); emit_b(c, 0x04);                  /* jz +4 */
+                emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xCA); emit_b(c, 0x01); /* or rdx, 1 */
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x35); /* lea rsi, [rip+ent_ro] */
                 add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ent_ro - 4);
                 emit_u32(c, 0);
@@ -3383,6 +3472,11 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 has_cuda_plans = true;
                 plans_compiled++;
                 continue;
+            }
+            if (c->win64) {
+                fprintf(stderr, "error: Plane 1/2 SIMD kernel plan '%s' is not yet supported under --target=win64\n", pl->name);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free(c);
+                return false;
             }
             bool use_parallel = (pl->parallel > 1 && pl->block_size == 0 &&
                                  k->reduce_param_count == 0 && !c->freestanding && !c->win64);
@@ -3535,6 +3629,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "} g_pool;\n"
                         "static int g_pool_n = 0;\n"
                         "static pthread_t g_pool_tids[64];\n"
+                        "static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;\n"
                         "static void *lat_pool_worker(void *arg) {\n"
                         "    int tid = (int)(intptr_t)arg;\n"
                         "    uint32_t last = 0;\n"
@@ -3573,11 +3668,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        }\n"
                         "    }\n"
                         "}\n"
-                        "static void lat_pool_ensure(int n) {\n"
+                        "static int lat_pool_ensure(int n) {\n"
+                        "    if (n > 64) n = 64;\n"
                         "    while (g_pool_n < n - 1) {\n"
-                        "        int tid = ++g_pool_n;\n"
-                        "        pthread_create(&g_pool_tids[tid], NULL, lat_pool_worker, (void*)(intptr_t)tid);\n"
+                        "        int tid = g_pool_n + 1;\n"
+                        "        if (pthread_create(&g_pool_tids[tid], NULL, lat_pool_worker, (void*)(intptr_t)tid) != 0) break;\n"
+                        "        g_pool_n = tid;\n"
                         "    }\n"
+                        "    return (g_pool_n + 1 < n) ? (g_pool_n + 1) : n;\n"
                         "}\n"
                         "static void lat_pool_wait(uint32_t target) {\n"
                         "    for (int sp = 0; sp < 8000; sp++) {\n"
@@ -3596,7 +3694,13 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        ((LatW1D)fn)(streams, scalars, reds, count, 0);\n"
                         "        return;\n"
                         "    }\n"
-                        "    lat_pool_ensure(nthreads);\n"
+                        "    pthread_mutex_lock(&g_pool_mu);\n"
+                        "    nthreads = lat_pool_ensure(nthreads);\n"
+                        "    if (nthreads <= 1) {\n"
+                        "        pthread_mutex_unlock(&g_pool_mu);\n"
+                        "        ((LatW1D)fn)(streams, scalars, reds, count, 0);\n"
+                        "        return;\n"
+                        "    }\n"
                         "    int64_t chunk = ((count / nthreads) + 7) & ~7LL;\n"
                         "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.is_2d = 0;\n"
                         "    g_pool.streams = streams; g_pool.scalars = scalars; g_pool.reds = reds;\n"
@@ -3608,6 +3712,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    }\n"
                         "    ((LatW1D)fn)(streams, scalars, reds, chunk < count ? chunk : count, 0);\n"
                         "    lat_pool_wait((uint32_t)(nthreads - 1));\n"
+                        "    pthread_mutex_unlock(&g_pool_mu);\n"
                         "}\n"
                         "void __lat_par_2d(void *fn, void **streams, const float *scalars, uint64_t width_n, int64_t height, int64_t stride) {\n"
                         "    int nthreads = (int)(width_n >> 48);\n"
@@ -3616,7 +3721,13 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        ((LatW2D)fn)(streams, scalars, width, height, stride, (uint64_t)(uint32_t)height << 32);\n"
                         "        return;\n"
                         "    }\n"
-                        "    lat_pool_ensure(nthreads);\n"
+                        "    pthread_mutex_lock(&g_pool_mu);\n"
+                        "    nthreads = lat_pool_ensure(nthreads);\n"
+                        "    if (nthreads <= 1) {\n"
+                        "        pthread_mutex_unlock(&g_pool_mu);\n"
+                        "        ((LatW2D)fn)(streams, scalars, width, height, stride, (uint64_t)(uint32_t)height << 32);\n"
+                        "        return;\n"
+                        "    }\n"
                         "    int64_t chunk = height / nthreads;\n"
                         "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.is_2d = 1;\n"
                         "    g_pool.streams = streams; g_pool.scalars = scalars;\n"
@@ -3628,6 +3739,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    }\n"
                         "    ((LatW2D)fn)(streams, scalars, width, height, stride, (uint64_t)(uint32_t)chunk << 32);\n"
                         "    lat_pool_wait((uint32_t)(nthreads - 1));\n"
+                        "    pthread_mutex_unlock(&g_pool_mu);\n"
                         "}\n";
                     fwrite(k_par_rt, 1, sizeof(k_par_rt) - 1, rf);
                 }
@@ -3662,8 +3774,10 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "static fn_h2d p_h2d; static fn_d2h p_d2h; static fn_h2da p_h2da; static fn_d2ha p_d2ha;\n"
                         "static fn_screat p_screat; static fn_sdest p_sdest; static fn_ssync p_ssync;\n"
                         "static fn_launch p_launch; static fn_sync p_sync;\n"
-                        "static struct { const char *ptx; void *mod; void *fn; } g_cache[32];\n"
-                        "static int g_cache_n = 0;\n"
+                        "typedef struct { const char *ptx; void *mod; void *fn; } LatCuMod;\n"
+                        "static LatCuMod *g_cache = NULL;\n"
+                        "static int g_cache_n = 0, g_cache_cap = 0;\n"
+                        "#define LAT_CU_CHK(expr, name) do { int _rc = (expr); if (_rc) { fprintf(stderr, \"lattice gpu: %s failed (%d)\\n\", (name), _rc); exit(1); } } while (0)\n"
                         "static void lat_cuda_init(void) {\n"
                         "    if (g_lib) return;\n"
                         "    g_lib = dlopen(\"libcuda.so.1\", RTLD_LAZY);\n"
@@ -3687,68 +3801,81 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    p_ssync   = (fn_ssync)dlsym(g_lib, \"cuStreamSynchronize\");\n"
                         "    p_launch  = (fn_launch)dlsym(g_lib, \"cuLaunchKernel\");\n"
                         "    p_sync    = (fn_sync)dlsym(g_lib, \"cuCtxSynchronize\");\n"
+                        "    if (!p_init || !p_dg || !p_cr || !p_cs || !p_modload || !p_modfn || !p_alloc || !p_free ||\n"
+                        "        !p_halloc || !p_hfree || !p_h2d || !p_d2h || !p_h2da || !p_d2ha || !p_screat ||\n"
+                        "        !p_sdest || !p_ssync || !p_launch || !p_sync) {\n"
+                        "        fprintf(stderr, \"lattice gpu: missing required CUDA driver symbols\\n\"); exit(1);\n"
+                        "    }\n"
                         "    int dev = 0;\n"
                         "    if (p_init(0) || p_dg(&dev, 0) || p_cr(&g_ctx, dev) || p_cs(g_ctx)) {\n"
                         "        fprintf(stderr, \"lattice gpu: CUDA init failed\\n\"); exit(1);\n"
                         "    }\n"
                         "}\n"
-                        "void __lat_cuda_launch(const char *ptx, const char *entry, uint64_t meta,\n"
+                        "typedef struct { uint32_t nbufs, nsc, wg, flags; uint64_t rmask, wmask; uint8_t esz[64]; } LatCuMeta;\n"
+                        "void __lat_cuda_launch(const char *ptx, const char *entry, uintptr_t meta_tagged,\n"
                         "                       void **streams, const float *scalars, int64_t count) {\n"
+                        "    if (count < 0 || count > 0xFFFFFFFFLL) {\n"
+                        "        fprintf(stderr, \"lattice gpu: element count %lld out of 32-bit range\\n\", (long long)count); exit(1);\n"
+                        "    }\n"
+                        "    if (count == 0) return;\n"
                         "    lat_cuda_init();\n"
                         "    void *fn = NULL;\n"
                         "    for (int i = 0; i < g_cache_n; i++) if (g_cache[i].ptx == ptx) { fn = g_cache[i].fn; break; }\n"
                         "    if (!fn) {\n"
                         "        void *mod = NULL;\n"
-                        "        int rc = p_modload(&mod, ptx);\n"
-                        "        if (rc) { fprintf(stderr, \"lattice gpu: cuModuleLoadData failed (%d)\\n\", rc); exit(1); }\n"
-                        "        rc = p_modfn(&fn, mod, entry);\n"
-                        "        if (rc) { fprintf(stderr, \"lattice gpu: cuModuleGetFunction('%s') failed (%d)\\n\", entry, rc); exit(1); }\n"
-                        "        if (g_cache_n < 32) { g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++; }\n"
+                        "        LAT_CU_CHK(p_modload(&mod, ptx), \"cuModuleLoadData\");\n"
+                        "        LAT_CU_CHK(p_modfn(&fn, mod, entry), \"cuModuleGetFunction\");\n"
+                        "        if (g_cache_n >= g_cache_cap) {\n"
+                        "            int nc = g_cache_cap ? g_cache_cap * 2 : 32;\n"
+                        "            LatCuMod *tmp = (LatCuMod *)realloc(g_cache, (size_t)nc * sizeof(LatCuMod));\n"
+                        "            if (!tmp) { fprintf(stderr, \"lattice gpu: OOM in module cache\\n\"); exit(1); }\n"
+                        "            g_cache = tmp; g_cache_cap = nc;\n"
+                        "        }\n"
+                        "        g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++;\n"
                         "    }\n"
-                        "    int nbufs = (int)(meta & 0x3F), nsc = (int)((meta >> 6) & 0x3F), wg = (int)((meta >> 12) & 0xFFF);\n"
-                        "    uint32_t rmask = (uint32_t)((meta >> 24) & 0xFFF), wmask = (uint32_t)((meta >> 36) & 0xFFF);\n"
-                        "    uint32_t esz_pack = (uint32_t)((meta >> 48) & 0x3FFF);\n"
-                        "    int is_v4 = (int)((meta >> 62) & 1), dev_ptrs = (int)((meta >> 63) & 1);\n"
+                        "    int dev_ptrs = (int)(meta_tagged & 1u);\n"
+                        "    const LatCuMeta *m = (const LatCuMeta *)(meta_tagged & ~(uintptr_t)1u);\n"
+                        "    int nbufs = (int)m->nbufs, nsc = (int)m->nsc, wg = (int)m->wg, is_v4 = (int)(m->flags & 1u);\n"
+                        "    if (nbufs > 64 || nsc > 32) { fprintf(stderr, \"lattice gpu: too many kernel arguments\\n\"); exit(1); }\n"
                         "    if (wg < 1) wg = 256;\n"
-                        "    uint64_t dbufs[16]; size_t bbytes[16]; void *args[36]; float sc_copy[16]; uint32_t cnt32 = (uint32_t)count;\n"
+                        "    uint64_t dbufs[64]; size_t bbytes[64]; void *args[97]; float sc_copy[32]; uint32_t cnt32 = (uint32_t)count;\n"
                         "    int na = 0;\n"
                         "    for (int b = 0; b < nbufs; b++) {\n"
-                        "        uint32_t ec = (b < 7) ? ((esz_pack >> (b * 2)) & 3u) : 0u;\n"
-                        "        size_t esz = (ec == 1u) ? 1u : (ec == 2u) ? 2u : 4u;\n"
+                        "        size_t esz = m->esz[b] ? (size_t)m->esz[b] : 4u;\n"
                         "        bbytes[b] = (size_t)count * esz;\n"
                         "        if (dev_ptrs) {\n"
                         "            dbufs[b] = (uint64_t)(uintptr_t)streams[b];\n"
                         "        } else {\n"
-                        "            p_alloc(&dbufs[b], bbytes[b]);\n"
-                        "            if (rmask & (1u << b)) p_h2da(dbufs[b], streams[b], bbytes[b], g_cur_stream);\n"
+                        "            LAT_CU_CHK(p_alloc(&dbufs[b], bbytes[b]), \"cuMemAlloc\");\n"
+                        "            if (m->rmask & (1ULL << b)) LAT_CU_CHK(p_h2da(dbufs[b], streams[b], bbytes[b], g_cur_stream), \"cuMemcpyHtoDAsync\");\n"
                         "        }\n"
                         "        args[na++] = &dbufs[b];\n"
                         "    }\n"
                         "    for (int s = 0; s < nsc; s++) { sc_copy[s] = scalars[s]; args[na++] = &sc_copy[s]; }\n"
                         "    args[na++] = &cnt32;\n"
-                        "    unsigned nthreads = is_v4 ? (unsigned)((count + 3) / 4) : (unsigned)count;\n"
-                        "    unsigned grid = (nthreads + (unsigned)wg - 1u) / (unsigned)wg;\n"
-                        "    int rc = p_launch(fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, g_cur_stream, args, NULL);\n"
-                        "    if (rc) { fprintf(stderr, \"lattice gpu: cuLaunchKernel failed (%d)\\n\", rc); exit(1); }\n"
+                        "    uint64_t nthreads = is_v4 ? ((uint64_t)count + 3ULL) / 4ULL : (uint64_t)count;\n"
+                        "    unsigned grid = (unsigned)((nthreads + (uint64_t)wg - 1ULL) / (uint64_t)wg);\n"
+                        "    LAT_CU_CHK(p_launch(fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel\");\n"
                         "    if (!dev_ptrs) {\n"
-                        "        for (int b = 0; b < nbufs; b++) if (wmask & (1u << b)) p_d2ha(streams[b], dbufs[b], bbytes[b], g_cur_stream);\n"
-                        "        if (g_cur_stream) p_ssync(g_cur_stream); else p_sync();\n"
-                        "        for (int b = 0; b < nbufs; b++) p_free(dbufs[b]);\n"
+                        "        for (int b = 0; b < nbufs; b++) if (m->wmask & (1ULL << b)) LAT_CU_CHK(p_d2ha(streams[b], dbufs[b], bbytes[b], g_cur_stream), \"cuMemcpyDtoHAsync\");\n"
+                        "        if (g_cur_stream) LAT_CU_CHK(p_ssync(g_cur_stream), \"cuStreamSynchronize\");\n"
+                        "        else LAT_CU_CHK(p_sync(), \"cuCtxSynchronize\");\n"
+                        "        for (int b = 0; b < nbufs; b++) LAT_CU_CHK(p_free(dbufs[b]), \"cuMemFree\");\n"
                         "    }\n"
                         "}\n"
-                        "uint64_t gpu_alloc(size_t bytes) { lat_cuda_init(); uint64_t p = 0; p_alloc(&p, bytes); return p; }\n"
-                        "void gpu_free(uint64_t p) { if (p) p_free(p); }\n"
-                        "void *gpu_alloc_pinned(size_t bytes) { lat_cuda_init(); void *p = NULL; p_halloc(&p, bytes, 0); return p; }\n"
-                        "void gpu_free_pinned(void *p) { if (p) p_hfree(p); }\n"
-                        "void gpu_h2d(uint64_t dst, const void *src, size_t bytes) { lat_cuda_init(); p_h2d(dst, src, bytes); }\n"
-                        "void gpu_d2h(void *dst, uint64_t src, size_t bytes) { lat_cuda_init(); p_d2h(dst, src, bytes); }\n"
-                        "void gpu_h2d_async(uint64_t dst, const void *src, size_t bytes, void *s) { lat_cuda_init(); p_h2da(dst, src, bytes, s); }\n"
-                        "void gpu_d2h_async(void *dst, uint64_t src, size_t bytes, void *s) { lat_cuda_init(); p_d2ha(dst, src, bytes, s); }\n"
-                        "void *gpu_stream_create(void) { lat_cuda_init(); void *s = NULL; p_screat(&s, 0); return s; }\n"
-                        "void gpu_stream_destroy(void *s) { if (s) p_sdest(s); }\n"
-                        "void gpu_stream_sync(void *s) { if (s) p_ssync(s); }\n"
+                        "uint64_t gpu_alloc(size_t bytes) { lat_cuda_init(); uint64_t p = 0; LAT_CU_CHK(p_alloc(&p, bytes), \"cuMemAlloc\"); return p; }\n"
+                        "void gpu_free(uint64_t p) { if (p) LAT_CU_CHK(p_free(p), \"cuMemFree\"); }\n"
+                        "void *gpu_alloc_pinned(size_t bytes) { lat_cuda_init(); void *p = NULL; LAT_CU_CHK(p_halloc(&p, bytes, 0), \"cuMemHostAlloc\"); return p; }\n"
+                        "void gpu_free_pinned(void *p) { if (p) LAT_CU_CHK(p_hfree(p), \"cuMemFreeHost\"); }\n"
+                        "void gpu_h2d(uint64_t dst, const void *src, size_t bytes) { lat_cuda_init(); LAT_CU_CHK(p_h2d(dst, src, bytes), \"cuMemcpyHtoD\"); }\n"
+                        "void gpu_d2h(void *dst, uint64_t src, size_t bytes) { lat_cuda_init(); LAT_CU_CHK(p_d2h(dst, src, bytes), \"cuMemcpyDtoH\"); }\n"
+                        "void gpu_h2d_async(uint64_t dst, const void *src, size_t bytes, void *s) { lat_cuda_init(); LAT_CU_CHK(p_h2da(dst, src, bytes, s), \"cuMemcpyHtoDAsync\"); }\n"
+                        "void gpu_d2h_async(void *dst, uint64_t src, size_t bytes, void *s) { lat_cuda_init(); LAT_CU_CHK(p_d2ha(dst, src, bytes, s), \"cuMemcpyDtoHAsync\"); }\n"
+                        "void *gpu_stream_create(void) { lat_cuda_init(); void *s = NULL; LAT_CU_CHK(p_screat(&s, 0), \"cuStreamCreate\"); return s; }\n"
+                        "void gpu_stream_destroy(void *s) { if (s) LAT_CU_CHK(p_sdest(s), \"cuStreamDestroy\"); }\n"
+                        "void gpu_stream_sync(void *s) { if (s) LAT_CU_CHK(p_ssync(s), \"cuStreamSynchronize\"); }\n"
                         "void gpu_set_stream(void *s) { g_cur_stream = s; }\n"
-                        "void gpu_sync(void) { if (p_sync) p_sync(); }\n";
+                        "void gpu_sync(void) { if (p_sync) LAT_CU_CHK(p_sync(), \"cuCtxSynchronize\"); }\n";
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
                 }
                 fclose(rf);
