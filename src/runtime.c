@@ -203,8 +203,9 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
                     sliced_streams[t][sbase + f] = (float *)((uint8_t *)streams[sbase + f] + (size_t)start * esz);
                 }
             } else {
-                size_t esz = field_elem_bytes(tbl->fields[0].type);
-                sliced_streams[t][sbase] = (float *)((uint8_t *)streams[sbase] + (size_t)start * (size_t)nf * esz);
+                size_t row_bytes = 0;
+                for (int f = 0; f < nf; f++) row_bytes += field_elem_bytes(tbl->fields[f].type);
+                sliced_streams[t][sbase] = (float *)((uint8_t *)streams[sbase] + (size_t)start * row_bytes);
             }
         }
 
@@ -252,6 +253,10 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
     memset(out, 0, sizeof(*out));
     const LatKernel *k = &mod->kernels[kernel_idx];
     const LatPlan *pl = &mod->plans[plan_idx];
+    if (k->is_2d) {
+        fprintf(stderr, "diff-test error: 2D stencil kernel '%s' uses 2D (w,h,stride) ABI and is not supported by 1D diff-test\n", k->name);
+        return false;
+    }
 
     LatLowered low;
     if (!lat_lower_plan(mod, kernel_idx, plan_idx, &low)) return false;
@@ -487,6 +492,10 @@ bool lat_run_bench(const LatModule *mod, int kernel_idx, int plan_idx,
 
     const LatKernel *k = &mod->kernels[kernel_idx];
     const LatPlan *pl = &mod->plans[plan_idx];
+    if (k->is_2d) {
+        fprintf(stderr, "diff-test error: 2D stencil kernel '%s' uses 2D (w,h,stride) ABI and is not supported by 1D diff-test\n", k->name);
+        return false;
+    }
 
     LatLowered low;
     if (!lat_lower_plan(mod, kernel_idx, plan_idx, &low)) return false;

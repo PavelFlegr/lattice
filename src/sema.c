@@ -467,9 +467,9 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         out->insts[i].dead = !used[i];
     }
 
-    /* 3b. If where_inst is present, ensure all STORE_FIELD / EMIT_REDUCE occur AFTER where_inst
-     *     (in pure SSA dataflow, stores have no SSA consumers, so sinking them is always valid!) */
-    if (out->where_inst >= 0) {
+    /* 3b. Always place all STORE_FIELD / EMIT_REDUCE AFTER all LOAD_FIELD and pure ops
+     *     (matches pure SSA dataflow & reference semantics regardless of where_inst!) */
+    {
         LatInst reordered[LAT_MAX_INSTS];
         int32_t pos_map[LAT_MAX_INSTS];
         int w = 0;
@@ -486,7 +486,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
             }
         }
         for (int i = 0; i < w; i++) remap_inst_args(&reordered[i], pos_map);
-        out->where_inst = pos_map[out->where_inst];
+        if (out->where_inst >= 0) out->where_inst = pos_map[out->where_inst];
         memcpy(out->insts, reordered, (size_t)w * sizeof(LatInst));
     }
 

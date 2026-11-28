@@ -216,6 +216,16 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                             PUSH_OUT(ci);
                         }
                     }
+                    int last_live = -1;
+                    for (int k = cal->inst_count - 1; k >= 0; k--) {
+                        if (!cal->insts[k].dead) { last_live = k; break; }
+                    }
+                    bool falls_off = (last_live < 0 || cal->insts[last_live].op != P0_RET);
+                    if (falls_off && in.dst >= 0) {
+                        P0Inst z = {0};
+                        z.op = P0_CONST; z.dst = in.dst; z.src0 = -1; z.src1 = -1; z.src2 = -1; z.imm = 0;
+                        PUSH_OUT(z);
+                    }
                     if (need_ret_lbl) {
                         P0Inst lb = {0};
                         lb.op = P0_LABEL; lb.dst = -1; lb.src0 = -1; lb.src1 = -1; lb.src2 = -1;
@@ -297,11 +307,11 @@ static bool p0_pass_constfold(P0Func *fn) {
             bool folded = true;
             int64_t res = 0;
             switch (in->op) {
-                case P0_ADD:   res = v0 + v1; break;
-                case P0_SUB:   res = v0 - v1; break;
+                case P0_ADD:   res = (int64_t)((uint64_t)v0 + (uint64_t)v1); break;
+                case P0_SUB:   res = (int64_t)((uint64_t)v0 - (uint64_t)v1); break;
                 case P0_ADD32: res = (int64_t)(uint32_t)((uint32_t)v0 + (uint32_t)v1); break;
                 case P0_SUB32: res = (int64_t)(uint32_t)((uint32_t)v0 - (uint32_t)v1); break;
-                case P0_MUL:   res = v0 * v1; break;
+                case P0_MUL:   res = (int64_t)((uint64_t)v0 * (uint64_t)v1); break;
                 case P0_SDIV: if (v1 != 0 && !(v0 == INT64_MIN && v1 == -1)) res = v0 / v1; else folded = false; break;
                 case P0_SREM: if (v1 != 0 && !(v0 == INT64_MIN && v1 == -1)) res = v0 % v1; else folded = false; break;
                 case P0_AND:  res = v0 & v1; break;
@@ -322,12 +332,12 @@ static bool p0_pass_constfold(P0Func *fn) {
             int64_t res = 0;
             switch (in->op) {
                 case P0_MOV:      res = v0; break;
-                case P0_NEG:      res = -v0; break;
+                case P0_NEG:      res = (int64_t)(0ULL - (uint64_t)v0); break;
                 case P0_NOT:      res = ~v0; break;
                 case P0_NOT32:    res = (int64_t)(uint32_t)(~(uint32_t)v0); break;
                 case P0_LNOT:     res = !v0; break;
-                case P0_ADD_IMM:  res = v0 + in->imm; break;
-                case P0_SUB_IMM:  res = v0 - in->imm; break;
+                case P0_ADD_IMM:  res = (int64_t)((uint64_t)v0 + (uint64_t)in->imm); break;
+                case P0_SUB_IMM:  res = (int64_t)((uint64_t)v0 - (uint64_t)in->imm); break;
                 case P0_AND_IMM:  res = v0 & in->imm; break;
                 case P0_OR_IMM:   res = v0 | in->imm; break;
                 case P0_XOR_IMM:  res = v0 ^ in->imm; break;
@@ -431,10 +441,11 @@ static bool p0_pass_constfold(P0Func *fn) {
                 int esz = (in->op == P0_LOAD8) ? 1 : (in->op == P0_LOAD16) ? 2 : (in->op == P0_LOAD32) ? 4 : 8;
                 int want_sh = (esz == 1) ? 0 : (esz == 2) ? 1 : (esz == 4) ? 2 : 3;
                 if (si->op == P0_SHL_IMM && si->imm == want_sh && !fn->vreg_is_local[di->src0] && !fn->vreg_is_local[si->src0]) {
+                    bool is_signed = (in->aux != 0);
                     in->op = P0_LOAD_IDX;
                     in->src0 = di->src0;
                     in->src1 = si->src0;
-                    in->aux = esz;
+                    in->aux = is_signed ? -esz : esz;
                     changed = true;
                 }
             }
@@ -480,42 +491,55 @@ static bool p0_pass_rotates(P0Func *fn) {
         if ((in->op == P0_OR || in->op == P0_XOR) &&
             in->src0 >= 0 && in->src1 >= 0 &&
             def_idx[in->src0] >= 0 && def_idx[in->src1] >= 0) {
-            P0Inst *a = &fn->insts[def_idx[in->src0]];
-            P0Inst *b = &fn->insts[def_idx[in->src1]];
-            /* Unwrap optional & 0xFFFFFFFF mask on 32-bit shifts */
-            bool masked32 = false;
-            if (a->op == P0_AND_IMM && (uint32_t)a->imm == 0xFFFFFFFFu && a->src0 >= 0 && def_idx[a->src0] >= 0) {
-                a = &fn->insts[def_idx[a->src0]];
-                masked32 = true;
+            int pos_a = def_idx[in->src0], pos_b = def_idx[in->src1];
+            P0Inst *a = &fn->insts[pos_a];
+            P0Inst *b = &fn->insts[pos_b];
+            bool a_masked32 = false, b_masked32 = false;
+            if (a->op == P0_AND_IMM && (uint64_t)a->imm == 0xFFFFFFFFULL && a->src0 >= 0 && def_idx[a->src0] >= 0) {
+                pos_a = def_idx[a->src0]; a = &fn->insts[pos_a];
+                a_masked32 = true;
             }
-            if (b->op == P0_AND_IMM && (uint32_t)b->imm == 0xFFFFFFFFu && b->src0 >= 0 && def_idx[b->src0] >= 0) {
-                b = &fn->insts[def_idx[b->src0]];
-                masked32 = true;
+            if (b->op == P0_AND_IMM && (uint64_t)b->imm == 0xFFFFFFFFULL && b->src0 >= 0 && def_idx[b->src0] >= 0) {
+                pos_b = def_idx[b->src0]; b = &fn->insts[pos_b];
+                b_masked32 = true;
             }
             P0Inst *shl = NULL, *shr = NULL;
-            if (a->op == P0_SHL_IMM && b->op == P0_LSHR_IMM) { shl = a; shr = b; }
-            else if (b->op == P0_SHL_IMM && a->op == P0_LSHR_IMM) { shl = b; shr = a; }
+            int pos_shl = -1, pos_shr = -1;
+            bool shl_out_masked32 = false;
+            if (a->op == P0_SHL_IMM && b->op == P0_LSHR_IMM) {
+                shl = a; shr = b; pos_shl = pos_a; pos_shr = pos_b; shl_out_masked32 = a_masked32;
+            } else if (b->op == P0_SHL_IMM && a->op == P0_LSHR_IMM) {
+                shl = b; shr = a; pos_shl = pos_b; pos_shr = pos_a; shl_out_masked32 = b_masked32;
+            }
 
             if (shl && shr) {
                 int32_t x1 = shl->src0;
                 int32_t x2 = shr->src0;
-                /* Unwrap optional & 0xFFFFFFFF on x2 for 32-bit ror/rol */
-                if (x2 != x1 && x2 >= 0 && def_idx[x2] >= 0) {
+                bool shr_in_masked32 = false;
+                if (x2 >= 0 && def_idx[x2] >= 0) {
                     P0Inst *m2 = &fn->insts[def_idx[x2]];
-                    if (m2->op == P0_AND_IMM && (uint32_t)m2->imm == 0xFFFFFFFFu) {
+                    if (m2->op == P0_AND_IMM && (uint64_t)m2->imm == 0xFFFFFFFFULL) {
                         x2 = m2->src0;
-                        masked32 = true;
+                        shr_in_masked32 = true;
                     }
                 }
                 if (x1 == x2 && x1 >= 0) {
-                    if (shl->imm + shr->imm == 64 && !masked32) {
-                        in->op = P0_ROL64;
-                        in->src0 = x1; in->src1 = -1; in->imm = shl->imm;
-                        changed = true;
-                    } else if (shl->imm + shr->imm == 32 && masked32) {
-                        in->op = P0_ROL32;
-                        in->src0 = x1; in->src1 = -1; in->imm = shl->imm;
-                        changed = true;
+                    /* Ensure x1 was not redefined between the earlier shift and this OR/XOR */
+                    int first_pos = (pos_shl < pos_shr) ? pos_shl : pos_shr;
+                    bool clobbered = false;
+                    for (int k = first_pos + 1; k < i; k++) {
+                        if (!fn->insts[k].dead && fn->insts[k].dst == x1) { clobbered = true; break; }
+                    }
+                    if (!clobbered) {
+                        if (shl->imm + shr->imm == 64 && !a_masked32 && !b_masked32 && !shr_in_masked32) {
+                            in->op = P0_ROL64;
+                            in->src0 = x1; in->src1 = -1; in->imm = shl->imm;
+                            changed = true;
+                        } else if (shl->imm + shr->imm == 32 && shl_out_masked32 && shr_in_masked32) {
+                            in->op = P0_ROL32;
+                            in->src0 = x1; in->src1 = -1; in->imm = shl->imm;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -563,20 +587,32 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
             }
         }
 
-        /* Fuse CMP + CBR_ZERO/NONZERO into CBR_CMP[_IMM] */
+        /* Fuse CMP + CBR_ZERO/NONZERO into CBR_CMP[_IMM] (only if CMP operands are not redefined in between) */
         if ((in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) &&
             in->src0 >= 0 && def_idx[in->src0] >= 0) {
-            P0Inst *ci = &fn->insts[def_idx[in->src0]];
+            int cpos = def_idx[in->src0];
+            P0Inst *ci = &fn->insts[cpos];
             if (ci->op == P0_CMP || ci->op == P0_CMP_IMM) {
-                P0CmpOp cc = (P0CmpOp)ci->aux;
-                if (in->op == P0_CBR_ZERO) cc = p0_invert_cc(cc);
-                int lbl = in->aux;
-                in->op = (ci->op == P0_CMP) ? P0_CBR_CMP : P0_CBR_CMP_IMM;
-                in->src0 = ci->src0;
-                in->src1 = ci->src1;
-                in->imm = ci->imm;
-                in->aux = ((int)cc << 16) | (lbl & 0xFFFF);
-                changed = true;
+                bool clobbered = false;
+                for (int k = cpos + 1; k < i; k++) {
+                    P0Inst *mid = &fn->insts[k];
+                    if (mid->dead || mid->dst < 0) continue;
+                    if (mid->dst == ci->src0 || (ci->op == P0_CMP && mid->dst == ci->src1)) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if (!clobbered) {
+                    P0CmpOp cc = (P0CmpOp)ci->aux;
+                    if (in->op == P0_CBR_ZERO) cc = p0_invert_cc(cc);
+                    int lbl = in->aux;
+                    in->op = (ci->op == P0_CMP) ? P0_CBR_CMP : P0_CBR_CMP_IMM;
+                    in->src0 = ci->src0;
+                    in->src1 = ci->src1;
+                    in->imm = ci->imm;
+                    in->aux = ((int)cc << 16) | (lbl & 0xFFFF);
+                    changed = true;
+                }
             }
         }
 
@@ -758,6 +794,7 @@ static void p0_pass_licm(P0Func *fn) {
         free(fn->insts);
         fn->insts = out;
         fn->inst_count = oc;
+        fn->inst_cap = fn->inst_count + 16;
     }
     free(def_cnt);
     free(hoist);

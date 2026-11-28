@@ -435,8 +435,10 @@ static int add_local(UComp *c, const char *name, int struct_idx) {
     ULocal *l = &c->locals[idx];
     copy_str64(l->name, name);
     l->struct_idx = struct_idx;
-    l->arr_elem_sz = 8;
+    l->arr_elem_sz = (struct_idx >= 0) ? c->structs[struct_idx].total_size : 8;
     l->arr_struct = -1;
+    l->arr_len = 0;
+    l->arr_signed = false;
     if (c->fn_is_leaf) {
         int max_reg = 6 + c->fn_callee_saved;
         if (idx < max_reg) {
@@ -491,6 +493,7 @@ static void parse_elem_type(UComp *c, int *out_sz, int *out_align, int *out_sidx
     *out_flt = false;
     if (out_signed) *out_signed = false;
     if (strcmp(c->cur.text, "u8") == 0) { *out_sz = 1; *out_align = 1; }
+    else if (strcmp(c->cur.text, "i8") == 0) { *out_sz = 1; *out_align = 1; if (out_signed) *out_signed = true; }
     else if (strcmp(c->cur.text, "u16") == 0) { *out_sz = 2; *out_align = 2; }
     else if (strcmp(c->cur.text, "i16") == 0) { *out_sz = 2; *out_align = 2; if (out_signed) *out_signed = true; }
     else if (strcmp(c->cur.text, "u32") == 0) { *out_sz = 4; *out_align = 4; }
@@ -505,6 +508,7 @@ static void parse_elem_type(UComp *c, int *out_sz, int *out_align, int *out_sidx
             *out_sz = c->structs[sidx].total_size;
             *out_align = 8;
         } else {
+            u_err(c, "unknown type name");
             *out_sz = 8; *out_align = 8;
         }
     }
@@ -1248,7 +1252,8 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
             }
         } else if (c->cur.kind == UTOK_LBRACK) {
             next_tok(c);
-            int stride = cur_elem_sz > 0 ? cur_elem_sz : 8;
+            int stride = (cur_struct >= 0) ? c->structs[cur_struct].total_size
+                                           : (cur_elem_sz > 0 ? cur_elem_sz : 8);
             size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
             size_t saved_tlen = c->text_len;
             bool fast_idx = false;
@@ -2082,8 +2087,10 @@ static bool try_parse_imm32(UComp *c, int32_t *out, int prec_level) {
         val = c->cur.ival;
         ok = true;
     } else if (c->cur.kind == UTOK_IDENT) {
-        int cidx = find_const(c, c->cur.text);
-        if (cidx >= 0) { val = c->consts[cidx].val; ok = true; }
+        if (find_local_idx(c, c->cur.text) < 0) {
+            int cidx = find_const(c, c->cur.text);
+            if (cidx >= 0) { val = c->consts[cidx].val; ok = true; }
+        }
     }
     if (ok && val >= -2147483648LL && val <= 2147483647LL) {
         next_tok(c);
@@ -2514,6 +2521,8 @@ static void parse_stmt(UComp *c) {
         expect_tok(c, UTOK_LBRACE, "expected '{'");
         size_t *end_jmps = NULL;
         int end_cnt = 0, end_cap = 0;
+        bool has_default = false;
+        size_t def_pos = 0;
         while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
             if (accept_kw(c, "case")) {
                 int64_t val = 0;
@@ -2550,16 +2559,34 @@ static void parse_stmt(UComp *c) {
                 patch_i32(c, jne_off, (int32_t)(c->text_len - (jne_off + 4)));
             } else if (accept_kw(c, "default")) {
                 expect_tok(c, UTOK_COLON, "expected ':' after default");
+                /* Jump over default body so subsequent cases still get tested first */
+                emit_b(c, 0xE9);
+                size_t skip_def = c->text_len; emit_u32(c, 0);
+                has_default = true;
+                def_pos = c->text_len;
                 c->parse_depth++;
                 if (c->cur.kind == UTOK_LBRACE) parse_block(c);
                 else parse_stmt(c);
                 c->parse_depth--;
+                emit_b(c, 0xE9);
+                if (end_cnt >= end_cap) {
+                    end_cap = end_cap ? end_cap * 2 : 64;
+                    end_jmps = (size_t *)realloc(end_jmps, (size_t)end_cap * sizeof(size_t));
+                }
+                end_jmps[end_cnt++] = c->text_len;
+                emit_u32(c, 0);
+                patch_i32(c, skip_def, (int32_t)(c->text_len - (skip_def + 4)));
             } else {
                 u_err(c, "expected 'case' or 'default' in switch");
                 break;
             }
         }
         expect_tok(c, UTOK_RBRACE, "expected '}'");
+        if (has_default) {
+            emit_b(c, 0xE9);
+            int32_t rel = (int32_t)((int64_t)def_pos - (int64_t)(c->text_len + 4));
+            emit_u32(c, (uint32_t)rel);
+        }
         for (int i = 0; i < end_cnt; i++) {
             patch_i32(c, end_jmps[i], (int32_t)(c->text_len - (end_jmps[i] + 4)));
         }
@@ -2714,11 +2741,13 @@ static void parse_stmt(UComp *c) {
             if (lidx >= 0 || gidx >= 0) {
                 size_t saved_tlen = c->text_len;
                 int cur_struct, cur_elem_sz;
+                int64_t cur_arr_len = 0;
                 if (lidx >= 0) {
                     emit_load_local(c, lidx);
                     cur_struct = c->locals[lidx].struct_idx >= 0 ? c->locals[lidx].struct_idx
                                                                  : c->locals[lidx].arr_struct;
                     cur_elem_sz = c->locals[lidx].arr_elem_sz;
+                    cur_arr_len = c->locals[lidx].arr_len;
                 } else {
                     emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
                     if (c->globals[gidx].extern_sym >= 0) {
@@ -2730,6 +2759,7 @@ static void parse_stmt(UComp *c) {
                     emit_u32(c, 0);
                     cur_struct = c->globals[gidx].struct_idx;
                     cur_elem_sz = c->globals[gidx].elem_size;
+                    cur_arr_len = c->globals[gidx].arr_len;
                 }
                 int store_sz = 8;
                 while (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
@@ -2746,12 +2776,15 @@ static void parse_stmt(UComp *c) {
                         if (fld->is_array) {
                             cur_struct = fld->elem_struct;
                             cur_elem_sz = fld->elem_size;
+                            cur_arr_len = fld->arr_len;
                             store_sz = fld->elem_size;
                         } else {
                             store_sz = fld->size;
-                            if (c->cur.kind == UTOK_ARROW) {
+                            if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                                 emit_load_sized(c, fld->size);
                                 cur_struct = fld->elem_struct;
+                                cur_elem_sz = (cur_struct >= 0) ? c->structs[cur_struct].total_size : 8;
+                                cur_arr_len = 0;
                             }
                         }
                     } else {
@@ -2759,11 +2792,19 @@ static void parse_stmt(UComp *c) {
                         emit_push_reg(c, REG_RAX);
                         parse_expr(c);
                         expect_tok(c, UTOK_RBRACK, "expected ']'");
+                        emit_safe_bounds_check(c, REG_RAX, cur_arr_len);
                         emit_pop_reg(c, REG_RCX);
-                        int stride = cur_elem_sz > 0 ? cur_elem_sz : 8;
+                        int stride = (cur_struct >= 0) ? c->structs[cur_struct].total_size
+                                                       : (cur_elem_sz > 0 ? cur_elem_sz : 8);
                         emit_index_addr(c, stride);
                         store_sz = stride;
-                        if (cur_struct >= 0) cur_elem_sz = 8;
+                        cur_arr_len = 0;
+                        if (cur_struct >= 0) {
+                            cur_elem_sz = 8;
+                        } else if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
+                            emit_load_sized(c, stride);
+                            cur_elem_sz = 8;
+                        }
                     }
                 }
                 if (c->cur.kind == UTOK_EQ) {
@@ -3264,9 +3305,10 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, cur_alen, 0));
             }
             if (cur_sidx >= 0) {
-                /* Struct-array element pointer: res + idx * cur_esz */
+                /* Struct-array / struct-pointer element address: res + idx * sizeof(struct) */
+                int64_t stride_sz = c->structs[cur_sidx].total_size;
                 int32_t stride_v = p0_new_vreg(b->fn, false);
-                p0_emit(b->fn, p0_mk(P0_CONST, stride_v, -1, -1, cur_esz, 0));
+                p0_emit(b->fn, p0_mk(P0_CONST, stride_v, -1, -1, stride_sz, 0));
                 int32_t off = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_MUL, off, idx, stride_v, 0, 0));
                 int32_t eptr = p0_new_vreg(b->fn, false);
@@ -3289,30 +3331,30 @@ static int32_t p0b_primary(P0Build *b) {
 
 static int32_t p0b_unary(P0Build *b) {
     UComp *c = b->c;
-    if (b->abort) return -1;
+    if (b->abort || ++b->depth > 128) { b->abort = true; return -1; }
+    int32_t res = -1;
     if (c->cur.kind == UTOK_MINUS) {
         next_tok(c);
         int32_t v = p0b_unary(b);
-        int32_t d = p0_new_vreg(b->fn, false);
-        p0_emit(b->fn, p0_mk(P0_NEG, d, v, -1, 0, 0));
-        return d;
-    }
-    if (c->cur.kind == UTOK_TILDE) {
+        res = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_NEG, res, v, -1, 0, 0));
+    } else if (c->cur.kind == UTOK_TILDE) {
         next_tok(c);
         int32_t v = p0b_unary(b);
-        int32_t d = p0_new_vreg(b->fn, false);
-        p0_emit(b->fn, p0_mk(P0_NOT, d, v, -1, 0, 0));
-        return d;
-    }
-    if (c->cur.kind == UTOK_BANG) {
+        res = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_NOT, res, v, -1, 0, 0));
+    } else if (c->cur.kind == UTOK_BANG) {
         next_tok(c);
         int32_t v = p0b_unary(b);
-        int32_t d = p0_new_vreg(b->fn, false);
-        p0_emit(b->fn, p0_mk(P0_LNOT, d, v, -1, 0, 0));
-        return d;
+        res = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_LNOT, res, v, -1, 0, 0));
+    } else if (c->cur.kind == UTOK_AMP) {
+        b->abort = true;
+    } else {
+        res = p0b_primary(b);
     }
-    if (c->cur.kind == UTOK_AMP) { b->abort = true; return -1; }
-    return p0b_primary(b);
+    b->depth--;
+    return res;
 }
 
 static int32_t p0b_mul(P0Build *b) {
@@ -3574,6 +3616,8 @@ static void p0b_stmt(P0Build *b) {
         if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; b->depth--; return; }
         next_tok(c);
         int32_t l_end = p0_new_label(b->fn);
+        bool has_default = false;
+        int32_t l_def = -1;
         while (!b->abort && c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) {
             if (accept_kw(c, "case")) {
                 int64_t val = 0;
@@ -3608,9 +3652,15 @@ static void p0b_stmt(P0Build *b) {
             } else if (accept_kw(c, "default")) {
                 if (c->cur.kind != UTOK_COLON) { b->abort = true; break; }
                 next_tok(c);
+                int32_t l_after_def = p0_new_label(b->fn);
+                l_def = p0_new_label(b->fn);
+                has_default = true;
+                p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_after_def));
+                p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_def));
                 if (c->cur.kind == UTOK_LBRACE) p0b_block(b);
                 else p0b_stmt(b);
                 p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
+                p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_after_def));
             } else {
                 b->abort = true;
                 break;
@@ -3618,6 +3668,9 @@ static void p0b_stmt(P0Build *b) {
         }
         if (b->abort || c->cur.kind != UTOK_RBRACE) { b->abort = true; b->depth--; return; }
         next_tok(c);
+        if (has_default) {
+            p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_def));
+        }
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
         b->depth--;
         return;
@@ -3696,8 +3749,9 @@ static void p0b_stmt(P0Build *b) {
                             p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, alen, 0));
                         }
                         if (sidx >= 0) {
+                            int64_t stride_sz = c->structs[sidx].total_size;
                             int32_t stride_v = p0_new_vreg(b->fn, false);
-                            p0_emit(b->fn, p0_mk(P0_CONST, stride_v, -1, -1, esz, 0));
+                            p0_emit(b->fn, p0_mk(P0_CONST, stride_v, -1, -1, stride_sz, 0));
                             int32_t off = p0_new_vreg(b->fn, false);
                             p0_emit(b->fn, p0_mk(P0_MUL, off, idx, stride_v, 0, 0));
                             int32_t eptr = p0_new_vreg(b->fn, false);
@@ -4319,7 +4373,11 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                             return false;
                         }
                         if (k->reads_mask[p] & bit)  meta.rmask |= (1ULL << meta.nbufs);
-                        if (k->writes_mask[p] & bit) meta.wmask |= (1ULL << meta.nbufs);
+                        if (k->writes_mask[p] & bit) {
+                            meta.wmask |= (1ULL << meta.nbufs);
+                            /* Predicated (where) stores must preserve masked-off lanes -> upload before launch */
+                            if (low.where_inst >= 0) meta.rmask |= (1ULL << meta.nbufs);
+                        }
                         LatScalarType ft = tbl->fields[fi].type;
                         if (ft != LAT_TYPE_F32) all_f32 = false;
                         meta.esz[meta.nbufs] = (ft == LAT_TYPE_U8) ? 1 : (ft == LAT_TYPE_U16 || ft == LAT_TYPE_I16) ? 2 : 4;
@@ -4520,7 +4578,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    _Alignas(64) _Atomic uint32_t done;\n"
                         "    _Alignas(64) _Atomic uint32_t main_wait;\n"
                         "    _Alignas(64) _Atomic uint32_t ready;\n"
-                        "    _Alignas(64) int nthreads, is_2d;\n"
+                        "    _Alignas(64) int nthreads, total_workers, is_2d;\n"
                         "    void *fn; void **streams; const float *scalars; float *reds;\n"
                         "    int64_t count, width, height, stride, chunk;\n"
                         "} g_pool;\n"
@@ -4558,10 +4616,10 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "                if (y0 < y1) ((LatW2D)g_pool.fn)(g_pool.streams, g_pool.scalars, g_pool.width, g_pool.height, g_pool.stride,\n"
                         "                    ((uint64_t)(uint32_t)y0) | ((uint64_t)(uint32_t)y1 << 32));\n"
                         "            }\n"
-                        "            if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel) + 1 == (uint32_t)(g_pool.nthreads - 1)) {\n"
-                        "                if (atomic_load_explicit(&g_pool.main_wait, memory_order_acquire)) {\n"
-                        "                    syscall(SYS_futex, &g_pool.done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);\n"
-                        "                }\n"
+                        "        }\n"
+                        "        if (atomic_fetch_add_explicit(&g_pool.done, 1, memory_order_acq_rel) + 1 == (uint32_t)g_pool.total_workers) {\n"
+                        "            if (atomic_load_explicit(&g_pool.main_wait, memory_order_acquire)) {\n"
+                        "                syscall(SYS_futex, &g_pool.done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);\n"
                         "            }\n"
                         "        }\n"
                         "    }\n"
@@ -4602,7 +4660,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        return;\n"
                         "    }\n"
                         "    int64_t chunk = ((count / nthreads) + 7) & ~7LL;\n"
-                        "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.is_2d = 0;\n"
+                        "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.total_workers = g_pool_n; g_pool.is_2d = 0;\n"
                         "    g_pool.streams = streams; g_pool.scalars = scalars; g_pool.reds = reds;\n"
                         "    g_pool.count = count; g_pool.chunk = chunk;\n"
                         "    atomic_store_explicit(&g_pool.done, 0, memory_order_relaxed);\n"
@@ -4611,7 +4669,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        syscall(SYS_futex, &g_pool.gen, FUTEX_WAKE_PRIVATE, g_pool_n > 0 ? g_pool_n : 1, NULL, NULL, 0);\n"
                         "    }\n"
                         "    ((LatW1D)fn)(streams, scalars, reds, chunk < count ? chunk : count, 0);\n"
-                        "    lat_pool_wait((uint32_t)(nthreads - 1));\n"
+                        "    lat_pool_wait((uint32_t)g_pool_n);\n"
                         "    pthread_mutex_unlock(&g_pool_mu);\n"
                         "}\n"
                         "void __lat_par_2d(void *fn, void **streams, const float *scalars, uint64_t width_n, int64_t height, int64_t stride) {\n"
@@ -4629,7 +4687,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        return;\n"
                         "    }\n"
                         "    int64_t chunk = height / nthreads;\n"
-                        "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.is_2d = 1;\n"
+                        "    g_pool.fn = fn; g_pool.nthreads = nthreads; g_pool.total_workers = g_pool_n; g_pool.is_2d = 1;\n"
                         "    g_pool.streams = streams; g_pool.scalars = scalars;\n"
                         "    g_pool.width = width; g_pool.height = height; g_pool.stride = stride; g_pool.chunk = chunk;\n"
                         "    atomic_store_explicit(&g_pool.done, 0, memory_order_relaxed);\n"
@@ -4638,7 +4696,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        syscall(SYS_futex, &g_pool.gen, FUTEX_WAKE_PRIVATE, g_pool_n > 0 ? g_pool_n : 1, NULL, NULL, 0);\n"
                         "    }\n"
                         "    ((LatW2D)fn)(streams, scalars, width, height, stride, (uint64_t)(uint32_t)chunk << 32);\n"
-                        "    lat_pool_wait((uint32_t)(nthreads - 1));\n"
+                        "    lat_pool_wait((uint32_t)g_pool_n);\n"
                         "    pthread_mutex_unlock(&g_pool_mu);\n"
                         "}\n";
                     fwrite(k_par_rt, 1, sizeof(k_par_rt) - 1, rf);
@@ -4669,7 +4727,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "typedef int (*fn_launch)(void*, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);\n"
                         "typedef int (*fn_sync)(void);\n"
                         "static void *g_lib, *g_ctx, *g_cur_stream;\n"
-                        "static fn_modload p_modload; static fn_modfn p_modfn; static fn_alloc p_alloc;\n"
+                        "static fn_ctxset p_cs; static fn_modload p_modload; static fn_modfn p_modfn; static fn_alloc p_alloc;\n"
                         "static fn_free p_free; static fn_halloc p_halloc; static fn_hfree p_hfree;\n"
                         "static fn_h2d p_h2d; static fn_d2h p_d2h; static fn_h2da p_h2da; static fn_d2ha p_d2ha;\n"
                         "static fn_screat p_screat; static fn_sdest p_sdest; static fn_ssync p_ssync;\n"
@@ -4679,13 +4737,13 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "static int g_cache_n = 0, g_cache_cap = 0;\n"
                         "#define LAT_CU_CHK(expr, name) do { int _rc = (expr); if (_rc) { fprintf(stderr, \"lattice gpu: %s failed (%d)\\n\", (name), _rc); exit(1); } } while (0)\n"
                         "static void lat_cuda_init(void) {\n"
-                        "    if (g_lib) return;\n"
+                        "    if (g_lib) { if (p_cs && g_ctx) p_cs(g_ctx); return; }\n"
                         "    g_lib = dlopen(\"libcuda.so.1\", RTLD_LAZY);\n"
                         "    if (!g_lib) { fprintf(stderr, \"lattice gpu: failed to load libcuda.so.1\\n\"); exit(1); }\n"
                         "    fn_init p_init = (fn_init)dlsym(g_lib, \"cuInit\");\n"
                         "    fn_devget p_dg = (fn_devget)dlsym(g_lib, \"cuDeviceGet\");\n"
                         "    fn_ctxret p_cr = (fn_ctxret)dlsym(g_lib, \"cuDevicePrimaryCtxRetain\");\n"
-                        "    fn_ctxset p_cs = (fn_ctxset)dlsym(g_lib, \"cuCtxSetCurrent\");\n"
+                        "    p_cs = (fn_ctxset)dlsym(g_lib, \"cuCtxSetCurrent\");\n"
                         "    p_modload = (fn_modload)dlsym(g_lib, \"cuModuleLoadData\");\n"
                         "    p_modfn   = (fn_modfn)dlsym(g_lib, \"cuModuleGetFunction\");\n"
                         "    p_alloc   = (fn_alloc)dlsym(g_lib, \"cuMemAlloc_v2\");\n"

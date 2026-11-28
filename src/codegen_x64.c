@@ -1320,7 +1320,6 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
     if (in->dead || in->hoisted) return;
 
     const LatKernel *k = &low->mod->kernels[low->kernel_idx];
-    const LatPlan *pl = &low->mod->plans[low->plan_idx];
 
     if (in->op == LAT_OP_LOAD_FIELD) {
         int dst = (low->reg_of[i] >= 0) ? low->reg_of[i] : 14;
@@ -1412,7 +1411,6 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
             else if (ftype == LAT_TYPE_U16) emit_vstore_f32_u16(cb, base, RCX, 0, 14, avx2);
             else if (ftype == LAT_TYPE_I16) emit_vstore_f32_i16(cb, base, RCX, 0, 14, avx2);
             else if (ftype == LAT_TYPE_I32) emit_vstore_f32_i32(cb, base, RCX, 0, 14, avx2);
-            else if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RCX, 2, 0, 14);
             else emit_vstore_sib_disp32(cb, base, RCX, 2, 0, 14, avx2);
         } else {
             int val = load_operand(cb, low, in->arg2, 0, 14, 0, avx2);
@@ -1420,7 +1418,6 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
             else if (ftype == LAT_TYPE_U16) emit_vstore_f32_u16(cb, base, RCX, 0, val, avx2);
             else if (ftype == LAT_TYPE_I16) emit_vstore_f32_i16(cb, base, RCX, 0, val, avx2);
             else if (ftype == LAT_TYPE_I32) emit_vstore_f32_i32(cb, base, RCX, 0, val, avx2);
-            else if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RCX, 2, 0, val);
             else emit_vstore_sib_disp32(cb, base, RCX, 2, 0, val, avx2);
         }
         return;
@@ -1678,6 +1675,10 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
     const LatPlan *pl = &low->mod->plans[low->plan_idx];
     if (k->reduce_param_count > 0) {
         fprintf(stderr, "x64 block error: reductions are not supported in block kernels\n");
+        return false;
+    }
+    if (low->where_inst >= 0) {
+        fprintf(stderr, "x64 block error: 'where' predicates are not supported in block kernels\n");
         return false;
     }
     int bs = pl->block_size; /* 4 or 8 */

@@ -1050,6 +1050,12 @@ static bool parse_pipeline(Parser *p) {
             if (in->op == LAT_OP_LOAD_FIELD) {
                 int tp = arg_map[in->arg0];
                 int f = in->arg1;
+                if ((in->off_x != 0 || in->off_y != 0) && latest_store[tp][f] >= 0) {
+                    lat_add_diag(p->mod, line, 1,
+                                 "pipeline '%s': cannot fuse stage '%s' reading field at stencil offset [%d,%d] after earlier stage writes it",
+                                 k->name, sname, in->off_x, in->off_y);
+                    return false;
+                }
                 if (in->off_x == 0 && in->off_y == 0 && latest_val[tp][f] >= 0) {
                     /* Store-to-Load Forwarding: reuse register value directly! */
                     imap[i] = latest_val[tp][f];

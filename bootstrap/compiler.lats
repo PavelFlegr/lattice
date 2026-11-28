@@ -312,17 +312,19 @@
         (do
             (if (is_int_str buf)
                 (do (emit_imm64 c (parse_int_str buf)) (next_tok c) (return 0)))
+            (let loff (find_loc c buf))
+            (if (!= loff 0)
+                (do (emit_load_loc c loff) (next_tok c) (return 0)))
             (let ok_box (malloc 8))
             (let cv (find_const c buf ok_box))
             (let is_c (load64 ok_box))
             (free ok_box)
             (if is_c
                 (do (emit_imm64 c cv) (next_tok c) (return 0)))
-            (let loff (find_loc c buf))
-            (if (!= loff 0)
-                (do (emit_load_loc c loff) (next_tok c) (return 0)))
             (printf "error: undefined atom '%s'\n" buf 0 0 0 0)
             (exit 1)))
+    (if (!= tk T_LPAREN)
+        (do (printf "error: unexpected token or EOF\n" 0 0 0 0 0) (exit 1)))
     ; Must be '('
     (next_tok c) ; consume '('
     (let op (malloc 64))

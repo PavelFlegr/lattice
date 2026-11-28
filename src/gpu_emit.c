@@ -382,7 +382,9 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     uint32_t iface_vars[128];
     int iface_count = 0;
     uint32_t field_vars[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
+    uint32_t field_out_vars[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
     memset(field_vars, 0, sizeof(field_vars));
+    memset(field_out_vars, 0, sizeof(field_out_vars));
     uint32_t gl_gid_var = 0;
     uint32_t out_vec4_var = 0; /* gl_Position for vertex, Location 0 fragColor for fragment */
 
@@ -453,12 +455,13 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                     spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, in_loc++);
                     field_vars[p][f] = v;
                     if (iface_count < 128) iface_vars[iface_count++] = v;
-                } else if ((k->writes_mask[p] & (1u << f)) && f >= 4) {
+                }
+                if ((k->writes_mask[p] & (1u << f)) && f >= 4) {
                     /* Fields 0..3 go into out_vec4_var (gl_Position / fragColor); fields 4+ are extra varyings */
                     uint32_t v = spv_id(&g);
                     spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, g.t_ptr_out_f32); spv_push(&g.types, v); spv_push(&g.types, SPV_SC_OUTPUT);
                     spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, out_loc++);
-                    field_vars[p][f] = v;
+                    field_out_vars[p][f] = v;
                     if (iface_count < 128) iface_vars[iface_count++] = v;
                 }
             }
@@ -541,7 +544,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                 if (ins->arg1 < 4) {
                     out_comps[ins->arg1] = val_id[ins->arg2];
                 } else {
-                    uint32_t var = field_vars[ins->arg0][ins->arg1];
+                    uint32_t var = field_out_vars[ins->arg0][ins->arg1];
                     spv_op(&g.body, SPV_OP_STORE, 3); spv_push(&g.body, var); spv_push(&g.body, val_id[ins->arg2]);
                 }
             }

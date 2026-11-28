@@ -489,7 +489,7 @@ static void parse_primary(SysComp *c) {
 
             /* Normal function call */
             int nargs = 0;
-            while (c->cur.kind != STOK_RPAREN && c->cur.kind != STOK_EOF) {
+            while (c->cur.kind != STOK_RPAREN && c->cur.kind != STOK_EOF && !c->err) {
                 parse_expr(c);
                 emit_push_rax(c);
                 nargs++;
@@ -820,7 +820,7 @@ static void parse_fn(SysComp *c) {
     c->push_depth = 0;
 
     int param_count = 0;
-    while (c->cur.kind != STOK_RPAREN && c->cur.kind != STOK_EOF) {
+    while (c->cur.kind != STOK_RPAREN && c->cur.kind != STOK_EOF && !c->err) {
         add_local(c, c->cur.text);
         param_count++;
         expect_tok(c, STOK_IDENT, "expected param name");

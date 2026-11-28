@@ -17,9 +17,10 @@ fn arena_init(a: Arena, buf, capacity) {
 }
 
 fn arena_alloc(a: Arena, bytes) {
+    if bytes < 0 || bytes > a->cap { return 0 }
     let aligned = (bytes + 15) & (~15)
     let cur = a->used
-    if cur + aligned > a->cap { return 0 }
+    if aligned < 0 || aligned > a->cap - cur { return 0 }
     a->used = cur + aligned
     return a->base + cur
 }
