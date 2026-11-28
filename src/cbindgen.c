@@ -41,8 +41,10 @@ static const char *map_c_type(const char *t) {
             *last = '\0';
         }
     }
+    if (has_c_word(buf, "long") && has_c_word(buf, "double")) return "i64";
     if (has_c_word(buf, "double")) return "f64";
     if (has_c_word(buf, "float")) return "f32";
+    if (has_c_word(buf, "void")) return "void";
     return "i64";
 }
 
@@ -75,12 +77,17 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path) {
         trim_ws(line);
         if (line[0] == '\0' || line[0] == '#' || (line[0] == '/' && line[1] == '/') ||
             (line[0] == '/' && line[1] == '*') || strncmp(line, "typedef", 7) == 0 ||
-            strncmp(line, "struct", 6) == 0) {
+            strchr(line, '{') != NULL) {
             continue;
         }
         char *lp = strchr(line, '(');
-        char *rp = lp ? strchr(lp, ')') : NULL;
-        char *semi = rp ? strchr(rp, ';') : NULL;
+        char *semi = lp ? strrchr(lp, ';') : NULL;
+        char *rp = NULL;
+        if (lp && semi) {
+            for (char *q = semi - 1; q > lp; q--) {
+                if (*q == ')') { rp = q; break; }
+            }
+        }
         if (!lp || !rp || !semi) continue;
 
         /* Extract function name right before '(' */
@@ -130,7 +137,8 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path) {
                 tok = strtok(NULL, ",");
             }
         }
-        fprintf(out, ") -> %s\n", ret_t);
+        if (strcmp(ret_t, "void") == 0) fprintf(out, ")\n");
+        else fprintf(out, ") -> %s\n", ret_t);
         count++;
     }
 

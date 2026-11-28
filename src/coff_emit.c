@@ -47,6 +47,10 @@ static uint32_t coff_align_flag(size_t align) {
 }
 
 bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj) {
+    if (obj->reloc_count > 65535) {
+        fprintf(stderr, "coff error: relocation count %d exceeds COFF 16-bit limit (65535)\n", obj->reloc_count);
+        return false;
+    }
     /* Sections:
      *   [1] .text
      *   [2] .rdata

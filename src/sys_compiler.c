@@ -211,6 +211,7 @@ static void skip_ws(SysComp *c) {
 }
 
 static char read_escape(SysComp *c) {
+    if (!c->src[c->pos]) return '\0';
     char ch = c->src[c->pos++];
     if (ch == 'n') return '\n';
     if (ch == 't') return '\t';
@@ -265,7 +266,9 @@ static void next_tok(SysComp *c) {
 
     if (ch == '\'') {
         c->pos++;
-        char v = (c->src[c->pos] == '\\') ? (c->pos++, read_escape(c)) : c->src[c->pos++];
+        char v = '\0';
+        if (c->src[c->pos] == '\\') { c->pos++; v = read_escape(c); }
+        else if (c->src[c->pos]) { v = c->src[c->pos++]; }
         if (c->src[c->pos] == '\'') c->pos++;
         t->ival = (unsigned char)v;
         t->kind = STOK_INT;
@@ -722,6 +725,7 @@ static void parse_stmt(SysComp *c) {
         return;
     }
     if (accept_kw(c, "while")) {
+        if (c->loop_depth >= SYS_MAX_LOOPS) { sys_error(c, "maximum loop nesting exceeded"); return; }
         SysLoop *lp = &c->loops[c->loop_depth++];
         lp->continue_target = c->text_len;
         lp->break_count = 0;
@@ -748,6 +752,7 @@ static void parse_stmt(SysComp *c) {
     if (accept_kw(c, "break")) {
         if (c->loop_depth <= 0) { sys_error(c, "break outside loop"); return; }
         SysLoop *lp = &c->loops[c->loop_depth - 1];
+        if (lp->break_count >= SYS_MAX_BREAKS) { sys_error(c, "too many breaks in loop"); return; }
         emit_b(c, 0xE9);
         lp->break_patches[lp->break_count++] = c->text_len;
         emit_u32(c, 0);
@@ -830,16 +835,20 @@ static void parse_fn(SysComp *c) {
     size_t frame_patch = c->text_len;
     emit_u32(c, 0);
 
-    /* Spill register parameters into their local slots [rbp - (i+1)*8] */
+    /* Spill register parameters [0..5] and copy stack parameters [6..] into local slots [rbp - (i+1)*8] */
     for (int i = 0; i < param_count; i++) {
         int32_t off = -((i + 1) * 8);
-        if (i == 0) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xBD); } /* mov [rbp+off], rdi */
-        else if (i == 1) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xB5); } /* rsi */
-        else if (i == 2) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x95); } /* rdx */
-        else if (i == 3) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x8D); } /* rcx */
-        else if (i == 4) { emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x85); } /* r8  */
-        else if (i == 5) { emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x8D); } /* r9  */
-        emit_u32(c, (uint32_t)off);
+        if (i == 0) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xBD); emit_u32(c, (uint32_t)off); }
+        else if (i == 1) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xB5); emit_u32(c, (uint32_t)off); }
+        else if (i == 2) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x95); emit_u32(c, (uint32_t)off); }
+        else if (i == 3) { emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x8D); emit_u32(c, (uint32_t)off); }
+        else if (i == 4) { emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x85); emit_u32(c, (uint32_t)off); }
+        else if (i == 5) { emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x8D); emit_u32(c, (uint32_t)off); }
+        else {
+            int32_t src_off = 16 + (i - 6) * 8;
+            emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x85); emit_u32(c, (uint32_t)src_off); /* mov rax, [rbp+src_off] */
+            emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x85); emit_u32(c, (uint32_t)off);     /* mov [rbp+off], rax */
+        }
     }
 
     parse_block(c);
@@ -860,13 +869,34 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
         fprintf(stderr, "error: cannot open '%s'\n", in_path);
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *src = (char *)malloc((size_t)sz + 1);
-    if (!src) { fclose(f); return false; }
-    size_t nr = fread(src, 1, (size_t)sz, f);
-    src[nr] = '\0';
+    char *src = NULL;
+    size_t nr = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+            src = (char *)malloc((size_t)sz + 1);
+            if (!src) { fclose(f); return false; }
+            nr = fread(src, 1, (size_t)sz, f);
+            src[nr] = '\0';
+        }
+    }
+    if (!src) {
+        size_t cap = 4096;
+        src = (char *)malloc(cap);
+        if (!src) { fclose(f); return false; }
+        for (;;) {
+            if (nr + 4096 + 1 > cap) {
+                cap *= 2;
+                char *ns = (char *)realloc(src, cap);
+                if (!ns) { free(src); fclose(f); return false; }
+                src = ns;
+            }
+            size_t got = fread(src + nr, 1, 4096, f);
+            nr += got;
+            if (got < 4096) break;
+        }
+        src[nr] = '\0';
+    }
     fclose(f);
 
     SysComp *c = (SysComp *)calloc(1, sizeof(SysComp));

@@ -328,85 +328,105 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         out->where_inst = remap[out->where_inst];
     }
 
-    /* 1b. Algebraic & Precision Rewrites on pure SSA IR:
-     *     - Constant folding & algebraic identities (x+0, x*1, x*0, x/1)
+    /* 1b. Algebraic & Precision Rewrites on pure SSA IR (emitted in topological order):
+     *     - Constant folding & fast_math algebraic identities
      *     - Distance-check sqrt elimination: sqrt(x) <cmp> c (c>=0) -> x <cmp> c*c!
-     *     - Reciprocal hoisting: x / c -> x * (1/c) when fast_math=on or exact pow2! */
-    for (int i = 0; i < out->inst_count; i++) {
-        LatInst *in = &out->insts[i];
-        if (in->dead) continue;
-        remap_inst_args(in, remap);
+     *     - Reciprocal hoisting: x / c -> x * (1/c) when fast_math=on! */
+    LatInst rw[LAT_MAX_INSTS];
+    int rw_cnt = 0;
+    int32_t rw_map[LAT_MAX_INSTS];
+    for (int i = 0; i < out->inst_count; i++) rw_map[i] = i;
 
-        if (pl->fast_math && in->op == LAT_OP_CMP) {
-            LatInst *lhs = &out->insts[in->arg0];
-            LatInst *rhs = &out->insts[in->arg1];
+    for (int i = 0; i < out->inst_count; i++) {
+        LatInst in = out->insts[i];
+        if (in.dead) { rw_map[i] = -1; continue; }
+        /* Remap args through CSE remap + topological rw_map */
+        if (in.op == LAT_OP_LOAD_FIELD || in.op == LAT_OP_CONST_F32 || in.op == LAT_OP_LOAD_SCALAR) {
+            /* no SSA value args */
+        } else if (in.op == LAT_OP_STORE_FIELD || in.op == LAT_OP_EMIT_REDUCE) {
+            in.arg2 = rw_map[remap[in.arg2]];
+        } else if (in.op == LAT_OP_NEG || in.op == LAT_OP_ABS || in.op == LAT_OP_SQRT) {
+            in.arg0 = rw_map[remap[in.arg0]];
+        } else if (in.op == LAT_OP_FMA) {
+            in.arg0 = rw_map[remap[in.arg0]];
+            in.arg1 = rw_map[remap[in.arg1]];
+            in.arg2 = rw_map[remap[in.arg2]];
+        } else {
+            in.arg0 = rw_map[remap[in.arg0]];
+            in.arg1 = rw_map[remap[in.arg1]];
+        }
+
+        if (pl->fast_math && in.op == LAT_OP_CMP) {
+            LatInst *lhs = &rw[in.arg0];
+            LatInst *rhs = &rw[in.arg1];
             if (lhs->op == LAT_OP_SQRT && rhs->op == LAT_OP_CONST_F32 &&
-                rhs->imm_f32 >= 0.0f && out->inst_count < LAT_MAX_INSTS) {
-                /* sqrt(x) <cmp> c  ==>  x <cmp> (c*c)  (eliminates vsqrtps!) */
-                int32_t c2 = out->inst_count++;
-                memset(&out->insts[c2], 0, sizeof(LatInst));
-                out->insts[c2].op = LAT_OP_CONST_F32;
-                out->insts[c2].imm_f32 = rhs->imm_f32 * rhs->imm_f32;
-                remap[c2] = c2;
-                in->arg0 = lhs->arg0;
-                in->arg1 = c2;
+                rhs->imm_f32 >= 0.0f && rw_cnt + 2 <= LAT_MAX_INSTS) {
+                int32_t c2 = rw_cnt++;
+                memset(&rw[c2], 0, sizeof(LatInst));
+                rw[c2].op = LAT_OP_CONST_F32;
+                rw[c2].imm_f32 = rhs->imm_f32 * rhs->imm_f32;
+                in.arg0 = lhs->arg0;
+                in.arg1 = c2;
             } else if (rhs->op == LAT_OP_SQRT && lhs->op == LAT_OP_CONST_F32 &&
-                       lhs->imm_f32 >= 0.0f && out->inst_count < LAT_MAX_INSTS) {
-                int32_t c2 = out->inst_count++;
-                memset(&out->insts[c2], 0, sizeof(LatInst));
-                out->insts[c2].op = LAT_OP_CONST_F32;
-                out->insts[c2].imm_f32 = lhs->imm_f32 * lhs->imm_f32;
-                remap[c2] = c2;
-                in->arg0 = c2;
-                in->arg1 = rhs->arg0;
+                       lhs->imm_f32 >= 0.0f && rw_cnt + 2 <= LAT_MAX_INSTS) {
+                int32_t c2 = rw_cnt++;
+                memset(&rw[c2], 0, sizeof(LatInst));
+                rw[c2].op = LAT_OP_CONST_F32;
+                rw[c2].imm_f32 = lhs->imm_f32 * lhs->imm_f32;
+                in.arg0 = c2;
+                in.arg1 = rhs->arg0;
             }
-        } else if (in->op == LAT_OP_ADD) {
-            LatInst *l = &out->insts[in->arg0], *r = &out->insts[in->arg1];
+        } else if (in.op == LAT_OP_ADD) {
+            LatInst *l = &rw[in.arg0], *r = &rw[in.arg1];
             if (l->op == LAT_OP_CONST_F32 && r->op == LAT_OP_CONST_F32) {
-                in->op = LAT_OP_CONST_F32; in->imm_f32 = l->imm_f32 + r->imm_f32;
-            } else if (r->op == LAT_OP_CONST_F32 && r->imm_f32 == 0.0f) {
-                remap[i] = in->arg0;
-            } else if (l->op == LAT_OP_CONST_F32 && l->imm_f32 == 0.0f) {
-                remap[i] = in->arg1;
+                in.op = LAT_OP_CONST_F32; in.imm_f32 = l->imm_f32 + r->imm_f32;
+            } else if (pl->fast_math && r->op == LAT_OP_CONST_F32 && r->imm_f32 == 0.0f) {
+                rw_map[i] = in.arg0; continue;
+            } else if (pl->fast_math && l->op == LAT_OP_CONST_F32 && l->imm_f32 == 0.0f) {
+                rw_map[i] = in.arg1; continue;
             }
-        } else if (in->op == LAT_OP_SUB) {
-            LatInst *l = &out->insts[in->arg0], *r = &out->insts[in->arg1];
+        } else if (in.op == LAT_OP_SUB) {
+            LatInst *l = &rw[in.arg0], *r = &rw[in.arg1];
             if (l->op == LAT_OP_CONST_F32 && r->op == LAT_OP_CONST_F32) {
-                in->op = LAT_OP_CONST_F32; in->imm_f32 = l->imm_f32 - r->imm_f32;
-            } else if (r->op == LAT_OP_CONST_F32 && r->imm_f32 == 0.0f) {
-                remap[i] = in->arg0;
+                in.op = LAT_OP_CONST_F32; in.imm_f32 = l->imm_f32 - r->imm_f32;
+            } else if (pl->fast_math && r->op == LAT_OP_CONST_F32 && r->imm_f32 == 0.0f) {
+                rw_map[i] = in.arg0; continue;
             }
-        } else if (in->op == LAT_OP_MUL) {
-            LatInst *l = &out->insts[in->arg0], *r = &out->insts[in->arg1];
+        } else if (in.op == LAT_OP_MUL) {
+            LatInst *l = &rw[in.arg0], *r = &rw[in.arg1];
             if (l->op == LAT_OP_CONST_F32 && r->op == LAT_OP_CONST_F32) {
-                in->op = LAT_OP_CONST_F32; in->imm_f32 = l->imm_f32 * r->imm_f32;
+                in.op = LAT_OP_CONST_F32; in.imm_f32 = l->imm_f32 * r->imm_f32;
             } else if (r->op == LAT_OP_CONST_F32 && r->imm_f32 == 1.0f) {
-                remap[i] = in->arg0;
+                rw_map[i] = in.arg0; continue;
             } else if (l->op == LAT_OP_CONST_F32 && l->imm_f32 == 1.0f) {
-                remap[i] = in->arg1;
-            } else if ((r->op == LAT_OP_CONST_F32 && r->imm_f32 == 0.0f) ||
-                       (l->op == LAT_OP_CONST_F32 && l->imm_f32 == 0.0f)) {
-                in->op = LAT_OP_CONST_F32; in->imm_f32 = 0.0f;
+                rw_map[i] = in.arg1; continue;
+            } else if (pl->fast_math && ((r->op == LAT_OP_CONST_F32 && r->imm_f32 == 0.0f) ||
+                       (l->op == LAT_OP_CONST_F32 && l->imm_f32 == 0.0f))) {
+                in.op = LAT_OP_CONST_F32; in.imm_f32 = 0.0f;
             }
-        } else if (in->op == LAT_OP_DIV) {
-            LatInst *l = &out->insts[in->arg0], *r = &out->insts[in->arg1];
+        } else if (in.op == LAT_OP_DIV) {
+            LatInst *l = &rw[in.arg0], *r = &rw[in.arg1];
             if (l->op == LAT_OP_CONST_F32 && r->op == LAT_OP_CONST_F32 && r->imm_f32 != 0.0f) {
-                in->op = LAT_OP_CONST_F32; in->imm_f32 = l->imm_f32 / r->imm_f32;
+                in.op = LAT_OP_CONST_F32; in.imm_f32 = l->imm_f32 / r->imm_f32;
             } else if (r->op == LAT_OP_CONST_F32 && r->imm_f32 == 1.0f) {
-                remap[i] = in->arg0;
+                rw_map[i] = in.arg0; continue;
             } else if (pl->fast_math && r->op == LAT_OP_CONST_F32 && r->imm_f32 != 0.0f &&
-                       out->inst_count < LAT_MAX_INSTS) {
-                /* x / c -> x * (1.0f / c) (replaces 14-cycle vdivps with 4-cycle vmulps!) */
-                int32_t rc = out->inst_count++;
-                memset(&out->insts[rc], 0, sizeof(LatInst));
-                out->insts[rc].op = LAT_OP_CONST_F32;
-                out->insts[rc].imm_f32 = 1.0f / r->imm_f32;
-                remap[rc] = rc;
-                in->op = LAT_OP_MUL;
-                in->arg1 = rc;
+                       rw_cnt + 2 <= LAT_MAX_INSTS) {
+                int32_t rc = rw_cnt++;
+                memset(&rw[rc], 0, sizeof(LatInst));
+                rw[rc].op = LAT_OP_CONST_F32;
+                rw[rc].imm_f32 = 1.0f / r->imm_f32;
+                in.op = LAT_OP_MUL;
+                in.arg1 = rc;
             }
         }
+        if (rw_cnt >= LAT_MAX_INSTS) return false;
+        rw_map[i] = rw_cnt;
+        rw[rw_cnt++] = in;
     }
+    memcpy(out->insts, rw, (size_t)rw_cnt * sizeof(LatInst));
+    out->inst_count = rw_cnt;
+    if (out->where_inst >= 0) out->where_inst = rw_map[out->where_inst];
 
     /* 2. FMA fusion */
     if (pl->fma) {

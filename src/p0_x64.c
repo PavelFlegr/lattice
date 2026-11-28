@@ -739,11 +739,12 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int d = dst_reg(fn, in->dst, G_RAX);
                 if (in->op == P0_LOAD8) {
-                    erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x0F); eb(t, 0xB6);
+                    erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x0F); eb(t, in->aux ? 0xBE : 0xB6);
                 } else if (in->op == P0_LOAD16) {
-                    erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x0F); eb(t, 0xB7);
+                    erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x0F); eb(t, in->aux ? 0xBF : 0xB7);
                 } else if (in->op == P0_LOAD32) {
-                    erex(t, 0, d >> 3, 0, s0 >> 3); eb(t, 0x8B);
+                    if (in->aux) { erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x63); }
+                    else         { erex(t, 0, d >> 3, 0, s0 >> 3); eb(t, 0x8B); }
                 } else {
                     erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x8B);
                 }
@@ -756,11 +757,15 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
                 int d = dst_reg(fn, in->dst, G_RAX);
-                int sc = (in->aux == 1) ? 0 : (in->aux == 2) ? 1 : (in->aux == 4) ? 2 : 3;
-                if (in->aux == 1) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x0F); eb(t, 0xB6); }
-                else if (in->aux == 2) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x0F); eb(t, 0xB7); }
-                else if (in->aux == 4) { erex(t, 0, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x8B); }
-                else { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x8B); }
+                bool is_signed = (in->aux < 0);
+                int esz = is_signed ? -in->aux : in->aux;
+                int sc = (esz == 1) ? 0 : (esz == 2) ? 1 : (esz == 4) ? 2 : 3;
+                if (esz == 1) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x0F); eb(t, is_signed ? 0xBE : 0xB6); }
+                else if (esz == 2) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x0F); eb(t, is_signed ? 0xBF : 0xB7); }
+                else if (esz == 4) {
+                    if (is_signed) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x63); }
+                    else           { erex(t, 0, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x8B); }
+                } else { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x8B); }
                 emodrm_sib_disp(t, d, s0, s1, sc, (int32_t)in->imm);
                 store_vreg(t, fn, callee_cnt, in->dst, d);
                 break;

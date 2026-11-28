@@ -18,7 +18,6 @@ static void print_usage(void) {
         "  lattice build <file.lat> <plan_name> -o <out.o> [--symbol <name>]\n"
         "  lattice build-sys <file.lat> -o <out.o>\n"
         "  lattice compile <file.lat> -o <out_exe_or_o> [--freestanding] [--target=win64] [--sanitize] [--direct-elf]\n"
-        "  lattice graph <init|pack|dump|put|query|check|diff-test|bench|emit-elf> ...\n"
         "  lattice fuzz-ssa [--iters N] [--seed S]\n"
         "  lattice bindgen <header.h> [-o <out.lat>]\n"
         "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
@@ -211,14 +210,15 @@ static int cmd_emit_asm(const LatModule *mod, const char *plan_name, const char 
     LatLowered low;
     if (!lat_lower_plan(mod, pl->kernel_idx, pidx, &low)) return 1;
 
+    bool is_arm64 = (pl->target == LAT_TARGET_CPU_ARM64 || pl->target == LAT_TARGET_MACOS_ARM64);
     LatCompiled comp;
-    bool ok_c = (pl->target == LAT_TARGET_CPU_ARM64) ? lat_compile_arm64(&low, &comp)
-                                                     : lat_compile_x64(&low, &comp);
+    bool ok_c = is_arm64 ? lat_compile_arm64(&low, &comp) : lat_compile_x64(&low, &comp);
     if (!ok_c) {
         fprintf(stderr, "error: native codegen failed\n");
         return 1;
     }
 
+    const char *arch_name = is_arm64 ? "AArch64" : "x86-64";
     if (bin_out) {
         FILE *f = fopen(bin_out, "wb");
         if (!f) {
@@ -228,11 +228,11 @@ static int cmd_emit_asm(const LatModule *mod, const char *plan_name, const char 
         }
         fwrite(comp.code, 1, comp.code_size, f);
         fclose(f);
-        printf("Wrote %zu bytes of x86-64 machine code to %s (compiled in %.1f us)\n",
-               comp.code_size, bin_out, comp.compile_us);
+        printf("Wrote %zu bytes of %s machine code to %s (compiled in %.1f us)\n",
+               comp.code_size, arch_name, bin_out, comp.compile_us);
     } else {
-        printf("; x86-64 machine code for plan '%s' (%zu bytes, compiled in %.1f us)\n",
-               pl->name, comp.code_size, comp.compile_us);
+        printf("; %s machine code for plan '%s' (%zu bytes, compiled in %.1f us)\n",
+               arch_name, pl->name, comp.code_size, comp.compile_us);
         for (size_t i = 0; i < comp.code_size; i++) {
             if ((i & 15) == 0) printf("%04zx: ", i);
             printf("%02x ", comp.code[i]);

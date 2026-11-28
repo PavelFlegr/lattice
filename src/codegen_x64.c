@@ -351,9 +351,9 @@ static void emit_vstore_f32_u8(CodeBuf *cb, int base, int index, int32_t disp, i
         emit_vex3(cb, 15, 0, src, 1, 0, 0, 1, 1);
         emit8(cb, 0x5B);
         emit8(cb, (uint8_t)(0xC0 | (7 << 3) | (src & 7)));
-        /* 2. vpackusdw ymm15, ymm15, ymm15 (VEX.256.66.0F38.WIG 2B) */
-        emit_vex3(cb, 15, 0, 15, 2, 0, 15, 1, 1);
-        emit8(cb, 0x2B); emit8(cb, 0xFF);
+        /* 2. vpackssdw ymm15, ymm15, ymm15 (VEX.256.66.0F.WIG 6B) -> signed i16 [-32768..32767] so vpackuswb saturates >=32768 to 255! */
+        emit_vex3(cb, 15, 0, 15, 1, 0, 15, 1, 1);
+        emit8(cb, 0x6B); emit8(cb, 0xFF);
         /* 3. vpermq ymm15, ymm15, 0xD8 (VEX.256.66.0F3A.W1 00) */
         emit_vex3(cb, 15, 0, 15, 3, 1, 0, 1, 1);
         emit8(cb, 0x00); emit8(cb, 0xFF); emit8(cb, 0xD8);
@@ -772,9 +772,89 @@ static void emit_blend_val(CodeBuf *cb, const LatLowered *low, int val_inst,
     }
 }
 
+static int aos_elem_bytes(LatScalarType t) {
+    if (t == LAT_TYPE_U8) return 1;
+    if (t == LAT_TYPE_U16 || t == LAT_TYPE_I16) return 2;
+    return 4;
+}
+
+static int aos_table_stride(const LatTable *tbl) {
+    int s = 0;
+    for (int i = 0; i < tbl->field_count; i++) s += aos_elem_bytes(tbl->fields[i].type);
+    return s;
+}
+
+static int aos_field_byte_off(const LatTable *tbl, int fidx) {
+    int off = 0;
+    for (int i = 0; i < fidx && i < tbl->field_count; i++) off += aos_elem_bytes(tbl->fields[i].type);
+    return off;
+}
+
+/* Scalar load from [base + index*1 + disp] (byte-indexed, scale=0) -> xmm_dst as f32 */
+static void emit_scalar_load_byte_idx(CodeBuf *cb, int dst, int base, int index, int32_t disp, LatScalarType ftype) {
+    if (ftype == LAT_TYPE_U8) {
+        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
+        emit8(cb, 0x0F); emit8(cb, 0xB6);
+        emit_modrm_sib_disp32(cb, RAX, base, index, 0, disp);
+        emit_vex3(cb, dst, 0, RAX, 1, 0, dst, 0, 2); emit8(cb, 0x2A);
+        emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | 0));
+    } else if (ftype == LAT_TYPE_U16) {
+        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
+        emit8(cb, 0x0F); emit8(cb, 0xB7);
+        emit_modrm_sib_disp32(cb, RAX, base, index, 0, disp);
+        emit_vex3(cb, dst, 0, RAX, 1, 0, dst, 0, 2); emit8(cb, 0x2A);
+        emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | 0));
+    } else if (ftype == LAT_TYPE_I16) {
+        if (base >= 8 || index >= 8) emit_rex(cb, 0, 0, index >> 3, base >> 3);
+        emit8(cb, 0x0F); emit8(cb, 0xBF);
+        emit_modrm_sib_disp32(cb, RAX, base, index, 0, disp);
+        emit_vex3(cb, dst, 0, RAX, 1, 0, dst, 0, 2); emit8(cb, 0x2A);
+        emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | 0));
+    } else if (ftype == LAT_TYPE_I32) {
+        emit_vex3(cb, dst, index, base, 1, 0, dst, 0, 2); emit8(cb, 0x2A);
+        emit_modrm_sib_disp32(cb, dst, base, index, 0, disp);
+    } else {
+        emit_vload_sib_disp32(cb, dst, base, index, 0, disp, false);
+    }
+}
+
+/* Scalar store of xmm_src (f32) to [base + index*1 + disp] (byte-indexed, scale=0) */
+static void emit_scalar_store_byte_idx(CodeBuf *cb, int base, int index, int32_t disp, int src, LatScalarType ftype) {
+    if (ftype == LAT_TYPE_F32) {
+        emit_vstore_sib_disp32(cb, base, index, 0, disp, src, false);
+        return;
+    }
+    /* lea rcx, [base + index*1 + disp] */
+    emit_rex(cb, 1, 0, index >> 3, base >> 3);
+    emit8(cb, 0x8D);
+    emit_modrm_sib_disp32(cb, RCX, base, index, 0, disp);
+    /* vcvtss2si eax, xmm_src */
+    emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
+    emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
+    if (ftype == LAT_TYPE_U8) {
+        emit8(cb, 0x85); emit8(cb, 0xC0); emit8(cb, 0x79); emit8(cb, 0x02); emit8(cb, 0x31); emit8(cb, 0xC0);
+        emit8(cb, 0x3D); emit32(cb, 255); emit8(cb, 0x7E); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, 255);
+        emit8(cb, 0x88); emit8(cb, 0x01); /* mov byte [rcx], al */
+    } else if (ftype == LAT_TYPE_U16) {
+        emit8(cb, 0x85); emit8(cb, 0xC0); emit8(cb, 0x79); emit8(cb, 0x02); emit8(cb, 0x31); emit8(cb, 0xC0);
+        emit8(cb, 0x3D); emit32(cb, 65535); emit8(cb, 0x7E); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, 65535);
+        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01); /* mov word [rcx], ax */
+    } else if (ftype == LAT_TYPE_I16) {
+        emit8(cb, 0x3D); emit32(cb, (uint32_t)-32768); emit8(cb, 0x7D); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, (uint32_t)-32768);
+        emit8(cb, 0x3D); emit32(cb, 32767); emit8(cb, 0x7E); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, 32767);
+        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01); /* mov word [rcx], ax */
+    } else {
+        emit8(cb, 0x89); emit8(cb, 0x01); /* mov dword [rcx], eax */
+    }
+}
+
 /* Load one AoS field into dst (may clobber xmm/ymm 14, 15, and RCX; preserves base even if base == RAX) */
-static void emit_load_aos_field(CodeBuf *cb, int dst, int base, LatScalarType ftype,
-                                int nfields, int fidx, int lane, bool avx2) {
+static void emit_load_aos_field(CodeBuf *cb, int dst, int base, const LatTable *tbl,
+                                int fidx, int lane, bool avx2) {
+    LatScalarType ftype = tbl->fields[fidx].type;
+    int nfields = tbl->field_count;
+    int row_stride = aos_table_stride(tbl);
+    int foff = aos_field_byte_off(tbl, fidx);
     if (avx2 && ftype == LAT_TYPE_F32 && nfields == 2) {
         int32_t disp = lane * 64;
         emit_vload_sib_disp32(cb, 14, base, RBX, 3, disp, true);
@@ -787,14 +867,29 @@ static void emit_load_aos_field(CodeBuf *cb, int dst, int base, LatScalarType ft
         emit_imul_rri32(cb, RCX, RBX, 16);
         emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 0, true);
         emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 32, true);
-        emit_vshufps_256(cb, dst, 14, 15, imm4);
-        emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 64, true);
-        emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 96, true);
-        emit_vshufps_256(cb, 14, 14, 15, imm4);
-        emit_vperm2f128(cb, 15, dst, 14, 0x20);
-        emit_vperm2f128(cb, 14, dst, 14, 0x31);
-        emit_vshufps_256(cb, dst, 15, 14, 0x88);
-        emit_vshufps_256(cb, dst, dst, dst, 0xD8);
+        if (dst == 14) {
+            emit_vshufps_256(cb, 14, 14, 15, imm4);
+            emit_vstore_base_disp32(cb, RSP, 0, 14, true);
+            emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 64, true);
+            emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 96, true);
+            emit_vshufps_256(cb, 15, 14, 15, imm4);
+            emit_vload_base_disp32(cb, 14, RSP, 0, true);
+            emit_vstore_base_disp32(cb, RSP, 0, 15, true);
+            emit_vperm2f128(cb, 15, 14, 15, 0x20);
+            emit_vex3(cb, 14, 0, RSP, 3, 0, 14, 1, 1); emit8(cb, 0x06);
+            emit_modrm_base_disp32(cb, 14, RSP, 0); emit8(cb, 0x31);
+            emit_vshufps_256(cb, 14, 15, 14, 0x88);
+            emit_vshufps_256(cb, 14, 14, 14, 0xD8);
+        } else {
+            emit_vshufps_256(cb, dst, 14, 15, imm4);
+            emit_vload_sib_disp32(cb, 14, base, RCX, 0, disp + 64, true);
+            emit_vload_sib_disp32(cb, 15, base, RCX, 0, disp + 96, true);
+            emit_vshufps_256(cb, 14, 14, 15, imm4);
+            emit_vperm2f128(cb, 15, dst, 14, 0x20);
+            emit_vperm2f128(cb, 14, dst, 14, 0x31);
+            emit_vshufps_256(cb, dst, 15, 14, 0x88);
+            emit_vshufps_256(cb, dst, dst, dst, 0xD8);
+        }
     } else if (avx2 && ftype == LAT_TYPE_U8 && nfields == 3) {
         int32_t disp = lane * 24;
         uint8_t mlo[16] = { (uint8_t)(0+fidx),0x80,0x80,0x80, (uint8_t)(3+fidx),0x80,0x80,0x80,
@@ -820,14 +915,9 @@ static void emit_load_aos_field(CodeBuf *cb, int dst, int base, LatScalarType ft
         emit_vex3(cb, dst, 0, dst, 1, 0, 0, 1, 0);
         emit8(cb, 0x5B);
         emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (dst & 7)));
-    } else if (ftype == LAT_TYPE_U8) {
-        int stride = nfields;
-        emit_imul_rri32(cb, RCX, RBX, stride);
-        emit_vload_u8_f32(cb, dst, base, RCX, lane * stride + fidx, false);
     } else {
-        int stride = nfields * 4;
-        emit_imul_rri32(cb, RCX, RBX, stride);
-        emit_vload_sib_disp32(cb, dst, base, RCX, 0, lane * stride + fidx * 4, false);
+        emit_imul_rri32(cb, RCX, RBX, row_stride);
+        emit_scalar_load_byte_idx(cb, dst, base, RCX, lane * row_stride + foff, ftype);
     }
 }
 
@@ -874,9 +964,8 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
             } else {
                 int sslot = low->table_stream_base[pidx];
                 const LatTable *tbl = &low->mod->tables[k->params[pidx].table_idx];
-                int nfields = tbl->field_count;
                 int base = get_stream_base_gpr(cb, low, sslot);
-                emit_load_aos_field(cb, dst, base, ftype, nfields, fidx, lane, avx2);
+                emit_load_aos_field(cb, dst, base, tbl, fidx, lane, avx2);
             }
             store_result(cb, low, i, dst, lane, avx2);
             break;
@@ -959,7 +1048,7 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 int val;
                 if (low->where_inst >= 0) {
                     /* Predicated AoS store: load existing AoS field into 14, blend with val under where mask */
-                    emit_load_aos_field(cb, 14, base, ftype, nfields, fidx, lane, avx2);
+                    emit_load_aos_field(cb, 14, base, tbl, fidx, lane, avx2);
                     int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                     emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
                     base = get_stream_base_gpr(cb, low, sslot);
@@ -1013,9 +1102,9 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     }
                     int c_slo = add_const_128(cb, slo), c_klo = add_const_128(cb, klo);
                     int c_shi = add_const_128(cb, shi), c_khi = add_const_128(cb, khi);
-                    /* Pack val (f32x8) -> 8 clamped u8s in low 64 bits of xmm14 */
+                    /* Pack val (f32x8) -> 8 clamped u8s in low 64 bits of xmm14 (vpackssdw -> vpackuswb) */
                     emit_vex3(cb, 14, 0, val, 1, 0, 0, 1, 1); emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (6 << 3) | (val & 7)));
-                    emit_vex3(cb, 14, 0, 14, 2, 0, 14, 1, 1); emit8(cb, 0x2B); emit8(cb, 0xF6);
+                    emit_vex3(cb, 14, 0, 14, 1, 0, 14, 1, 1); emit8(cb, 0x6B); emit8(cb, 0xF6);
                     emit_vpermq_256(cb, 14, 14, 0xD8);
                     emit_vex3(cb, 14, 0, 14, 1, 0, 14, 0, 1); emit8(cb, 0x67); emit8(cb, 0xF6);
                     /* Save 8 packed bytes in [rsp+0] scratch slot (preserves base even if base == RAX) */
@@ -1041,9 +1130,9 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     /* vcvtps2dq ymm14, val */
                     emit_vex3(cb, 14, 0, val, 1, 0, 0, 1, 1);
                     emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (6 << 3) | (val & 7)));
-                    /* vpackusdw ymm14, ymm14, ymm14 */
-                    emit_vex3(cb, 14, 0, 14, 2, 0, 14, 1, 1);
-                    emit8(cb, 0x2B); emit8(cb, 0xF6);
+                    /* vpackssdw ymm14, ymm14, ymm14 (signed i16 so vpackuswb saturates >=32768 to 255!) */
+                    emit_vex3(cb, 14, 0, 14, 1, 0, 14, 1, 1);
+                    emit8(cb, 0x6B); emit8(cb, 0xF6);
                     /* vpermq ymm14, ymm14, 0xD8 */
                     emit_vpermq_256(cb, 14, 14, 0xD8);
                     /* vpackuswb xmm14, xmm14, xmm14 */
@@ -1061,15 +1150,12 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     emit_modrm_sib_disp32(cb, 15, base, RBX, 2, disp);
                     emit_vpor_256(cb, 15, 15, 14);
                     emit_vstore_sib_disp32(cb, base, RBX, 2, disp, 15, true);
-                } else if (ftype == LAT_TYPE_U8) {
-                    int stride = nfields;
-                    emit_imul_rri32(cb, RCX, RBX, stride);
-                    emit_vstore_f32_u8(cb, base, RCX, lane * stride + fidx, val, false);
                 } else {
-                    int stride = nfields * 4;
-                    int32_t disp = lane * stride + fidx * 4;
-                    emit_imul_rri32(cb, RCX, RBX, stride);
-                    emit_vstore_sib_disp32(cb, base, RCX, 0, disp, val, false);
+                    int row_stride = aos_table_stride(tbl);
+                    int foff = aos_field_byte_off(tbl, fidx);
+                    int32_t disp = lane * row_stride + foff;
+                    emit_imul_rri32(cb, RCX, RBX, row_stride);
+                    emit_scalar_store_byte_idx(cb, base, RCX, disp, val, ftype);
                 }
             }
             break;
@@ -1242,7 +1328,7 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
         int fidx = in->arg1;
         LatScalarType ftype = low->mod->tables[k->params[pidx].table_idx].fields[fidx].type;
         int sslot = low->table_stream_base[pidx] + fidx;
-        int elem_sz = (ftype == LAT_TYPE_U8) ? 1 : (ftype == LAT_TYPE_U16 ? 2 : 4);
+        int elem_sz = (ftype == LAT_TYPE_U8) ? 1 : (ftype == LAT_TYPE_U16 || ftype == LAT_TYPE_I16 ? 2 : 4);
 
         if (!clamped) {
             /* RCX = r15 (y*stride) + rbx (x) + off_y * stride */
@@ -1348,7 +1434,18 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
 static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_range_from_r9) {
     double t0 = now_us();
     memset(out, 0, sizeof(*out));
+    const LatKernel *k = &low->mod->kernels[low->kernel_idx];
     const LatPlan *pl = &low->mod->plans[low->plan_idx];
+    if (k->reduce_param_count > 0) {
+        fprintf(stderr, "x64 2D stencil error: reductions are not supported in 2D stencil kernels\n");
+        return false;
+    }
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
+            fprintf(stderr, "x64 2D stencil error: AoS layout is not supported in 2D stencil kernels\n");
+            return false;
+        }
+    }
     bool avx2 = (pl->vec_mode == LAT_VEC_AVX2);
 
     int max_dx = 0, max_dy = 0;
@@ -1577,7 +1674,12 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
 static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
     double t0 = now_us();
     memset(out, 0, sizeof(*out));
+    const LatKernel *k = &low->mod->kernels[low->kernel_idx];
     const LatPlan *pl = &low->mod->plans[low->plan_idx];
+    if (k->reduce_param_count > 0) {
+        fprintf(stderr, "x64 block error: reductions are not supported in block kernels\n");
+        return false;
+    }
     int bs = pl->block_size; /* 4 or 8 */
     bool is8 = (bs == 8);
 

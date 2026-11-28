@@ -212,12 +212,16 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
         wargs[t].streams = sliced_streams[t];
         wargs[t].scalars = scalars;
         wargs[t].count = len;
-        pthread_create(&tids[t], NULL, worker_entry, &wargs[t]);
+        if (pthread_create(&tids[t], NULL, worker_entry, &wargs[t]) != 0) {
+            /* Fall back to executing this chunk synchronously on the caller thread */
+            worker_entry(&wargs[t]);
+            tids[t] = (pthread_t)0;
+        }
         launched++;
     }
 
     for (int t = 0; t < launched; t++) {
-        pthread_join(tids[t], NULL);
+        if (tids[t] != (pthread_t)0) pthread_join(tids[t], NULL);
     }
 
     /* Combine partial reductions from all worker threads */
@@ -329,18 +333,19 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
                     plan_streams[sbase + f] = (float *)buf;
                 }
             } else {
-                LatScalarType ft0 = tbl->fields[0].type;
-                size_t esz = field_elem_bytes(ft0);
-                void *aos = alloc_aligned_bytes((size_t)count * (size_t)nf * esz);
-                if (ft0 == LAT_TYPE_U8) {
-                    uint8_t *b = (uint8_t *)aos;
-                    for (int64_t idx = 0; idx < count; idx++) {
-                        for (int f = 0; f < nf; f++) b[idx * nf + f] = (uint8_t)ref_cols[ref_col_off + f][idx];
-                    }
-                } else {
-                    float *b = (float *)aos;
-                    for (int64_t idx = 0; idx < count; idx++) {
-                        for (int f = 0; f < nf; f++) b[idx * nf + f] = ref_cols[ref_col_off + f][idx];
+                size_t row_bytes = 0;
+                for (int f = 0; f < nf; f++) row_bytes += field_elem_bytes(tbl->fields[f].type);
+                uint8_t *aos = (uint8_t *)alloc_aligned_bytes((size_t)count * row_bytes);
+                for (int64_t idx = 0; idx < count; idx++) {
+                    size_t off = (size_t)idx * row_bytes;
+                    for (int f = 0; f < nf; f++) {
+                        LatScalarType ft = tbl->fields[f].type;
+                        float v = ref_cols[ref_col_off + f][idx];
+                        if (ft == LAT_TYPE_U8) { uint8_t x = (uint8_t)v; memcpy(aos + off, &x, 1); off += 1; }
+                        else if (ft == LAT_TYPE_U16) { uint16_t x = (uint16_t)v; memcpy(aos + off, &x, 2); off += 2; }
+                        else if (ft == LAT_TYPE_I16) { int16_t x = (int16_t)v; memcpy(aos + off, &x, 2); off += 2; }
+                        else if (ft == LAT_TYPE_I32) { int32_t x = (int32_t)v; memcpy(aos + off, &x, 4); off += 4; }
+                        else { memcpy(aos + off, &v, 4); off += 4; }
                     }
                 }
                 plan_streams[sbase] = (float *)aos;
@@ -374,10 +379,19 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
                         else if (ft == LAT_TYPE_I32) act = (float)((int32_t *)plan_streams[sbase + f])[idx];
                         else act = plan_streams[sbase + f][idx];
                     } else {
-                        if (ft == LAT_TYPE_U8) act = (float)((uint8_t *)plan_streams[sbase])[idx * nf + f];
-                        else act = plan_streams[sbase][idx * nf + f];
+                        size_t row_bytes = 0, foff = 0;
+                        for (int ff = 0; ff < nf; ff++) {
+                            if (ff == f) foff = row_bytes;
+                            row_bytes += field_elem_bytes(tbl->fields[ff].type);
+                        }
+                        const uint8_t *pbyte = (const uint8_t *)plan_streams[sbase] + (size_t)idx * row_bytes + foff;
+                        if (ft == LAT_TYPE_U8) { uint8_t x; memcpy(&x, pbyte, 1); act = (float)x; }
+                        else if (ft == LAT_TYPE_U16) { uint16_t x; memcpy(&x, pbyte, 2); act = (float)x; }
+                        else if (ft == LAT_TYPE_I16) { int16_t x; memcpy(&x, pbyte, 2); act = (float)x; }
+                        else if (ft == LAT_TYPE_I32) { int32_t x; memcpy(&x, pbyte, 4); act = (float)x; }
+                        else { memcpy(&act, pbyte, 4); }
                     }
-                    double field_tol = (ft != LAT_TYPE_F32) ? 1.0 : tol;
+                    double field_tol = (ft != LAT_TYPE_F32) ? 0.5 : tol;
                     double abs_err = fabs((double)exp - (double)act);
                     double rel_err = abs_err / (fabs((double)exp) + 1e-12);
                     if (abs_err > out->max_abs_err) out->max_abs_err = abs_err;

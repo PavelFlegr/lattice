@@ -304,30 +304,35 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
         next_token(p);
 
         if (p->cur.kind == TOK_LPAREN) {
+            p->depth++;
             next_token(p);
             if (strcmp(name, "sqrt") == 0 || strcmp(name, "abs") == 0) {
                 int32_t a = parse_expr(p, k, scope);
+                p->depth--;
                 if (a < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
                 return emit_inst(p, k, strcmp(name, "sqrt") == 0 ? LAT_OP_SQRT : LAT_OP_ABS,
                                  a, 0, 0, 0.0f, line);
             }
             if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0) {
                 int32_t a = parse_expr(p, k, scope);
-                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) return -1;
+                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
                 int32_t b = parse_expr(p, k, scope);
+                p->depth--;
                 if (b < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
                 return emit_inst(p, k, strcmp(name, "min") == 0 ? LAT_OP_MIN : LAT_OP_MAX,
                                  a, b, 0, 0.0f, line);
             }
             if (strcmp(name, "fma") == 0) {
                 int32_t a = parse_expr(p, k, scope);
-                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) return -1;
+                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
                 int32_t b = parse_expr(p, k, scope);
-                if (b < 0 || !expect_tok(p, TOK_COMMA, "','")) return -1;
+                if (b < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
                 int32_t c = parse_expr(p, k, scope);
+                p->depth--;
                 if (c < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
                 return emit_inst(p, k, LAT_OP_FMA, a, b, c, 0.0f, line);
             }
+            p->depth--;
             lat_add_diag(p->mod, line, 1, "unknown intrinsic '%s'", name);
             return -1;
         }
@@ -981,6 +986,7 @@ static bool parse_pipeline(Parser *p) {
         }
     }
 
+    int stage_idx = 0;
     while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
         int line = p->cur.line;
         char sname[LAT_MAX_NAME];
@@ -991,6 +997,13 @@ static bool parse_pipeline(Parser *p) {
             return false;
         }
         const LatKernel *sk = &p->mod->kernels[sk_idx];
+        if ((sk->where_inst >= 0 && stage_idx > 0) || (k->where_inst >= 0 && stage_idx > 0)) {
+            lat_add_diag(p->mod, line, 1,
+                         "pipeline '%s': fusing multiple stages with 'where' predicates is not supported",
+                         k->name);
+            return false;
+        }
+        stage_idx++;
         if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
         int arg_map[LAT_MAX_PARAMS];
         int nargs = 0;
@@ -1037,14 +1050,19 @@ static bool parse_pipeline(Parser *p) {
             if (in->op == LAT_OP_LOAD_FIELD) {
                 int tp = arg_map[in->arg0];
                 int f = in->arg1;
-                if (latest_val[tp][f] >= 0) {
+                if (in->off_x == 0 && in->off_y == 0 && latest_val[tp][f] >= 0) {
                     /* Store-to-Load Forwarding: reuse register value directly! */
                     imap[i] = latest_val[tp][f];
                     continue;
                 }
                 k->reads_mask[tp] |= (1u << f);
                 imap[i] = emit_inst(p, k, LAT_OP_LOAD_FIELD, tp, f, 0, 0.0f, line);
-                latest_val[tp][f] = imap[i];
+                if (imap[i] >= 0) {
+                    k->insts[imap[i]].off_x = in->off_x;
+                    k->insts[imap[i]].off_y = in->off_y;
+                    if (in->off_x != 0 || in->off_y != 0) k->is_2d = true;
+                    if (in->off_x == 0 && in->off_y == 0) latest_val[tp][f] = imap[i];
+                }
             } else if (in->op == LAT_OP_STORE_FIELD) {
                 int tp = arg_map[in->arg0];
                 int f = in->arg1;
