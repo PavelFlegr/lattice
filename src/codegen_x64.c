@@ -1012,6 +1012,26 @@ static void emit_load_aos_field(CodeBuf *cb, int dst, int base, const LatTable *
     }
 }
 
+/* dst = min/max(a, b) with fminf/fmaxf NaN rules (a NaN operand yields the other one), as in the
+ * reference interpreter and PTX. vminps/vmaxps alone return b whenever either input is NaN, so
+ * lanes where b is NaN are patched back to a. Only ymm14/15 are free as scratch: the raw result
+ * goes to 14 and the "b is NaN" mask to 15, so a spilled `a` is re-read from its spill slot. */
+static void emit_min_max(CodeBuf *cb, const LatLowered *low, int i, int dst, int lane,
+                         int bank_off, bool avx2) {
+    const LatInst *in = &low->insts[i];
+    int a = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
+    int b = load_operand(cb, low, in->arg1, bank_off, 15, lane, avx2);
+    emit_vbinop(cb, in->op == LAT_OP_MIN ? 0x5D : 0x5F, 14, a, b, avx2);
+    emit_vcmp(cb, 15, b, b, 3 /* UNORD_Q: all-ones where NaN */, avx2);
+    if (low->reg_of[in->arg0] >= 0) {
+        emit_vblendvps(cb, dst, 14, a, 15, avx2);
+    } else {
+        int red_count = low->mod->kernels[low->kernel_idx].reduce_param_count;
+        int32_t off = spill_offset(red_count, low->spill_of[in->arg0], lane, low->spill_count);
+        emit_vblendvps_mem_rbp(cb, dst, 14, off, 15, avx2);
+    }
+}
+
 static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                              int lane, int vec_width, int bank_off, bool avx2) {
     const LatInst *in = &low->insts[i];
@@ -1273,28 +1293,33 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
             }
             emit_vload_base_disp32(cb, 15, RBP, acc_off, avx2);
-            emit_vbinop(cb, reduce_opcode(rop), 15, 15, val, avx2);
+            /* vminps/vmaxps return their second source when either input is NaN, so the
+             * accumulator goes second: a NaN value is ignored (fminf/fmaxf) instead of
+             * poisoning it until the next value overwrites it. */
+            if (rop == LAT_RED_SUM) emit_vbinop(cb, reduce_opcode(rop), 15, 15, val, avx2);
+            else emit_vbinop(cb, reduce_opcode(rop), 15, val, 15, avx2);
             emit_vstore_base_disp32(cb, RBP, acc_off, 15, avx2);
             break;
         }
         case LAT_OP_ADD:
         case LAT_OP_SUB:
         case LAT_OP_MUL:
-        case LAT_OP_DIV:
-        case LAT_OP_MIN:
-        case LAT_OP_MAX: {
+        case LAT_OP_DIV: {
             int s1 = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
             int s2 = load_operand(cb, low, in->arg1, bank_off, 15, lane, avx2);
             uint8_t op = 0x58;
             if (in->op == LAT_OP_SUB) op = 0x5C;
             else if (in->op == LAT_OP_MUL) op = 0x59;
             else if (in->op == LAT_OP_DIV) op = 0x5E;
-            else if (in->op == LAT_OP_MIN) op = 0x5D;
-            else if (in->op == LAT_OP_MAX) op = 0x5F;
             emit_vbinop(cb, op, dst, s1, s2, avx2);
             store_result(cb, low, i, dst, lane, avx2);
             break;
         }
+        case LAT_OP_MIN:
+        case LAT_OP_MAX:
+            emit_min_max(cb, low, i, dst, lane, bank_off, avx2);
+            store_result(cb, low, i, dst, lane, avx2);
+            break;
         case LAT_OP_CMP: {
             int s1 = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
             int s2 = load_operand(cb, low, in->arg1, bank_off, 15, lane, avx2);

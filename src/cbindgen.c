@@ -1,11 +1,13 @@
 #define _GNU_SOURCE /* fork/exec/pipe, realpath */
 #include "ssa_opt.h"
+#include "file_io.h"
 
 #include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -160,6 +162,16 @@ static const char *map_c_type(const char *t, bool is_return, const BgTypedefs *t
     }
     if (has_word(words, n, "_Float128") || has_word(words, n, "_Float64x") || has_word(words, n, "__float128")) {
         snprintf(why, why_cap, "128-bit/extended floats are not supported");
+        return NULL;
+    }
+    /* Checked before the words they are combined with: `double _Complex` is not a double
+     * (it returns in two registers) and `unsigned __int128` is not a 32-bit unsigned */
+    if (has_word(words, n, "_Complex") || has_word(words, n, "__complex__") || has_word(words, n, "__complex")) {
+        snprintf(why, why_cap, "complex numbers are not supported");
+        return NULL;
+    }
+    if (has_word(words, n, "__int128") || has_word(words, n, "__int128_t") || has_word(words, n, "__uint128_t")) {
+        snprintf(why, why_cap, "128-bit integers are not supported");
         return NULL;
     }
     if (has_word(words, n, "double") || has_word(words, n, "_Float64") || has_word(words, n, "_Float32x")) return "f64";
@@ -479,6 +491,9 @@ static char *read_whole_file(FILE *f) {
 /* Longest top-level declaration (whitespace collapsed) that bindgen will parse */
 #define BG_MAX_DECL 4096
 
+/* The compiler rejects longer identifiers */
+#define BG_MAX_LATTICE_IDENT 63
+
 /* Where bindings are written, and how many were emitted or skipped */
 typedef struct {
     FILE *out;
@@ -591,7 +606,31 @@ static bool append_params(char *params, const BgTypedefs *tds, char *decl, size_
     return true;
 }
 
-/* Bind one top-level declaration (text before its ';') if it is a function prototype */
+/*
+ * `png_uint_32 (png_access_version_number)(void)`: the name is parenthesized (so that a
+ * function-like macro of the same name does not expand). Recognised by a group holding one
+ * identifier and directly followed by the parameter list; on success lp and rp are moved to
+ * that list and fname is set.
+ */
+static bool find_parenthesized_name(char *stmt, char **lp, char **rp, char *fname, size_t cap) {
+    char *name = *lp + 1;
+    while (isspace((unsigned char)*name)) name++;
+    char *name_end = name;
+    while (is_ident_char(*name_end)) name_end++;
+    char *after_name = name_end;
+    while (isspace((unsigned char)*after_name)) after_name++;
+    if (name_end == name || isdigit((unsigned char)*name) || after_name != *rp) return false;
+    char *params_open = *rp + 1;
+    while (isspace((unsigned char)*params_open)) params_open++;
+    if (*params_open != '(') return false;
+    char *params_close = stmt + matching_close(stmt, (size_t)(params_open - stmt));
+    if (*params_close != ')') return false;
+    snprintf(fname, cap, "%.*s", (int)(name_end - name), name);
+    *lp = params_open;
+    *rp = params_close;
+    return true;
+}
+
 /*
  * `void (*signal(int sig, void (*h)(int)))(int)`: a function returning a function
  * pointer. The first '(' opens `(*name(params))`; on success lp/rp are moved to name's
@@ -621,6 +660,7 @@ static bool find_pointer_returning_declarator(char *stmt, char **lp, char **rp, 
     return true;
 }
 
+/* Bind one top-level declaration (text before its ';') if it is a function prototype */
 static void bind_declaration(char *stmt, BgEmitter *em) {
     /* `extern "C" int f(int);` declares a plain C function; `extern "C++"` ones are
      * C++-only overloads (glibc's const-correct strchr) with no C symbol of their own */
@@ -648,6 +688,10 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
         char fname[128];
         if (!find_pointer_returning_declarator(stmt, &lp, &rp, fname, sizeof(fname))) return;
         if (already_seen(em, fname)) return;
+        if (strlen(fname) > BG_MAX_LATTICE_IDENT) {
+            emit_skip(em, fname, "name is longer than Lattice's 63-character identifier limit");
+            return;
+        }
         char params[BG_MAX_DECL], why[160] = "", decl[1024];
         snprintf(params, sizeof(params), "%.*s", (int)(rp - (lp + 1)), lp + 1);
         trim_ws(params);
@@ -661,25 +705,30 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
         em->count++;
         return;
     }
-    /* `int (name)(int)` and other parenthesized declarators: no name before the '(' */
-    if (!name_precedes_paren) return;
-
-    /* Extract function name right before '(' */
+    /* The return type is everything before the declarator's first '(' */
     char prefix[BG_MAX_DECL];
     snprintf(prefix, sizeof(prefix), "%.*s", (int)(lp - stmt), stmt);
     trim_ws(prefix);
 
-    /* Last identifier token in prefix is the function name */
-    char *end = prefix + strlen(prefix);
-    char *name_start = end;
-    while (name_start > prefix && is_ident_char(name_start[-1])) name_start--;
-    if (name_start == end || !isalpha((unsigned char)*name_start)) return;
     char fname[128];
-    snprintf(fname, sizeof(fname), "%.127s", name_start);
-    *name_start = '\0';
-    trim_ws(prefix);
+    if (!find_parenthesized_name(stmt, &lp, &rp, fname, sizeof(fname))) {
+        /* Ordinary prototype: the last identifier before '(' is the function name. Other
+         * parenthesized declarators have none there. */
+        if (!name_precedes_paren) return;
+        char *name_start = prefix + strlen(prefix);
+        while (name_start > prefix && is_ident_char(name_start[-1])) name_start--;
+        if (!isalpha((unsigned char)*name_start)) return;
+        snprintf(fname, sizeof(fname), "%.127s", name_start);
+        *name_start = '\0';
+        trim_ws(prefix);
+    }
     if (prefix[0] == '\0') return;
     if (already_seen(em, fname)) return;
+    /* A longer name cannot be written in Lattice source at all */
+    if (strlen(fname) > BG_MAX_LATTICE_IDENT) {
+        emit_skip(em, fname, "name is longer than Lattice's 63-character identifier limit");
+        return;
+    }
 
     char why[160] = "";
     const char *ret_t = map_c_type(prefix, true, em->tds, why, sizeof(why));
@@ -968,7 +1017,9 @@ static bool load_header_text(const char *header_path, const BgOptions *opts,
 }
 
 int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptions *opts) {
-    if (access(header_path, R_OK) != 0) {
+    struct stat header_stat;
+    if (access(header_path, R_OK) != 0 || stat(header_path, &header_stat) != 0 ||
+        S_ISDIR(header_stat.st_mode)) {
         fprintf(stderr, "bindgen error: cannot open '%s'\n", header_path);
         return 1;
     }
@@ -996,7 +1047,7 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptio
 
     free(clean);
     free(tds);
-    if (out_path) fclose(out);
+    if (out_path && !lat_close_output(out, out_path)) return 1;
     fprintf(stderr, "[lattice bindgen] Generated %d typed extern fn bindings (%d skipped) from %s%s%s\n",
             em.count, em.skipped, header_path, out_path ? " -> " : "", out_path ? out_path : "");
     return 0;

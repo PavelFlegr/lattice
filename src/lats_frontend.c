@@ -3,6 +3,7 @@
 #include "lattice_sys.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -397,6 +398,25 @@ static void lats_error(LatsOut *o, const SxNode *n, const char *fmt, const char 
 
 static void emit_expr(LatsOut *o, const SxNode *n);
 
+/* Text of an operand that must be a plain atom. A list there used to lower to nothing. */
+static const char *lats_atom(LatsOut *o, const SxNode *n) {
+    if (n && n->kind == SX_ATOM) return n->text;
+    lats_error(o, n, "%s", "expected a name or number here, got a list or string");
+    return "";
+}
+
+/* The head of a form names it; anything else would make the whole form vanish */
+static bool has_named_head(LatsOut *o, const SxNode *n) {
+    if (n->count > 0 && n->items[0]->kind == SX_ATOM) return true;
+    lats_error(o, n, "%s", "a form must start with a name (use (do ...) to group statements)");
+    return false;
+}
+
+static bool is_comparison(const char *op) {
+    return strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
+           strcmp(op, "<=") == 0 || strcmp(op, ">") == 0 || strcmp(op, ">=") == 0;
+}
+
 /* Binary operator chain without the outer parentheses: (+ a b c) -> a + b + c */
 static void emit_binop_chain(LatsOut *o, const SxNode *n) {
     emit_expr(o, n->items[1]);
@@ -424,10 +444,8 @@ static void emit_expr(LatsOut *o, const SxNode *n) {
         }
         return;
     }
-    if (n->count == 0) return;
-    const SxNode *hd = n->items[0];
-    if (hd->kind != SX_ATOM) return;
-    const char *op = hd->text;
+    if (!has_named_head(o, n)) return;
+    const char *op = n->items[0]->text;
 
     if (strcmp(op, "-") == 0 && n->count == 2) {
         fprintf(o->out, "(-"); emit_expr(o, n->items[1]); fprintf(o->out, ")");
@@ -443,6 +461,11 @@ static void emit_expr(LatsOut *o, const SxNode *n) {
     }
     if (strcmp(op, "addr") == 0 && n->count == 2) {
         fprintf(o->out, "(&"); emit_expr(o, n->items[1]); fprintf(o->out, ")");
+        return;
+    }
+    if (is_comparison(op) && n->count > 3) {
+        /* A left fold would compare the first result (0 or 1) with the third operand */
+        lats_error(o, n, "'%s' takes two operands; combine comparisons with (&& ...)", op);
         return;
     }
     if (is_binop_form(n)) {
@@ -461,12 +484,12 @@ static void emit_expr(LatsOut *o, const SxNode *n) {
     }
     if (strcmp(op, "arrow") == 0 && n->count == 3) {
         emit_expr(o, n->items[1]);
-        fprintf(o->out, "->%s", sx_txt(n->items[2]));
+        fprintf(o->out, "->%s", lats_atom(o, n->items[2]));
         return;
     }
     if (strcmp(op, "dot") == 0 && n->count == 3) {
         emit_expr(o, n->items[1]);
-        fprintf(o->out, ".%s", sx_txt(n->items[2]));
+        fprintf(o->out, ".%s", lats_atom(o, n->items[2]));
         return;
     }
     if (strcmp(op, "field") == 0) {
@@ -476,9 +499,9 @@ static void emit_expr(LatsOut *o, const SxNode *n) {
             lats_error(o, n, "%s", "'field' takes (field p x) or a 2D stencil offset (field p x dx dy)");
             return;
         }
-        fprintf(o->out, "%s.%s", sx_txt(n->items[1]), sx_txt(n->items[2]));
+        fprintf(o->out, "%s.%s", lats_atom(o, n->items[1]), lats_atom(o, n->items[2]));
         if (n->count == 5) {
-            fprintf(o->out, "[%s, %s]", sx_txt(n->items[3]), sx_txt(n->items[4]));
+            fprintf(o->out, "[%s, %s]", lats_atom(o, n->items[3]), lats_atom(o, n->items[4]));
         }
         return;
     }
@@ -545,10 +568,8 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         lats_error(o, n, "statement must be a list form, got '%s'", sx_txt(n));
         return;
     }
-    if (n->count == 0) return;
-    const SxNode *hd = n->items[0];
-    if (hd->kind != SX_ATOM) return;
-    const char *op = hd->text;
+    if (!has_named_head(o, n)) return;
+    const char *op = n->items[0]->text;
 
     if (strcmp(op, "do") == 0 || strcmp(op, "then") == 0 || strcmp(op, "else") == 0) {
         for (int i = 1; i < n->count; i++) emit_stmt(o, n->items[i]);
@@ -564,12 +585,21 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
             lats_error(o, n, "%s", "'let' takes (let name value)");
             return;
         }
-        if (rhs->kind == SX_LIST && rhs->count >= 3 && sx_is_atom(rhs->items[0], "array")) {
+        if (rhs->kind == SX_LIST && rhs->count >= 1 && sx_is_atom(rhs->items[0], "array")) {
             /* (let arr (array 8 i64)) -> let arr: [8]i64 */
-            fprintf(o->out, "let %s: [%s]%s", sx_txt(n->items[1]), sx_txt(rhs->items[1]), sx_txt(rhs->items[2]));
+            if (rhs->count != 3) {
+                lats_error(o, n, "%s", "'array' takes (array count type)");
+                return;
+            }
+            fprintf(o->out, "let %s: [%s]%s", sx_txt(n->items[1]), lats_atom(o, rhs->items[1]),
+                    lats_atom(o, rhs->items[2]));
         } else if (is_struct_let) {
+            if (rhs->count != 2) {
+                lats_error(o, n, "%s", "'struct' takes (struct Name)");
+                return;
+            }
             /* (let s (struct Foo)) or (let s (struct Foo) init_expr) */
-            fprintf(o->out, "let %s: %s", sx_txt(n->items[1]), sx_txt(rhs->items[1]));
+            fprintf(o->out, "let %s: %s", sx_txt(n->items[1]), lats_atom(o, rhs->items[1]));
             if (n->count >= 4) {
                 fprintf(o->out, " = ");
                 emit_expr(o, n->items[3]);
@@ -629,7 +659,7 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
             int first_stmt;
             if (sx_is_atom(c->items[0], "case") && c->count >= 2) {
                 lats_at(o, c->line);
-                fprintf(o->out, "case %s: {", sx_txt(c->items[1]));
+                fprintf(o->out, "case %s: {", lats_atom(o, c->items[1]));
                 first_stmt = 2;
             } else if (sx_is_atom(c->items[0], "default")) {
                 lats_at(o, c->line);
@@ -654,15 +684,22 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         else fprintf(o->out, "return 0");
         return;
     }
-    if (strcmp(op, "break") == 0) { fprintf(o->out, "break"); return; }
-    if (strcmp(op, "continue") == 0) { fprintf(o->out, "continue"); return; }
+    if (strcmp(op, "break") == 0 || strcmp(op, "continue") == 0) {
+        /* (break cond) would otherwise lower to an unconditional break */
+        if (n->count != 1) {
+            lats_error(o, n, "'%s' takes no operands; write (if cond (break))", op);
+            return;
+        }
+        fprintf(o->out, "%s", op);
+        return;
+    }
     if (strcmp(op, "where") == 0 && n->count == 2) {
         fprintf(o->out, "where ");
         emit_where_pred(o, n->items[1]);
         return;
     }
     if (strcmp(op, "emit") == 0 && n->count == 3) {
-        fprintf(o->out, "emit %s = ", sx_txt(n->items[1]));
+        fprintf(o->out, "emit %s = ", lats_atom(o, n->items[1]));
         emit_expr(o, n->items[2]);
         return;
     }
@@ -680,18 +717,24 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
 
 /* Parameter lists: (v table Vec) / (r reduce sum) -> `v: table Vec`, (k f32) -> `k: f32`, bare atom */
 static void emit_params(LatsOut *o, const SxNode *plist) {
-    if (!plist || plist->kind != SX_LIST) return;
+    if (!plist || plist->kind != SX_LIST) {
+        lats_error(o, plist, "%s", "expected a parameter list");
+        return;
+    }
     for (int i = 0; i < plist->count; i++) {
         const SxNode *pm = plist->items[i];
         if (i > 0) fprintf(o->out, ",");
         if (pm->line > o->line) lats_at(o, pm->line);
         else if (i > 0) fputc(' ', o->out);
         if (pm->kind == SX_LIST && pm->count == 3) {
-            fprintf(o->out, "%s: %s %s", sx_txt(pm->items[0]), sx_txt(pm->items[1]), sx_txt(pm->items[2]));
+            fprintf(o->out, "%s: %s %s", lats_atom(o, pm->items[0]), lats_atom(o, pm->items[1]),
+                    lats_atom(o, pm->items[2]));
         } else if (pm->kind == SX_LIST && pm->count == 2) {
-            fprintf(o->out, "%s: %s", sx_txt(pm->items[0]), sx_txt(pm->items[1]));
+            fprintf(o->out, "%s: %s", lats_atom(o, pm->items[0]), lats_atom(o, pm->items[1]));
         } else if (pm->kind == SX_ATOM) {
             fprintf(o->out, "%s", sx_txt(pm));
+        } else {
+            lats_error(o, pm, "%s", "a parameter is name, (name type) or (name kind type)");
         }
     }
 }
@@ -700,13 +743,17 @@ static void emit_params(LatsOut *o, const SxNode *plist) {
 static void emit_typed_members(LatsOut *o, const SxNode *top) {
     for (int i = 2; i < top->count; i++) {
         const SxNode *f = top->items[i];
-        if (f->kind != SX_LIST || f->count != 2) continue;
+        if (f->kind != SX_LIST || f->count != 2) {
+            lats_error(o, f, "%s", "a member is (name type)");
+            return;
+        }
         lats_at(o, f->line);
-        if (f->items[1]->kind == SX_LIST && f->items[1]->count >= 3 && sx_is_atom(f->items[1]->items[0], "array")) {
-            fprintf(o->out, "%s: [%s]%s", sx_txt(f->items[0]),
-                    sx_txt(f->items[1]->items[1]), sx_txt(f->items[1]->items[2]));
+        const SxNode *type = f->items[1];
+        if (type->kind == SX_LIST && type->count == 3 && sx_is_atom(type->items[0], "array")) {
+            fprintf(o->out, "%s: [%s]%s", lats_atom(o, f->items[0]),
+                    lats_atom(o, type->items[1]), lats_atom(o, type->items[2]));
         } else {
-            fprintf(o->out, "%s: %s", sx_txt(f->items[0]), sx_txt(f->items[1]));
+            fprintf(o->out, "%s: %s", lats_atom(o, f->items[0]), lats_atom(o, type));
         }
     }
 }
@@ -734,10 +781,12 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             const SxNode *e = top->items[i];
             if (e->kind == SX_LIST && e->count == 2) {
                 lats_at(o, e->line);
-                fprintf(o->out, "%s = %s,", sx_txt(e->items[0]), sx_txt(e->items[1]));
+                fprintf(o->out, "%s = %s,", lats_atom(o, e->items[0]), lats_atom(o, e->items[1]));
             } else if (e->kind == SX_ATOM) {
                 lats_at(o, e->line);
                 fprintf(o->out, "%s,", sx_txt(e));
+            } else {
+                lats_error(o, e, "%s", "an enum member is name or (name value)");
             }
         }
         emit_block_close(o);
@@ -747,36 +796,46 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         for (int i = 2; i < top->count; i++) {
             if (i > 2) fprintf(o->out, ",");
             if (i > 2 || top->items[i]->line > o->line) lats_at(o, top->items[i]->line);
-            fprintf(o->out, "%s", sx_txt(top->items[i]));
+            fprintf(o->out, "%s", lats_atom(o, top->items[i]));
         }
         fprintf(o->out, "]");
     } else if (strcmp(hd, "global") == 0 && top->count >= 3) {
         int align = 0;
         for (int i = 3; i < top->count; i++) {
-            if (top->items[i]->kind == SX_LIST && top->items[i]->count == 2 &&
-                sx_is_atom(top->items[i]->items[0], "align")) {
-                align = atoi(sx_txt(top->items[i]->items[1]));
+            const SxNode *opt = top->items[i];
+            if (opt->kind == SX_LIST && opt->count == 2 && sx_is_atom(opt->items[0], "align")) {
+                const char *text = lats_atom(o, opt->items[1]);
+                char *end = NULL;
+                long value = strtol(text, &end, 0);
+                if (end == text || *end != '\0' || value <= 0 || value > INT_MAX) {
+                    lats_error(o, opt, "'align' needs a positive integer, got '%s'", text);
+                }
+                align = (int)value;
+            } else {
+                lats_error(o, opt, "%s", "the only 'global' option is (align N)");
             }
         }
         if (align > 0) fprintf(o->out, "@align(%d) ", align);
         if (top->items[2]->kind == SX_LIST && top->items[2]->count == 2 &&
             sx_is_atom(top->items[2]->items[0], "struct")) {
-            fprintf(o->out, "global %s: %s", sx_txt(top->items[1]), sx_txt(top->items[2]->items[1]));
+            fprintf(o->out, "global %s: %s", sx_txt(top->items[1]), lats_atom(o, top->items[2]->items[1]));
         } else {
-            fprintf(o->out, "global %s[%s]", sx_txt(top->items[1]), sx_txt(top->items[2]));
+            fprintf(o->out, "global %s[%s]", sx_txt(top->items[1]), lats_atom(o, top->items[2]));
         }
     } else if (strcmp(hd, "struct") == 0 && top->count >= 2) {
         fprintf(o->out, "struct %s {", sx_txt(top->items[1]));
         emit_typed_members(o, top);
         emit_block_close(o);
     } else if (strcmp(hd, "extern") == 0 && top->count >= 3) {
+        if (top->count != 3 && !(top->count == 5 && sx_is_atom(top->items[3], "->"))) {
+            lats_error(o, top, "%s", "'extern' takes (extern name (params...)) or (extern name (params...) -> type)");
+            return false;
+        }
         /* (extern name (p1 p2)) or (extern name ((p1 f32)) -> f32) */
         fprintf(o->out, "extern fn %s(", sx_txt(top->items[1]));
         emit_params(o, top->items[2]);
         fprintf(o->out, ")");
-        if (top->count >= 5 && sx_is_atom(top->items[3], "->")) {
-            fprintf(o->out, " -> %s", sx_txt(top->items[4]));
-        }
+        if (top->count == 5) fprintf(o->out, " -> %s", lats_atom(o, top->items[4]));
     } else if (strcmp(hd, "fn") == 0 && top->count >= 3) {
         int idx = 1;
         if (top->items[idx]->kind == SX_ATOM && top->items[idx]->text[0] == '@') {
@@ -806,13 +865,14 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         fprintf(o->out, "plan %s for %s {", sx_txt(top->items[1]), sx_txt(top->items[2]));
         for (int i = 3; i < top->count; i++) {
             const SxNode *opt = top->items[i];
-            if (opt->kind != SX_LIST || opt->count < 2) continue;
-            if (sx_is_atom(opt->items[0], "layout") && opt->count == 3) {
+            if (opt->kind == SX_LIST && opt->count == 3 && sx_is_atom(opt->items[0], "layout")) {
                 lats_at(o, opt->line);
-                fprintf(o->out, "layout %s = %s", sx_txt(opt->items[1]), sx_txt(opt->items[2]));
-            } else if (opt->count == 2) {
+                fprintf(o->out, "layout %s = %s", lats_atom(o, opt->items[1]), lats_atom(o, opt->items[2]));
+            } else if (opt->kind == SX_LIST && opt->count == 2) {
                 lats_at(o, opt->line);
-                fprintf(o->out, "%s = %s", sx_txt(opt->items[0]), sx_txt(opt->items[1]));
+                fprintf(o->out, "%s = %s", lats_atom(o, opt->items[0]), lats_atom(o, opt->items[1]));
+            } else {
+                lats_error(o, opt, "%s", "a plan option is (key value) or (layout table kind)");
             }
         }
         emit_block_close(o);

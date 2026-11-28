@@ -96,10 +96,13 @@ static bool eval_cmp(LatCmpOp op, float a, float b) {
 /*
  * Pure logical reference interpreter (operates on canonical SoA streams).
  * Serves as the ground-truth oracle for differential equivalence testing.
+ *
+ * sum_magnitude (optional) receives, per `reduce sum` slot, the sum of |value| over the emitted
+ * values: the scale of the rounding error an f32 sum taken in another order may legitimately have.
  */
-void lat_eval_reference(const LatModule *mod, int kernel_idx,
-                        float **soa_streams, const float *scalars,
-                        float *reductions, int64_t count) {
+static void eval_reference_with_magnitude(const LatModule *mod, int kernel_idx,
+                                          float **soa_streams, const float *scalars,
+                                          float *reductions, double *sum_magnitude, int64_t count) {
     const LatKernel *k = &mod->kernels[kernel_idx];
     int base[LAT_MAX_PARAMS];
     int s = 0;
@@ -150,9 +153,18 @@ void lat_eval_reference(const LatModule *mod, int kernel_idx,
             } else if (in->op == LAT_OP_EMIT_REDUCE && reductions) {
                 reductions[in->arg0] = reduce_combine((LatReduceOp)in->arg1,
                                                       reductions[in->arg0], vals[in->arg2]);
+                if (sum_magnitude && in->arg1 == LAT_RED_SUM) {
+                    sum_magnitude[in->arg0] += fabs((double)vals[in->arg2]);
+                }
             }
         }
     }
+}
+
+void lat_eval_reference(const LatModule *mod, int kernel_idx,
+                        float **soa_streams, const float *scalars,
+                        float *reductions, int64_t count) {
+    eval_reference_with_magnitude(mod, kernel_idx, soa_streams, scalars, reductions, NULL, count);
 }
 
 typedef struct {
@@ -303,7 +315,8 @@ static void track_error(LatDiffResult *out, float expected, float actual) {
  * comparing it against itself. cols are the pipeline's SoA columns in parameter order.
  */
 static void eval_pipeline_sequential(const LatModule *mod, int kernel_idx, float **cols,
-                                     const float *scalars, float *reductions, int64_t count) {
+                                     const float *scalars, float *reductions, double *sum_magnitude,
+                                     int64_t count) {
     const LatKernel *pk = &mod->kernels[kernel_idx];
     int col_base[LAT_MAX_PARAMS];
     int ncols = 0;
@@ -333,12 +346,15 @@ static void eval_pipeline_sequential(const LatModule *mod, int kernel_idx, float
                 stage_scalars[formal->scalar_slot] = scalars[actual->scalar_slot];
             }
         }
-        lat_eval_reference(mod, stage->kernel_idx, stage_cols, stage_scalars, stage_red, count);
+        double stage_magnitude[LAT_MAX_REDUCTIONS] = {0};
+        eval_reference_with_magnitude(mod, stage->kernel_idx, stage_cols, stage_scalars, stage_red,
+                                      stage_magnitude, count);
         for (int a = 0; a < sk->param_count; a++) {
             const LatParam *formal = &sk->params[a];
             if (formal->kind != LAT_PARAM_REDUCE) continue;
             int rslot = pk->params[stage->arg_map[a]].reduce_slot;
             reductions[rslot] = reduce_combine(formal->reduce_op, reductions[rslot], stage_red[formal->reduce_slot]);
+            sum_magnitude[rslot] += stage_magnitude[formal->reduce_slot];
         }
         for (int p = 0; p < pk->param_count; p++) {
             if (pk->params[p].kind != LAT_PARAM_TABLE) continue;
@@ -579,8 +595,9 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
         float ref_red[LAT_MAX_REDUCTIONS] = {0};
         float plan_red[LAT_MAX_REDUCTIONS] = {0};
 
-        if (k->stage_count > 0) eval_pipeline_sequential(mod, kernel_idx, ref_cols, scalars, ref_red, count);
-        else lat_eval_reference(mod, kernel_idx, ref_cols, scalars, ref_red, count);
+        double sum_magnitude[LAT_MAX_REDUCTIONS] = {0};
+        if (k->stage_count > 0) eval_pipeline_sequential(mod, kernel_idx, ref_cols, scalars, ref_red, sum_magnitude, count);
+        else eval_reference_with_magnitude(mod, kernel_idx, ref_cols, scalars, ref_red, sum_magnitude, count);
         lat_exec_plan(mod, &low, &comp, plan_streams, scalars, plan_red, count);
 
         /* Verify table outputs */
@@ -630,12 +647,19 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
             ref_col_off += nf;
         }
 
-        /* Verify reduction outputs (summing thousands of f32s in SIMD/parallel order has ~1e-4 rel drift) */
+        /* Verify reduction outputs. A sum taken in SIMD, parallel or fused-pipeline order (stages
+         * interleaved per element) rounds differently. The worst case is about
+         * terms * FLT_EPSILON * sum|value|: it scales with what was added, not with the result,
+         * which cancellation can leave far smaller. */
+        int64_t terms = count * (k->stage_count > 0 ? k->stage_count : 1);
         for (int r = 0; r < k->reduce_param_count && out->passed; r++) {
             float exp = ref_red[r];
             float act = plan_red[r];
             track_error(out, exp, act);
-            if (!values_match(exp, act, 1e-4)) {
+            double rounding_bound = (double)terms * FLT_EPSILON * sum_magnitude[r];
+            bool order_rounding_only = isfinite(exp) && isfinite(act) &&
+                                       fabs((double)exp - (double)act) <= rounding_bound;
+            if (!order_rounding_only && !values_match(exp, act, 1e-4)) {
                 out->passed = false;
                 out->fail_table = -1;
                 out->fail_field = r;

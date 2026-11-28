@@ -1,6 +1,7 @@
 #include "lattice.h"
 #include "lattice_sys.h"
 #include "ssa_opt.h"
+#include "file_io.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -18,7 +19,9 @@ static void print_usage(void) {
         "  lattice emit-asm <file.lat> <plan_name> [--bin <out.bin>]\n"
         "  lattice build <file.lat> <plan_name> -o <out.o> [--symbol <name>]\n"
         "  lattice build-sys <file.lat> -o <out.o>\n"
-        "  lattice compile <file.lat> -o <out_exe_or_o> [--freestanding] [--target=win64] [--sanitize] [--direct-elf]\n"
+        "  lattice compile <file.lat> -o <out_exe_or_o> [--freestanding] [--target=win64|macos] [--sanitize] [--direct-elf]\n"
+        "                  [--safe-default] [--mcmodel=kernel] [--no-red-zone] [--no-sse] [--return-thunk]\n"
+        "                  [-lNAME] [-LDIR] [-Wl,...] [--ldflags \"...\"]\n"
         "  lattice fuzz-ssa [--iters N] [--seed S]\n"
         "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp]\n"
         "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
@@ -246,14 +249,10 @@ static int cmd_emit_asm(const LatModule *mod, const char *plan_name, const char 
 
     const char *arch_name = is_arm64 ? "AArch64" : "x86-64";
     if (bin_out) {
-        FILE *f = fopen(bin_out, "wb");
-        if (!f) {
-            fprintf(stderr, "error: cannot write '%s'\n", bin_out);
+        if (!lat_write_output_file(bin_out, comp.code, comp.code_size)) {
             lat_free_compiled(&comp);
             return 1;
         }
-        fwrite(comp.code, 1, comp.code_size, f);
-        fclose(f);
         printf("Wrote %zu bytes of %s machine code to %s (compiled in %.1f us)\n",
                comp.code_size, arch_name, bin_out, comp.compile_us);
     } else {
@@ -329,10 +328,16 @@ static int cmd_build(const LatModule *mod, const char *plan_name,
     }
 
     char sym[160];
-    if (symbol_override) {
-        snprintf(sym, sizeof(sym), "%s", symbol_override);
-    } else {
-        snprintf(sym, sizeof(sym), "lat_%s_%s", k->name, pl->name);
+    int sym_len = symbol_override ? snprintf(sym, sizeof(sym), "%s", symbol_override)
+                                  : snprintf(sym, sizeof(sym), "lat_%s_%s", k->name, pl->name);
+    /* The object writers keep names in LatElfFunc.name; a cut-off symbol would only show up
+     * as an undefined reference when the user links */
+    const int max_sym_len = (int)sizeof(((LatElfFunc *)0)->name) - 1;
+    if (sym_len < 1 || sym_len > max_sym_len) {
+        fprintf(stderr, "error: symbol name must be 1 to %d characters, got %d%s\n", max_sym_len, sym_len,
+                symbol_override ? "" : " (pass a shorter one with --symbol)");
+        lat_free_compiled(&comp);
+        return 1;
     }
 
     bool ok = is_macho ? lat_write_macho64_object(out_path, sym, comp.code, comp.code_size, is_arm64)
@@ -460,19 +465,32 @@ static int cmd_bench(const LatModule *mod, const char *kernel_name,
     return 0;
 }
 
-/* The commands that take <file> as their first argument, and what their second argument names
- * (NULL when there is none). */
+/* The commands that take <file> as their first argument, what their second argument names
+ * (NULL when there is none) and the space-separated options each accepts. */
 typedef struct {
     const char *name;
     const char *second_arg;
+    const char *options;
 } FileCommand;
 
 static const FileCommand FILE_COMMANDS[] = {
-    { "check", NULL },          { "query", NULL },
-    { "emit-ir", "plan_name" }, { "emit-asm", "plan_name" }, { "build", "plan_name" },
-    { "build-sys", NULL },      { "compile", NULL },
-    { "diff-test", "kernel_name" }, { "bench", "kernel_name" },
+    { "check", NULL, "--json" },
+    { "query", NULL, "--json" },
+    { "emit-ir", "plan_name", "" },
+    { "emit-asm", "plan_name", "--bin" },
+    { "build", "plan_name", "-o --symbol" },
+    { "build-sys", NULL, "-o" },
+    { "compile", NULL, "-o --freestanding --target=win64 --target=macos --target=macos-x64 --sanitize "
+                       "--direct-elf --mcmodel=kernel --no-red-zone --no-sse --return-thunk --safe-default "
+                       "--ldflags" },
+    { "diff-test", "kernel_name", "--json" },
+    { "bench", "kernel_name", "--count --iters --json" },
 };
+
+/* A missing positional argument shows up as absent or as the next option ("-o", "--json") */
+static bool positional_missing(int argc, char **argv, int i) {
+    return i >= argc || argv[i][0] == '-';
+}
 
 static const FileCommand *find_file_command(const char *name) {
     for (size_t i = 0; i < sizeof(FILE_COMMANDS) / sizeof(FILE_COMMANDS[0]); i++) {
@@ -481,18 +499,54 @@ static const FileCommand *find_file_command(const char *name) {
     return NULL;
 }
 
-/* A missing positional argument shows up as absent or as the next option ("-o", "--json") */
-static bool positional_missing(int argc, char **argv, int i) {
-    return i >= argc || argv[i][0] == '-';
+/* -lNAME, -LDIR and -Wl,... carry their value attached and go to the linker verbatim */
+static bool is_linker_flag(const char *arg) {
+    return (strncmp(arg, "-l", 2) == 0 && arg[2]) || (strncmp(arg, "-L", 2) == 0 && arg[2]) ||
+           strncmp(arg, "-Wl,", 4) == 0;
 }
 
-/* Options whose value is the next argument; a trailing one would otherwise be silently ignored */
-static bool option_takes_value(const char *opt) {
-    static const char *const VALUE_OPTIONS[] = { "--ldflags", "--count", "--iters", "--bin", "-o", "--symbol" };
-    for (size_t i = 0; i < sizeof(VALUE_OPTIONS) / sizeof(VALUE_OPTIONS[0]); i++) {
-        if (strcmp(VALUE_OPTIONS[i], opt) == 0) return true;
+/* Is arg, or its part before '=', one of the options listed for the command? Listed flags
+ * that contain '=' themselves (`--target=win64`) only match in full. */
+static bool command_accepts(const FileCommand *fc, const char *arg) {
+    size_t full_len = strlen(arg), name_len = strcspn(arg, "=");
+    for (const char *p = fc->options; *p; ) {
+        size_t len = strcspn(p, " ");
+        if (len == full_len && strncmp(p, arg, len) == 0) return true;
+        if (name_len < full_len && len == name_len && strncmp(p, arg, len) == 0) return true;
+        p += len;
+        while (*p == ' ') p++;
     }
-    return false;
+    return strcmp(fc->name, "compile") == 0 && is_linker_flag(arg);
+}
+
+/* Matches `name value` (advancing *i past the value) or `name=value`. *value is NULL when
+ * the value is missing, which includes a following option where a file or name belongs. */
+static bool match_value_option(const char *name, int argc, char **argv, int *i, const char **value) {
+    const char *arg = argv[*i];
+    size_t len = strlen(name);
+    if (strncmp(arg, name, len) != 0 || (arg[len] != '\0' && arg[len] != '=')) return false;
+    if (arg[len] == '=') {
+        *value = arg[len + 1] ? arg + len + 1 : NULL;
+        return true;
+    }
+    /* Linker flags and (out-of-range) counts legitimately start with '-' */
+    bool may_start_with_dash = strcmp(name, "--ldflags") == 0 || strcmp(name, "--count") == 0 ||
+                               strcmp(name, "--iters") == 0;
+    *value = NULL;
+    if (*i + 1 < argc && (may_start_with_dash || argv[*i + 1][0] != '-')) *value = argv[++*i];
+    return true;
+}
+
+static void append_ldflag(char *ldflags, const char *flag) {
+    strcat(ldflags, " ");
+    strcat(ldflags, flag);
+}
+
+/* Refuse to let an output path destroy the file being compiled */
+static bool output_overwrites_input(const char *input, const char *output) {
+    if (!output || !lat_same_file(input, output)) return false;
+    fprintf(stderr, "error: output '%s' would overwrite the input file\n", output);
+    return true;
 }
 
 /* A whole decimal integer in [min, max], or false with an error naming the option */
@@ -508,7 +562,7 @@ static bool parse_int_option(const char *opt, const char *text, int64_t min, int
     return true;
 }
 
-int main(int argc, char **argv) {
+static int run_command(int argc, char **argv) {
     if (argc < 2) {
         print_usage();
         return 1;
@@ -516,15 +570,27 @@ int main(int argc, char **argv) {
 
     const char *cmd = argv[1];
     if (strcmp(cmd, "spirv-dis") == 0) {
-        if (argc < 3) { print_usage(); return 1; }
+        if (argc != 3) { print_usage(); return 1; }
         return lat_spirv_disassemble_and_validate(argv[2]);
     }
     if (strcmp(cmd, "fuzz-ssa") == 0) {
         int n = 10000;
         uint64_t seed = 0x5EEDCAFE12345678ULL;
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) n = atoi(argv[++i]);
-            else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint64_t)strtoull(argv[++i], NULL, 0);
+            const char *value = NULL;
+            if (match_value_option("--iters", argc, argv, &i, &value) && value) {
+                int64_t v;
+                if (!parse_int_option("--iters", value, 1, INT32_MAX, &v)) return 1;
+                n = (int)v;
+                continue;
+            }
+            if (match_value_option("--seed", argc, argv, &i, &value) && value) {
+                char *end = NULL;
+                seed = (uint64_t)strtoull(value, &end, 0);
+                if (*end == '\0') continue;
+            }
+            fprintf(stderr, "error: bad fuzz-ssa argument '%s'\n", argv[i]);
+            return 1;
         }
         return ssa_run_fuzzer(n, seed);
     }
@@ -554,7 +620,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
-        int rc = lat_cmd_bindgen(argv[2], out_p, &opts);
+        int rc = output_overwrites_input(argv[2], out_p) ? 1 : lat_cmd_bindgen(argv[2], out_p, &opts);
         free(cpp_args);
         return rc;
     }
@@ -584,54 +650,86 @@ int main(int argc, char **argv) {
     const char *obj_out = NULL;
     const char *sym_name = NULL;
 
-    for (int i = 3; i < argc; i++) {
-        if (option_takes_value(argv[i]) && i + 1 >= argc) {
-            fprintf(stderr, "error: option %s needs a value\n", argv[i]);
+    /* Large enough for every argument plus a separator, so linker flags are never cut off */
+    size_t ldflags_cap = 1;
+    for (int i = 3; i < argc; i++) ldflags_cap += strlen(argv[i]) + 1;
+    char *ldflags = (char *)calloc(1, ldflags_cap);
+    if (!ldflags) return 1;
+    copts.ldflags = ldflags;
+
+    /* Anything not understood is an error: a mistyped `--sanitize` must not silently build
+     * an unsanitized binary */
+    for (int i = fc->second_arg ? 4 : 3; i < argc; i++) {
+        const char *arg = argv[i];
+        const char *value = "";
+        if (!command_accepts(fc, arg)) {
+            fprintf(stderr, "error: unknown argument '%s' for '%s'\n", arg, cmd);
+            free(ldflags);
             return 1;
         }
-        if (strcmp(argv[i], "--json") == 0) as_json = true;
-        else if (strcmp(argv[i], "--freestanding") == 0) copts.freestanding = true;
-        else if (strcmp(argv[i], "--target=win64") == 0) copts.win64 = true;
-        else if (strcmp(argv[i], "--target=macos-x64") == 0 || strcmp(argv[i], "--target=macos") == 0) copts.macos_x64 = true;
-        else if (strcmp(argv[i], "--sanitize") == 0) copts.sanitize = true;
-        else if (strcmp(argv[i], "--direct-elf") == 0) copts.direct_elf = true;
-        else if (strcmp(argv[i], "--mcmodel=kernel") == 0) { copts.mcmodel_kernel = true; copts.freestanding = true; }
-        else if (strcmp(argv[i], "--no-red-zone") == 0) copts.no_red_zone = true;
-        else if (strcmp(argv[i], "--no-sse") == 0) copts.no_sse = true;
-        else if (strcmp(argv[i], "--return-thunk") == 0) copts.return_thunk = true;
-        else if (strcmp(argv[i], "--safe-default") == 0) copts.safe_default = true;
-        else if (strncmp(argv[i], "-l", 2) == 0 || strncmp(argv[i], "-L", 2) == 0 ||
-                 strncmp(argv[i], "-Wl,", 4) == 0) {
-            size_t cur_len = strlen(copts.ldflags);
-            snprintf(copts.ldflags + cur_len, sizeof(copts.ldflags) - cur_len, " %s", argv[i]);
-        } else if (strcmp(argv[i], "--ldflags") == 0) {
-            size_t cur_len = strlen(copts.ldflags);
-            snprintf(copts.ldflags + cur_len, sizeof(copts.ldflags) - cur_len, " %s", argv[++i]);
-        } else if (strcmp(argv[i], "--count") == 0) {
+        if (strcmp(arg, "--json") == 0) as_json = true;
+        else if (strcmp(arg, "--freestanding") == 0) copts.freestanding = true;
+        else if (strcmp(arg, "--target=win64") == 0) copts.win64 = true;
+        else if (strcmp(arg, "--target=macos-x64") == 0 || strcmp(arg, "--target=macos") == 0) copts.macos_x64 = true;
+        else if (strcmp(arg, "--sanitize") == 0) copts.sanitize = true;
+        else if (strcmp(arg, "--direct-elf") == 0) copts.direct_elf = true;
+        else if (strcmp(arg, "--mcmodel=kernel") == 0) { copts.mcmodel_kernel = true; copts.freestanding = true; }
+        else if (strcmp(arg, "--no-red-zone") == 0) copts.no_red_zone = true;
+        else if (strcmp(arg, "--no-sse") == 0) copts.no_sse = true;
+        else if (strcmp(arg, "--return-thunk") == 0) copts.return_thunk = true;
+        else if (strcmp(arg, "--safe-default") == 0) copts.safe_default = true;
+        else if (match_value_option("--ldflags", argc, argv, &i, &value)) {
+            if (value) append_ldflag(ldflags, value);
+        } else if (match_value_option("--count", argc, argv, &i, &value)) {
             /* bench divides by count and iters and allocates count elements per field */
-            if (!parse_int_option("--count", argv[++i], 1, INT64_MAX, &count)) return 1;
-        } else if (strcmp(argv[i], "--iters") == 0) {
-            int64_t v;
-            if (!parse_int_option("--iters", argv[++i], 1, INT32_MAX, &v)) return 1;
+            if (value && !parse_int_option("--count", value, 1, INT64_MAX, &count)) { free(ldflags); return 1; }
+        } else if (match_value_option("--iters", argc, argv, &i, &value)) {
+            int64_t v = iters;
+            if (value && !parse_int_option("--iters", value, 1, INT32_MAX, &v)) { free(ldflags); return 1; }
             iters = (int)v;
         }
-        else if (strcmp(argv[i], "--bin") == 0) bin_out = argv[++i];
-        else if (strcmp(argv[i], "-o") == 0) obj_out = argv[++i];
-        else if (strcmp(argv[i], "--symbol") == 0) sym_name = argv[++i];
+        else if (match_value_option("--bin", argc, argv, &i, &value)) bin_out = value;
+        else if (match_value_option("-o", argc, argv, &i, &value)) obj_out = value;
+        else if (match_value_option("--symbol", argc, argv, &i, &value)) sym_name = value;
+        else if (is_linker_flag(arg)) append_ldflag(ldflags, arg);
+        else {  /* `=value` on a flag that takes none */
+            fprintf(stderr, "error: unknown argument '%s' for '%s'\n", arg, cmd);
+            free(ldflags);
+            return 1;
+        }
+
+        if (!value) {
+            fprintf(stderr, "error: option %s needs a value\n", arg);
+            free(ldflags);
+            return 1;
+        }
+    }
+    if (output_overwrites_input(file, obj_out) || output_overwrites_input(file, bin_out)) {
+        free(ldflags);
+        return 1;
+    }
+    if (copts.win64 + copts.macos_x64 + copts.direct_elf > 1) {
+        fprintf(stderr, "error: --target=win64, --target=macos and --direct-elf exclude each other\n");
+        free(ldflags);
+        return 1;
     }
 
     if (strcmp(cmd, "build-sys") == 0) {
+        free(ldflags);
         if (!obj_out) { print_usage(); return 1; }
         return lat_compile_sys_file(file, obj_out) ? 0 : 1;
     }
     if (strcmp(cmd, "compile") == 0) {
-        if (!obj_out) { print_usage(); return 1; }
+        if (!obj_out) { print_usage(); free(ldflags); return 1; }
         size_t olen = strlen(obj_out);
         bool is_obj = (olen >= 2 && obj_out[olen - 2] == '.' && obj_out[olen - 1] == 'o') ||
                       (olen >= 4 && strcmp(obj_out + olen - 4, ".obj") == 0);
         copts.link_exe = !is_obj && !copts.freestanding && !copts.win64 && !copts.direct_elf;
-        return lat_compile_unified_opts(file, obj_out, &copts) ? 0 : 1;
+        bool built = lat_compile_unified_opts(file, obj_out, &copts);
+        free(ldflags);
+        return built ? 0 : 1;
     }
+    free(ldflags); /* only compile links */
 
     LatModule *mod = (LatModule *)calloc(1, sizeof(LatModule));
     if (!mod) return 1;
@@ -661,5 +759,15 @@ int main(int argc, char **argv) {
     }
 
     free(mod);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    int rc = run_command(argc, argv);
+    /* Reports and bindings written to stdout count as output too: `> /dev/full` must fail */
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, "error: cannot write to standard output\n");
+        return 1;
+    }
     return rc;
 }

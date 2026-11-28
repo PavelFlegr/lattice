@@ -1,12 +1,12 @@
 # Ring-0 Phase 3 Smoke Test:
-#   - Imports `.lats` under `--return-thunk` (ZERO bare `ret` in synthesized tables!)
 #   - `@align(4096)` on globals (sets ELF `.bss` sh_addralign = 4096!)
 #   - `extern global` for linker-script bounds (`kernelTextStart`, `kernelImageEnd`)
 #   - `;` statement separator & braceless `case X: return Y`
 #   - Automatic release-mode `arr[i]` bounds check inside `@safe fn`
 #   - Retpoline `__x86_indirect_thunk_r10` for `call_fn` under `--return-thunk`
-
-import "posts_strata.lats"
+# Compile with:
+#   ./lattice compile examples/ring0_phase3_test.lat -o /tmp/phase3.o \
+#     --mcmodel=kernel --no-red-zone --no-sse --return-thunk --safe-default
 
 extern global kernelTextStart
 extern global kernelImageEnd

@@ -3,7 +3,7 @@ import "../stdlib/core.lat"
 
 global ARENA_MEM[4096]
 
-fn main() {
+@trusted fn main() {
     let a_mem: [24]u8
     let a: Arena = a_mem
     arena_init(a, ARENA_MEM, 4096)

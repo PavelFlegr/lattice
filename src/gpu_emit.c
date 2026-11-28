@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "lattice.h"
+#include "file_io.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -934,10 +935,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
     for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
 
-    FILE *f = fopen(out_path, "wb");
-    if (!f) { free(out.words); free(g.decos.words); free(g.types.words); free(g.body.words); return false; }
-    bool ok = (fwrite(out.words, sizeof(uint32_t), out.len, f) == out.len);
-    fclose(f);
+    bool ok = lat_write_output_file(out_path, out.words, out.len * sizeof(uint32_t));
 
     if (out_bytes) *out_bytes = out.len * sizeof(uint32_t);
     if (out_us) *out_us = gpu_now_us() - t0;
@@ -996,6 +994,25 @@ static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, cons
             break;
         }
         default: break;
+    }
+}
+
+/* +-FLT_MAX for min/max, the identities of the reference interpreter and the CPU backends */
+static const char *ptx_reduce_identity(LatReduceOp op) {
+    if (op == LAT_RED_MIN) return "0f7F7FFFFF";
+    if (op == LAT_RED_MAX) return "0fFF7FFFFF";
+    return "0f00000000";
+}
+
+/* Butterfly reduction of %fred_<r> into lane 0 of each warp, descending offsets so that lane 0 is
+ * complete even when the warp is partial. Expects %r6 = lane, %r9 = lanes present, %r10 = their
+ * member mask; a value shuffled from an absent lane is undefined and must not be combined. */
+static void ptx_emit_warp_reduce(FILE *f, const char *rop, int r) {
+    for (int off = 16; off >= 1; off >>= 1) {
+        fprintf(f, "    xor.b32 %%r11, %%r6, %d;\n", off);
+        fprintf(f, "    setp.lt.u32 %%p4, %%r11, %%r9;\n");
+        fprintf(f, "    shfl.sync.bfly.b32 %%ft0, %%fred_%d, %d, 31, %%r10;\n", r, off);
+        fprintf(f, "    @%%p4 %s %%fred_%d, %%fred_%d, %%ft0;\n", rop, r, r);
     }
 }
 
@@ -1104,6 +1121,12 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
         fprintf(f, "    cvt.u64.u32 %%rd0, %%r5;\n");
         fprintf(f, "    setp.gt.u64 %%p1, %%rd1, %%rd0;\n");
         fprintf(f, "    @%%p1 bra L_TAIL;\n");
+        /* v4 loads and stores trap unless 16-byte aligned; caller-owned device pointers need not be */
+        fprintf(f, "    mov.u64 %%rd1, 0;\n");
+        for (int b = 0; b < nbufs; b++) fprintf(f, "    or.b64 %%rd1, %%rd1, %%rd%d;\n", b + 2);
+        fprintf(f, "    and.b64 %%rd1, %%rd1, 15;\n");
+        fprintf(f, "    setp.ne.u64 %%p3, %%rd1, 0;\n");
+        fprintf(f, "    @%%p3 bra L_TAIL;\n");
         fprintf(f, "    mul.wide.u32 %%rd0, %%r4, 16;\n");
         for (int i = 0; i < low->inst_count; i++) {
             const LatInst *ins = &low->insts[i];
@@ -1130,9 +1153,13 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
             }
         }
         fprintf(f, "    bra L_EXIT;\nL_TAIL:\n");
+        /* this thread's (up to) 4 elements, one at a time: r4 = first, r6 = end */
         fprintf(f, "    shl.b32 %%r4, %%r4, 2;\n");
+        fprintf(f, "    sub.u32 %%r6, %%r5, %%r4;\n");
+        fprintf(f, "    min.u32 %%r6, %%r6, 4;\n");
+        fprintf(f, "    add.u32 %%r6, %%r6, %%r4;\n");
         fprintf(f, "L_TAIL_LOOP:\n");
-        fprintf(f, "    setp.ge.u32 %%p2, %%r4, %%r5;\n");
+        fprintf(f, "    setp.ge.u32 %%p2, %%r4, %%r6;\n");
         fprintf(f, "    @%%p2 bra L_EXIT;\n");
         fprintf(f, "    mul.wide.u32 %%rd0, %%r4, 4;\n");
         for (int i = 0; i < low->inst_count; i++) {
@@ -1163,9 +1190,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
     /* Scalar / packed-pixel (u8/u16/i16/i32) / predicated where-mask / reduction path */
     if (has_red) {
         for (int r = 0; r < nred; r++) {
-            const char *id_hex = (red_ops[r] == LAT_RED_MIN) ? "0f7F800000" :
-                                 (red_ops[r] == LAT_RED_MAX) ? "0fFF800000" : "0f00000000";
-            fprintf(f, "    mov.f32 %%fred_%d, %s;\n", r, id_hex);
+            fprintf(f, "    mov.f32 %%fred_%d, %s;\n", r, ptx_reduce_identity(red_ops[r]));
         }
     }
     fprintf(f, "    setp.ge.u32 %%p0, %%r4, %%r5;\n");
@@ -1271,6 +1296,14 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
         fprintf(f, "    shr.u32 %%r7, %%r1, 5;\n");            /* warp = tid >> 5 */
         fprintf(f, "    add.u32 %%r8, %%r3, 31;\n");
         fprintf(f, "    shr.u32 %%r8, %%r8, 5;\n");            /* nwarps = (ntid.x + 31) >> 5 */
+        /* A workgroup that is not a multiple of 32 ends in a partial warp: shfl.sync may only name
+         * lanes that exist. lanes = min(ntid.x - warp * 32, 32); mask = (1 << lanes) - 1, where a
+         * shift by 32 yields 0 and so gives all ones for a full warp. */
+        fprintf(f, "    shl.b32 %%r9, %%r7, 5;\n");
+        fprintf(f, "    sub.u32 %%r9, %%r3, %%r9;\n");
+        fprintf(f, "    min.u32 %%r9, %%r9, 32;\n");
+        fprintf(f, "    shl.b32 %%r10, 1, %%r9;\n");
+        fprintf(f, "    sub.u32 %%r10, %%r10, 1;\n");
         fprintf(f, "    setp.eq.u32 %%p1, %%r6, 0;\n");        /* lane == 0 */
         fprintf(f, "    setp.eq.u32 %%p2, %%r7, 0;\n");        /* warp == 0 */
         fprintf(f, "    setp.eq.u32 %%p3, %%r1, 0;\n");        /* tid == 0 */
@@ -1286,13 +1319,9 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
         for (int r = 0; r < nred; r++) {
             const char *rop = (red_ops[r] == LAT_RED_MIN) ? "min.f32" :
                               (red_ops[r] == LAT_RED_MAX) ? "max.f32" : "add.f32";
-            const char *id_hex = (red_ops[r] == LAT_RED_MIN) ? "0f7F800000" :
-                                 (red_ops[r] == LAT_RED_MAX) ? "0fFF800000" : "0f00000000";
+            const char *id_hex = ptx_reduce_identity(red_ops[r]);
             /* Stage 1: intra-warp butterfly reduction */
-            for (int off = 16; off >= 1; off >>= 1) {
-                fprintf(f, "    shfl.sync.bfly.b32 %%ft0, %%fred_%d, %d, 31, 0xffffffff;\n", r, off);
-                fprintf(f, "    %s %%fred_%d, %%fred_%d, %%ft0;\n", rop, r, r);
-            }
+            ptx_emit_warp_reduce(f, rop, r);
             /* Stage 2: warp leaders write to shared memory, warp 0 reduces across warps */
             fprintf(f, "    @%%p1 st.shared.f32 [%%rd%d], %%fred_%d;\n", nbufs + 5, r);
             fprintf(f, "    bar.sync 0;\n");
@@ -1300,10 +1329,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
             fprintf(f, "    setp.lt.u32 %%p0, %%r6, %%r8;\n");
             fprintf(f, "    mov.f32 %%fred_%d, %s;\n", r, id_hex);
             fprintf(f, "    @%%p0 ld.shared.f32 %%fred_%d, [%%rd%d];\n", r, nbufs + 6);
-            for (int off = 16; off >= 1; off >>= 1) {
-                fprintf(f, "    shfl.sync.bfly.b32 %%ft0, %%fred_%d, %d, 31, 0xffffffff;\n", r, off);
-                fprintf(f, "    %s %%fred_%d, %%fred_%d, %%ft0;\n", rop, r, r);
-            }
+            ptx_emit_warp_reduce(f, rop, r);
             fprintf(f, "    @%%p3 st.global.f32 [%%rd%d + %d], %%fred_%d;\n", nbufs + 2, r * 4, r);
             fprintf(f, "L_RED_DONE_%d:\n", r);
             if (r + 1 < nred) fprintf(f, "    bar.sync 0;\n");
@@ -1320,7 +1346,7 @@ bool lat_emit_ptx(const LatLowered *low, const char *out_path, size_t *out_bytes
     if (!f) return false;
     bool ok = lat_emit_ptx_fp(low, f);
     long sz = ftell(f);
-    fclose(f);
+    if (!lat_close_output(f, out_path)) ok = false;
     if (out_bytes) *out_bytes = (size_t)sz;
     if (out_us) *out_us = gpu_now_us() - t0;
     return ok;
@@ -1354,7 +1380,7 @@ bool lat_emit_ptx_mem(const LatLowered *low, char **out_buf, size_t *out_len) {
  *   bit 0 (1): transA     (A is [K, M] row-major instead of [M, K])
  *   bit 1 (2): not_transB (B is [K, N] row-major instead of [N, K])
  *   bit 2 (4): bf16_out   (C is BF16 [M, N] instead of FP32)
- *   bit 3 (8): accum_c    (C += A @ B for FP32 output) */
+ *   bit 3 (8): accum_c    (C += A @ B; with bf16_out the sum is taken in f32, then rounded) */
 static void emit_ptx_gemm_ldmatrix_mma(FILE *f, const char *mma_op, bool trans_a, bool trans_b) {
     for (int ks = 0; ks < 2; ks++) {
         if (!trans_a) {
@@ -1410,6 +1436,17 @@ static void emit_ptx_gemm_ldmatrix_mma(FILE *f, const char *mma_op, bool trans_a
             }
         }
     }
+}
+
+/* Store accumulator %d<d> as bf16 at [%rd5 + byte_off] if both bounds predicates hold, first adding
+ * the old value when accumulating (%p11). bf16 widens to f32 exactly by shifting into the high half. */
+static void ptx_emit_gemm_store_bf16(FILE *f, const char *row_ok, const char *col_ok, int byte_off, int d) {
+    fprintf(f,
+        "    and.pred %%p5, %s, %s; and.pred %%p6, %%p5, %%p11;\n"
+        "    @%%p6 ld.global.u16 %%h0, [%%rd5 + %d]; @%%p6 cvt.u32.u16 %%r36, %%h0;\n"
+        "    @%%p6 shl.b32 %%r36, %%r36, 16; @%%p6 mov.b32 %%ft0, %%r36; @%%p6 add.f32 %%d%d, %%d%d, %%ft0;\n"
+        "    cvt.rn.bf16.f32 %%h0, %%d%d; @%%p5 st.global.b16 [%%rd5 + %d], %%h0;\n",
+        row_ok, col_ok, byte_off, d, d, d, byte_off);
 }
 
 static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is_fp8, bool is_ex,
@@ -1497,7 +1534,11 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         "    and.b32 %%r26, %%r24, 7; xor.b32 %%r26, %%r26, %%r25;\n"
         "    shl.b32 %%r26, %%r26, 4; shl.b32 %%r36, %%r24, 8; add.u32 %%r26, %%r26, %%r36;\n"
         "    mov.u64 %%rd3, smem_A;\n"
-        "    mov.u64 %%rd4, smem_B;\n",
+        "    mov.u64 %%rd4, smem_B;\n"
+        /* cp.async.cg needs 16-byte aligned sources: A (%p8) or B (%p9) pointers that are not
+         * take the element-wise loads */
+        "    and.b64 %%rd5, %%rd1, 15; setp.eq.u64 %%p8, %%rd5, 0;\n"
+        "    and.b64 %%rd5, %%rd2, 15; setp.eq.u64 %%p9, %%rd5, 0;\n",
         pfx, pfx, is_fp8 ? 4 : 3, elems_per_chunk - 1
     );
 
@@ -1558,7 +1599,8 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
     fprintf(f,
         "    add.u32 %%r36, %%r4, 128; setp.le.u32 %%p0, %%r36, %%r0;\n"
         "    add.u32 %%r36, %%r5, 128; setp.le.u32 %%p1, %%r36, %%r1; and.pred %%p0, %%p0, %%p1;\n"
-        "    and.b32 %%r36, %%r2, %d;  setp.eq.u32 %%p1, %%r36, 0;    and.pred %%p0, %%p0, %%p1;\n",
+        "    and.b32 %%r36, %%r2, %d;  setp.eq.u32 %%p1, %%r36, 0;    and.pred %%p0, %%p0, %%p1;\n"
+        "    and.pred %%p0, %%p0, %%p8; and.pred %%p0, %%p0, %%p9;\n",
         bk - 1
     );
     if (trans_a) fprintf(f, "    and.b32 %%r36, %%r0, 7; setp.eq.u32 %%p1, %%r36, 0; and.pred %%p0, %%p0, %%p1;\n");
@@ -1681,7 +1723,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                     fprintf(f,
                         "    add.u32 %%r21, %%r20, %d;\n"
                         "    setp.lt.u32 %%p1, %%r19, %s; setp.le.u32 %%p2, %%r21, %%r2;\n"
-                        "    and.pred %%p3, %%p1, %%p2; and.pred %%p3, %%p3, %%p7;\n"
+                        "    and.pred %%p3, %%p1, %%p2; and.pred %%p3, %%p3, %%p7; and.pred %%p3, %%p3, %%p%d;\n"
                         "    @!%%p3 bra L_%s_SL_%d;\n"
                         "    mul.wide.u32 %%rd6, %%r19, %%r2; cvt.u64.u32 %%rd7, %%r20; add.u64 %%rd6, %%rd6, %%rd7;\n"
                         "%s"
@@ -1707,7 +1749,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                         "    st.shared.%s [%%rd7], %%h0;\n"
                         "    add.u32 %%r22, %%r22, 1; bra L_%s_ELOOP_%d;\n"
                         "L_%s_DN_%d:\n",
-                        elems_per_chunk, dim_r, pfx, id,
+                        elems_per_chunk, dim_r, 8 + mat, pfx, id,
                         elem_shift ? "    shl.b64 %rd6, %rd6, 1;\n" : "",
                         gbase, pfx, id, pfx, id, pfx, id, pfx, id, pfx, id, pfx, id, elems_per_chunk, pfx, id,
                         is_fp8 ? "u16" : "b16", pfx, id,
@@ -1729,7 +1771,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                         "    add.u32 %%r21, %%r20, 8;\n"
                         "    and.b32 %%r36, %s, 7; setp.eq.u32 %%p5, %%r36, 0;\n"
                         "    setp.lt.u32 %%p1, %%r19, %%r2; setp.le.u32 %%p2, %%r21, %s;\n"
-                        "    and.pred %%p3, %%p1, %%p2; and.pred %%p3, %%p3, %%p5;\n"
+                        "    and.pred %%p3, %%p1, %%p2; and.pred %%p3, %%p3, %%p5; and.pred %%p3, %%p3, %%p%d;\n"
                         "    @!%%p3 bra L_%s_SL_%d;\n"
                         "    mul.wide.u32 %%rd6, %%r19, %s; cvt.u64.u32 %%rd7, %%r20; add.u64 %%rd6, %%rd6, %%rd7;\n"
                         "    shl.b64 %%rd6, %%rd6, 1; add.u64 %%rd6, %s, %%rd6;\n"
@@ -1753,7 +1795,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                         "    st.shared.b16 [%%rd7], %%h0;\n"
                         "    add.u32 %%r22, %%r22, 1; bra L_%s_ELOOP_%d;\n"
                         "L_%s_DN_%d:\n",
-                        dim_r, dim_r, pfx, id, dim_r, gbase, pfx, id, pfx, id, dim_r, pfx, id, pfx, id,
+                        dim_r, dim_r, 8 + mat, pfx, id, dim_r, gbase, pfx, id, pfx, id, dim_r, pfx, id, pfx, id,
                         pfx, id, pfx, id, pfx, id, dim_r, pfx, id, dim_r, gbase, pfx, id, pfx, id, pfx, id
                     );
                 }
@@ -1865,17 +1907,17 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                     "    setp.lt.u32 %%p1, %%r16, %%r0; setp.lt.u32 %%p2, %%r17, %%r0;\n"
                     "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n"
                     "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
-                    "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n"
-                    "    cvt.rn.bf16.f32 %%h0, %%d%d; cvt.rn.bf16.f32 %%h1, %%d%d;\n"
-                    "    and.pred %%p5, %%p1, %%p3; @%%p5 st.global.b16 [%%rd5], %%h0;\n"
-                    "    and.pred %%p5, %%p1, %%p4; @%%p5 st.global.b16 [%%rd5 + 2], %%h1;\n"
+                    "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n",
+                    tm * 16, tn * 8
+                );
+                ptx_emit_gemm_store_bf16(f, "%p1", "%p3", 0, d);
+                ptx_emit_gemm_store_bf16(f, "%p1", "%p4", 2, d + 1);
+                fprintf(f,
                     "    mul.wide.u32 %%rd5, %%r17, %%r1; add.u64 %%rd5, %%rd5, %%rd6;\n"
                     "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n"
-                    "    cvt.rn.bf16.f32 %%h2, %%d%d; cvt.rn.bf16.f32 %%h3, %%d%d;\n"
-                    "    and.pred %%p5, %%p2, %%p3; @%%p5 st.global.b16 [%%rd5], %%h2;\n"
-                    "    and.pred %%p5, %%p2, %%p4; @%%p5 st.global.b16 [%%rd5 + 2], %%h3;\n",
-                    tm * 16, tn * 8, d, d+1, d+2, d+3
                 );
+                ptx_emit_gemm_store_bf16(f, "%p2", "%p3", 0, d + 2);
+                ptx_emit_gemm_store_bf16(f, "%p2", "%p4", 2, d + 3);
             }
         }
         fprintf(f, "    ret;\n");
@@ -2194,7 +2236,9 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "L_END_C: ret;\n}\n\n"
 
         /* 2. Coalesced 16x16 shared-memory tiled Transpose [rows, cols] FP32 -> [cols, rows] BF16 (NaN-safe) */
-        ".visible .entry lat_transpose_f32_to_bf16(.param .u64 p_dst, .param .u64 p_src, .param .u32 p_rows, .param .u32 p_cols)\n{\n"
+        ".visible .entry lat_transpose_f32_to_bf16(\n"
+        "    .param .u64 p_dst, .param .u64 p_src, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_dst_stride\n"
+        ")\n{\n"
         "    .shared .align 4 .u16 s_tile[272];\n" /* 16 * 17 (+1 pad avoids bank conflicts) */
         "    .reg .pred %%p<4>;\n"
         "    .reg .b16  %%rs<2>;\n"
@@ -2204,6 +2248,7 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "    ld.param.u64 %%rd1, [p_src];\n"
         "    ld.param.u32 %%r0,  [p_rows];\n"
         "    ld.param.u32 %%r1,  [p_cols];\n"
+        "    ld.param.u32 %%r15, [p_dst_stride];\n" /* the wrapper may pass a slice of the rows */
         "    mov.u32 %%r2, %%tid.x; mov.u32 %%r3, %%tid.y;\n"
         "    mov.u32 %%r4, %%ctaid.x; shl.b32 %%r4, %%r4, 4;\n" /* bx = ctaid.x * 16 */
         "    mov.u32 %%r5, %%ctaid.y; shl.b32 %%r5, %%r5, 4;\n" /* by = ctaid.y * 16 */
@@ -2230,7 +2275,7 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "    mul.lo.u32 %%r14, %%r2, 17; add.u32 %%r14, %%r14, %%r3;\n"
         "    mov.u64 %%rd4, s_tile; mul.wide.u32 %%rd5, %%r14, 2; add.u64 %%rd4, %%rd4, %%rd5;\n"
         "    ld.shared.u16 %%rs0, [%%rd4];\n"
-        "    mul.wide.u32 %%rd4, %%r12, %%r0; cvt.u64.u32 %%rd5, %%r13; add.u64 %%rd4, %%rd4, %%rd5;\n"
+        "    mul.wide.u32 %%rd4, %%r12, %%r15; cvt.u64.u32 %%rd5, %%r13; add.u64 %%rd4, %%rd4, %%rd5;\n"
         "    shl.b64 %%rd4, %%rd4, 1; add.u64 %%rd4, %%rd0, %%rd4;\n"
         "    st.global.u16 [%%rd4], %%rs0;\n"
         "L_END_T: ret;\n}\n\n"
@@ -2577,7 +2622,8 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
 
         /* 5. Coalesced 32x32 .shared-memory tile transpose f32 [rows, cols] -> fp8 e4m3 [cols, rows] */
         ".visible .entry lat_transpose_f32_to_fp8_scaled(\n"
-        "    .param .u64 p_dst, .param .u64 p_src, .param .u64 p_scale, .param .u32 p_rows, .param .u32 p_cols\n"
+        "    .param .u64 p_dst, .param .u64 p_src, .param .u64 p_scale, .param .u32 p_rows, .param .u32 p_cols,\n"
+        "    .param .u32 p_dst_stride\n"
         ")\n{\n"
         "    .shared .align 4 .u8 tile[1056];\n"        /* 32 x 33 bytes (bank-conflict-free) */
         "    .reg .pred %%p<4>;\n"
@@ -2586,7 +2632,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         "    .reg .b64  %%rd<8>;\n"
         "    .reg .f32  %%f<4>;\n"
         "    ld.param.u64 %%rd0, [p_dst]; ld.param.u64 %%rd1, [p_src]; ld.param.u64 %%rd2, [p_scale];\n"
-        "    ld.param.u32 %%r0, [p_rows]; ld.param.u32 %%r1, [p_cols];\n"
+        "    ld.param.u32 %%r0, [p_rows]; ld.param.u32 %%r1, [p_cols]; ld.param.u32 %%r11, [p_dst_stride];\n"
         "    ld.global.nc.f32 %%f0, [%%rd2]; max.f32 %%f0, %%f0, 0f2B8CBCCC; rcp.approx.f32 %%f1, %%f0;\n"
         "    mov.f32 %%f3, 0f00000000;\n"
         "    mov.u32 %%r2, %%tid.x; mov.u32 %%r3, %%tid.y;\n"   /* tx in 0..31, ty in 0..7 */
@@ -2623,7 +2669,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         "    @!%%p1 bra L_TT_SN;\n"
         "    mad.lo.u32 %%r10, %%r2, 33, %%r7; cvt.u64.u32 %%rd5, %%r10; add.u64 %%rd5, %%rd7, %%rd5;\n"
         "    ld.shared.u8 %%rs0, [%%rd5];\n"
-        "    mul.wide.u32 %%rd3, %%r8, %%r0; cvt.u64.u32 %%rd4, %%r9; add.u64 %%rd3, %%rd3, %%rd4;\n"
+        "    mul.wide.u32 %%rd3, %%r8, %%r11; cvt.u64.u32 %%rd4, %%r9; add.u64 %%rd3, %%rd3, %%rd4;\n"
         "    add.u64 %%rd3, %%rd0, %%rd3; st.global.u8 [%%rd3], %%rs0;\n"
         "L_TT_SN:\n"
         "    add.u32 %%r6, %%r6, 8; bra L_TT_ST;\n"
@@ -2721,6 +2767,9 @@ bool lat_emit_ptx_flash_attn(char **out_buf, size_t *out_len) {
         "    add.u64 %%rd0, %%rd0, %%rd5;\n" /* O_bh */
         "    mov.u64 %%rd7, s_Q; mov.u64 %%rd8, s_K; mov.u64 %%rd9, s_V;\n"
         "    and.b32 %%r24, %%r1, 7; setp.eq.u32 %%p10, %%r24, 0;\n" /* d_aligned8 */
+        /* the vector loads of Q and cp.async of K/V also need 16-byte aligned addresses */
+        "    or.b64 %%rd5, %%rd1, %%rd2; or.b64 %%rd5, %%rd5, %%rd3; and.b64 %%rd5, %%rd5, 15;\n"
+        "    setp.eq.u64 %%p0, %%rd5, 0; and.pred %%p10, %%p10, %%p0;\n"
         "    mov.u32 %%r25, 0;\n"            /* zero reg */
         /* Cooperative load of s_Q[64][128] (bf16): 128 threads = 8 rows x 16 chunks of 8 bf16 -> 8 row iters */
         "    shr.u32 %%r12, %%r3, 4;\n"      /* l_row0 = tid >> 4 (0..7) */
@@ -3866,7 +3915,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
     fprintf(f, "}\n");
 
     long sz = ftell(f);
-    fclose(f);
+    if (!lat_close_output(f, out_path)) return false;
     if (out_bytes) *out_bytes = (size_t)sz;
     if (out_us) *out_us = gpu_now_us() - t0;
     return true;

@@ -413,7 +413,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
 
     /* 1b. Algebraic & Precision Rewrites on pure SSA IR (emitted in topological order):
      *     - Constant folding & fast_math algebraic identities
-     *     - Distance-check sqrt elimination: sqrt(x) <cmp> c (c>=0) -> x <cmp> c*c!
+     *     - Distance-check sqrt elimination: sqrt(x) > c (c>=0) -> x > c*c (also >=)
      *     - Reciprocal hoisting: x / c -> x * (1/c) when fast_math=on! */
     LatInst rw[LAT_MAX_INSTS];
     int rw_cnt = 0;
@@ -443,7 +443,11 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         if (pl->fast_math && in.op == LAT_OP_CMP) {
             LatInst *lhs = &rw[in.arg0];
             LatInst *rhs = &rw[in.arg1];
-            if (lhs->op == LAT_OP_SQRT && rhs->op == LAT_OP_CONST_F32 &&
+            /* Only rewrite when the test needs sqrt(x) to be the larger side. A negative x
+             * makes sqrt(x) NaN, so the original test is false; `x > c*c` stays false but
+             * `x < c*c` would be true. fast_math does not license that change of result. */
+            bool lhs_must_be_greater = in.arg2 == LAT_CMP_GT || in.arg2 == LAT_CMP_GE;
+            if (lhs->op == LAT_OP_SQRT && rhs->op == LAT_OP_CONST_F32 && lhs_must_be_greater &&
                 rhs->imm_f32 >= 0.0f && rw_cnt + 2 <= LAT_MAX_INSTS) {
                 int32_t c2 = rw_cnt++;
                 memset(&rw[c2], 0, sizeof(LatInst));
@@ -451,7 +455,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                 rw[c2].imm_f32 = rhs->imm_f32 * rhs->imm_f32;
                 in.arg0 = lhs->arg0;
                 in.arg1 = c2;
-            } else if (rhs->op == LAT_OP_SQRT && lhs->op == LAT_OP_CONST_F32 &&
+            } else if (rhs->op == LAT_OP_SQRT && lhs->op == LAT_OP_CONST_F32 && !lhs_must_be_greater &&
                        lhs->imm_f32 >= 0.0f && rw_cnt + 2 <= LAT_MAX_INSTS) {
                 int32_t c2 = rw_cnt++;
                 memset(&rw[c2], 0, sizeof(LatInst));

@@ -1,4 +1,5 @@
 #include "lattice_sys.h"
+#include "file_io.h"
 
 #include <ctype.h>
 #include <elf.h>
@@ -39,6 +40,13 @@ typedef enum {
     STOK_CARET, STOK_SHL, STOK_SHR,
     STOK_BANG, STOK_TILDE,
 } STokKind;
+
+/* One call site, checked against the callee's parameter count once all are known */
+typedef struct {
+    int fidx;
+    int nargs;
+    int line;
+} SysCall;
 
 typedef struct {
     STokKind kind;
@@ -81,6 +89,10 @@ typedef struct {
 
     LatElfFunc funcs[SYS_MAX_FUNCS];
     int func_count;
+    int param_counts[SYS_MAX_FUNCS]; /* of the functions defined in this file */
+
+    SysCall calls[SYS_MAX_RELOCS];   /* every call needs a reloc, so this is enough */
+    int call_count;
 
     LatElfReloc relocs[SYS_MAX_RELOCS];
     int reloc_count;
@@ -272,6 +284,11 @@ static void next_tok(SysComp *c) {
         }
         t->ival = val;
         t->kind = STOK_INT;
+        bool hex_without_digits = ch == '0' && c->pos >= 2 &&
+                                  (c->src[c->pos - 1] == 'x' || c->src[c->pos - 1] == 'X');
+        if (hex_without_digits || isalnum((unsigned char)c->src[c->pos]) || c->src[c->pos] == '_') {
+            sys_error(c, "malformed number");
+        }
         return;
     }
 
@@ -528,6 +545,12 @@ static void parse_primary(SysComp *c) {
             expect_tok(c, STOK_RPAREN, "expected ')'");
             if (nargs > 6) { sys_error(c, "max 6 call arguments"); return; }
             emit_call(c, name, nargs);
+            if (c->call_count < SYS_MAX_RELOCS) {
+                SysCall *call = &c->calls[c->call_count++];
+                call->fidx = find_or_add_func(c, name, true);
+                call->nargs = nargs;
+                call->line = c->line;
+            }
             return;
         }
 
@@ -836,22 +859,35 @@ static void parse_stmt(SysComp *c) {
 
 static void parse_block(SysComp *c) {
     expect_tok(c, STOK_LBRACE, "expected '{'");
-    int saved_locals = c->local_count;
+    int outer_local_count = c->local_count;
     while (c->cur.kind != STOK_RBRACE && c->cur.kind != STOK_EOF && !c->err) {
         parse_stmt(c);
     }
-    /* Keep slots allocated in frame, just pop lexical visibility? Actually keep max_locals! */
-    (void)saved_locals;
     expect_tok(c, STOK_RBRACE, "expected '}'");
+    /* Names end with their block. Slots are not reused, so stage1 stays byte-identical
+     * to what the self-hosted compiler.lat emits. */
+    for (int i = outer_local_count; i < c->local_count; i++) c->locals[i].name[0] = '\0';
+}
+
+static bool is_sys_intrinsic(const char *name) {
+    static const char *const NAMES[] = { "load8", "load32", "load64", "store8", "store32", "store64" };
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        if (strcmp(NAMES[i], name) == 0) return true;
+    }
+    return false;
 }
 
 static void parse_fn(SysComp *c) {
     char name[64];
     copy_ident(name, c->cur.text);
+    /* Calls may precede the definition, so the intrinsic cannot be overridden here */
+    if (is_sys_intrinsic(name)) { sys_error(c, "build-sys cannot redefine a memory intrinsic"); return; }
     expect_tok(c, STOK_IDENT, "expected function name");
     expect_tok(c, STOK_LPAREN, "expected '('");
 
-    int fidx = find_or_add_func(c, name, false);
+    /* Earlier calls registered the name as extern; a defined one is a duplicate */
+    int fidx = find_or_add_func(c, name, true);
+    if (c->funcs[fidx].size != 0) { sys_error(c, "duplicate function definition"); return; }
     c->funcs[fidx].is_extern = false;
     c->funcs[fidx].offset = c->text_len;
 
@@ -860,12 +896,14 @@ static void parse_fn(SysComp *c) {
 
     int param_count = 0;
     while (c->cur.kind != STOK_RPAREN && c->cur.kind != STOK_EOF && !c->err) {
+        if (find_local(c, c->cur.text) >= 0) { sys_error(c, "duplicate parameter name"); return; }
         add_local(c, c->cur.text);
         param_count++;
         expect_tok(c, STOK_IDENT, "expected param name");
         if (c->cur.kind == STOK_COMMA) next_tok(c);
     }
     expect_tok(c, STOK_RPAREN, "expected ')'");
+    c->param_counts[fidx] = param_count;
 
     /* Prologue: push rbp; mov rbp, rsp; sub rsp, <frame_size> */
     emit_b(c, 0x55);
@@ -902,41 +940,21 @@ static void parse_fn(SysComp *c) {
     c->funcs[fidx].size = c->text_len - c->funcs[fidx].offset;
 }
 
+static void check_call_arity(SysComp *c) {
+    for (int i = 0; i < c->call_count && !c->err; i++) {
+        const SysCall *call = &c->calls[i];
+        const LatElfFunc *fn = &c->funcs[call->fidx];
+        if (!fn->is_extern && call->nargs != c->param_counts[call->fidx]) {
+            fprintf(stderr, "sys-compile:%d: error: function '%s' takes %d argument(s), got %d\n",
+                    call->line, fn->name, c->param_counts[call->fidx], call->nargs);
+            c->err = true;
+        }
+    }
+}
+
 bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
-    FILE *f = fopen(in_path, "rb");
-    if (!f) {
-        fprintf(stderr, "error: cannot open '%s'\n", in_path);
-        return false;
-    }
-    char *src = NULL;
-    size_t nr = 0;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
-            src = (char *)malloc((size_t)sz + 1);
-            if (!src) { fclose(f); return false; }
-            nr = fread(src, 1, (size_t)sz, f);
-            src[nr] = '\0';
-        }
-    }
-    if (!src) {
-        size_t cap = 4096;
-        src = (char *)malloc(cap);
-        if (!src) { fclose(f); return false; }
-        for (;;) {
-            if (nr + 4096 + 1 > cap) {
-                cap *= 2;
-                char *ns = (char *)realloc(src, cap);
-                if (!ns) { free(src); fclose(f); return false; }
-                src = ns;
-            }
-            size_t got = fread(src + nr, 1, 4096, f);
-            nr += got;
-            if (got < 4096) break;
-        }
-        src[nr] = '\0';
-    }
-    fclose(f);
+    char *src = lat_read_source_file(in_path);
+    if (!src) return false;
 
     SysComp *c = (SysComp *)calloc(1, sizeof(SysComp));
     c->src = src;
@@ -973,6 +991,8 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
             break;
         }
     }
+
+    if (!c->err) check_call_arity(c);
 
     bool ok = false;
     if (!c->err) {

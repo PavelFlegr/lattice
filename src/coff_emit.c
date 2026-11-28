@@ -1,4 +1,5 @@
 #include "lattice_sys.h"
+#include "file_io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,12 +202,7 @@ bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj) {
     memcpy(filebuf + symtab_off, syms, (size_t)num_syms * 18);
     memcpy(filebuf + symtab_off + (size_t)num_syms * 18, strtab, strtab_len);
 
-    FILE *f = fopen(out_path, "wb");
-    bool ok = false;
-    if (f) {
-        ok = (fwrite(filebuf, 1, total_sz, f) == total_sz);
-        fclose(f);
-    }
+    bool ok = lat_write_output_file(out_path, filebuf, total_sz);
 
     free(filebuf);
     free(relocs);

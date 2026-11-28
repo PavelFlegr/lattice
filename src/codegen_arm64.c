@@ -301,15 +301,17 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
                 else if (in->op == LAT_OP_SUB) op = 0x4EA0D400u;
                 else if (in->op == LAT_OP_MUL) op = 0x6E20DC00u;
                 else if (in->op == LAT_OP_DIV) op = 0x6E20FC00u;
-                else if (in->op == LAT_OP_MIN) op = 0x4EA0F400u;
-                else op = 0x4E20F400u;
+                /* fminnm/fmaxnm: a NaN operand yields the other one, like fminf/fmaxf
+                 * (plain fmin/fmax would propagate the NaN) */
+                else if (in->op == LAT_OP_MIN) op = 0x4EA0C400u;
+                else op = 0x4E20C400u;
             } else {
                 if (in->op == LAT_OP_ADD) op = 0x1E202800u;
                 else if (in->op == LAT_OP_SUB) op = 0x1E203800u;
                 else if (in->op == LAT_OP_MUL) op = 0x1E200800u;
                 else if (in->op == LAT_OP_DIV) op = 0x1E201800u;
-                else if (in->op == LAT_OP_MIN) op = 0x1E205800u;
-                else op = 0x1E204800u;
+                else if (in->op == LAT_OP_MIN) op = 0x1E207800u; /* fminnm */
+                else op = 0x1E206800u;                           /* fmaxnm */
             }
             ab_emit(b, op | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
             break;

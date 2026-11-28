@@ -2,6 +2,7 @@
 
 #include "lattice.h"
 #include "lattice_sys.h"
+#include "file_io.h"
 
 #include <elf.h>
 #include <stdio.h>
@@ -590,12 +591,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     }
     memcpy(filebuf + shdr_off, shdrs, shdrs_bytes);
 
-    FILE *f = fopen(out_path, "wb");
-    bool ok = false;
-    if (f) {
-        ok = (fwrite(filebuf, 1, total_size, f) == total_size);
-        fclose(f);
-    }
+    bool ok = lat_write_output_file(out_path, filebuf, total_size);
 
     free(filebuf); free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf);
     return ok;
@@ -625,8 +621,7 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     const uint64_t BASE_VADDR = 0x400000ULL;
     const size_t HDR_SIZE = sizeof(Elf64_Ehdr) + 2 * sizeof(Elf64_Phdr);
     const size_t STUB_OFF = align_up(HDR_SIZE, 16);
-    /* _start stub (16 bytes): call entry; mov edi, eax; mov eax, 60; syscall */
-    const size_t STUB_LEN = 16;
+    const size_t STUB_LEN = 32;
     const size_t TEXT_OFF = STUB_OFF + STUB_LEN;
     const size_t RODATA_OFF = align_up(TEXT_OFF + obj->text_size, 16);
     const size_t FILESZ = RODATA_OFF + (obj->rodata_size > 0 ? obj->rodata_size : 1);
@@ -641,16 +636,26 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     if (obj->text_size > 0) memcpy(buf + TEXT_OFF, obj->text, obj->text_size);
     if (obj->rodata_size > 0) memcpy(buf + RODATA_OFF, obj->rodata, obj->rodata_size);
 
-    /* Emit _start stub */
+    /* Emit _start stub. The kernel enters with argc at [rsp], then argv[], NULL, envp[];
+     * hand those to the entry function as a C runtime would. rsp is 16-byte aligned here,
+     * so the call leaves the alignment the SysV ABI promises a callee. */
+    static const uint8_t START_STUB[32] = {
+        0x48, 0x8B, 0x3C, 0x24,             /* mov rdi, [rsp]             (argc) */
+        0x48, 0x8D, 0x74, 0x24, 0x08,       /* lea rsi, [rsp + 8]         (argv) */
+        0x48, 0x8D, 0x54, 0xFC, 0x10,       /* lea rdx, [rsp + rdi*8 + 16] (envp) */
+        0xE8, 0, 0, 0, 0,                   /* call entry */
+        0x89, 0xC7,                         /* mov edi, eax */
+        0xB8, 60, 0, 0, 0,                  /* mov eax, 60 (sys_exit) */
+        0x0F, 0x05,                         /* syscall */
+        0x90, 0x90, 0x90                    /* padding */
+    };
+    const size_t CALL_OFF = 14, CALL_LEN = 5;
     uint8_t *st = buf + STUB_OFF;
+    memcpy(st, START_STUB, sizeof(START_STUB));
     uint64_t entry_vaddr = BASE_VADDR + TEXT_OFF + obj->funcs[entry_idx].offset;
-    uint64_t call_next_vaddr = BASE_VADDR + STUB_OFF + 5;
+    uint64_t call_next_vaddr = BASE_VADDR + STUB_OFF + CALL_OFF + CALL_LEN;
     int32_t entry_rel = (int32_t)(entry_vaddr - call_next_vaddr);
-    st[0] = 0xE8; memcpy(st + 1, &entry_rel, 4); /* call main */
-    st[5] = 0x89; st[6] = 0xC7;                  /* mov edi, eax */
-    st[7] = 0xB8; st[8] = 60; st[9] = 0; st[10] = 0; st[11] = 0; /* mov eax, 60 */
-    st[12] = 0x0F; st[13] = 0x05;                /* syscall */
-    st[14] = 0x90; st[15] = 0x90;
+    memcpy(st + CALL_OFF + 1, &entry_rel, 4);
 
     /* Resolve all relocations directly in-memory */
     for (int i = 0; i < obj->reloc_count; i++) {
@@ -709,13 +714,8 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     memcpy(buf, &ehdr, sizeof(ehdr));
     memcpy(buf + sizeof(ehdr), phdrs, sizeof(phdrs));
 
-    FILE *f = fopen(out_path, "wb");
-    bool ok = false;
-    if (f) {
-        ok = (fwrite(buf, 1, FILESZ, f) == FILESZ);
-        fclose(f);
-        if (ok) chmod(out_path, 0755);
-    }
+    bool ok = lat_write_output_file(out_path, buf, FILESZ);
+    if (ok) chmod(out_path, 0755);
     free(buf);
     return ok;
 }

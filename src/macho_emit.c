@@ -1,5 +1,6 @@
 #include "lattice.h"
 #include "lattice_sys.h"
+#include "file_io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -289,12 +290,7 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
     if (nsyms > 0) memcpy(img + sym_off, syms, (size_t)nsyms * sizeof(Nlist64));
     memcpy(img + str_off, strtab, str_len);
 
-    FILE *f = fopen(out_path, "wb");
-    bool ok = false;
-    if (f) {
-        ok = (fwrite(img, 1, file_sz, f) == file_sz);
-        fclose(f);
-    }
+    bool ok = lat_write_output_file(out_path, img, file_sz);
 
     free(img); free(text_copy); free(strtab); free(syms); free(mrels);
     return ok;

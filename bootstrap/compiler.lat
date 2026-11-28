@@ -1280,10 +1280,15 @@ fn write_elf64(st, out_path) {
         return 0
     }
     let nw = fwrite(out, 1, total_sz, f)
-    fclose(f)
+    # a full disk may only show up when fclose flushes
+    let close_rc = fclose(f)
 
     free(out) free(relas) free(syms) free(strtab) free(shstr)
-    return nw == total_sz
+    if nw != total_sz || close_rc != 0 {
+        printf("error: failed to write '%s'\n", out_path, 0, 0, 0, 0)
+        return 0
+    }
+    return 1
 }
 
 # =============================================================================
@@ -1303,12 +1308,32 @@ fn main(argc, argv) {
         printf("error: cannot open '%s'\n", in_path, 0, 0, 0, 0)
         return 1
     }
-    fseek(f, 0, 2)
+    # Pipes cannot seek and directories report a nonsense size: fail rather than
+    # compile an empty or partial program
+    if fseek(f, 0, 2) != 0 {
+        printf("error: '%s' is not a seekable regular file\n", in_path, 0, 0, 0, 0)
+        return 1
+    }
     let sz = ftell(f)
+    if sz < 0 {
+        printf("error: cannot determine the size of '%s'\n", in_path, 0, 0, 0, 0)
+        return 1
+    }
     fseek(f, 0, 0)
     let src = malloc(sz + 1)
-    let nr = fread(src, 1, sz, f)
-    store8(src + nr, 0)
+    if src == 0 {
+        printf("error: cannot allocate a buffer for '%s'\n", in_path, 0, 0, 0, 0)
+        return 1
+    }
+    if fread(src, 1, sz, f) != sz {
+        printf("error: cannot read '%s'\n", in_path, 0, 0, 0, 0)
+        return 1
+    }
+    store8(src + sz, 0)
+    if strlen(src) != sz {
+        printf("error: '%s' contains a NUL byte\n", in_path, 0, 0, 0, 0)
+        return 1
+    }
     fclose(f)
 
     let st = calloc(1, 256)

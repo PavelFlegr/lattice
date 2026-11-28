@@ -1,6 +1,8 @@
 # Lattice
 
-A **zero-dependency, AI-native, self-hosting systems, SIMD, and GPU compiler** — with **`.lats`** S-expressions as its canonical unified format (zero LLVM, zero external assemblers, zero SDK headers).
+An **AI-native, self-hosting systems, SIMD, and GPU compiler** — with **`.lats`** S-expressions as its canonical unified format (zero LLVM, zero external assemblers, zero SDK headers).
+
+Building the compiler needs `gcc` and `make`. So does linking a hosted executable: Lattice emits the object itself, then calls `gcc` to link it against libc/pthread and to build its small C runtime when the program needs one. Object files and `--direct-elf` executables need no external tools. `target = ptx` plans load NVIDIA's `libcuda.so.1` at run time.
 
 Lattice stays focused on **composable low-level hardware primitives** (raw syscalls/I/O, atomics, `cas64`, `crc32q`, BMI2 bitops, `@align`, compile-time `defmacro`, and two-plane SIMD/GPU dataflow) so applications — databases, OS kernels, codecs, and game engines — can build domain-specific abstractions in user space with zero runtime overhead.
 
@@ -37,7 +39,7 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 
 ### 1. Plane 0 — Native Systems, Ring-0 & Hardware Primitives
 - **Direct x86-64 machine code + ELF64 (minimal DWARF `.debug_line`/`.debug_info` line tables in ELF `.o` files and hosted executables, not `--direct-elf` `ET_EXEC`, for Plane-0 functions on both the optimizing IR path and the direct path; inlined callees keep their own file/line, but with no subprogram/inlined-subroutine DIEs a breakpoint on an inlined callee line binds only to its out-of-line copy, and Plane 1/2 plan code is marked line 0)**, **direct `ET_EXEC` linker** (`--direct-elf`, zero `gcc`/`ld`/`libc`), **macOS Mach-O 64-bit** (`--target=macos-x64`, `target = macos_arm64|macos_x64`), and **Windows x64 PE/COFF** (`--target=win64`).
-- **Low-level hardware & I/O primitives**: raw Linux syscalls (`syscall0`–`syscall6`; args in `rdi, rsi, rdx, r10, r8, r9`), `crc32q` (SSE4.2), `cas64` (`lock cmpxchg`), `atomic_add64`, `atomic_xchg64`, `prefetch`, `mfence`, `pause`, `clz64`/`ctz64`/`popcnt64`, `bswap16`/`32`/`64`, `pext64`/`bzhi64` (BMI2), and compile-time `(defmacro ...)` in `.lats`.
+- **Low-level hardware & I/O primitives**: raw Linux syscalls (`syscall0`–`syscall6`; args in `rdi, rsi, rdx, r10, r8, r9`; a compile error for Win64 and macOS targets), `crc32q` (SSE4.2), `cas64` (`lock cmpxchg`), `atomic_add64`, `atomic_xchg64`, `prefetch`, `mfence`, `pause`, `clz64`/`ctz64`/`popcnt64`, `bswap16`/`32`/`64`, `pext64`/`bzhi64` (BMI2), and compile-time `(defmacro ...)` in `.lats`.
 - **Ring-0 / OS kernel mode**: `--mcmodel=kernel`, `--no-red-zone`, `--no-sse`, `--return-thunk` (retpoline + return thunks), `--safe-default`, `@align(N)`, `extern global`, `@safe`/`@trusted`/`@system`, and bare-metal CPU intrinsics (`rdmsr`/`wrmsr`, `cr0`–`cr4`, `invlpg`, `lgdt`/`lidt`/`ltr`, `swapgs`, `vmrun`).
 
 ### 2. Plane 1/2 — High-Performance CPU SIMD (x86-64 AVX2/FMA & AArch64 NEON)
@@ -45,34 +47,37 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 - **Vectorized AoS (interleaved) SIMD**: 2-channel `f32` (stereo PCM), 4-channel `f32` (RGBA float), 4-channel `u8` (RGBA8), and 3-channel `u8` (RGB24 via `vpshufb`).
 - **2D Strided Stencils (`(field img src dx dy)`)**: automatic `(width, height, stride)` ABI with border clamping on edges and zero-clamp AVX2 sliding-window interior.
 - **Fixed-Size Block Kernels (`block = 4x4|8x8`, `transpose = on`)**: register-resident block transforms with in-register AVX2 4×4 and 8×8 transpose for codecs (DCT/IDCT/Hadamard).
-- **Persistent Cache-Line-Aligned Futex Thread Pool (`parallel = N`)**: zero-syscall spin+futex dispatch for 1D and 2D plans in hosted Linux builds (macOS, Windows, and freestanding builds run plans single-threaded), plus `stream_store = on` (`vmovntps` + `sfence`).
+- **Persistent Cache-Line-Aligned Futex Thread Pool (`parallel = N`)**: zero-syscall spin+futex dispatch for 1D and 2D plans in hosted Linux executables (object files, macOS, `--freestanding` and `--direct-elf` builds run them single-threaded; object files and macOS warn about it; `--target=win64` rejects CPU kernel plans), plus `stream_store = on` (`vmovntps` + `sfence`).
 - **Multi-Stage Kernel Fusion (`pipeline`) & Algebraic Rewrites**: automatic store-to-load forwarding, constant folding, reciprocal hoisting, and `fast_math = on` rewrites.
 - **AArch64 + ARM NEON Backend (`target = arm64`, `vectorize = neon`)**: direct `EM_AARCH64` ELF64 `.o` emission with zero external assembler.
 
-### 3. Plane 1/2 — 6 Zero-Dependency GPU Compute & Graphics Backends
+### 3. Plane 1/2 — 6 Zero-SDK GPU Compute & Graphics Backends
 - **NVIDIA CUDA PTX 7.0–8.4 (`target = ptx`)**: 128-bit vectorized `v4.f32` loads/stores + scalar tail, `ld.global.nc` read-only cache hints, `st.global.cs` streaming stores, `fast_math` SFU `div.approx`/`sqrt.approx`, native `u8`/`u16`/`i16`/`i32` hardware saturation (`cvt.rni.sat.*`), **warp-level `shfl.sync.bfly.b32` + `.shared` reductions** (`reduce sum/min/max`, fused `gpu_rmsnorm_f32` & `gpu_softmax_f32`), and **Tensor Core `mma.sync` GEMMs** (`gpu_gemm_bf16` `m16n8k16` & `gpu_gemm_fp8` `m16n8k32` `e4m3` with `.shared` tiling, see [examples/llm_gpu_ptx.lats](examples/llm_gpu_ptx.lats)).
-  - **Live zero-SDK GPU execution in `lattice compile`**: embeds PTX in `.rodata` and dispatches via `dlopen("libcuda.so.1")` with module caching, **pinned host DMA (`gpu_alloc_pinned`)**, **persistent zero-copy device buffers (`gpu_alloc`)**, and **async CUDA streams (`gpu_stream_create`, `gpu_h2d_async`, `gpu_d2h_async`)** — measured at **~736 GB/s** sustained STREAM Triad on an RTX 5070 Ti.
+  - **Live zero-SDK GPU execution in `lattice compile`**: embeds PTX in `.rodata` and dispatches via `dlopen("libcuda.so.1")` with module caching, **pinned host DMA (`gpu_alloc_pinned`)**, **persistent zero-copy device buffers (`gpu_alloc`)**, and **async CUDA streams (`gpu_stream_create`, `gpu_h2d_async`, `gpu_d2h_async`)** — measured at **~780 GB/s** STREAM Triad on an RTX 5070 Ti. `target = ptx` plans are accepted only in hosted Linux executables (`lattice build` still emits standalone PTX).
+  - `gpu_set_stream` applies to the calling thread only. `gpu_rmsnorm_bwd_eps_f32(dx, dw, dy, in, w, rows_cols, eps_bits)` takes the forward pass's eps (`rows_cols` is `(rows << 32) | cols`); `gpu_rmsnorm_bwd_f32` assumes 1e-6.
 - **SPIR-V 1.0 (`spirv_compute`, `spirv_vertex`, `spirv_fragment`)** with a built-in disassembler and structural checker for the SPIR-V subset Lattice emits (`lattice spirv-dis`; not a full `spirv-val`) and `NonWritable`/`NonReadable` decorations. `u8`/`u16`/`i16` fields use native 8/16-bit storage buffers (`StorageBuffer8BitAccess`/`StorageBuffer16BitAccess`).
 - **WGSL**, **GLSL 450**, **Apple Metal MSL**, and **DirectX 12 HLSL** (compute, vertex, and fragment stages with read-only / SRV `t#` / `readonly restrict` / `device const` qualifiers), with `u8`/`u16`/`i16`/`i32` fields (see the per-target layout below).
 
 ### 4. Verified Bit-Identical Self-Hosting Bootstrap
-- [bootstrap/compiler.lats](bootstrap/compiler.lats) is a **808-line self-hosting `.lats` → x86-64 ELF64 compiler** written in pure `.lats`.
+- [bootstrap/compiler.lats](bootstrap/compiler.lats) is a **self-hosting `.lats` → x86-64 ELF64 compiler** written in pure `.lats`.
 - `make bootstrap-lats` compiles it across 3 stages and verifies **bit-for-bit identical SHA-256** (`stage2.o == stage3.o`).
 
 ---
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 7 5800X (8C/16T)** + **NVIDIA GeForce RTX 5070 Ti** via `./benchmarks/run_benchmarks.sh` ([benchmarks/suite.lats](benchmarks/suite.lats), with output verification assertions on every workload; throughput varies with host load):
+Measured on **AMD Ryzen 7 5800X (8C/16T)** + **NVIDIA GeForce RTX 5070 Ti** via [benchmarks/suite.lats](benchmarks/suite.lats): ranges over 7 consecutive runs on a desktop at load average 1.5–2. The suite checks every output element (and the CRC value) against a reference and exits non-zero on a mismatch. Expect lower figures on a busy machine or shared GPU (one run gave less than half the GPU rates).
 
 | Workload | Lattice Result | Notes |
 | :--- | :---: | :--- |
-| **4K 8-bit Video Filter** (`3840×2160 u8`, `y*gain+bias`) | **509–810 FPS** (1T) / **up to 2560 FPS** (8T) | `vpmovzxbd` → `vfmadd231ps` → `vpackuswb`; persistent futex pool |
-| **1080p 2D 3×3 Stencil Blur** (`1920×1080 f32`) | **386+ FPS** (1T) / **8T row-parallel** | Initialized input, clamped edges + AVX2 sliding-window interior |
-| **Hardware `crc32q` Hashing** (`64M × 8B = 512 MB`) | **~5.0 GB/s** (`102 ms`) | Pure `.lats` loop using SSE4.2 `crc32q` intrinsic |
-| **GPU STREAM Triad** (`50× 16M floats`, async) | **~650–790 GB/s** | Zero-SDK PTX 7.0 (`ld.global.nc.v4.f32` + `st.global.cs.v4.f32`) |
-| **Pinned DMA + 2-Stream Async GPU Round-Trip** (`128 MiB`) | **~13–17 GB/s** | Full H2D + RTX 5070 Ti compute + D2H overlapped across 2 streams |
-| **Self-Hosting `.lats` Object Emission** (`45 funcs`, `.o`) | **~2.6 ms** | Direct x86-64 + ELF64 `.o` emission (zero LLVM/assembler; hosted executables link libc/pthread/runtime via `gcc`, while `--direct-elf` links standalone Linux `ET_EXEC` with zero `gcc`/`ld`) |
+| **4K 8-bit Video Filter** (`3840×2160 u8`, `y*gain+bias`) | **880–910 FPS** (1T) / **3500–6200 FPS** (8T) | `vpmovzxbd` → `vfmadd231ps` → `vpackuswb`; persistent futex pool. Scalar plan: ~135 FPS |
+| **1080p 2D 3×3 Stencil Blur** (`1920×1080 f32`) | **970–1250 FPS** (1T) / **4300–7000 FPS** (8T) | Clamped edges + AVX2 sliding-window interior |
+| **Hardware `crc32q` Hashing** (512 MB buffer) | **10–11 GB/s** (45–50 ms) | Pure `.lats` loop: `load64` + SSE4.2 `crc32q` |
+| **GPU STREAM Triad** (`50× 16M floats`, async) | **775–790 GB/s** | Zero-SDK PTX 7.0 (`ld.global.nc.v4.f32` + `st.global.cs.v4.f32`) |
+| **Pinned DMA + 2-Stream Async GPU Round-Trip** (`128 MiB`) | **27–31 GB/s** | Full H2D + RTX 5070 Ti compute + D2H overlapped across 2 streams |
+| **Self-Hosting `.lats` Object Emission** (`compiler.lats`, 61 funcs) | **~1.7 ms** | The self-hosted compiler writing its own `.o`, whole process wall time (median of 30) |
+
+`lattice bench` is a separate kernel timer: it runs `parallel` plans on threads it creates for every call, not on the persistent pool compiled programs use, so its multi-threaded figures do not predict theirs. It does not check results; use `lattice diff-test` for that.
 
 Reproduce locally:
 ```bash
@@ -109,10 +114,15 @@ make test
 
 ## Language Notes & Limits
 
-- **Identifiers** are limited to 63 characters; **string literals** to 255 bytes (250 in the self-hosted `compiler.lats`). Longer ones are compile errors, never silently truncated.
+- **Arity**: calls to functions the program defines, and to externs with typed parameters, must pass the right number of arguments. Externs with untyped parameters and plan calls are not checked.
+- **Scope**: `let` is block-scoped. An inner `let` shadows the outer variable only until the block ends.
+- **Your functions win over builtins** of the same name (`popcnt64`, `udiv`, ...). `sizeof` and `offsetof` are reserved.
+- **Rejected with an error**: unknown type names; narrow local types such as `let a: u8` (variables are 64-bit); duplicate functions, globals, constants, structs, fields, parameters and `case` values; assigning a whole struct (assign its members or use `memcpy`); malformed numbers; in `.lats`, malformed forms and chained comparisons such as `(< a b c)` (use `&&`).
+- **CLI**: unknown or inapplicable options are errors, `--opt=value` is accepted, and an output path that would overwrite the input is refused.
+- **Identifiers** are limited to 63 characters; **string literals** to 255 bytes (250 in the self-hosted `compiler.lats`). Longer ones, including a `build --symbol` over 63 characters, are errors, never silently truncated.
 - **Structs** cannot contain themselves by value; use a `ptr` field for links.
 - **`import`** accepts paths relative to the importing file or absolute paths.
-- **`extern fn`** return types `i32|u32|i16|u16|i8|u8|bool` are sign/zero-extended after the call. `lattice bindgen <header.h> [-o out.lat] [-I dir] [-D name[=val]] [--no-cpp]` emits these. It first runs the header through the C preprocessor (`$CC -E`, default `cc`), so calling-convention macros (`SDLCALL`), macro-generated prototypes (glibc `math.h`), `#ifdef` branches and typedefs from included headers resolve as a C compiler sees them; feature macros such as `-D_GNU_SOURCE` and include paths are passed through. Only the header's own library is bound: every header in its directory for a library directory like `SDL3/`, and only the header plus its `bits/`/`sys/` implementation files for a header directly in an include root like `/usr/include` (so `zlib.h` does not also bind `unistd.h`). Typedefs resolve from everything included (enum typedefs as `i32`, integer/float typedef chains by width, pointer, array, function-pointer and `va_list` types as `ptr`) plus common libc/POSIX ones (`size_t`, `pid_t`, ...). Functions returning function pointers (`signal`) return `ptr`; repeated declarations are bound once. Struct/union-by-value, `long double`/`_Float128`, and unknown-typedef signatures are skipped with a `# bindgen: skipped` comment. `--no-cpp` (also the fallback when no preprocessor runs) scans the raw header text instead, which cannot expand macros. A float literal passed directly to an `f64` parameter is converted to f64 (`sqrt(2.0)`); computed f32 values still need `f64_from_f32`.
+- **`extern fn`** return types `i32|u32|i16|u16|i8|u8|bool` are sign/zero-extended after the call. `lattice bindgen <header.h> [-o out.lat] [-I dir] [-D name[=val]] [--no-cpp]` emits these. It first runs the header through the C preprocessor (`$CC -E`, default `cc`), so calling-convention macros (`SDLCALL`), macro-generated prototypes (glibc `math.h`), `#ifdef` branches and typedefs from included headers resolve as a C compiler sees them; feature macros such as `-D_GNU_SOURCE` and include paths are passed through. Only the header's own library is bound: every header in its directory for a library directory like `SDL3/`, and only the header plus its `bits/`/`sys/` implementation files for a header directly in an include root like `/usr/include` (so `zlib.h` does not also bind `unistd.h`). Typedefs resolve from everything included (enum typedefs as `i32`, integer/float typedef chains by width, pointer, array, function-pointer and `va_list` types as `ptr`) plus common libc/POSIX ones (`size_t`, `pid_t`, ...). Functions returning function pointers (`signal`) return `ptr`; repeated declarations are bound once. Struct/union-by-value, `long double`/`_Float128`, and unknown-typedef signatures are skipped with a `# bindgen: skipped` comment. `--no-cpp` (also the fallback when no preprocessor runs) scans the raw header text instead, which cannot expand macros. Arguments for `f32`/`f64` parameters are converted when their kind is evident from the source (literals, `f32_*`/`f64_*` results, annotated variables, `f32` fields, typed extern results), and such floats passed to a variadic slot are promoted to `f64`. The variadic slot must be declared: print floats with `extern fn printf(fmt: ptr, ...)`, not `extern fn printf(fmt)`. Values of unknown kind (untyped parameters, `load*`, Lattice function results) pass as raw bits. Annotate a local to say what those bits are: `let v: f64 = g()` if `g` returns f64 bits (no conversion), `let n: i64 = g()` if it returns an integer (converted at the call).
 - **`.lats` `defmacro`** is hygienic for `let`-bound locals (renamed per expansion); `(where ...)` supports a top-level comparison joined by `&&`/`||` only in the first operand.
 - **GPU `fma = off`** (the default) forbids contraction: PTX `.rn` ops, SPIR-V `NoContraction`, GLSL/HLSL `precise`, MSL `#pragma METAL fp contract(off)` (MSL 3.2+; on older Metal also compile with `MTLCompileOptions.mathMode = .safe`). WGSL has no such control and drivers do fuse `a*b+c` there, so every WGSL product is written as `bitcast<f32>(bitcast<u32>(a * b) ^ pc.fma_guard)`. **The host must set the trailing `fma_guard: u32` member of `Params` to 0.** The compiler can't see that value, so it can't fuse the product into an add. That WGSL `Params` (and its binding) also exists for vertex/fragment stages without scalars. Fragment fields 0–3 write color location 0; fields ≥ 4 write locations 1–7. `layout = aos` is CPU-only.
 - **GPU compute dispatch**: element `gid.y * (num_workgroups.x * workgroup) + gid.x` is processed when it is `< count`. A 1D dispatch of `ceil(count / workgroup)` groups still works, but one dimension is capped at 65535 workgroups, so for larger counts dispatch `(gx, gy, 1)` with `gx * gy * workgroup >= count`, for example `gx = min(groups, 65535)` and `gy = ceil(groups / gx)`. SPIR-V/GLSL read `gl_NumWorkGroups` and WGSL reads `@builtin(num_workgroups)`. MSL reads `threads_per_grid` (row pitch `grid.x`). HLSL has no group-count builtin, so its `cbuffer Params` ends with `uint groups_x`, which the host sets to `gx` (it may be left 0 for a 1D dispatch). Dispatch z must be 1.
@@ -139,4 +149,4 @@ make test
 | `src/codegen_arm64.c` | Direct AArch64 + ARM NEON 128-bit SIMD machine code emitter |
 | `src/gpu_emit.c` | Direct zero-dependency SPIR-V 1.0, CUDA PTX 7.0 (`v4.f32`), WGSL, GLSL 450, Metal MSL, and DirectX 12 HLSL emitter |
 | `src/elf_emit.c` / `src/coff_emit.c` / `src/macho_emit.c` | Direct ELF64 (`EM_X86_64` & `EM_AARCH64`) + direct `ET_EXEC` + Win64 PE/COFF + macOS Mach-O 64-bit (`ARM64` & `x86_64`) |
-| `bootstrap/compiler.lats` | 808-line self-hosting `.lats` → x86-64 ELF64 compiler (`make bootstrap-lats`) |
+| `bootstrap/compiler.lats` | Self-hosting `.lats` → x86-64 ELF64 compiler (`make bootstrap-lats`) |

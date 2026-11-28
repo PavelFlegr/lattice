@@ -6,13 +6,17 @@
 ;   4. BF16 Tensor Core GEMM (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`)
 ;   5. FP8 e4m3 Tensor Core GEMM (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`)
 ;
+; Every GPU output, including those of the timed GEMMs, is checked element by element
+; against an exact or closed-form reference; any mismatch exits non-zero.
+;
 ; Build & run:
 ;   ./lattice compile examples/llm_gpu_ptx.lats -o /tmp/llm_gpu_ptx && /tmp/llm_gpu_ptx
 ; =============================================================================
 
 (extern calloc (n sz))
 (extern free (p))
-(extern printf (fmt a1 a2 a3 a4 a5))
+(extern memset (p byte n))
+(extern printf (fmt))
 (extern clock_gettime (clk tp))
 
 (extern gpu_alloc (bytes))
@@ -83,15 +87,42 @@
     (if (|| (!= got_s exp_si) (|| (!= got_mn 2) (!= got_mx 10))) (return 1))
     (return 0))
 
+; |actual - expected| < 0.001 (false for NaN)
+(fn near (actual expected)
+    (let err (f32_sub actual expected))
+    (return (f32_lt (f32_mul err err) 0.000001)))
+
+; RMSNorm input row r alternates s*1 and s*7 with s = r % 4 + 1: its RMS is exactly 5s, so
+; out = v / 5 * w[j] with v in {1, 7} (eps = 1e-6 is negligible)
+(fn rms_v (r j)
+    (if (== (% (+ r j) 2) 1) (return 7))
+    (return 1))
+
+; Softmax input is ln(k) with k in 1..4 rotating per row: every row sums to 512/4 * 10 = 1280,
+; so out = k / 1280
+(fn softmax_k (r j)
+    (return (+ (% (+ r j) 4) 1)))
+
+(fn ln_bits (k)
+    (if (== k 1) (return 0x00000000))
+    (if (== k 2) (return 0x3F317218))
+    (if (== k 3) (return 0x3F8C9F54))
+    (return 0x3FB17218))
+
 (fn test_rmsnorm_and_softmax ()
     (let rows 64) (let cols 512) (let total (* rows cols))
     (let h_in (calloc total 4))
     (let h_w (calloc cols 4))
     (let h_out (calloc total 4))
+    (let j 0)
+    (while (< j cols)
+        (store32 (+ h_w (* j 4)) (f32_from_int (+ (% j 3) 1)))
+        (set j (+ j 1)))
     (let i 0)
-    (while (< i cols) (store32 (+ h_w (* i 4)) 0x3F800000) (set i (+ i 1)))
-    (set i 0)
-    (while (< i total) (store32 (+ h_in (* i 4)) 0x40000000) (set i (+ i 1)))
+    (while (< i total)
+        (let r (/ i cols))
+        (store32 (+ h_in (* i 4)) (f32_from_int (* (+ (% r 4) 1) (rms_v r (% i cols)))))
+        (set i (+ i 1)))
     (let d_in (gpu_alloc (* total 4)))
     (let d_w (gpu_alloc (* cols 4)))
     (let d_out (gpu_alloc (* total 4)))
@@ -101,20 +132,62 @@
     (gpu_rmsnorm_f32 d_out d_in d_w rows cols 0x358637BD)
     (gpu_sync)
     (gpu_d2h h_out d_out (* total 4))
-    (let rms_v (f32_to_int (f32_mul (load32 h_out) (f32_from_int 1000))))
-    (printf "2. PTX Fused RMSNorm (64x512): out[0]*1000=%lld (exp ~1000)\n" rms_v 0 0 0 0)
-    (if (|| (< rms_v 999) (> rms_v 1001)) (return 2))
+    (set i 0)
+    (while (< i total)
+        (let col (% i cols))
+        (let exp_rms (f32_div (f32_from_int (* (rms_v (/ i cols) col) (+ (% col 3) 1))) 5.0))
+        (if (== (near (load32 (+ h_out (* i 4))) exp_rms) 0)
+            (do (printf "RMSNorm MISMATCH at element %lld\n" i) (return 2)))
+        (set i (+ i 1)))
+    (printf "2. PTX Fused RMSNorm (64x512): all %lld elements match\n" total)
 
+    (set i 0)
+    (while (< i total)
+        (store32 (+ h_in (* i 4)) (ln_bits (softmax_k (/ i cols) (% i cols))))
+        (set i (+ i 1)))
+    (gpu_h2d d_in h_in (* total 4))
     (gpu_softmax_f32 d_out d_in rows cols)
     (gpu_sync)
     (gpu_d2h h_out d_out (* total 4))
-    (let sm_v (f32_to_int (f32_mul (load32 h_out) (f32_from_int 512000))))
-    (printf "3. PTX Fused Softmax (64x512): out[0]*512000=%lld (exp ~1000)\n" sm_v 0 0 0 0)
-    (if (|| (< sm_v 998) (> sm_v 1002)) (return 3))
+    (set i 0)
+    (while (< i total)
+        ; compare out * 1280 with k
+        (let scaled (f32_mul (load32 (+ h_out (* i 4))) 1280.0))
+        (if (== (near scaled (f32_from_int (softmax_k (/ i cols) (% i cols)))) 0)
+            (do (printf "Softmax MISMATCH at element %lld\n" i) (return 3)))
+        (set i (+ i 1)))
+    (printf "3. PTX Fused Softmax (64x512): all %lld elements match\n" total)
 
     (gpu_free d_in) (gpu_free d_w) (gpu_free d_out)
     (free h_in) (free h_w) (free h_out)
     (return 0))
+
+; Throughput inputs: every row of A is filled with (r % 4 + 1) and every row of B with
+; (c % 3 + 1), so C[r][c] = (r % 4 + 1) * (c % 3 + 1) * K exactly
+(fn fill_rows_bf16 (p rows K period)
+    (let i 0)
+    (while (< i (* rows K))
+        (store16 (+ p (* i 2)) (int_to_bf16 (+ (% (/ i K) period) 1)))
+        (set i (+ i 1)))
+    (return 0))
+
+(fn fill_rows_fp8 (p rows K period)
+    (let i 0)
+    (while (< i (* rows K))
+        (store8 (+ p i) (int_to_fp8 (+ (% (/ i K) period) 1)))
+        (set i (+ i 1)))
+    (return 0))
+
+; Returns the number of wrong elements
+(fn count_gemm_errors (hC M N K)
+    (let errors 0)
+    (let i 0)
+    (while (< i (* M N))
+        (let expected (* (+ (% (/ i N) 4) 1) (+ (% (% i N) 3) 1) K))
+        (if (!= (load32 (+ hC (* i 4))) (f32_from_int expected))
+            (set errors (+ errors 1)))
+        (set i (+ i 1)))
+    (return errors))
 
 (fn test_tensor_gemms ()
     ; Non-uniform correctness check on 130x130x96 (exercises full 64x64 tiles + partial edges)
@@ -173,12 +246,12 @@
             (let g16 (f32_to_int (load32 (+ hC  (* idx_c 4)))))
             (let g8  (f32_to_int (load32 (+ hC8 (* idx_c 4)))))
             (if (!= g16 acc)
-                (do (printf "BF16 MISMATCH (%lld,%lld): got=%lld exp=%lld\n" r c g16 acc 0) (return 4)))
+                (do (printf "BF16 MISMATCH (%lld,%lld): got=%lld exp=%lld\n" r c g16 acc) (return 4)))
             (if (!= g8 acc)
-                (do (printf "FP8  MISMATCH (%lld,%lld): got=%lld exp=%lld\n" r c g8 acc 0) (return 5)))
+                (do (printf "FP8  MISMATCH (%lld,%lld): got=%lld exp=%lld\n" r c g8 acc) (return 5)))
             (set c (+ c 1)))
         (set r (+ r 1)))
-    (printf "4. PTX BF16 + FP8 Tensor Core GEMM (130x130x96): ALL 16,900 elements exact!\n" 0 0 0 0 0)
+    (printf "4. PTX BF16 + FP8 Tensor Core GEMM (130x130x96): all 16900 elements exact\n")
 
     (gpu_free dA) (gpu_free dB) (gpu_free dC)
     (gpu_free dA8) (gpu_free dB8) (gpu_free dC8)
@@ -186,29 +259,54 @@
 
     ; Throughput benchmark: 4096^3 (10x = 1,374.39 GFLOPs)
     (let BM 4096) (let BN 4096) (let BK 4096)
-    (let bA (gpu_alloc (* BM BK 2))) (let bB (gpu_alloc (* BN BK 2))) (let bC (gpu_alloc (* BM BN 4)))
+    (let cbytes (* BM BN 4))
+    (let hbC (calloc (* BM BN) 4))
+
+    (let hbA (calloc (* BM BK) 2)) (let hbB (calloc (* BN BK) 2))
+    (fill_rows_bf16 hbA BM BK 4)
+    (fill_rows_bf16 hbB BN BK 3)
+    (let bA (gpu_alloc (* BM BK 2))) (let bB (gpu_alloc (* BN BK 2))) (let bC (gpu_alloc cbytes))
+    (gpu_h2d bA hbA (* BM BK 2)) (gpu_h2d bB hbB (* BN BK 2))
     (gpu_gemm_bf16 bC bA bB BM BN BK) (gpu_sync)
+    ; Clear the warmup result: the check below must see what the timed runs wrote
+    (gpu_h2d bC hbC cbytes)
     (let t0 (now_us))
     (let it 0)
     (while (< it 10) (gpu_gemm_bf16 bC bA bB BM BN BK) (set it (+ it 1)))
     (gpu_sync)
     (let dt_bf16 (- (now_us) t0))
+    (gpu_d2h hbC bC cbytes)
+    (let bad_bf16 (count_gemm_errors hbC BM BN BK))
+    (if (!= bad_bf16 0)
+        (do (printf "BF16 4096^3 MISMATCH: %lld wrong elements\n" bad_bf16) (return 6)))
     (let gf_bf16 (/ 1374389534 dt_bf16))
-    (printf "5. BF16 mma.sync.m16n8k16 4096^3 (10x): %lld.%02lld ms -> %lld.%02lld TFLOP/s\n"
-            (/ dt_bf16 1000) (/ (% dt_bf16 1000) 10) (/ gf_bf16 1000) (/ (% gf_bf16 1000) 10) 0)
+    (printf "5. BF16 mma.sync.m16n8k16 4096^3 (10x): %lld.%02lld ms -> %lld.%02lld TFLOP/s (output verified)\n"
+            (/ dt_bf16 1000) (/ (% dt_bf16 1000) 10) (/ gf_bf16 1000) (/ (% gf_bf16 1000) 10))
     (gpu_free bA) (gpu_free bB) (gpu_free bC)
+    (free hbA) (free hbB)
 
-    (let fA (gpu_alloc (* BM BK))) (let fB (gpu_alloc (* BN BK))) (let fC (gpu_alloc (* BM BN 4)))
+    (let hfA (calloc (* BM BK) 1)) (let hfB (calloc (* BN BK) 1))
+    (fill_rows_fp8 hfA BM BK 4)
+    (fill_rows_fp8 hfB BN BK 3)
+    (let fA (gpu_alloc (* BM BK))) (let fB (gpu_alloc (* BN BK))) (let fC (gpu_alloc cbytes))
+    (gpu_h2d fA hfA (* BM BK)) (gpu_h2d fB hfB (* BN BK))
     (gpu_gemm_fp8 fC fA fB BM BN BK) (gpu_sync)
+    (memset hbC 0 cbytes)
+    (gpu_h2d fC hbC cbytes)
     (let t1 (now_us))
     (set it 0)
     (while (< it 10) (gpu_gemm_fp8 fC fA fB BM BN BK) (set it (+ it 1)))
     (gpu_sync)
     (let dt_fp8 (- (now_us) t1))
+    (gpu_d2h hbC fC cbytes)
+    (let bad_fp8 (count_gemm_errors hbC BM BN BK))
+    (if (!= bad_fp8 0)
+        (do (printf "FP8 4096^3 MISMATCH: %lld wrong elements\n" bad_fp8) (return 7)))
     (let gf_fp8 (/ 1374389534 dt_fp8))
-    (printf "6. FP8  mma.sync.m16n8k32 4096^3 (10x): %lld.%02lld ms -> %lld.%02lld TFLOP/s\n"
-            (/ dt_fp8 1000) (/ (% dt_fp8 1000) 10) (/ gf_fp8 1000) (/ (% gf_fp8 1000) 10) 0)
+    (printf "6. FP8  mma.sync.m16n8k32 4096^3 (10x): %lld.%02lld ms -> %lld.%02lld TFLOP/s (output verified)\n"
+            (/ dt_fp8 1000) (/ (% dt_fp8 1000) 10) (/ gf_fp8 1000) (/ (% gf_fp8 1000) 10))
     (gpu_free fA) (gpu_free fB) (gpu_free fC)
+    (free hfA) (free hfB) (free hbC)
     (return 0))
 
 (fn main ()
@@ -218,5 +316,5 @@
     (if (!= r2 0) (return r2))
     (let r3 (test_tensor_gemms))
     (if (!= r3 0) (return r3))
-    (printf "[ALL RTX 5070 Ti LLM PTX KERNELS PASSED!]\n" 0 0 0 0 0)
+    (printf "Reductions, RMSNorm, softmax and BF16/FP8 GEMM outputs verified.\n")
     (return 0))

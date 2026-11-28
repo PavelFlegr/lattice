@@ -76,7 +76,7 @@ typedef struct {
     bool no_sse;
     bool return_thunk;
     bool safe_default;
-    char ldflags[512];
+    const char *ldflags; /* space-separated linker words, or NULL */
 } LatCompileOpts;
 
 /* lats_frontend.c (unified .lats S-expression canonical frontend with defmacro) */

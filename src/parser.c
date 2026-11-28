@@ -1,5 +1,6 @@
 #include "lattice.h"
 #include "lattice_sys.h"
+#include "file_io.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -1243,48 +1244,11 @@ bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) 
 
 bool lat_parse_file(const char *path, LatModule *out_mod) {
     memset(out_mod, 0, sizeof(*out_mod));
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        lat_add_diag(out_mod, 0, 0, "cannot open file '%s'", path);
+    char *buf = lat_read_source_file(path);
+    if (!buf) {
+        lat_add_diag(out_mod, 0, 0, "cannot load file '%s'", path);
         return false;
     }
-    char *buf = NULL;
-    size_t nread = 0;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
-            buf = (char *)malloc((size_t)sz + 1);
-            if (!buf) {
-                fclose(f);
-                lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path);
-                return false;
-            }
-            nread = fread(buf, 1, (size_t)sz, f);
-            buf[nread] = '\0';
-        }
-    }
-    if (!buf) {
-        size_t cap = 4096;
-        buf = (char *)malloc(cap);
-        if (!buf) {
-            fclose(f);
-            lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path);
-            return false;
-        }
-        for (;;) {
-            if (nread + 4096 + 1 > cap) {
-                cap *= 2;
-                char *nb = (char *)realloc(buf, cap);
-                if (!nb) { free(buf); fclose(f); lat_add_diag(out_mod, 0, 0, "out of memory reading '%s'", path); return false; }
-                buf = nb;
-            }
-            size_t got = fread(buf + nread, 1, 4096, f);
-            nread += got;
-            if (got < 4096) break;
-        }
-        buf[nread] = '\0';
-    }
-    fclose(f);
 
     size_t plen = strlen(path);
     bool ok;

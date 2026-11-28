@@ -2,15 +2,21 @@
 ; Lattice Unified `.lats` Benchmark Suite
 ;   1. 4K 8-bit Video Brightness/Contrast (3840x2160 x 60 frames): Scalar vs AVX2 1T vs AVX2 8T
 ;   2. 1080p 2D 3x3 Stencil Box Blur (1920x1080 x 30 frames): AVX2 1T vs AVX2 8T
-;   3. Hardware SSE4.2 crc32q Throughput (64M x 8B = 512 MB)
+;   3. Hardware SSE4.2 crc32q Throughput (hashing a 512 MB buffer)
 ;   4. RTX 5070 Ti GPU STREAM Triad (v4.f32 + ld.global.nc + st.global.cs, 16M floats x 50 async passes)
 ;   5. RTX 5070 Ti Pinned DMA + 2-Stream Async Overlapped Round-Trip (128 MiB PCIe + compute)
+;
+; Every workload checks every output element against a reference computed in scalar
+; Plane-0 code, and exits 1 on the first mismatch. Checks run outside the timed loops,
+; and outputs are cleared first so an earlier result cannot satisfy a later check.
 ; =============================================================================
 
 (extern malloc (sz))
 (extern free (ptr))
 (extern clock_gettime (clk ts))
 (extern printf (fmt))
+(extern memset (ptr byte bytes))
+(extern exit (status))
 (extern gpu_alloc (bytes))
 (extern gpu_free (ptr))
 (extern gpu_alloc_pinned (bytes))
@@ -64,6 +70,78 @@
     (clock_gettime 1 ts)
     (return (+ (* (idx ts 0) 1000000000) (idx ts 1))))
 
+; --- Reference checks ---
+(fn fail (what i)
+    (printf "FAIL: %s: wrong result at element %ld\n" what i)
+    (exit 1))
+
+; y * 1.25 + 12 = (5y + 48) / 4, rounded half to even and saturated, in integers
+(fn eq_u8_ref (y)
+    (let n (+ (* 5 y) 48))
+    (let q (/ n 4))
+    (let r (% n 4))
+    (if (|| (== r 3) (&& (== r 2) (== (& q 1) 1)))
+        (set q (+ q 1)))
+    (if (> q 255) (return 255))
+    (return q))
+
+(fn check_video (what yin yout n)
+    (let i 0)
+    (while (< i n)
+        (if (!= (load8 (+ yout i)) (eq_u8_ref (load8 (+ yin i))))
+            (fail what i))
+        (set i (+ i 1)))
+    (return 0))
+
+; Non-linear in x and y, so that a wrong neighbour offset changes the average
+(fn blur_src (x y)
+    (return (+ 1 (% (+ (* x x) (* 3 (* y y)) (* 5 (* x y)) x) 31))))
+
+(fn clamp_index (v n)
+    (if (< v 0) (return 0))
+    (if (>= v n) (return (- n 1)))
+    (return v))
+
+(fn check_blur (what dst w h)
+    (let y 0)
+    (while (< y h)
+        (let x 0)
+        (while (< x w)
+            (let sum 0)
+            (let dy -1)
+            (while (<= dy 1)
+                (let dx -1)
+                (while (<= dx 1)
+                    (set sum (+ sum (blur_src (clamp_index (+ x dx) w) (clamp_index (+ y dy) h))))
+                    (set dx (+ dx 1)))
+                (set dy (+ dy 1)))
+            (let i (+ (* y w) x))
+            (let err (f32_sub (load32 (+ dst (* i 4))) (f32_div (f32_from_int sum) 9.0)))
+            ; |err| < 0.001
+            (if (== (f32_lt (f32_mul err err) 0.000001) 0)
+                (fail what i))
+            (set x (+ x 1)))
+        (set y (+ y 1)))
+    (return 0))
+
+; out[i] = a + 3b with a = i % 1000, b = i % 7 (exact in f32)
+(fn check_triad (out n)
+    (let i 0)
+    (while (< i n)
+        (if (!= (load32 (+ out (* i 4))) (f32_from_int (+ (% i 1000) (* 3 (% i 7)))))
+            (fail "GPU triad" i))
+        (set i (+ i 1)))
+    (return 0))
+
+; out[i] = v * 1.25 + 12 with v = i % 1009 (exact in f32)
+(fn check_roundtrip (out n)
+    (let i 0)
+    (while (< i n)
+        (if (!= (load32 (+ out (* i 4))) (f32_add (f32_mul (f32_from_int (% i 1009)) 1.25) 12.0))
+            (fail "2-stream GPU round-trip" i))
+        (set i (+ i 1)))
+    (return 0))
+
 (fn main ()
     ; =========================================================================
     ; Benchmark 1: 4K 8-bit Video Filter (3840x2160 = 8,294,400 px x 60 frames)
@@ -75,19 +153,25 @@
     (let yout_a (& (+ yout 31) -32))
     (let i 0)
     (while (< i npix)
-        (store8 (+ yin_a i) (& i 255))
+        (store8 (+ yin_a i) (% i 251))
         (set i (+ i 1)))
     (let yst (array 2 i64))
     (set (idx yst 0) yin_a)
     (set (idx yst 1) yout_a)
     (let ysc (array 2 u32))
-    (store32 (+ ysc 0) 1.15)
+    (store32 (+ ysc 0) 1.25)
     (store32 (+ ysc 4) 12.0)
 
-    ; Warmup
+    ; Warmup + verification of each plan
+    (memset yout_a 0 npix)
     (yuv_scalar yst ysc 0 npix)
-    (yuv_avx2   yst ysc 0 npix)
+    (check_video "video scalar" yin_a yout_a npix)
+    (memset yout_a 0 npix)
+    (yuv_avx2 yst ysc 0 npix)
+    (check_video "video AVX2 1T" yin_a yout_a npix)
+    (memset yout_a 0 npix)
     (yuv_avx2_8 yst ysc 0 npix)
+    (check_video "video AVX2 8T" yin_a yout_a npix)
 
     (let t0 (now_ns))
     (let f 0)
@@ -107,10 +191,6 @@
     (let dt_v8 (- (now_ns) t0))
     (let fps_v8 (/ (* 60 1000000000) dt_v8))
     (let gb_v8 (/ (* 60 (* npix 2)) dt_v8))
-    ; Verify output: 100 * 1.15 + 12 = 127, 250 * 1.15 + 12 = 255 (clamped)
-    (assert (== (load8 (+ yout_a 100)) 127))
-    (assert (== (load8 (+ yout_a 250)) 255))
-
     (printf "1. 4K 8-bit Video Filter (3840x2160 u8 -> AVX2 vpmovzxbd/vpackuswb):\n")
     (printf "   Scalar 1T:   %4ld FPS\n" fps_s)
     (printf "   AVX2   1T:   %4ld FPS\n" fps_v1)
@@ -130,19 +210,18 @@
     (let idst_a (& (+ idst 31) -32))
     (set i 0)
     (while (< i ipix)
-        (store32 (+ isrc_a (* i 4)) 100.0)
+        (store32 (+ isrc_a (* i 4)) (f32_from_int (blur_src (% i w) (/ i w))))
         (set i (+ i 1)))
     (let ist (array 2 i64))
     (set (idx ist 0) isrc_a)
     (set (idx ist 1) idst_a)
 
+    (memset idst_a 0 (* ipix 4))
     (blur_1t ist 0 w h w)
+    (check_blur "blur AVX2 1T" idst_a w h)
+    (memset idst_a 0 (* ipix 4))
     (blur_8t ist 0 w h w)
-    ; Verify center & corner pixel == ~100.0f (IEEE754 [99.5, 100.5] = [0x42C70000, 0x42C90000])
-    (let b_mid (load32 (+ idst_a (* (+ (* 500 w) 500) 4))))
-    (assert (&& (>= b_mid 0x42C70000) (<= b_mid 0x42C90000)))
-    (let b_cor (load32 idst_a))
-    (assert (&& (>= b_cor 0x42C70000) (<= b_cor 0x42C90000)))
+    (check_blur "blur AVX2 8T" idst_a w h)
 
     (set t0 (now_ns))
     (set f 0)
@@ -163,19 +242,28 @@
     (free idst)
 
     ; =========================================================================
-    ; Benchmark 3: Hardware SSE4.2 crc32q (64M x 8B = 512 MB)
+    ; Benchmark 3: Hardware SSE4.2 crc32q (64M x 8B = 512 MB read from memory)
     ; =========================================================================
+    (let words 67108864)
+    (let data (malloc (* words 8)))
+    (set i 0)
+    (while (< i words)
+        (store64 (+ data (* i 8)) (* i 0x9E3779B97F4A7C15))
+        (set i (+ i 1)))
     (let acc 0)
     (set t0 (now_ns))
     (set i 0)
-    (while (< i 67108864)
-        (set acc (crc32q acc i))
+    (while (< i words)
+        (set acc (crc32q acc (load64 (+ data (* i 8)))))
         (set i (+ i 1)))
     (let dt_crc (- (now_ns) t0))
-    (let gb_crc (/ (* 67108864 8) dt_crc))
-    (assert (!= acc 0))
-    (printf "3. Hardware SSE4.2 crc32q (512 MB): %ld ms (~%ld GB/s, checksum=%ld)\n"
-            (/ dt_crc 1000000) gb_crc (& acc 255))
+    (let gb_crc (/ (* words 8) dt_crc))
+    ; CRC-32C of the buffer, from a bytewise table implementation
+    (if (!= acc 0x1655AA95)
+        (do (printf "FAIL: crc32q checksum is 0x%lx\n" acc) (return 1)))
+    (printf "3. Hardware SSE4.2 crc32q (512 MB buffer): %ld ms (~%ld GB/s)\n"
+            (/ dt_crc 1000000) gb_crc)
+    (free data)
 
     ; =========================================================================
     ; Benchmark 4: GPU STREAM Triad (16M floats x 50 async passes, zero nvcc)
@@ -185,12 +273,16 @@
     (let da (gpu_alloc gbytes))
     (let db (gpu_alloc gbytes))
     (let dc (gpu_alloc gbytes))
-    ; Initialize first & last elements for output verification (1.0 + 2.0 * 3.0 = 7.0)
-    (let hchk (array 4 u32))
-    (store32 (+ hchk 0) 1.0)
-    (store32 (+ hchk 4) 2.0)
-    (gpu_h2d da (+ hchk 0) 4)
-    (gpu_h2d db (+ hchk 4) 4)
+    (let ha (malloc gbytes))
+    (let hb (malloc gbytes))
+    (let hc (malloc gbytes))
+    (set i 0)
+    (while (< i gn)
+        (store32 (+ ha (* i 4)) (f32_from_int (% i 1000)))
+        (store32 (+ hb (* i 4)) (f32_from_int (% i 7)))
+        (set i (+ i 1)))
+    (gpu_h2d da ha gbytes)
+    (gpu_h2d db hb gbytes)
     (let gst (array 3 i64))
     (set (idx gst 0) da)
     (set (idx gst 1) db)
@@ -200,17 +292,21 @@
 
     (gpu_triad gst gsc 1 gn)
     (gpu_sync)
+    ; Clear the warmup result: the check below must see what the timed passes wrote
+    (memset hc 0 gbytes)
+    (gpu_h2d dc hc gbytes)
     (set t0 (now_ns))
     (set f 0)
     (while (< f 50) (gpu_triad gst gsc 1 gn) (set f (+ f 1)))
     (gpu_sync)
     (let dt_g (- (now_ns) t0))
     (let gb_g (/ (* 50 (* gn 12)) dt_g))
-    (gpu_d2h (+ hchk 8) dc 4)
-    (assert (== (load32 (+ hchk 8)) 0x40E00000)) ; 7.0f
+    (gpu_d2h hc dc gbytes)
+    (check_triad hc gn)
     (printf "4. GPU STREAM Triad (PTX v4.f32+nc+cs, 50x 16M floats): %ld ms (~%ld GB/s)\n"
             (/ dt_g 1000000) gb_g)
     (gpu_free da) (gpu_free db) (gpu_free dc)
+    (free ha) (free hb) (free hc)
 
     ; =========================================================================
     ; Benchmark 5: Pinned Host DMA + 2-Stream Async Overlapped GPU Pipeline (128 MiB)
@@ -220,8 +316,10 @@
     (let cbytes (* celems 4))
     (let hin  (gpu_alloc_pinned (* chunks cbytes)))
     (let hout (gpu_alloc_pinned (* chunks cbytes)))
-    (store32 hin 10.0)
-    (store32 (+ hin (* (- (* chunks celems) 1) 4)) 10.0)
+    (set i 0)
+    (while (< i (* chunks celems))
+        (store32 (+ hin (* i 4)) (f32_from_int (% i 1009)))
+        (set i (+ i 1)))
     (let di0 (gpu_alloc cbytes)) (let do0 (gpu_alloc cbytes))
     (let di1 (gpu_alloc cbytes)) (let do1 (gpu_alloc cbytes))
     (let s0 (gpu_stream_create)) (let s1 (gpu_stream_create))
@@ -234,6 +332,7 @@
     (gpu_feq ps0 ysc 1 celems)
     (gpu_d2h_async hout do0 cbytes s0)
     (gpu_stream_sync s0)
+    (memset hout 0 (* chunks cbytes))
 
     (set t0 (now_ns))
     (let ch 0)
@@ -253,14 +352,13 @@
     (gpu_stream_sync s1)
     (let dt_p (- (now_ns) t0))
     (let gb_p (/ (* chunks (* cbytes 2)) dt_p))
-    ; Verify 10.0 * 1.15 + 12.0 = 23.5f (0x41BC0000)
-    (assert (== (load32 hout) 0x41BC0000))
-    (assert (== (load32 (+ hout (* (- (* chunks celems) 1) 4))) 0x41BC0000))
-    (printf "5. Pinned DMA + 2-Stream Async GPU Round-Trip (128 MiB): %ld us (~%ld GB/s end-to-end) [verified]\n"
+    (check_roundtrip hout (* chunks celems))
+    (printf "5. Pinned DMA + 2-Stream Async GPU Round-Trip (128 MiB): %ld us (~%ld GB/s end-to-end)\n"
             (/ dt_p 1000) gb_p)
 
     (gpu_set_stream 0)
     (gpu_stream_destroy s0) (gpu_stream_destroy s1)
     (gpu_free di0) (gpu_free do0) (gpu_free di1) (gpu_free do1)
     (gpu_free_pinned hin) (gpu_free_pinned hout)
+    (printf "All workload outputs verified.\n")
     (return 0))
