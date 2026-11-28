@@ -440,8 +440,20 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path) {
         dlen += (size_t)snprintf(decl + dlen, sizeof(decl) - dlen, "extern fn %s(", fname);
         if (ret_t && params_buf[0] != '\0' && strcmp(params_buf, "void") != 0) {
             int p_idx = 0;
-            char *tok = strtok(params_buf, ",");
-            while (tok && dlen < sizeof(decl)) {
+            char *cur = params_buf;
+            while (*cur && dlen < sizeof(decl)) {
+                /* Split on top-level commas only so function-pointer params stay intact */
+                int pdepth = 0;
+                char *q = cur;
+                while (*q) {
+                    if (*q == '(') pdepth++;
+                    else if (*q == ')' && pdepth > 0) pdepth--;
+                    else if (*q == ',' && pdepth == 0) break;
+                    q++;
+                }
+                char saved = *q;
+                *q = '\0';
+                char *tok = cur;
                 trim_ws(tok);
                 const char *sep = p_idx > 0 ? ", " : "";
                 if (strcmp(tok, "...") == 0) {
@@ -452,7 +464,8 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path) {
                     dlen += (size_t)snprintf(decl + dlen, sizeof(decl) - dlen, "%sa%d: %s", sep, p_idx, pt);
                 }
                 p_idx++;
-                tok = strtok(NULL, ",");
+                if (saved == '\0') break;
+                cur = q + 1;
             }
         }
         if (!ret_t) {
