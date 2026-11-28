@@ -53,6 +53,10 @@ typedef struct {
 
     uint32_t consts[2048];
     int const_count;
+
+    /* Emit vmovntps for f32 SoA stores. Only set while emitting the stream_store main loop that
+     * runs after a runtime check that every non-temporal output address is 32-byte aligned. */
+    bool nontemporal_stores;
 } CodeBuf;
 
 static uint32_t f32_bits(float f) {
@@ -72,6 +76,7 @@ static void cb_init(CodeBuf *cb) {
     cb->consts[CPOOL_POS_INF]   = f32_bits(FLT_MAX);
     cb->consts[CPOOL_NEG_INF]   = f32_bits(-FLT_MAX);
     cb->const_count = CPOOL_FIRST_LIT;
+    cb->nontemporal_stores = false;
 }
 
 static void cb_ensure(CodeBuf *cb, size_t extra) {
@@ -344,13 +349,73 @@ static void emit_vload_u16_f32(CodeBuf *cb, int dst, int base, int index, int32_
     }
 }
 
+static void emit_vbitop(CodeBuf *cb, uint8_t opcode, int dst, int src1, int src2, bool avx2);
+static void emit_vcmp(CodeBuf *cb, int dst, int src1, int src2, uint8_t pred, bool avx2);
+
+/* 8 consecutive copies of f in the pool, so it can be a 256-bit (or 128/32-bit) memory operand */
+static int add_const_splat8_f32(CodeBuf *cb, float f) {
+    uint32_t bits = f32_bits(f);
+    for (int i = CPOOL_ZERO; i + 7 < cb->const_count; i++) {
+        bool match = true;
+        for (int j = 0; j < 8 && match; j++) match = (cb->consts[i + j] == bits);
+        if (match) return i;
+    }
+    if (cb->const_count + 8 <= 2048) {
+        int idx = cb->const_count;
+        for (int j = 0; j < 8; j++) cb->consts[cb->const_count++] = bits;
+        return idx;
+    }
+    cb->oom = true;
+    return CPOOL_ZERO;
+}
+
+/* dst = src1 <op> [r11 + cidx*4]: packed ps (AVX2) or scalar ss */
+static void emit_vbinop_cpool(CodeBuf *cb, uint8_t opcode, int dst, int src1, int cidx, bool avx2) {
+    emit_vex3(cb, dst, 0, R11, 1, 0, src1, avx2 ? 1 : 0, avx2 ? 0 : 2);
+    emit8(cb, opcode);
+    emit_modrm_base_disp32(cb, dst, R11, cidx * 4);
+}
+
+/* vcvtps2dq dst, src (round to nearest-even under the default MXCSR); 128-bit form when !avx2 */
+static void emit_vcvtps2dq(CodeBuf *cb, int dst, int src, bool avx2) {
+    emit_vex3(cb, dst, 0, src, 1, 0, 0, avx2 ? 1 : 0, 1);
+    emit8(cb, 0x5B);
+    emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* vcvtdq2ps dst, src; 128-bit form when !avx2 */
+static void emit_vcvtdq2ps(CodeBuf *cb, int dst, int src, bool avx2) {
+    emit_vex3(cb, dst, 0, src, 1, 0, 0, avx2 ? 1 : 0, 0);
+    emit8(cb, 0x5B);
+    emit8(cb, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* dst = src with NaN -> 0 and clamped to the integer field type's range, still as f32 (dst != src).
+ * vcvtps2dq/vcvtss2si turn NaN and anything >= 2^31 into 0x80000000, which the later integer
+ * packs would then saturate the wrong way; clamping first matches the NEON fcvtn[su] stores. */
+static void emit_saturate_to_field_range(CodeBuf *cb, int dst, int src, LatScalarType ftype, bool avx2) {
+    float lo, hi;
+    lat_field_type_range(ftype, &lo, &hi);
+    emit_vcmp(cb, dst, src, src, 7 /* ORD_Q: all-ones unless NaN */, avx2);
+    emit_vbitop(cb, 0x54 /* vandps */, dst, dst, src, avx2);
+    emit_vbinop_cpool(cb, 0x5F /* vmaxps */, dst, dst, add_const_splat8_f32(cb, lo), avx2);
+    emit_vbinop_cpool(cb, 0x5D /* vminps */, dst, dst, add_const_splat8_f32(cb, hi), avx2);
+}
+
+/* eax = (int32)round(saturate(xmm_src)) for scalar narrowing stores (clobbers xmm15) */
+static void emit_scalar_saturating_cvt_eax(CodeBuf *cb, int src, LatScalarType ftype) {
+    emit_saturate_to_field_range(cb, 15, src, ftype, false);
+    /* vcvtss2si eax, xmm15 (VEX.LIG.F3.0F.W0 2D) */
+    emit_vex3(cb, RAX, 0, 15, 1, 0, 0, 0, 2);
+    emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (15 & 7)));
+}
+
 /* Saturating pack stores: f32 -> clamped u8 [0..255] or u16 [0..65535] (clobbers ymm15/rax/rcx) */
 static void emit_vstore_f32_u8(CodeBuf *cb, int base, int index, int32_t disp, int src, bool avx2) {
     if (avx2) {
-        /* 1. vcvtps2dq ymm15, ymm_src (VEX.256.66.0F.WIG 5B) */
-        emit_vex3(cb, 15, 0, src, 1, 0, 0, 1, 1);
-        emit8(cb, 0x5B);
-        emit8(cb, (uint8_t)(0xC0 | (7 << 3) | (src & 7)));
+        /* 1. ymm15 = int32(round(saturate(src))) */
+        emit_saturate_to_field_range(cb, 15, src, LAT_TYPE_U8, true);
+        emit_vcvtps2dq(cb, 15, 15, true);
         /* 2. vpackssdw ymm15, ymm15, ymm15 (VEX.256.66.0F.WIG 6B) -> signed i16 [-32768..32767] so vpackuswb saturates >=32768 to 255! */
         emit_vex3(cb, 15, 0, 15, 1, 0, 15, 1, 1);
         emit8(cb, 0x6B); emit8(cb, 0xFF);
@@ -365,26 +430,20 @@ static void emit_vstore_f32_u8(CodeBuf *cb, int base, int index, int32_t disp, i
         emit8(cb, 0xD6);
         emit_modrm_sib_disp32(cb, 15, base, index, 0, disp);
     } else {
-        /* lea rcx, [base + index*1 + disp]; vcvtss2si eax, xmm_src; clamp [0, 255]; mov [rcx], al */
+        /* lea rcx, [base + index*1 + disp]; eax = saturating cvt(src); mov [rcx], al */
         emit_rex(cb, 1, 0, index >> 3, base >> 3);
         emit8(cb, 0x8D);
         emit_modrm_sib_disp32(cb, RCX, base, index, 0, disp);
-        emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
-        emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
-        emit8(cb, 0x85); emit8(cb, 0xC0);                   /* test eax, eax */
-        emit8(cb, 0x79); emit8(cb, 0x02);                   /* jns +2 */
-        emit8(cb, 0x31); emit8(cb, 0xC0);                   /* xor eax, eax */
-        emit8(cb, 0x3D); emit32(cb, 255);                   /* cmp eax, 255 */
-        emit8(cb, 0x7E); emit8(cb, 0x05);                   /* jle +5 */
-        emit8(cb, 0xB8); emit32(cb, 255);                   /* mov eax, 255 */
+        emit_scalar_saturating_cvt_eax(cb, src, LAT_TYPE_U8);
         emit8(cb, 0x88); emit8(cb, 0x01);                   /* mov byte [rcx], al */
     }
 }
 
 static void emit_vstore_f32_u16(CodeBuf *cb, int base, int index, int32_t disp, int src, bool avx2) {
     if (avx2) {
-        emit_vex3(cb, 15, 0, src, 1, 0, 0, 1, 1);
-        emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (7 << 3) | (src & 7)));
+        /* ymm15 = int32(round(saturate(src))); vpackusdw ymm15, ymm15, ymm15; vpermq 0xD8 */
+        emit_saturate_to_field_range(cb, 15, src, LAT_TYPE_U16, true);
+        emit_vcvtps2dq(cb, 15, 15, true);
         emit_vex3(cb, 15, 0, 15, 2, 0, 15, 1, 1);
         emit8(cb, 0x2B); emit8(cb, 0xFF);
         emit_vex3(cb, 15, 0, 15, 3, 1, 0, 1, 1);
@@ -397,14 +456,7 @@ static void emit_vstore_f32_u16(CodeBuf *cb, int base, int index, int32_t disp, 
         emit_rex(cb, 1, 0, index >> 3, base >> 3);
         emit8(cb, 0x8D);
         emit_modrm_sib_disp32(cb, RCX, base, index, 1, disp);
-        emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
-        emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
-        emit8(cb, 0x85); emit8(cb, 0xC0);
-        emit8(cb, 0x79); emit8(cb, 0x02);
-        emit8(cb, 0x31); emit8(cb, 0xC0);
-        emit8(cb, 0x3D); emit32(cb, 65535);
-        emit8(cb, 0x7E); emit8(cb, 0x05);
-        emit8(cb, 0xB8); emit32(cb, 65535);
+        emit_scalar_saturating_cvt_eax(cb, src, LAT_TYPE_U16);
         emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01);  /* mov word [rcx], ax */
     }
 }
@@ -447,9 +499,9 @@ static void emit_vload_i32_f32(CodeBuf *cb, int dst, int base, int index, int32_
 
 static void emit_vstore_f32_i16(CodeBuf *cb, int base, int index, int32_t disp, int src, bool avx2) {
     if (avx2) {
-        /* vcvtps2dq ymm15, src; vpackssdw ymm15, ymm15, ymm15; vpermq 0xD8; vmovdqu [mem], xmm15 */
-        emit_vex3(cb, 15, 0, src, 1, 0, 0, 1, 1);
-        emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (7 << 3) | (src & 7)));
+        /* ymm15 = int32(round(saturate(src))); vpackssdw ymm15, ymm15, ymm15; vpermq 0xD8; vmovdqu [mem], xmm15 */
+        emit_saturate_to_field_range(cb, 15, src, LAT_TYPE_I16, true);
+        emit_vcvtps2dq(cb, 15, 15, true);
         emit_vex3(cb, 15, 0, 15, 1, 0, 15, 1, 1);
         emit8(cb, 0x6B); emit8(cb, 0xFF);
         emit_vex3(cb, 15, 0, 15, 3, 1, 0, 1, 1);
@@ -461,22 +513,15 @@ static void emit_vstore_f32_i16(CodeBuf *cb, int base, int index, int32_t disp, 
         emit_rex(cb, 1, 0, index >> 3, base >> 3);
         emit8(cb, 0x8D);
         emit_modrm_sib_disp32(cb, RCX, base, index, 1, disp);
-        emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
-        emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
-        emit8(cb, 0x3D); emit32(cb, (uint32_t)-32768);
-        emit8(cb, 0x7D); emit8(cb, 0x05); /* jge +5 */
-        emit8(cb, 0xB8); emit32(cb, (uint32_t)-32768);
-        emit8(cb, 0x3D); emit32(cb, 32767);
-        emit8(cb, 0x7E); emit8(cb, 0x05); /* jle +5 */
-        emit8(cb, 0xB8); emit32(cb, 32767);
-        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01);
+        emit_scalar_saturating_cvt_eax(cb, src, LAT_TYPE_I16);
+        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01);  /* mov word [rcx], ax */
     }
 }
 
 static void emit_vstore_f32_i32(CodeBuf *cb, int base, int index, int32_t disp, int src, bool avx2) {
     if (avx2) {
-        emit_vex3(cb, 15, 0, src, 1, 0, 0, 1, 1);
-        emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (7 << 3) | (src & 7)));
+        emit_saturate_to_field_range(cb, 15, src, LAT_TYPE_I32, true);
+        emit_vcvtps2dq(cb, 15, 15, true);
         /* vmovdqu ymmword [base + index*4 + disp], ymm15 (VEX.256.F3.0F.WIG 7F) */
         emit_vex3(cb, 15, index, base, 1, 0, 0, 1, 2);
         emit8(cb, 0x7F);
@@ -485,9 +530,8 @@ static void emit_vstore_f32_i32(CodeBuf *cb, int base, int index, int32_t disp, 
         emit_rex(cb, 1, 0, index >> 3, base >> 3);
         emit8(cb, 0x8D);
         emit_modrm_sib_disp32(cb, RCX, base, index, 2, disp);
-        emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
-        emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
-        emit8(cb, 0x89); emit8(cb, 0x01);
+        emit_scalar_saturating_cvt_eax(cb, src, LAT_TYPE_I32);
+        emit8(cb, 0x89); emit8(cb, 0x01);                   /* mov dword [rcx], eax */
     }
 }
 
@@ -828,20 +872,10 @@ static void emit_scalar_store_byte_idx(CodeBuf *cb, int base, int index, int32_t
     emit_rex(cb, 1, 0, index >> 3, base >> 3);
     emit8(cb, 0x8D);
     emit_modrm_sib_disp32(cb, RCX, base, index, 0, disp);
-    /* vcvtss2si eax, xmm_src */
-    emit_vex3(cb, RAX, 0, src, 1, 0, 0, 0, 2);
-    emit8(cb, 0x2D); emit8(cb, (uint8_t)(0xC0 | (src & 7)));
+    emit_scalar_saturating_cvt_eax(cb, src, ftype);
     if (ftype == LAT_TYPE_U8) {
-        emit8(cb, 0x85); emit8(cb, 0xC0); emit8(cb, 0x79); emit8(cb, 0x02); emit8(cb, 0x31); emit8(cb, 0xC0);
-        emit8(cb, 0x3D); emit32(cb, 255); emit8(cb, 0x7E); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, 255);
         emit8(cb, 0x88); emit8(cb, 0x01); /* mov byte [rcx], al */
-    } else if (ftype == LAT_TYPE_U16) {
-        emit8(cb, 0x85); emit8(cb, 0xC0); emit8(cb, 0x79); emit8(cb, 0x02); emit8(cb, 0x31); emit8(cb, 0xC0);
-        emit8(cb, 0x3D); emit32(cb, 65535); emit8(cb, 0x7E); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, 65535);
-        emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01); /* mov word [rcx], ax */
-    } else if (ftype == LAT_TYPE_I16) {
-        emit8(cb, 0x3D); emit32(cb, (uint32_t)-32768); emit8(cb, 0x7D); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, (uint32_t)-32768);
-        emit8(cb, 0x3D); emit32(cb, 32767); emit8(cb, 0x7E); emit8(cb, 0x05); emit8(cb, 0xB8); emit32(cb, 32767);
+    } else if (ftype == LAT_TYPE_U16 || ftype == LAT_TYPE_I16) {
         emit8(cb, 0x66); emit8(cb, 0x89); emit8(cb, 0x01); /* mov word [rcx], ax */
     } else {
         emit8(cb, 0x89); emit8(cb, 0x01); /* mov dword [rcx], eax */
@@ -1032,11 +1066,11 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                         int mask = load_operand(cb, low, low->where_inst, bank_off, 15, lane, avx2);
                         emit_vload_sib_disp32(cb, 14, base, RBX, 2, disp, avx2);
                         emit_blend_val(cb, low, in->arg2, bank_off, mask, lane, avx2);
-                        if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RBX, 2, disp, 14);
+                        if (cb->nontemporal_stores && avx2) emit_vstore_nt_sib_disp32(cb, base, RBX, 2, disp, 14);
                         else emit_vstore_sib_disp32(cb, base, RBX, 2, disp, 14, avx2);
                     } else {
                         int val = load_operand(cb, low, in->arg2, bank_off, 14, lane, avx2);
-                        if (pl->stream_store && avx2) emit_vstore_nt_sib_disp32(cb, base, RBX, 2, disp, val);
+                        if (cb->nontemporal_stores && avx2) emit_vstore_nt_sib_disp32(cb, base, RBX, 2, disp, val);
                         else emit_vstore_sib_disp32(cb, base, RBX, 2, disp, val, avx2);
                     }
                 }
@@ -1102,8 +1136,9 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                     }
                     int c_slo = add_const_128(cb, slo), c_klo = add_const_128(cb, klo);
                     int c_shi = add_const_128(cb, shi), c_khi = add_const_128(cb, khi);
-                    /* Pack val (f32x8) -> 8 clamped u8s in low 64 bits of xmm14 (vpackssdw -> vpackuswb) */
-                    emit_vex3(cb, 14, 0, val, 1, 0, 0, 1, 1); emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (6 << 3) | (val & 7)));
+                    /* Pack val (f32x8) -> 8 clamped u8s in low 64 bits of xmm14 (saturate, vpackssdw -> vpackuswb) */
+                    emit_saturate_to_field_range(cb, 15, val, LAT_TYPE_U8, true);
+                    emit_vcvtps2dq(cb, 14, 15, true);
                     emit_vex3(cb, 14, 0, 14, 1, 0, 14, 1, 1); emit8(cb, 0x6B); emit8(cb, 0xF6);
                     emit_vpermq_256(cb, 14, 14, 0xD8);
                     emit_vex3(cb, 14, 0, 14, 1, 0, 14, 0, 1); emit8(cb, 0x67); emit8(cb, 0xF6);
@@ -1127,9 +1162,9 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
                 } else if (avx2 && ftype == LAT_TYPE_U8 && nfields == 4) {
                     /* Vectorized 4-channel u8 AoS (RGBA8) store: clamp u8 + vpand/vpor */
                     int32_t disp = lane * 32;
-                    /* vcvtps2dq ymm14, val */
-                    emit_vex3(cb, 14, 0, val, 1, 0, 0, 1, 1);
-                    emit8(cb, 0x5B); emit8(cb, (uint8_t)(0xC0 | (6 << 3) | (val & 7)));
+                    /* ymm14 = int32(round(saturate(val))) */
+                    emit_saturate_to_field_range(cb, 15, val, LAT_TYPE_U8, true);
+                    emit_vcvtps2dq(cb, 14, 15, true);
                     /* vpackssdw ymm14, ymm14, ymm14 (signed i16 so vpackuswb saturates >=32768 to 255!) */
                     emit_vex3(cb, 14, 0, 14, 1, 0, 14, 1, 1);
                     emit8(cb, 0x6B); emit8(cb, 0xF6);
@@ -1231,6 +1266,16 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
         case LAT_OP_SQRT: {
             int s1 = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
             emit_vsqrt(cb, dst, s1, avx2);
+            store_result(cb, low, i, dst, lane, avx2);
+            break;
+        }
+        case LAT_OP_ROUND_SAT: {
+            /* Same saturate + round-to-nearest-even as the narrowing store, then back to f32 */
+            int s1 = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
+            int work = (dst == s1) ? 15 : dst;
+            emit_saturate_to_field_range(cb, work, s1, (LatScalarType)in->arg1, avx2);
+            emit_vcvtps2dq(cb, work, work, avx2);
+            emit_vcvtdq2ps(cb, dst, work, avx2);
             store_result(cb, low, i, dst, lane, avx2);
             break;
         }
@@ -1683,6 +1728,17 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
     }
     int bs = pl->block_size; /* 4 or 8 */
     bool is8 = (bs == 8);
+    /* Field index == row index; sema guarantees one f32 table with <= bs fields */
+    uint32_t stored_rows = 0;
+    for (int i = 0; i < low->inst_count; i++) {
+        const LatInst *in = &low->insts[i];
+        if (in->dead || (in->op != LAT_OP_LOAD_FIELD && in->op != LAT_OP_STORE_FIELD)) continue;
+        if (in->arg1 >= bs) {
+            fprintf(stderr, "x64 block error: field %d is outside the %dx%d block\n", in->arg1, bs, bs);
+            return false;
+        }
+        if (in->op == LAT_OP_STORE_FIELD) stored_rows |= 1u << in->arg1;
+    }
 
     CodeBuf cb;
     cb_init(&cb);
@@ -1719,6 +1775,25 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
         } else if (in->op == LAT_OP_CONST_F32) {
             int cidx = add_const_f32(&cb, in->imm_f32);
             emit_vbroadcast_or_vmovss(&cb, reg, R11, cidx * 4, true);
+        }
+    }
+
+    /* The transpose reads all bs rows from the stack buffer. Rows the kernel does not store keep
+     * their src value (as an in-place kernel leaves unwritten fields untouched), so copy them in
+     * first instead of transposing stale stack bytes into dst. */
+    if (pl->transpose) {
+        for (int r = 0; r < bs; r++) {
+            if (stored_rows & (1u << r)) continue;
+            if (r == 0) emit_xor_rr32(&cb, RAX, RAX);
+            else if (r == 1) emit_mov_rr(&cb, RAX, RBX);
+            else emit_imul_rri32(&cb, RAX, RBX, r);
+            /* vmovups ymm14/xmm14, [r12 + rax]; vmovups [rsp + r*32], ymm14/xmm14 */
+            emit_vex3(&cb, 14, RAX, R12, 1, 0, 0, is8 ? 1 : 0, 0);
+            emit8(&cb, 0x10);
+            emit_modrm_sib_disp32(&cb, 14, R12, RAX, 0, 0);
+            emit_vex3(&cb, 14, 0, RSP, 1, 0, 0, is8 ? 1 : 0, 0);
+            emit8(&cb, 0x11);
+            emit_modrm_base_disp32(&cb, 14, RSP, r * 32);
         }
     }
 
@@ -1836,6 +1911,65 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
     return true;
 }
 
+/* Main vector loop over rbx < r15 (one or `unroll` interleaved register banks per iteration) */
+static void emit_main_loop(CodeBuf *cb, const LatLowered *low, bool interleave, int unroll,
+                           int vec_width, int body_regs, bool avx2) {
+    size_t loop_top = cb->len;
+    if (interleave) {
+        for (int i = 0; i < low->inst_count; i++) {
+            for (int lane = 0; lane < unroll; lane++) {
+                emit_single_inst(cb, low, i, lane, vec_width, lane * body_regs, avx2);
+            }
+        }
+    } else {
+        for (int lane = 0; lane < unroll; lane++) {
+            for (int i = 0; i < low->inst_count; i++) {
+                emit_single_inst(cb, low, i, lane, vec_width, 0, avx2);
+            }
+        }
+    }
+    emit_add_ri32(cb, RBX, vec_width * unroll);
+    emit_cmp_rr(cb, RBX, R15);
+    emit_jl_target(cb, loop_top);
+}
+
+/* stream_store only affects f32 SoA stores (narrow and AoS stores go through other paths) */
+static bool is_nontemporal_store(const LatLowered *low, const LatInst *in) {
+    if (in->dead || in->op != LAT_OP_STORE_FIELD) return false;
+    const LatKernel *k = &low->mod->kernels[low->kernel_idx];
+    const LatPlan *pl = &low->mod->plans[low->plan_idx];
+    LatScalarType ftype = low->mod->tables[k->params[in->arg0].table_idx].fields[in->arg1].type;
+    return pl->layouts[in->arg0] == LAT_LAYOUT_SOA && ftype == LAT_TYPE_F32;
+}
+
+static bool has_nontemporal_stores(const LatLowered *low) {
+    for (int i = 0; i < low->inst_count; i++) {
+        if (is_nontemporal_store(low, &low->insts[i])) return true;
+    }
+    return false;
+}
+
+/* Tests (rbx*4 | every non-temporal output base) & 31 and emits a jnz; returns its rel32 offset.
+ * Clobbers rax and rcx. */
+static size_t emit_nontemporal_alignment_check(CodeBuf *cb, const LatLowered *low) {
+    emit_mov_rr(cb, RCX, RBX);
+    emit8(cb, 0x48); emit8(cb, 0xC1); emit8(cb, 0xE1); emit8(cb, 0x02); /* shl rcx, 2 */
+    for (int i = 0; i < low->inst_count; i++) {
+        const LatInst *in = &low->insts[i];
+        if (!is_nontemporal_store(low, in)) continue;
+        int base = get_stream_base_gpr(cb, low, low->table_stream_base[in->arg0] + in->arg1);
+        /* or rcx, base (REX.W 09 /r) */
+        emit_rex(cb, 1, base >> 3, 0, RCX >> 3);
+        emit8(cb, 0x09);
+        emit8(cb, (uint8_t)(0xC0 | ((base & 7) << 3) | (RCX & 7)));
+    }
+    emit8(cb, 0xF7); emit8(cb, 0xC1); emit32(cb, 31); /* test ecx, 31 */
+    emit8(cb, 0x0F); emit8(cb, 0x85);                 /* jnz rel32 */
+    size_t off = cb->len;
+    emit32(cb, 0);
+    return off;
+}
+
 bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from_r8) {
     if (low->mod->plans[low->plan_idx].block_size > 0) {
         return lat_compile_x64_block(low, out);
@@ -1926,23 +2060,24 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     emit_cmp_rr(&cb, RBX, R15);
     size_t skip_main_jge = emit_jge_rel32(&cb);
 
-    size_t main_loop_top = cb.len;
-    if (interleave) {
-        for (int i = 0; i < low->inst_count; i++) {
-            for (int lane = 0; lane < unroll; lane++) {
-                emit_single_inst(&cb, low, i, lane, vec_width, lane * body_regs, avx2);
-            }
-        }
-    } else {
-        for (int lane = 0; lane < unroll; lane++) {
-            for (int i = 0; i < low->inst_count; i++) {
-                emit_single_inst(&cb, low, i, lane, vec_width, 0, avx2);
-            }
-        }
+    /* stream_store: vmovntps faults on addresses that are not 32-byte aligned, so the
+     * non-temporal copy of the main loop only runs when every non-temporal output is aligned at
+     * the start index (each iteration advances by a multiple of 32 bytes, so it stays aligned);
+     * otherwise control falls through to the regular copy with vmovups. */
+    bool use_nontemporal = pl->stream_store && avx2 && has_nontemporal_stores(low);
+    size_t nontemporal_done_jmp = 0;
+    if (use_nontemporal) {
+        size_t unaligned_jnz = emit_nontemporal_alignment_check(&cb, low);
+        cb.nontemporal_stores = true;
+        emit_main_loop(&cb, low, interleave, unroll, vec_width, body_regs, avx2);
+        cb.nontemporal_stores = false;
+        nontemporal_done_jmp = emit_jmp_rel32(&cb);
+        patch32(&cb, unaligned_jnz, (int32_t)((int64_t)cb.len - (int64_t)(unaligned_jnz + 4)));
     }
-    emit_add_ri32(&cb, RBX, step);
-    emit_cmp_rr(&cb, RBX, R15);
-    emit_jl_target(&cb, main_loop_top);
+    emit_main_loop(&cb, low, interleave, unroll, vec_width, body_regs, avx2);
+    if (use_nontemporal) {
+        patch32(&cb, nontemporal_done_jmp, (int32_t)((int64_t)cb.len - (int64_t)(nontemporal_done_jmp + 4)));
+    }
 
     patch32(&cb, skip_main_jge, (int32_t)((int64_t)cb.len - (int64_t)(skip_main_jge + 4)));
 

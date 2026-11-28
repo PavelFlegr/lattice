@@ -63,6 +63,8 @@ typedef struct {
     LatModule *mod;
 } Parser;
 
+enum { LAT_MIN_STENCIL_OFFSET = -32768, LAT_MAX_STENCIL_OFFSET = 32767 };
+
 static void copy_name(char dst[LAT_MAX_NAME], const char *src) {
     size_t len = strlen(src);
     if (len >= LAT_MAX_NAME) len = LAT_MAX_NAME - 1;
@@ -275,6 +277,28 @@ static int32_t emit_inst(Parser *p, LatKernel *k, LatOp op,
     return idx;
 }
 
+/* Parses one signed integer stencil offset of `[dx, dy]`. Offsets are stored as int16_t, so
+ * anything fractional or outside that range is rejected instead of silently truncated. */
+static bool parse_stencil_offset(Parser *p, const char *axis, int16_t *out) {
+    int line = p->cur.line;
+    double sign = 1.0;
+    if (p->cur.kind == TOK_MINUS) { sign = -1.0; next_token(p); }
+    else if (p->cur.kind == TOK_PLUS) { next_token(p); }
+    if (p->cur.kind != TOK_NUMBER) {
+        lat_add_diag(p->mod, line, 1, "expected integer %s offset in 2D stencil [dx, dy]", axis);
+        return false;
+    }
+    double v = sign * p->cur.num_val;
+    if (v < LAT_MIN_STENCIL_OFFSET || v > LAT_MAX_STENCIL_OFFSET || v != (double)(int)v) {
+        lat_add_diag(p->mod, line, 1, "stencil %s offset %g must be an integer in [%d, %d]",
+                     axis, v, LAT_MIN_STENCIL_OFFSET, LAT_MAX_STENCIL_OFFSET);
+        return false;
+    }
+    next_token(p);
+    *out = (int16_t)v;
+    return true;
+}
+
 static int32_t parse_expr(Parser *p, LatKernel *k, LocalScope *scope);
 
 static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
@@ -356,28 +380,13 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
             int32_t ld = emit_inst(p, k, LAT_OP_LOAD_FIELD, pidx, fidx, 0, 0.0f, line);
             if (ld >= 0 && p->cur.kind == TOK_LBRACK) {
                 next_token(p);
-                int sign_x = 1;
-                if (p->cur.kind == TOK_MINUS) { sign_x = -1; next_token(p); }
-                else if (p->cur.kind == TOK_PLUS) { next_token(p); }
-                if (p->cur.kind != TOK_NUMBER) {
-                    lat_add_diag(p->mod, line, 1, "expected integer dx offset in 2D stencil [dx, dy]");
-                    return -1;
-                }
-                int dx = sign_x * (int)p->cur.num_val;
-                next_token(p);
+                int16_t dx, dy;
+                if (!parse_stencil_offset(p, "dx", &dx)) return -1;
                 if (!expect_tok(p, TOK_COMMA, "','")) return -1;
-                int sign_y = 1;
-                if (p->cur.kind == TOK_MINUS) { sign_y = -1; next_token(p); }
-                else if (p->cur.kind == TOK_PLUS) { next_token(p); }
-                if (p->cur.kind != TOK_NUMBER) {
-                    lat_add_diag(p->mod, line, 1, "expected integer dy offset in 2D stencil [dx, dy]");
-                    return -1;
-                }
-                int dy = sign_y * (int)p->cur.num_val;
-                next_token(p);
+                if (!parse_stencil_offset(p, "dy", &dy)) return -1;
                 if (!expect_tok(p, TOK_RBRACK, "']'")) return -1;
-                k->insts[ld].off_x = (int16_t)dx;
-                k->insts[ld].off_y = (int16_t)dy;
+                k->insts[ld].off_x = dx;
+                k->insts[ld].off_y = dy;
                 k->is_2d = true;
             }
             return ld;
@@ -555,26 +564,24 @@ static bool parse_require(Parser *p, LatKernel *k) {
     return false;
 }
 
-static bool parse_kernel(Parser *p) {
-    if (p->mod->kernel_count >= LAT_MAX_KERNELS) {
-        lat_add_diag(p->mod, p->cur.line, 1, "too many kernels");
-        return false;
-    }
-    LatKernel *k = &p->mod->kernels[p->mod->kernel_count++];
-    memset(k, 0, sizeof(*k));
-    k->line = p->cur.line;
-    k->where_inst = -1;
-    if (!expect_ident(p, k->name, "kernel name")) return false;
-    if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
-
+/* Parses `name: table T | reduce sum|min|max | f32, ...` up to (not including) ')'.
+ * Shared by kernels and pipelines so both validate parameters identically. */
+static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
     while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
         if (k->param_count >= LAT_MAX_PARAMS) {
-            lat_add_diag(p->mod, p->cur.line, 1, "too many kernel params");
+            lat_add_diag(p->mod, p->cur.line, 1, "too many %s params (max %d)", owner_kind, LAT_MAX_PARAMS);
             return false;
         }
-        LatParam *pm = &k->params[k->param_count++];
+        int line = p->cur.line;
+        LatParam *pm = &k->params[k->param_count];
         memset(pm, 0, sizeof(*pm));
         if (!expect_ident(p, pm->name, "param name")) return false;
+        if (find_param(k, pm->name) >= 0) {
+            lat_add_diag(p->mod, line, 1, "duplicate parameter name '%s' in %s '%s'",
+                         pm->name, owner_kind, k->name);
+            return false;
+        }
+        k->param_count++;
         if (!expect_tok(p, TOK_COLON, "':'")) return false;
         if (accept_kw(p, "table")) {
             char tname[LAT_MAX_NAME];
@@ -591,7 +598,8 @@ static bool parse_kernel(Parser *p) {
             char rop[LAT_MAX_NAME];
             if (!expect_ident(p, rop, "reduce op (sum|min|max)")) return false;
             if (k->reduce_param_count >= LAT_MAX_REDUCTIONS) {
-                lat_add_diag(p->mod, p->cur.line, 1, "too many reduction outputs");
+                lat_add_diag(p->mod, p->cur.line, 1, "%s '%s' exceeds max reduction parameters (%d)",
+                             owner_kind, k->name, LAT_MAX_REDUCTIONS);
                 return false;
             }
             pm->kind = LAT_PARAM_REDUCE;
@@ -615,6 +623,41 @@ static bool parse_kernel(Parser *p) {
         }
         if (p->cur.kind == TOK_COMMA) next_token(p);
     }
+    return true;
+}
+
+/* A kernel makes one pass over all elements, so reading a field at a neighbour offset while also
+ * writing that field makes the result depend on traversal order, vector width and thread slicing
+ * (the neighbour may or may not have been overwritten yet). Require a separate output field. */
+static bool check_no_inplace_stencil(Parser *p, const LatKernel *k, const char *owner_kind) {
+    for (int i = 0; i < k->inst_count; i++) {
+        const LatInst *in = &k->insts[i];
+        if (in->op != LAT_OP_LOAD_FIELD || (in->off_x == 0 && in->off_y == 0)) continue;
+        if (!(k->writes_mask[in->arg0] & (1u << in->arg1))) continue;
+        const LatParam *pm = &k->params[in->arg0];
+        lat_add_diag(p->mod, in->line, 1,
+                     "%s '%s' reads '%s.%s' at stencil offset [%d,%d] and also writes it in place; "
+                     "write the result to a separate field",
+                     owner_kind, k->name, pm->name, p->mod->tables[pm->table_idx].fields[in->arg1].name,
+                     in->off_x, in->off_y);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_kernel(Parser *p) {
+    if (p->mod->kernel_count >= LAT_MAX_KERNELS) {
+        lat_add_diag(p->mod, p->cur.line, 1, "too many kernels");
+        return false;
+    }
+    LatKernel *k = &p->mod->kernels[p->mod->kernel_count++];
+    memset(k, 0, sizeof(*k));
+    k->line = p->cur.line;
+    k->where_inst = -1;
+    if (!expect_ident(p, k->name, "kernel name")) return false;
+    if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+
+    if (!parse_param_list(p, k, "kernel")) return false;
     if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
     if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
 
@@ -741,7 +784,8 @@ static bool parse_kernel(Parser *p) {
             if (emit_inst(p, k, LAT_OP_STORE_FIELD, pidx, fidx, rhs, 0.0f, line) < 0) return false;
         }
     }
-    return expect_tok(p, TOK_RBRACE, "'}'");
+    if (!expect_tok(p, TOK_RBRACE, "'}'")) return false;
+    return check_no_inplace_stencil(p, k, "kernel");
 }
 
 static bool parse_plan(Parser *p) {
@@ -920,6 +964,46 @@ static bool parse_plan(Parser *p) {
     return expect_tok(p, TOK_RBRACE, "'}'");
 }
 
+/* Store-to-load forwarding state while fusing pipeline stages, per (table param, field) */
+typedef struct {
+    int32_t value[LAT_MAX_PARAMS][LAT_MAX_FIELDS];       /* SSA value a later load sees, or -1 */
+    int32_t store[LAT_MAX_PARAMS][LAT_MAX_FIELDS];       /* last published store inst, or -1 */
+    bool needs_narrowing[LAT_MAX_PARAMS][LAT_MAX_FIELDS]; /* value is a raw f32 stored to a non-f32 field */
+} ForwardState;
+
+typedef struct {
+    int table_param;
+    int field;
+    int32_t value_inst;
+    int32_t store_inst;
+} PendingStore;
+
+/* Makes a finished stage's stores visible to the stages after it. */
+static void publish_stage_stores(const Parser *p, const LatKernel *k, ForwardState *fw,
+                                 const PendingStore *pending, int count) {
+    for (int s = 0; s < count; s++) {
+        const PendingStore *ps = &pending[s];
+        LatScalarType ftype = p->mod->tables[k->params[ps->table_param].table_idx].fields[ps->field].type;
+        fw->value[ps->table_param][ps->field] = ps->value_inst;
+        fw->store[ps->table_param][ps->field] = ps->store_inst;
+        fw->needs_narrowing[ps->table_param][ps->field] = (ftype != LAT_TYPE_F32);
+    }
+}
+
+/* The value a load of (tp, f) sees after earlier stages stored it. A store to a non-f32 field
+ * rounds and saturates the value in memory, so the forwarded value must too. The ROUND_SAT is
+ * emitted on first use only, so narrow outputs that are never re-read cost nothing. */
+static int32_t forwarded_value(Parser *p, LatKernel *k, ForwardState *fw, int tp, int f, int line) {
+    if (fw->needs_narrowing[tp][f]) {
+        LatScalarType ftype = p->mod->tables[k->params[tp].table_idx].fields[f].type;
+        int32_t narrowed = emit_inst(p, k, LAT_OP_ROUND_SAT, fw->value[tp][f], (int32_t)ftype, 0, 0.0f, line);
+        if (narrowed < 0) return -1;
+        fw->value[tp][f] = narrowed;
+        fw->needs_narrowing[tp][f] = false;
+    }
+    return fw->value[tp][f];
+}
+
 /*
  * Multi-Stage Kernel Fusion: `pipeline name(params...) { stage1(...) stage2(...) }`
  * Fuses all stage kernels into ONE single LatKernel with automatic Store-to-Load
@@ -937,56 +1021,15 @@ static bool parse_pipeline(Parser *p) {
     if (!expect_ident(p, k->name, "pipeline name")) return false;
     if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
 
-    while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
-        if (k->param_count >= LAT_MAX_PARAMS) {
-            lat_add_diag(p->mod, p->cur.line, 1, "too many pipeline params");
-            return false;
-        }
-        LatParam *pm = &k->params[k->param_count++];
-        memset(pm, 0, sizeof(*pm));
-        if (!expect_ident(p, pm->name, "param name")) return false;
-        if (!expect_tok(p, TOK_COLON, "':'")) return false;
-        if (accept_kw(p, "table")) {
-            char tname[LAT_MAX_NAME];
-            if (!expect_ident(p, tname, "table type name")) return false;
-            int tidx = lat_find_table(p->mod, tname);
-            if (tidx < 0) { lat_add_diag(p->mod, p->cur.line, 1, "unknown table '%s'", tname); return false; }
-            pm->kind = LAT_PARAM_TABLE;
-            pm->table_idx = tidx;
-            k->table_param_count++;
-        } else if (accept_kw(p, "reduce")) {
-            if (k->reduce_param_count >= LAT_MAX_REDUCTIONS) {
-                lat_add_diag(p->mod, p->cur.line, 1, "pipeline '%s' exceeds max reduction parameters (%d)",
-                             k->name, LAT_MAX_REDUCTIONS);
-                return false;
-            }
-            char rop[LAT_MAX_NAME];
-            if (!expect_ident(p, rop, "reduce op")) return false;
-            pm->kind = LAT_PARAM_REDUCE;
-            pm->reduce_slot = k->reduce_param_count++;
-            pm->reduce_op = (strcmp(rop, "min") == 0) ? LAT_RED_MIN :
-                            (strcmp(rop, "max") == 0) ? LAT_RED_MAX : LAT_RED_SUM;
-        } else {
-            char tname[LAT_MAX_NAME];
-            if (!expect_ident(p, tname, "param type")) return false;
-            pm->kind = LAT_PARAM_SCALAR;
-            pm->scalar_slot = k->scalar_param_count++;
-        }
-        if (p->cur.kind == TOK_COMMA) next_token(p);
-    }
+    if (!parse_param_list(p, k, "pipeline")) return false;
     if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
     if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
 
-    int32_t latest_val[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
-    int32_t latest_store[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
-    for (int i = 0; i < LAT_MAX_PARAMS; i++) {
-        for (int j = 0; j < LAT_MAX_FIELDS; j++) {
-            latest_val[i][j] = -1;
-            latest_store[i][j] = -1;
-        }
-    }
+    ForwardState fw;
+    memset(&fw, 0, sizeof(fw));
+    memset(fw.value, 0xFF, sizeof(fw.value)); /* -1: not yet loaded or stored */
+    memset(fw.store, 0xFF, sizeof(fw.store));
 
-    int stage_idx = 0;
     while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
         int line = p->cur.line;
         char sname[LAT_MAX_NAME];
@@ -997,15 +1040,15 @@ static bool parse_pipeline(Parser *p) {
             return false;
         }
         const LatKernel *sk = &p->mod->kernels[sk_idx];
-        if ((sk->where_inst >= 0 && stage_idx > 0) || (k->where_inst >= 0 && stage_idx > 0)) {
+        /* One fused mask would wrongly gate the other stages' unconditional stores */
+        if ((sk->where_inst >= 0 || k->where_inst >= 0) && k->stage_count > 0) {
             lat_add_diag(p->mod, line, 1,
                          "pipeline '%s': fusing multiple stages with 'where' predicates is not supported",
                          k->name);
             return false;
         }
-        stage_idx++;
         if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
-        int arg_map[LAT_MAX_PARAMS];
+        int arg_map[LAT_MAX_PARAMS] = {0};
         int nargs = 0;
         while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
             char aname[LAT_MAX_NAME];
@@ -1043,22 +1086,36 @@ static bool parse_pipeline(Parser *p) {
             }
         }
 
-        /* Inline & fuse stage instructions with Store-to-Load forwarding! */
+        if (k->stage_count >= LAT_MAX_STAGES) {
+            lat_add_diag(p->mod, line, 1, "pipeline '%s' has too many stages (max %d)", k->name, LAT_MAX_STAGES);
+            return false;
+        }
+        LatPipelineStage *stage = &k->stages[k->stage_count++];
+        stage->kernel_idx = sk_idx;
+        memcpy(stage->arg_map, arg_map, sizeof(arg_map));
+
+        /* Inline & fuse stage instructions with store-to-load forwarding. Loads inside a stage must
+         * see the values from before the stage (as in a standalone kernel, where sema sinks stores
+         * below loads), so this stage's stores are only published to later stages after its last
+         * instruction. */
+        PendingStore pending[LAT_MAX_INSTS];
+        int pending_count = 0;
         int32_t imap[LAT_MAX_INSTS];
         for (int i = 0; i < sk->inst_count; i++) {
             const LatInst *in = &sk->insts[i];
             if (in->op == LAT_OP_LOAD_FIELD) {
                 int tp = arg_map[in->arg0];
                 int f = in->arg1;
-                if ((in->off_x != 0 || in->off_y != 0) && latest_store[tp][f] >= 0) {
+                if ((in->off_x != 0 || in->off_y != 0) && fw.store[tp][f] >= 0) {
                     lat_add_diag(p->mod, line, 1,
                                  "pipeline '%s': cannot fuse stage '%s' reading field at stencil offset [%d,%d] after earlier stage writes it",
                                  k->name, sname, in->off_x, in->off_y);
                     return false;
                 }
-                if (in->off_x == 0 && in->off_y == 0 && latest_val[tp][f] >= 0) {
-                    /* Store-to-Load Forwarding: reuse register value directly! */
-                    imap[i] = latest_val[tp][f];
+                if (in->off_x == 0 && in->off_y == 0 && fw.value[tp][f] >= 0) {
+                    /* Store-to-load forwarding (or CSE of an earlier load): reuse the register value */
+                    imap[i] = forwarded_value(p, k, &fw, tp, f, line);
+                    if (imap[i] < 0) return false;
                     continue;
                 }
                 k->reads_mask[tp] |= (1u << f);
@@ -1067,21 +1124,22 @@ static bool parse_pipeline(Parser *p) {
                     k->insts[imap[i]].off_x = in->off_x;
                     k->insts[imap[i]].off_y = in->off_y;
                     if (in->off_x != 0 || in->off_y != 0) k->is_2d = true;
-                    if (in->off_x == 0 && in->off_y == 0) latest_val[tp][f] = imap[i];
+                    if (in->off_x == 0 && in->off_y == 0) fw.value[tp][f] = imap[i];
                 }
             } else if (in->op == LAT_OP_STORE_FIELD) {
+                /* A nested pipeline stage's overwritten store stays dead (nothing references it) */
+                if (in->dead) { imap[i] = -1; continue; }
                 int tp = arg_map[in->arg0];
                 int f = in->arg1;
                 int32_t v = imap[in->arg2];
-                if (latest_store[tp][f] >= 0) {
-                    /* Earlier store to same field is overwritten -> mark dead! */
-                    k->insts[latest_store[tp][f]].dead = true;
+                if (fw.store[tp][f] >= 0) {
+                    /* An earlier stage's store to the same field is overwritten -> dead */
+                    k->insts[fw.store[tp][f]].dead = true;
                 }
                 k->writes_mask[tp] |= (1u << f);
                 int32_t sid = emit_inst(p, k, LAT_OP_STORE_FIELD, tp, f, v, 0.0f, line);
                 imap[i] = sid;
-                latest_val[tp][f] = v;
-                latest_store[tp][f] = sid;
+                pending[pending_count++] = (PendingStore){ tp, f, v, sid };
             } else if (in->op == LAT_OP_LOAD_SCALAR) {
                 int sp_idx = -1;
                 for (int pp = 0; pp < sk->param_count; pp++) {
@@ -1109,18 +1167,23 @@ static bool parse_pipeline(Parser *p) {
                 imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
             } else if (in->op == LAT_OP_CMP) {
                 imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);
+            } else if (in->op == LAT_OP_ROUND_SAT) {
+                /* Only present when the stage is itself a pipeline; arg1 is a field type, not a value */
+                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], in->arg1, 0, 0.0f, line);
             } else {
                 imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
             }
             if (imap[i] < 0) return false;
         }
+        publish_stage_stores(p, k, &fw, pending, pending_count);
         if (sk->where_inst >= 0) {
             int32_t w = imap[sk->where_inst];
             if (k->where_inst < 0) k->where_inst = w;
             else k->where_inst = emit_inst(p, k, LAT_OP_MASK_AND, k->where_inst, w, 0, 0.0f, line);
         }
     }
-    return expect_tok(p, TOK_RBRACE, "'}'");
+    if (!expect_tok(p, TOK_RBRACE, "'}'")) return false;
+    return check_no_inplace_stencil(p, k, "pipeline");
 }
 
 bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) {

@@ -178,36 +178,92 @@ typedef struct {
 
 typedef struct {
     int nodes_created;
+    int gensym_counter;   /* never reset, so renamed locals stay unique across the file */
     const char *active[64];
     int active_n;
     bool err;
     char err_msg[256];
 } SxMacroCtx;
 
-static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc, SxMacroCtx *ctx) {
+/*
+ * Hygiene: a `let` inside a macro body that binds a non-parameter name is renamed
+ * per expansion (tmp -> tmp__m3), so it can neither capture nor clobber a caller
+ * variable of the same name passed in as an argument.
+ */
+#define SX_MAX_MACRO_LOCALS 32
+
+typedef struct {
+    char from[64];
+    char to[80];
+} SxRename;
+
+typedef struct {
+    SxRename items[SX_MAX_MACRO_LOCALS];
+    int count;
+} SxRenameSet;
+
+static bool sx_is_macro_param(const SxMacro *m, const char *name) {
+    for (int i = 0; i < m->param_count; i++) {
+        if (strcmp(m->params[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static const char *sx_find_rename(const SxRenameSet *ren, const char *name) {
+    for (int i = 0; ren && i < ren->count; i++) {
+        if (strcmp(ren->items[i].from, name) == 0) return ren->items[i].to;
+    }
+    return NULL;
+}
+
+static void sx_collect_macro_locals(const SxNode *n, const SxMacro *m, int gensym, SxRenameSet *ren,
+                                    SxMacroCtx *ctx) {
+    if (!n || n->kind != SX_LIST || ctx->err) return;
+    if (n->count >= 3 && sx_is_atom(n->items[0], "let") && n->items[1]->kind == SX_ATOM) {
+        const char *name = n->items[1]->text;
+        if (!sx_is_macro_param(m, name) && !sx_find_rename(ren, name)) {
+            if (ren->count >= SX_MAX_MACRO_LOCALS || strlen(name) >= sizeof(ren->items[0].from)) {
+                ctx->err = true;
+                snprintf(ctx->err_msg, sizeof(ctx->err_msg),
+                         "line %d: macro '%s' binds too many locals or too long a local name", n->line, m->name);
+                return;
+            }
+            SxRename *r = &ren->items[ren->count++];
+            snprintf(r->from, sizeof(r->from), "%s", name);
+            snprintf(r->to, sizeof(r->to), "%s__m%d", name, gensym);
+        }
+    }
+    for (int i = 0; i < n->count; i++) sx_collect_macro_locals(n->items[i], m, gensym, ren, ctx);
+}
+
+/* Clones a macro body, substituting arguments for parameters and applying `ren`.
+ * With m == NULL it is a plain deep copy (used for the argument trees themselves). */
+static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc,
+                              const SxRenameSet *ren, SxMacroCtx *ctx) {
     if (!n || ctx->err) return NULL;
     if (++ctx->nodes_created > 65536) {
         ctx->err = true;
         snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: macro expansion exceeded maximum node limit (65536)", n->line);
         return NULL;
     }
-    if (n->kind == SX_ATOM) {
+    const char *renamed = NULL;
+    if (m && n->kind == SX_ATOM) {
         for (int i = 0; i < m->param_count && i < argc; i++) {
             if (strcmp(n->text, m->params[i]) == 0) {
-                SxMacro empty;
-                memset(&empty, 0, sizeof(empty));
-                return sx_clone_subst(args[i], &empty, NULL, 0, ctx);
+                return sx_clone_subst(args[i], NULL, NULL, 0, NULL, ctx);
             }
         }
+        renamed = sx_find_rename(ren, n->text);
     }
     SxNode *c = sx_new(n->kind, n->line);
-    if (n->text) {
-        size_t l = strlen(n->text);
+    const char *text = renamed ? renamed : n->text;
+    if (text) {
+        size_t l = strlen(text);
         c->text = (char *)malloc(l + 1);
-        memcpy(c->text, n->text, l + 1);
+        memcpy(c->text, text, l + 1);
     }
     for (int i = 0; i < n->count; i++) {
-        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, ctx);
+        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, ren, ctx);
         if (ctx->err) { sx_free(ch); sx_free(c); return NULL; }
         sx_push(c, ch);
     }
@@ -242,7 +298,10 @@ static SxNode *sx_expand_macros(SxNode *n, SxMacro *macros, int mcnt, int depth,
                              n->line, hd, macros[i].param_count, n->count - 1);
                     return n;
                 }
-                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1, ctx);
+                SxRenameSet ren;
+                ren.count = 0;
+                sx_collect_macro_locals(macros[i].body, &macros[i], ++ctx->gensym_counter, &ren, ctx);
+                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1, &ren, ctx);
                 sx_free(n);
                 if (ctx->err) { sx_free(exp); return NULL; }
                 ctx->active[ctx->active_n++] = macros[i].name;
@@ -264,14 +323,71 @@ static bool is_binop(const char *op) {
            strcmp(op, ">=") == 0 || strcmp(op, "&&") == 0 || strcmp(op, "||") == 0;
 }
 
-static void emit_expr(FILE *out, const SxNode *n) {
+/*
+ * Lowering output. Every construct is written on the line of the .lats node it came
+ * from (nodes sharing a source line share an output line), so diagnostics from the
+ * .lat parsers report .lats line numbers without needing a line map. Both .lat
+ * parsers treat newlines as plain whitespace, which is what makes this safe.
+ */
+typedef struct {
+    FILE *out;
+    const char *path;
+    int line;          /* 1-based line currently being written */
+    bool line_empty;   /* nothing written on `line` yet, so no separator is needed */
+    bool err;
+} LatsOut;
+
+/* Moves forward to `src_line` (never back) and separates from text already on the line */
+static void lats_at(LatsOut *o, int src_line) {
+    while (o->line < src_line) {
+        fputc('\n', o->out);
+        o->line++;
+        o->line_empty = true;
+    }
+    if (!o->line_empty) fputc(' ', o->out);
+    o->line_empty = false;
+}
+
+/* Writes `s` on the current line, after a separator */
+static void lats_word(LatsOut *o, const char *s) {
+    lats_at(o, o->line);
+    fputs(s, o->out);
+}
+
+static void lats_error(LatsOut *o, const SxNode *n, const char *fmt, const char *arg) {
+    fprintf(stderr, "%s:%d: .lats error: ", o->path, n ? n->line : o->line);
+    fprintf(stderr, fmt, arg);
+    fprintf(stderr, "\n");
+    o->err = true;
+}
+
+static void emit_expr(LatsOut *o, const SxNode *n);
+
+/* Binary operator chain without the outer parentheses: (+ a b c) -> a + b + c */
+static void emit_binop_chain(LatsOut *o, const SxNode *n) {
+    emit_expr(o, n->items[1]);
+    for (int i = 2; i < n->count; i++) {
+        fprintf(o->out, " %s ", n->items[0]->text);
+        emit_expr(o, n->items[i]);
+    }
+}
+
+static bool is_binop_form(const SxNode *n) {
+    return n && n->kind == SX_LIST && n->count >= 3 && n->items[0]->kind == SX_ATOM && is_binop(n->items[0]->text);
+}
+
+static void emit_expr(LatsOut *o, const SxNode *n) {
     if (!n) return;
     if (n->kind == SX_ATOM) {
-        fprintf(out, "%s", n->text);
+        fprintf(o->out, "%s", n->text);
         return;
     }
     if (n->kind == SX_STR) {
-        fprintf(out, "\"%s\"", n->text);
+        fprintf(o->out, "\"%s\"", n->text);
+        /* Raw newlines inside the literal advance the output line like the source */
+        for (const char *c = n->text; *c; c++) {
+            if (*c == '\n') o->line++;
+        }
         return;
     }
     if (n->count == 0) return;
@@ -280,199 +396,365 @@ static void emit_expr(FILE *out, const SxNode *n) {
     const char *op = hd->text;
 
     if (strcmp(op, "-") == 0 && n->count == 2) {
-        fprintf(out, "(-"); emit_expr(out, n->items[1]); fprintf(out, ")");
+        fprintf(o->out, "(-"); emit_expr(o, n->items[1]); fprintf(o->out, ")");
         return;
     }
     if ((strcmp(op, "!") == 0 || strcmp(op, "not") == 0) && n->count == 2) {
-        fprintf(out, "(!"); emit_expr(out, n->items[1]); fprintf(out, ")");
+        fprintf(o->out, "(!"); emit_expr(o, n->items[1]); fprintf(o->out, ")");
         return;
     }
     if (strcmp(op, "~") == 0 && n->count == 2) {
-        fprintf(out, "(~"); emit_expr(out, n->items[1]); fprintf(out, ")");
+        fprintf(o->out, "(~"); emit_expr(o, n->items[1]); fprintf(o->out, ")");
         return;
     }
     if (strcmp(op, "addr") == 0 && n->count == 2) {
-        fprintf(out, "(&"); emit_expr(out, n->items[1]); fprintf(out, ")");
+        fprintf(o->out, "(&"); emit_expr(o, n->items[1]); fprintf(o->out, ")");
         return;
     }
-    if (is_binop(op) && n->count >= 3) {
+    if (is_binop_form(n)) {
         /* Support n-ary (+ a b c ...) cleanly! */
-        fprintf(out, "(");
-        emit_expr(out, n->items[1]);
-        for (int i = 2; i < n->count; i++) {
-            fprintf(out, " %s ", op);
-            emit_expr(out, n->items[i]);
-        }
-        fprintf(out, ")");
+        fprintf(o->out, "(");
+        emit_binop_chain(o, n);
+        fprintf(o->out, ")");
         return;
     }
     if (strcmp(op, "idx") == 0 && n->count == 3) {
-        emit_expr(out, n->items[1]);
-        fprintf(out, "[");
-        emit_expr(out, n->items[2]);
-        fprintf(out, "]");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, "[");
+        emit_expr(o, n->items[2]);
+        fprintf(o->out, "]");
         return;
     }
     if (strcmp(op, "arrow") == 0 && n->count == 3) {
-        emit_expr(out, n->items[1]);
-        fprintf(out, "->%s", sx_txt(n->items[2]));
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, "->%s", sx_txt(n->items[2]));
         return;
     }
     if (strcmp(op, "dot") == 0 && n->count == 3) {
-        emit_expr(out, n->items[1]);
-        fprintf(out, ".%s", sx_txt(n->items[2]));
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, ".%s", sx_txt(n->items[2]));
         return;
     }
-    if (strcmp(op, "field") == 0 && n->count >= 3) {
-        /* Plane 1/2 field read: (field p x) or 2D stencil (field p x dx dy) */
-        fprintf(out, "%s.%s", sx_txt(n->items[1]), sx_txt(n->items[2]));
+    if (strcmp(op, "field") == 0) {
+        /* Plane 1/2 field read: (field p x) or 2D stencil (field p x dx dy). The .lat
+         * language has no 1D offset form, so a lone dx would otherwise be dropped. */
+        if (n->count != 3 && n->count != 5) {
+            lats_error(o, n, "%s", "'field' takes (field p x) or a 2D stencil offset (field p x dx dy)");
+            return;
+        }
+        fprintf(o->out, "%s.%s", sx_txt(n->items[1]), sx_txt(n->items[2]));
         if (n->count == 5) {
-            fprintf(out, "[%s, %s]", sx_txt(n->items[3]), sx_txt(n->items[4]));
+            fprintf(o->out, "[%s, %s]", sx_txt(n->items[3]), sx_txt(n->items[4]));
         }
         return;
     }
     /* Function / intrinsic call */
-    fprintf(out, "%s(", op);
+    fprintf(o->out, "%s(", op);
     for (int i = 1; i < n->count; i++) {
-        if (i > 1) fprintf(out, ", ");
-        emit_expr(out, n->items[i]);
+        if (i > 1) fprintf(o->out, ", ");
+        emit_expr(o, n->items[i]);
     }
-    fprintf(out, ")");
+    fprintf(o->out, ")");
 }
 
-static void emit_indent(FILE *out, int ind) {
-    for (int i = 0; i < ind; i++) fputs("    ", out);
+static bool is_logical_form(const SxNode *n) {
+    return is_binop_form(n) && (strcmp(n->items[0]->text, "&&") == 0 || strcmp(n->items[0]->text, "||") == 0);
 }
 
-static void emit_stmt(FILE *out, const SxNode *n, int ind) {
-    if (!n || n->kind != SX_LIST || n->count == 0) return;
+static bool is_ordered_cmp(const char *op) {
+    return strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">") == 0 || strcmp(op, ">=") == 0;
+}
+
+/* One `a OP b` term of a where clause; the .lat grammar wants it unparenthesised */
+static void emit_where_cmp(LatsOut *o, const SxNode *n) {
+    if (!is_binop_form(n) || n->count != 3 || !is_ordered_cmp(n->items[0]->text)) {
+        lats_error(o, n, "%s", "'where' terms must be (< a b), (<= a b), (> a b) or (>= a b)");
+        return;
+    }
+    emit_binop_chain(o, n);
+}
+
+/*
+ * The .lat `where` grammar is `cmp ((&& | ||) cmp)*`, folded strictly left to right
+ * with no grouping. A left-nested S-expression chain flattens to exactly that order;
+ * a logical group in any later operand position has no .lat spelling.
+ */
+static void emit_where_pred(LatsOut *o, const SxNode *n) {
+    if (!is_logical_form(n)) {
+        emit_where_cmp(o, n);
+        return;
+    }
+    emit_where_pred(o, n->items[1]);
+    for (int i = 2; i < n->count && !o->err; i++) {
+        if (is_logical_form(n->items[i])) {
+            lats_error(o, n->items[i], "%s",
+                       "'where' can only nest &&/|| in the first operand (it folds left to right)");
+            return;
+        }
+        fprintf(o->out, " %s ", n->items[0]->text);
+        emit_where_cmp(o, n->items[i]);
+    }
+}
+
+static void emit_stmt(LatsOut *o, const SxNode *n);
+
+/* Closes a `{` block on the current output line */
+static void emit_block_close(LatsOut *o) {
+    lats_word(o, "}");
+}
+
+static void emit_stmt(LatsOut *o, const SxNode *n) {
+    if (!n || n->kind != SX_LIST || n->count == 0 || o->err) return;
     const SxNode *hd = n->items[0];
     if (hd->kind != SX_ATOM) return;
     const char *op = hd->text;
 
     if (strcmp(op, "do") == 0 || strcmp(op, "then") == 0 || strcmp(op, "else") == 0) {
-        for (int i = 1; i < n->count; i++) emit_stmt(out, n->items[i], ind);
+        for (int i = 1; i < n->count; i++) emit_stmt(o, n->items[i]);
         return;
     }
+    lats_at(o, n->line);
     if (strcmp(op, "let") == 0 && n->count >= 3) {
-        emit_indent(out, ind);
         const SxNode *rhs = n->items[2];
         if (rhs->kind == SX_LIST && rhs->count >= 3 && sx_is_atom(rhs->items[0], "array")) {
             /* (let arr (array 8 i64)) -> let arr: [8]i64 */
-            fprintf(out, "let %s: [%s]%s\n", sx_txt(n->items[1]), sx_txt(rhs->items[1]), sx_txt(rhs->items[2]));
+            fprintf(o->out, "let %s: [%s]%s", sx_txt(n->items[1]), sx_txt(rhs->items[1]), sx_txt(rhs->items[2]));
         } else if (rhs->kind == SX_LIST && rhs->count >= 2 && sx_is_atom(rhs->items[0], "struct")) {
             /* (let s (struct Foo)) or (let s (struct Foo) init_expr) */
-            fprintf(out, "let %s: %s", sx_txt(n->items[1]), sx_txt(rhs->items[1]));
+            fprintf(o->out, "let %s: %s", sx_txt(n->items[1]), sx_txt(rhs->items[1]));
             if (n->count >= 4) {
-                fprintf(out, " = ");
-                emit_expr(out, n->items[3]);
+                fprintf(o->out, " = ");
+                emit_expr(o, n->items[3]);
             }
-            fprintf(out, "\n");
         } else {
-            fprintf(out, "let %s = ", sx_txt(n->items[1]));
-            emit_expr(out, rhs);
-            fprintf(out, "\n");
+            fprintf(o->out, "let %s = ", sx_txt(n->items[1]));
+            emit_expr(o, rhs);
         }
         return;
     }
     if (strcmp(op, "set") == 0 && n->count == 3) {
-        emit_indent(out, ind);
-        emit_expr(out, n->items[1]);
-        fprintf(out, " = ");
-        emit_expr(out, n->items[2]);
-        fprintf(out, "\n");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, " = ");
+        emit_expr(o, n->items[2]);
         return;
     }
     if (strcmp(op, "if") == 0 && n->count >= 3) {
-        emit_indent(out, ind);
-        fprintf(out, "if ");
-        emit_expr(out, n->items[1]);
-        fprintf(out, " {\n");
-        emit_stmt(out, n->items[2], ind + 1);
-        emit_indent(out, ind);
+        fprintf(o->out, "if ");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, " {");
+        emit_stmt(o, n->items[2]);
         if (n->count >= 4) {
-            fprintf(out, "} else {\n");
-            emit_stmt(out, n->items[3], ind + 1);
-            emit_indent(out, ind);
+            lats_word(o, "} else {");
+            emit_stmt(o, n->items[3]);
         }
-        fprintf(out, "}\n");
+        emit_block_close(o);
         return;
     }
     if (strcmp(op, "while") == 0 && n->count >= 2) {
-        emit_indent(out, ind);
-        fprintf(out, "while ");
-        emit_expr(out, n->items[1]);
-        fprintf(out, " {\n");
-        for (int i = 2; i < n->count; i++) emit_stmt(out, n->items[i], ind + 1);
-        emit_indent(out, ind);
-        fprintf(out, "}\n");
+        fprintf(o->out, "while ");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, " {");
+        for (int i = 2; i < n->count; i++) emit_stmt(o, n->items[i]);
+        emit_block_close(o);
         return;
     }
     if (strcmp(op, "switch") == 0 && n->count >= 2) {
-        emit_indent(out, ind);
-        fprintf(out, "switch ");
-        emit_expr(out, n->items[1]);
-        fprintf(out, " {\n");
+        fprintf(o->out, "switch ");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, " {");
         for (int i = 2; i < n->count; i++) {
             const SxNode *c = n->items[i];
             if (c->kind != SX_LIST || c->count == 0) continue;
-            emit_indent(out, ind + 1);
+            int first_stmt;
             if (sx_is_atom(c->items[0], "case") && c->count >= 2) {
-                fprintf(out, "case %s: {\n", sx_txt(c->items[1]));
-                for (int j = 2; j < c->count; j++) emit_stmt(out, c->items[j], ind + 2);
-                emit_indent(out, ind + 1); fprintf(out, "}\n");
+                lats_at(o, c->line);
+                fprintf(o->out, "case %s: {", sx_txt(c->items[1]));
+                first_stmt = 2;
             } else if (sx_is_atom(c->items[0], "default")) {
-                fprintf(out, "default: {\n");
-                for (int j = 1; j < c->count; j++) emit_stmt(out, c->items[j], ind + 2);
-                emit_indent(out, ind + 1); fprintf(out, "}\n");
+                lats_at(o, c->line);
+                fprintf(o->out, "default: {");
+                first_stmt = 1;
+            } else {
+                continue;
             }
+            for (int j = first_stmt; j < c->count; j++) emit_stmt(o, c->items[j]);
+            emit_block_close(o);
         }
-        emit_indent(out, ind);
-        fprintf(out, "}\n");
+        emit_block_close(o);
         return;
     }
     if (strcmp(op, "return") == 0) {
-        emit_indent(out, ind);
-        if (n->count >= 2) { fprintf(out, "return "); emit_expr(out, n->items[1]); fprintf(out, "\n"); }
-        else fprintf(out, "return 0\n");
+        if (n->count >= 2) { fprintf(o->out, "return "); emit_expr(o, n->items[1]); }
+        else fprintf(o->out, "return 0");
         return;
     }
-    if (strcmp(op, "break") == 0) { emit_indent(out, ind); fprintf(out, "break\n"); return; }
-    if (strcmp(op, "continue") == 0) { emit_indent(out, ind); fprintf(out, "continue\n"); return; }
+    if (strcmp(op, "break") == 0) { fprintf(o->out, "break"); return; }
+    if (strcmp(op, "continue") == 0) { fprintf(o->out, "continue"); return; }
     if (strcmp(op, "where") == 0 && n->count == 2) {
-        emit_indent(out, ind); fprintf(out, "where "); emit_expr(out, n->items[1]); fprintf(out, "\n");
+        fprintf(o->out, "where ");
+        emit_where_pred(o, n->items[1]);
         return;
     }
     if (strcmp(op, "emit") == 0 && n->count == 3) {
-        emit_indent(out, ind); fprintf(out, "emit %s = ", sx_txt(n->items[1])); emit_expr(out, n->items[2]); fprintf(out, "\n");
+        fprintf(o->out, "emit %s = ", sx_txt(n->items[1]));
+        emit_expr(o, n->items[2]);
         return;
     }
     if (strcmp(op, "require") == 0 && n->count == 2) {
-        emit_indent(out, ind); fprintf(out, "require "); emit_expr(out, n->items[1]); fprintf(out, "\n");
+        /* The contract parser reads `count(a) == count(b)` / `count(a) >= 0` bare, not parenthesised */
+        fprintf(o->out, "require ");
+        if (is_binop_form(n->items[1])) emit_binop_chain(o, n->items[1]);
+        else emit_expr(o, n->items[1]);
         return;
     }
 
     /* Expression statement (e.g. function call) */
-    emit_indent(out, ind);
-    emit_expr(out, n);
-    fprintf(out, "\n");
+    emit_expr(o, n);
 }
 
-static void emit_kernel_params(FILE *out, const SxNode *plist) {
+/* Parameter lists: (v table Vec) / (r reduce sum) -> `v: table Vec`, (k f32) -> `k: f32`, bare atom */
+static void emit_params(LatsOut *o, const SxNode *plist) {
     if (!plist || plist->kind != SX_LIST) return;
     for (int i = 0; i < plist->count; i++) {
-        if (i > 0) fprintf(out, ", ");
         const SxNode *pm = plist->items[i];
+        if (i > 0) fprintf(o->out, ",");
+        if (pm->line > o->line) lats_at(o, pm->line);
+        else if (i > 0) fputc(' ', o->out);
         if (pm->kind == SX_LIST && pm->count == 3) {
-            /* (v table Vec) or (r reduce sum) */
-            fprintf(out, "%s: %s %s", sx_txt(pm->items[0]), sx_txt(pm->items[1]), sx_txt(pm->items[2]));
+            fprintf(o->out, "%s: %s %s", sx_txt(pm->items[0]), sx_txt(pm->items[1]), sx_txt(pm->items[2]));
         } else if (pm->kind == SX_LIST && pm->count == 2) {
-            /* (k f32) */
-            fprintf(out, "%s: %s", sx_txt(pm->items[0]), sx_txt(pm->items[1]));
+            fprintf(o->out, "%s: %s", sx_txt(pm->items[0]), sx_txt(pm->items[1]));
         } else if (pm->kind == SX_ATOM) {
-            fprintf(out, "%s", sx_txt(pm));
+            fprintf(o->out, "%s", sx_txt(pm));
         }
     }
+}
+
+/* `{ name: type ... }` members of table / struct; whitespace-separated, one per source position */
+static void emit_typed_members(LatsOut *o, const SxNode *top) {
+    for (int i = 2; i < top->count; i++) {
+        const SxNode *f = top->items[i];
+        if (f->kind != SX_LIST || f->count != 2) continue;
+        lats_at(o, f->line);
+        if (f->items[1]->kind == SX_LIST && f->items[1]->count >= 3 && sx_is_atom(f->items[1]->items[0], "array")) {
+            fprintf(o->out, "%s: [%s]%s", sx_txt(f->items[0]),
+                    sx_txt(f->items[1]->items[1]), sx_txt(f->items[1]->items[2]));
+        } else {
+            fprintf(o->out, "%s: %s", sx_txt(f->items[0]), sx_txt(f->items[1]));
+        }
+    }
+}
+
+/* Lowers one macro-expanded top-level form; returns false on a malformed form */
+static bool emit_top_form(LatsOut *o, const SxNode *top) {
+    const char *hd = top->items[0]->text;
+    lats_at(o, top->line);
+
+    if (strcmp(hd, "import") == 0 && top->count == 2) {
+        fprintf(o->out, "import \"%s\"", sx_txt(top->items[1]));
+    } else if (strcmp(hd, "const") == 0 && top->count == 3) {
+        fprintf(o->out, "const %s = ", sx_txt(top->items[1]));
+        if (top->items[2]->kind == SX_LIST && top->items[2]->count == 2 &&
+            sx_is_atom(top->items[2]->items[0], "-")) {
+            fprintf(o->out, "-%s", sx_txt(top->items[2]->items[1]));
+        } else {
+            fprintf(o->out, "%s", sx_txt(top->items[2]));
+        }
+    } else if (strcmp(hd, "extern-global") == 0 && top->count == 2) {
+        fprintf(o->out, "extern global %s", sx_txt(top->items[1]));
+    } else if (strcmp(hd, "enum") == 0 && top->count >= 2) {
+        fprintf(o->out, "enum %s {", sx_txt(top->items[1]));
+        for (int i = 2; i < top->count; i++) {
+            const SxNode *e = top->items[i];
+            if (e->kind == SX_LIST && e->count == 2) {
+                lats_at(o, e->line);
+                fprintf(o->out, "%s = %s,", sx_txt(e->items[0]), sx_txt(e->items[1]));
+            } else if (e->kind == SX_ATOM) {
+                lats_at(o, e->line);
+                fprintf(o->out, "%s,", sx_txt(e));
+            }
+        }
+        emit_block_close(o);
+    } else if ((strcmp(hd, "rodata_u8") == 0 || strcmp(hd, "rodata_u32") == 0 ||
+                strcmp(hd, "rodata_u64") == 0) && top->count >= 2) {
+        fprintf(o->out, "%s %s = [", hd, sx_txt(top->items[1]));
+        for (int i = 2; i < top->count; i++) {
+            if (i > 2) fprintf(o->out, ",");
+            if (i > 2 || top->items[i]->line > o->line) lats_at(o, top->items[i]->line);
+            fprintf(o->out, "%s", sx_txt(top->items[i]));
+        }
+        fprintf(o->out, "]");
+    } else if (strcmp(hd, "global") == 0 && top->count >= 3) {
+        int align = 0;
+        for (int i = 3; i < top->count; i++) {
+            if (top->items[i]->kind == SX_LIST && top->items[i]->count == 2 &&
+                sx_is_atom(top->items[i]->items[0], "align")) {
+                align = atoi(sx_txt(top->items[i]->items[1]));
+            }
+        }
+        if (align > 0) fprintf(o->out, "@align(%d) ", align);
+        if (top->items[2]->kind == SX_LIST && top->items[2]->count == 2 &&
+            sx_is_atom(top->items[2]->items[0], "struct")) {
+            fprintf(o->out, "global %s: %s", sx_txt(top->items[1]), sx_txt(top->items[2]->items[1]));
+        } else {
+            fprintf(o->out, "global %s[%s]", sx_txt(top->items[1]), sx_txt(top->items[2]));
+        }
+    } else if (strcmp(hd, "struct") == 0 && top->count >= 2) {
+        fprintf(o->out, "struct %s {", sx_txt(top->items[1]));
+        emit_typed_members(o, top);
+        emit_block_close(o);
+    } else if (strcmp(hd, "extern") == 0 && top->count >= 3) {
+        /* (extern name (p1 p2)) or (extern name ((p1 f32)) -> f32) */
+        fprintf(o->out, "extern fn %s(", sx_txt(top->items[1]));
+        emit_params(o, top->items[2]);
+        fprintf(o->out, ")");
+        if (top->count >= 5 && sx_is_atom(top->items[3], "->")) {
+            fprintf(o->out, " -> %s", sx_txt(top->items[4]));
+        }
+    } else if (strcmp(hd, "fn") == 0 && top->count >= 3) {
+        int idx = 1;
+        if (top->items[idx]->kind == SX_ATOM && top->items[idx]->text[0] == '@') {
+            fprintf(o->out, "%s ", top->items[idx]->text);
+            idx++;
+        }
+        if (idx + 2 > top->count || top->items[idx]->kind != SX_ATOM || top->items[idx + 1]->kind != SX_LIST) {
+            lats_error(o, top, "%s", "malformed 'fn' (expected name and parameter list)");
+            return false;
+        }
+        fprintf(o->out, "fn %s(", top->items[idx]->text);
+        emit_params(o, top->items[idx + 1]);
+        fprintf(o->out, ") {");
+        for (int i = idx + 2; i < top->count; i++) emit_stmt(o, top->items[i]);
+        emit_block_close(o);
+    } else if (strcmp(hd, "table") == 0 && top->count >= 2) {
+        fprintf(o->out, "table %s {", sx_txt(top->items[1]));
+        emit_typed_members(o, top);
+        emit_block_close(o);
+    } else if ((strcmp(hd, "kernel") == 0 || strcmp(hd, "pipeline") == 0) && top->count >= 3) {
+        fprintf(o->out, "%s %s(", hd, sx_txt(top->items[1]));
+        emit_params(o, top->items[2]);
+        fprintf(o->out, ") {");
+        for (int i = 3; i < top->count; i++) emit_stmt(o, top->items[i]);
+        emit_block_close(o);
+    } else if (strcmp(hd, "plan") == 0 && top->count >= 3) {
+        fprintf(o->out, "plan %s for %s {", sx_txt(top->items[1]), sx_txt(top->items[2]));
+        for (int i = 3; i < top->count; i++) {
+            const SxNode *opt = top->items[i];
+            if (opt->kind != SX_LIST || opt->count < 2) continue;
+            if (sx_is_atom(opt->items[0], "layout") && opt->count == 3) {
+                lats_at(o, opt->line);
+                fprintf(o->out, "layout %s = %s", sx_txt(opt->items[1]), sx_txt(opt->items[2]));
+            } else if (opt->count == 2) {
+                lats_at(o, opt->line);
+                fprintf(o->out, "%s = %s", sx_txt(opt->items[0]), sx_txt(opt->items[1]));
+            }
+        }
+        emit_block_close(o);
+    } else {
+        lats_error(o, top, "unknown or malformed top-level form '%s'", hd);
+        return false;
+    }
+    return !o->err;
 }
 
 bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_lat_src) {
@@ -486,6 +768,7 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     size_t lat_len = 0;
     FILE *flat = open_memstream(out_lat_src, &lat_len);
     if (!flat) return false;
+    LatsOut o = { .out = flat, .path = path, .line = 1, .line_empty = true, .err = false };
 
     SxMacro macros[64];
     int mcnt = 0;
@@ -560,155 +843,16 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
             failed = true;
             break;
         }
-        const char *hd = top->items[0]->text;
-
-        if (strcmp(hd, "import") == 0 && top->count == 2) {
-            fprintf(flat, "import \"%s\"\n", sx_txt(top->items[1]));
-        } else if (strcmp(hd, "const") == 0 && top->count == 3) {
-            fprintf(flat, "const %s = ", sx_txt(top->items[1]));
-            if (top->items[2]->kind == SX_LIST && top->items[2]->count == 2 &&
-                sx_is_atom(top->items[2]->items[0], "-")) {
-                fprintf(flat, "-%s\n", sx_txt(top->items[2]->items[1]));
-            } else {
-                fprintf(flat, "%s\n", sx_txt(top->items[2]));
-            }
-        } else if (strcmp(hd, "extern-global") == 0 && top->count == 2) {
-            fprintf(flat, "extern global %s\n", sx_txt(top->items[1]));
-        } else if (strcmp(hd, "enum") == 0 && top->count >= 2) {
-            fprintf(flat, "enum %s {\n", sx_txt(top->items[1]));
-            for (int i = 2; i < top->count; i++) {
-                const SxNode *e = top->items[i];
-                if (e->kind == SX_LIST && e->count == 2) {
-                    fprintf(flat, "    %s = %s,\n", sx_txt(e->items[0]), sx_txt(e->items[1]));
-                } else if (e->kind == SX_ATOM) {
-                    fprintf(flat, "    %s,\n", sx_txt(e));
-                }
-            }
-            fprintf(flat, "}\n");
-        } else if ((strcmp(hd, "rodata_u8") == 0 || strcmp(hd, "rodata_u32") == 0 ||
-                    strcmp(hd, "rodata_u64") == 0) && top->count >= 2) {
-            fprintf(flat, "%s %s = [", hd, sx_txt(top->items[1]));
-            for (int i = 2; i < top->count; i++) {
-                if (i > 2) fprintf(flat, ", ");
-                fprintf(flat, "%s", sx_txt(top->items[i]));
-            }
-            fprintf(flat, "]\n");
-        } else if (strcmp(hd, "global") == 0 && top->count >= 3) {
-            int align = 0;
-            for (int i = 3; i < top->count; i++) {
-                if (top->items[i]->kind == SX_LIST && top->items[i]->count == 2 &&
-                    sx_is_atom(top->items[i]->items[0], "align")) {
-                    align = atoi(sx_txt(top->items[i]->items[1]));
-                }
-            }
-            if (align > 0) fprintf(flat, "@align(%d) ", align);
-            if (top->items[2]->kind == SX_LIST && top->items[2]->count == 2 &&
-                sx_is_atom(top->items[2]->items[0], "struct")) {
-                fprintf(flat, "global %s: %s\n", sx_txt(top->items[1]), sx_txt(top->items[2]->items[1]));
-            } else {
-                fprintf(flat, "global %s[%s]\n", sx_txt(top->items[1]), sx_txt(top->items[2]));
-            }
-        } else if (strcmp(hd, "struct") == 0 && top->count >= 2) {
-            fprintf(flat, "struct %s {\n", sx_txt(top->items[1]));
-            for (int i = 2; i < top->count; i++) {
-                const SxNode *f = top->items[i];
-                if (f->kind == SX_LIST && f->count == 2) {
-                    if (f->items[1]->kind == SX_LIST && f->items[1]->count >= 3 &&
-                        sx_is_atom(f->items[1]->items[0], "array")) {
-                        fprintf(flat, "    %s: [%s]%s\n", sx_txt(f->items[0]),
-                                sx_txt(f->items[1]->items[1]), sx_txt(f->items[1]->items[2]));
-                    } else {
-                        fprintf(flat, "    %s: %s\n", sx_txt(f->items[0]), sx_txt(f->items[1]));
-                    }
-                }
-            }
-            fprintf(flat, "}\n");
-        } else if (strcmp(hd, "extern") == 0 && top->count >= 3) {
-            /* (extern name (p1 p2)) or (extern name ((p1 f32)) -> f32) */
-            fprintf(flat, "extern fn %s(", sx_txt(top->items[1]));
-            const SxNode *pl = top->items[2];
-            if (pl->kind == SX_LIST) {
-                for (int i = 0; i < pl->count; i++) {
-                    if (i > 0) fprintf(flat, ", ");
-                    if (pl->items[i]->kind == SX_LIST && pl->items[i]->count == 2)
-                        fprintf(flat, "%s: %s", sx_txt(pl->items[i]->items[0]), sx_txt(pl->items[i]->items[1]));
-                    else fprintf(flat, "%s", sx_txt(pl->items[i]));
-                }
-            }
-            fprintf(flat, ")");
-            if (top->count >= 5 && sx_is_atom(top->items[3], "->")) {
-                fprintf(flat, " -> %s", sx_txt(top->items[4]));
-            }
-            fprintf(flat, "\n");
-        } else if (strcmp(hd, "fn") == 0 && top->count >= 3) {
-            int idx = 1;
-            if (top->items[idx]->kind == SX_ATOM && top->items[idx]->text[0] == '@') {
-                fprintf(flat, "%s ", top->items[idx]->text);
-                idx++;
-            }
-            if (idx + 2 > top->count || top->items[idx]->kind != SX_ATOM || top->items[idx + 1]->kind != SX_LIST) {
-                fprintf(stderr, "%s:%d: .lats error: malformed 'fn' (expected name and parameter list)\n", path, top->line);
-                sx_free(top);
-                failed = true;
-                break;
-            }
-            const char *fname = top->items[idx++]->text;
-            const SxNode *pl = top->items[idx++];
-            fprintf(flat, "fn %s(", fname);
-            if (pl->kind == SX_LIST) {
-                for (int i = 0; i < pl->count; i++) {
-                    if (i > 0) fprintf(flat, ", ");
-                    if (pl->items[i]->kind == SX_LIST && pl->items[i]->count == 2)
-                        fprintf(flat, "%s: %s", sx_txt(pl->items[i]->items[0]), sx_txt(pl->items[i]->items[1]));
-                    else fprintf(flat, "%s", sx_txt(pl->items[i]));
-                }
-            }
-            fprintf(flat, ") {\n");
-            for (int i = idx; i < top->count; i++) emit_stmt(flat, top->items[i], 1);
-            fprintf(flat, "}\n");
-        } else if (strcmp(hd, "table") == 0 && top->count >= 2) {
-            fprintf(flat, "table %s {\n", sx_txt(top->items[1]));
-            for (int i = 2; i < top->count; i++) {
-                const SxNode *f = top->items[i];
-                if (f->kind == SX_LIST && f->count == 2) {
-                    fprintf(flat, "    %s: %s\n", sx_txt(f->items[0]), sx_txt(f->items[1]));
-                }
-            }
-            fprintf(flat, "}\n");
-        } else if (strcmp(hd, "kernel") == 0 && top->count >= 3) {
-            fprintf(flat, "kernel %s(", sx_txt(top->items[1]));
-            emit_kernel_params(flat, top->items[2]);
-            fprintf(flat, ") {\n");
-            for (int i = 3; i < top->count; i++) emit_stmt(flat, top->items[i], 1);
-            fprintf(flat, "}\n");
-        } else if (strcmp(hd, "pipeline") == 0 && top->count >= 3) {
-            fprintf(flat, "pipeline %s(", sx_txt(top->items[1]));
-            emit_kernel_params(flat, top->items[2]);
-            fprintf(flat, ") {\n");
-            for (int i = 3; i < top->count; i++) emit_stmt(flat, top->items[i], 1);
-            fprintf(flat, "}\n");
-        } else if (strcmp(hd, "plan") == 0 && top->count >= 3) {
-            fprintf(flat, "plan %s for %s { ", sx_txt(top->items[1]), sx_txt(top->items[2]));
-            for (int i = 3; i < top->count; i++) {
-                const SxNode *o = top->items[i];
-                if (o->kind != SX_LIST || o->count < 2) continue;
-                if (sx_is_atom(o->items[0], "layout") && o->count == 3) {
-                    fprintf(flat, "layout %s = %s  ", sx_txt(o->items[1]), sx_txt(o->items[2]));
-                } else if (o->count == 2) {
-                    fprintf(flat, "%s = %s  ", sx_txt(o->items[0]), sx_txt(o->items[1]));
-                }
-            }
-            fprintf(flat, "}\n");
-        } else {
-            fprintf(stderr, "%s:%d: .lats error: unknown or malformed top-level form '%s'\n", path, top->line, hd);
-            sx_free(top);
+        bool ok = emit_top_form(&o, top);
+        sx_free(top);
+        if (!ok) {
             failed = true;
             break;
         }
-        sx_free(top);
     }
 
     for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
+    fputc('\n', flat);
     fclose(flat);
     if (failed) {
         free(*out_lat_src);

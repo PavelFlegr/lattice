@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L /* getcwd */
+
 #include "lattice.h"
 #include "lattice_sys.h"
 
@@ -6,12 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /*
  * Direct ELF64 Emitter for Linux x86-64:
  *   - lat_write_elf64_multi: relocatable .o with .text, .rodata, .rela.text,
  *     .symtab, .strtab, .shstrtab, .note.GNU-stack, optional .bss, and
- *     optional DWARF v4 .debug_line + .rela.debug_line!
+ *     optional DWARF v4 line info (.debug_line, .debug_info compile unit,
+ *     .debug_abbrev, and their .rela.* sections).
  *   - lat_write_elf64_exe: built-in linker emitting a directly executable
  *     standalone Linux x86-64 ELF64 binary (ET_EXEC, zero gcc/ld/libc!).
  */
@@ -49,13 +53,56 @@ static size_t put_sleb128(uint8_t *dst, int64_t v) {
     return n;
 }
 
-/* Build a standards-compliant DWARF v4 .debug_line section */
-static uint8_t *build_dwarf_debug_line(const char *source_file,
-                                       const LatLineEntry *lines, int line_count,
-                                       size_t text_size, size_t *out_len) {
-    const char *fname = source_file ? source_file : "input.lat";
-    size_t flen = strlen(fname);
-    size_t cap = 512 + flen + 32 + (size_t)line_count * 16;
+/* DWARF v4 constants used by the minimal debug-info writer below */
+enum {
+    DW_TAG_compile_unit = 0x11,
+    DW_AT_name          = 0x03,
+    DW_AT_stmt_list     = 0x10,
+    DW_AT_low_pc        = 0x11,
+    DW_AT_high_pc       = 0x12,
+    DW_AT_comp_dir      = 0x1b,
+    DW_AT_producer      = 0x25,
+    DW_FORM_addr        = 0x01,
+    DW_FORM_data8       = 0x07,
+    DW_FORM_string      = 0x08,
+    DW_FORM_sec_offset  = 0x17,
+    DW_LNS_copy         = 1,
+    DW_LNS_advance_pc   = 2,
+    DW_LNS_advance_line = 3,
+    DW_LNS_set_file     = 4,
+    DW_LNE_end_sequence = 1,
+    DW_LNE_set_address  = 2,
+};
+
+static const char *main_source_name(const LatElfObject *obj) {
+    return obj->source_file ? obj->source_file : "input.lat";
+}
+
+static bool has_per_file_lines(const LatElfObject *obj) {
+    return obj->source_file_count > 0 && obj->source_files != NULL;
+}
+
+/* DWARF file numbers are 1-based; lines without a usable file go to file 1 */
+static uint64_t dwarf_file_number(const LatElfObject *obj, const LatLineEntry *ln) {
+    if (!has_per_file_lines(obj)) return 1;
+    if (ln->file_index < 0 || ln->file_index >= obj->source_file_count) return 1;
+    return (uint64_t)ln->file_index + 1;
+}
+
+/*
+ * Build a DWARF v4 .debug_line section.  *out_addr_off receives the offset of
+ * the DW_LNE_set_address operand, which is written as 0 and must be relocated
+ * against .text by the caller.
+ */
+static uint8_t *build_dwarf_debug_line(const LatElfObject *obj, size_t *out_len,
+                                       size_t *out_addr_off) {
+    const bool per_file = has_per_file_lines(obj);
+    const int file_count = per_file ? obj->source_file_count : 1;
+    /* Worst case per line entry: set_file + advance_pc + advance_line + copy */
+    size_t cap = 512 + (size_t)obj->line_count * 32;
+    for (int i = 0; i < file_count; i++) {
+        cap += strlen(per_file ? obj->source_files[i] : main_source_name(obj)) + 8;
+    }
     uint8_t *buf = (uint8_t *)calloc(1, cap);
     if (!buf) return NULL;
     size_t p = 0;
@@ -80,52 +127,63 @@ static uint8_t *build_dwarf_debug_line(const char *source_file,
     memcpy(buf + p, std_lens, 12);
     p += 12;
 
-    /* include_directories: empty (single NUL) */
+    /* include_directories: empty (single NUL); relative paths use comp_dir */
     buf[p++] = 0;
 
-    /* file_names: "<source_file>\0", dir=0, mtime=0, size=0, then NUL */
-    memcpy(buf + p, fname, flen + 1);
-    p += flen + 1;
-    buf[p++] = 0; /* dir_index */
-    buf[p++] = 0; /* mtime */
-    buf[p++] = 0; /* length */
+    /* file_names: each "<path>\0", dir=0, mtime=0, size=0, then NUL */
+    for (int i = 0; i < file_count; i++) {
+        const char *fname = per_file ? obj->source_files[i] : main_source_name(obj);
+        size_t flen = strlen(fname);
+        memcpy(buf + p, fname, flen + 1);
+        p += flen + 1;
+        buf[p++] = 0; /* dir_index */
+        buf[p++] = 0; /* mtime */
+        buf[p++] = 0; /* length */
+    }
     buf[p++] = 0; /* end of file_names */
 
     uint32_t hdr_len = (uint32_t)(p - hdr_start);
     memcpy(buf + hdr_len_off, &hdr_len, 4);
 
-    /* Line number program:
-     * DW_LNE_set_address (0, 9, 2, addr64=0) */
-    buf[p++] = 0; buf[p++] = 9; buf[p++] = 2;
-    memset(buf + p, 0, 8);
+    /* Line number program: DW_LNE_set_address (0, 9, 2, addr64) */
+    buf[p++] = 0; buf[p++] = 9; buf[p++] = DW_LNE_set_address;
+    *out_addr_off = p;
     p += 8;
 
     size_t cur_addr = 0;
     int cur_line = 1;
-    for (int i = 0; i < line_count; i++) {
-        if (lines[i].line <= 0) continue;
-        if (lines[i].text_offset < cur_addr) continue;
-        size_t d_addr = lines[i].text_offset - cur_addr;
-        int d_line = lines[i].line - cur_line;
+    uint64_t cur_file = 1;
+    for (int i = 0; i < obj->line_count; i++) {
+        const LatLineEntry *ln = &obj->lines[i];
+        if (ln->line <= 0) continue;
+        if (ln->text_offset < cur_addr) continue;
+        uint64_t file = dwarf_file_number(obj, ln);
+        if (file != cur_file) {
+            buf[p++] = DW_LNS_set_file;
+            p += put_uleb128(buf + p, file);
+            cur_file = file;
+        }
+        size_t d_addr = ln->text_offset - cur_addr;
+        int d_line = ln->line - cur_line;
         if (d_addr > 0) {
-            buf[p++] = 2; /* DW_LNS_advance_pc */
+            buf[p++] = DW_LNS_advance_pc;
             p += put_uleb128(buf + p, (uint64_t)d_addr);
-            cur_addr = lines[i].text_offset;
+            cur_addr = ln->text_offset;
         }
         if (d_line != 0) {
-            buf[p++] = 3; /* DW_LNS_advance_line */
+            buf[p++] = DW_LNS_advance_line;
             p += put_sleb128(buf + p, (int64_t)d_line);
-            cur_line = lines[i].line;
+            cur_line = ln->line;
         }
-        buf[p++] = 1; /* DW_LNS_copy */
+        buf[p++] = DW_LNS_copy;
     }
 
     /* Advance to end of .text and emit DW_LNE_end_sequence */
-    if (text_size > cur_addr) {
-        buf[p++] = 2;
-        p += put_uleb128(buf + p, (uint64_t)(text_size - cur_addr));
+    if (obj->text_size > cur_addr) {
+        buf[p++] = DW_LNS_advance_pc;
+        p += put_uleb128(buf + p, (uint64_t)(obj->text_size - cur_addr));
     }
-    buf[p++] = 0; buf[p++] = 1; buf[p++] = 1; /* DW_LNE_end_sequence */
+    buf[p++] = 0; buf[p++] = 1; buf[p++] = DW_LNE_end_sequence;
 
     uint32_t unit_len = (uint32_t)(p - 4);
     memcpy(buf, &unit_len, 4);
@@ -133,12 +191,84 @@ static uint8_t *build_dwarf_debug_line(const char *source_file,
     return buf;
 }
 
+/* Abbreviation table for the single compile-unit DIE in .debug_info */
+static const uint8_t dwarf_debug_abbrev[] = {
+    1, DW_TAG_compile_unit, 0 /* DW_CHILDREN_no */,
+    DW_AT_producer,  DW_FORM_string,
+    DW_AT_name,      DW_FORM_string,
+    DW_AT_comp_dir,  DW_FORM_string,
+    DW_AT_stmt_list, DW_FORM_sec_offset,
+    DW_AT_low_pc,    DW_FORM_addr,
+    DW_AT_high_pc,   DW_FORM_data8, /* DWARF 4: length relative to low_pc */
+    0, 0,
+    0, /* end of abbreviations */
+};
+
+/* Offsets of the .debug_info fields that need relocations */
+typedef struct {
+    size_t abbrev_off;    /* -> .debug_abbrev (32-bit) */
+    size_t stmt_list_off; /* -> .debug_line (32-bit) */
+    size_t low_pc_off;    /* -> .text (64-bit) */
+} DwarfInfoRelocSites;
+
+/*
+ * Build a DWARF v4 .debug_info section holding one DW_TAG_compile_unit that
+ * covers all of .text.  gdb and addr2line only find .debug_line through a
+ * CU's DW_AT_stmt_list, so without this the line table is ignored.
+ */
+static uint8_t *build_dwarf_debug_info(const LatElfObject *obj, size_t *out_len,
+                                       DwarfInfoRelocSites *sites) {
+    static const char producer[] = "Lattice";
+    const char *name = main_source_name(obj);
+    char cwd[4096];
+    const char *comp_dir = getcwd(cwd, sizeof(cwd)) ? cwd : ".";
+    size_t name_len = strlen(name) + 1;
+    size_t dir_len = strlen(comp_dir) + 1;
+
+    uint8_t *buf = (uint8_t *)calloc(1, 64 + sizeof(producer) + name_len + dir_len);
+    if (!buf) return NULL;
+    size_t p = 4;                          /* unit_length, patched below */
+    buf[p++] = 4; buf[p++] = 0;            /* version 4 */
+    sites->abbrev_off = p;  p += 4;        /* debug_abbrev_offset (reloc) */
+    buf[p++] = 8;                          /* address_size */
+    buf[p++] = 1;                          /* abbrev code 1 */
+    memcpy(buf + p, producer, sizeof(producer)); p += sizeof(producer);
+    memcpy(buf + p, name, name_len);             p += name_len;
+    memcpy(buf + p, comp_dir, dir_len);          p += dir_len;
+    sites->stmt_list_off = p;  p += 4;     /* DW_AT_stmt_list (reloc) */
+    sites->low_pc_off = p;     p += 8;     /* DW_AT_low_pc (reloc) */
+    uint64_t text_len = (uint64_t)obj->text_size;
+    memcpy(buf + p, &text_len, 8); p += 8; /* DW_AT_high_pc */
+
+    uint32_t unit_len = (uint32_t)(p - 4);
+    memcpy(buf, &unit_len, 4);
+    *out_len = p;
+    return buf;
+}
+
+static Elf64_Rela make_rela(size_t offset, uint32_t sym_idx, uint32_t r_type) {
+    Elf64_Rela r;
+    r.r_offset = (Elf64_Addr)offset;
+    r.r_info   = ELF64_R_INFO(sym_idx, r_type);
+    r.r_addend = 0;
+    return r;
+}
+
+bool lat_obj_references_section(const LatElfObject *obj, int section_sym_index) {
+    for (int i = 0; i < obj->reloc_count; i++) {
+        if (obj->relocs[i].sym_index == section_sym_index) return true;
+    }
+    return false;
+}
+
 bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     /*
-     * Keep exact 8-section layout when bss_size == 0 && line_count == 0
+     * Keep exact 8-section layout when there is no .bss and no line info
      * so stage0/stage1/stage2 bootstrap objects remain bit-for-bit identical.
+     * A zero-size .bss global still has relocations against the .bss section
+     * symbol, so the section must exist whenever anything references it.
      */
-    const bool has_bss = (obj->bss_size > 0);
+    const bool has_bss = obj->bss_size > 0 || lat_obj_references_section(obj, -2);
     const bool has_dbg = (obj->line_count > 0 && obj->lines != NULL);
     const bool extended = has_bss || has_dbg;
 
@@ -161,7 +291,11 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         ".shstrtab\0"
         ".note.GNU-stack\0"
         ".bss\0"
-        ".debug_line\0";
+        ".debug_line\0"
+        ".rela.debug_line\0"
+        ".debug_info\0"
+        ".rela.debug_info\0"
+        ".debug_abbrev\0";
 
     const char *shstrtab = extended ? shstrtab_ext : shstrtab_base;
     const size_t shstrtab_sz = extended ? sizeof(shstrtab_ext) : sizeof(shstrtab_base);
@@ -175,6 +309,10 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     const uint32_t sh_gnustack_off = 52;
     const uint32_t sh_bss_off      = 68;
     const uint32_t sh_dbgline_off  = 73;
+    const uint32_t sh_reladbgline_off = 85;
+    const uint32_t sh_dbginfo_off  = 102;
+    const uint32_t sh_reladbginfo_off = 114;
+    const uint32_t sh_dbgabbrev_off = 131;
 
     enum {
         SEC_TEXT     = 1,
@@ -186,34 +324,76 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         SEC_GNUSTACK = 7,
         SEC_BSS      = 8,
         SEC_DBGLINE  = 9,
+        SEC_RELA_DBGLINE = 10,
+        SEC_DBGINFO  = 11,
+        SEC_RELA_DBGINFO = 12,
+        SEC_DBGABBREV = 13,
+        SEC_MAX_COUNT = 14,
     };
-    const int num_sections = has_dbg ? 10 : (has_bss ? 9 : 8);
-    const int first_global_sym = extended ? 3 : 2;
+    const int num_sections = has_dbg ? SEC_MAX_COUNT : (has_bss ? 9 : 8);
 
-    uint8_t *dbg_buf = NULL;
-    size_t dbg_sz = 0;
+    /* Local section symbols; all locals must precede the global symbols */
+    enum {
+        SYM_RODATA = 1,
+        SYM_BSS = 2,       /* extended layout only */
+        SYM_TEXT = 3,      /* debug-info layout only (targets of DWARF relocs) */
+        SYM_DBGLINE = 4,
+        SYM_DBGABBREV = 5,
+    };
+    const int first_global_sym = has_dbg ? 6 : (extended ? 3 : 2);
+
+    /* DWARF relocation types differ per machine */
+    const bool is_arm64 = obj->e_machine == EM_AARCH64;
+    const uint32_t r_abs64 = is_arm64 ? R_AARCH64_ABS64 : R_X86_64_64;
+    const uint32_t r_abs32 = is_arm64 ? R_AARCH64_ABS32 : R_X86_64_32;
+
+    uint8_t *dbgline_buf = NULL, *dbginfo_buf = NULL;
+    size_t dbgline_sz = 0, dbginfo_sz = 0;
+    Elf64_Rela dbgline_relas[1];
+    Elf64_Rela dbginfo_relas[3];
     if (has_dbg) {
-        dbg_buf = build_dwarf_debug_line(obj->source_file, obj->lines, obj->line_count,
-                                         obj->text_size, &dbg_sz);
+        size_t set_address_off = 0;
+        DwarfInfoRelocSites sites;
+        dbgline_buf = build_dwarf_debug_line(obj, &dbgline_sz, &set_address_off);
+        dbginfo_buf = build_dwarf_debug_info(obj, &dbginfo_sz, &sites);
+        if (!dbgline_buf || !dbginfo_buf) {
+            free(dbgline_buf); free(dbginfo_buf);
+            return false;
+        }
+        dbgline_relas[0] = make_rela(set_address_off, SYM_TEXT, r_abs64);
+        dbginfo_relas[0] = make_rela(sites.abbrev_off, SYM_DBGABBREV, r_abs32);
+        dbginfo_relas[1] = make_rela(sites.stmt_list_off, SYM_DBGLINE, r_abs32);
+        dbginfo_relas[2] = make_rela(sites.low_pc_off, SYM_TEXT, r_abs64);
     }
+    const size_t dbgabbrev_sz = has_dbg ? sizeof(dwarf_debug_abbrev) : 0;
+    const size_t rela_dbgline_sz = has_dbg ? sizeof(dbgline_relas) : 0;
+    const size_t rela_dbginfo_sz = has_dbg ? sizeof(dbginfo_relas) : 0;
 
     size_t strtab_cap = 256;
     for (int i = 0; i < obj->func_count; i++) {
         strtab_cap += strlen(obj->funcs[i].name) + 1;
     }
     char *strtab = (char *)calloc(1, strtab_cap);
-    if (!strtab) { free(dbg_buf); return false; }
+    if (!strtab) { free(dbgline_buf); free(dbginfo_buf); return false; }
     size_t strtab_len = 1;
 
     int num_syms = first_global_sym + obj->func_count;
     Elf64_Sym *syms = (Elf64_Sym *)calloc((size_t)num_syms, sizeof(Elf64_Sym));
-    if (!syms) { free(strtab); free(dbg_buf); return false; }
+    if (!syms) { free(strtab); free(dbgline_buf); free(dbginfo_buf); return false; }
 
-    syms[1].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
-    syms[1].st_shndx = SEC_RODATA;
+    syms[SYM_RODATA].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
+    syms[SYM_RODATA].st_shndx = SEC_RODATA;
     if (extended) {
-        syms[2].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
-        syms[2].st_shndx = SEC_BSS;
+        syms[SYM_BSS].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
+        syms[SYM_BSS].st_shndx = SEC_BSS;
+    }
+    if (has_dbg) {
+        syms[SYM_TEXT].st_info      = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
+        syms[SYM_TEXT].st_shndx     = SEC_TEXT;
+        syms[SYM_DBGLINE].st_info   = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
+        syms[SYM_DBGLINE].st_shndx  = SEC_DBGLINE;
+        syms[SYM_DBGABBREV].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
+        syms[SYM_DBGABBREV].st_shndx = SEC_DBGABBREV;
     }
 
     for (int i = 0; i < obj->func_count; i++) {
@@ -241,12 +421,12 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     Elf64_Rela *relas = NULL;
     if (obj->reloc_count > 0) {
         relas = (Elf64_Rela *)calloc((size_t)obj->reloc_count, sizeof(Elf64_Rela));
-        if (!relas) { free(syms); free(strtab); free(dbg_buf); return false; }
+        if (!relas) { free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf); return false; }
         for (int i = 0; i < obj->reloc_count; i++) {
             const LatElfReloc *r = &obj->relocs[i];
             uint32_t sym_idx;
-            if (r->sym_index == -1) sym_idx = 1u;
-            else if (r->sym_index == -2) sym_idx = 2u;
+            if (r->sym_index == -1) sym_idx = SYM_RODATA;
+            else if (r->sym_index == -2) sym_idx = SYM_BSS;
             else sym_idx = (uint32_t)(first_global_sym + r->sym_index);
             relas[i].r_offset = (Elf64_Addr)r->text_offset;
             relas[i].r_info   = ELF64_R_INFO(sym_idx, r->r_type);
@@ -264,7 +444,11 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     size_t strtab_off   = symtab_off + symtab_sz;
     size_t shstrtab_off = strtab_off + strtab_len;
     size_t dbgline_off  = shstrtab_off + shstrtab_sz;
-    size_t shdr_off     = align_up(dbgline_off + dbg_sz, 8);
+    size_t rela_dbgline_off = align_up(dbgline_off + dbgline_sz, 8);
+    size_t dbginfo_off  = rela_dbgline_off + rela_dbgline_sz;
+    size_t rela_dbginfo_off = align_up(dbginfo_off + dbginfo_sz, 8);
+    size_t dbgabbrev_off = rela_dbginfo_off + rela_dbginfo_sz;
+    size_t shdr_off     = align_up(dbgabbrev_off + dbgabbrev_sz, 8);
 
     Elf64_Ehdr ehdr;
     memset(&ehdr, 0, sizeof(ehdr));
@@ -281,7 +465,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     ehdr.e_shnum     = (Elf64_Half)num_sections;
     ehdr.e_shstrndx  = SEC_SHSTRTAB;
 
-    Elf64_Shdr shdrs[10];
+    Elf64_Shdr shdrs[SEC_MAX_COUNT];
     memset(shdrs, 0, sizeof(shdrs));
 
     shdrs[SEC_TEXT].sh_name      = sh_text_off;
@@ -346,15 +530,47 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         shdrs[SEC_DBGLINE].sh_name      = sh_dbgline_off;
         shdrs[SEC_DBGLINE].sh_type      = SHT_PROGBITS;
         shdrs[SEC_DBGLINE].sh_offset    = (Elf64_Off)dbgline_off;
-        shdrs[SEC_DBGLINE].sh_size      = (Elf64_Xword)dbg_sz;
+        shdrs[SEC_DBGLINE].sh_size      = (Elf64_Xword)dbgline_sz;
         shdrs[SEC_DBGLINE].sh_addralign = 1;
+
+        shdrs[SEC_RELA_DBGLINE].sh_name      = sh_reladbgline_off;
+        shdrs[SEC_RELA_DBGLINE].sh_type      = SHT_RELA;
+        shdrs[SEC_RELA_DBGLINE].sh_flags     = SHF_INFO_LINK;
+        shdrs[SEC_RELA_DBGLINE].sh_offset    = (Elf64_Off)rela_dbgline_off;
+        shdrs[SEC_RELA_DBGLINE].sh_size      = (Elf64_Xword)rela_dbgline_sz;
+        shdrs[SEC_RELA_DBGLINE].sh_link      = SEC_SYMTAB;
+        shdrs[SEC_RELA_DBGLINE].sh_info      = SEC_DBGLINE;
+        shdrs[SEC_RELA_DBGLINE].sh_addralign = 8;
+        shdrs[SEC_RELA_DBGLINE].sh_entsize   = sizeof(Elf64_Rela);
+
+        shdrs[SEC_DBGINFO].sh_name      = sh_dbginfo_off;
+        shdrs[SEC_DBGINFO].sh_type      = SHT_PROGBITS;
+        shdrs[SEC_DBGINFO].sh_offset    = (Elf64_Off)dbginfo_off;
+        shdrs[SEC_DBGINFO].sh_size      = (Elf64_Xword)dbginfo_sz;
+        shdrs[SEC_DBGINFO].sh_addralign = 1;
+
+        shdrs[SEC_RELA_DBGINFO].sh_name      = sh_reladbginfo_off;
+        shdrs[SEC_RELA_DBGINFO].sh_type      = SHT_RELA;
+        shdrs[SEC_RELA_DBGINFO].sh_flags     = SHF_INFO_LINK;
+        shdrs[SEC_RELA_DBGINFO].sh_offset    = (Elf64_Off)rela_dbginfo_off;
+        shdrs[SEC_RELA_DBGINFO].sh_size      = (Elf64_Xword)rela_dbginfo_sz;
+        shdrs[SEC_RELA_DBGINFO].sh_link      = SEC_SYMTAB;
+        shdrs[SEC_RELA_DBGINFO].sh_info      = SEC_DBGINFO;
+        shdrs[SEC_RELA_DBGINFO].sh_addralign = 8;
+        shdrs[SEC_RELA_DBGINFO].sh_entsize   = sizeof(Elf64_Rela);
+
+        shdrs[SEC_DBGABBREV].sh_name      = sh_dbgabbrev_off;
+        shdrs[SEC_DBGABBREV].sh_type      = SHT_PROGBITS;
+        shdrs[SEC_DBGABBREV].sh_offset    = (Elf64_Off)dbgabbrev_off;
+        shdrs[SEC_DBGABBREV].sh_size      = (Elf64_Xword)dbgabbrev_sz;
+        shdrs[SEC_DBGABBREV].sh_addralign = 1;
     }
 
     size_t shdrs_bytes = (size_t)num_sections * sizeof(Elf64_Shdr);
     size_t total_size = shdr_off + shdrs_bytes;
     uint8_t *filebuf = (uint8_t *)calloc(1, total_size);
     if (!filebuf) {
-        free(relas); free(syms); free(strtab); free(dbg_buf);
+        free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf);
         return false;
     }
 
@@ -365,7 +581,13 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     memcpy(filebuf + symtab_off, syms, symtab_sz);
     memcpy(filebuf + strtab_off, strtab, strtab_len);
     memcpy(filebuf + shstrtab_off, shstrtab, shstrtab_sz);
-    if (dbg_sz > 0) memcpy(filebuf + dbgline_off, dbg_buf, dbg_sz);
+    if (has_dbg) {
+        memcpy(filebuf + dbgline_off, dbgline_buf, dbgline_sz);
+        memcpy(filebuf + rela_dbgline_off, dbgline_relas, rela_dbgline_sz);
+        memcpy(filebuf + dbginfo_off, dbginfo_buf, dbginfo_sz);
+        memcpy(filebuf + rela_dbginfo_off, dbginfo_relas, rela_dbginfo_sz);
+        memcpy(filebuf + dbgabbrev_off, dwarf_debug_abbrev, dbgabbrev_sz);
+    }
     memcpy(filebuf + shdr_off, shdrs, shdrs_bytes);
 
     FILE *f = fopen(out_path, "wb");
@@ -375,7 +597,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         fclose(f);
     }
 
-    free(filebuf); free(relas); free(syms); free(strtab); free(dbg_buf);
+    free(filebuf); free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf);
     return ok;
 }
 

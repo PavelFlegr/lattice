@@ -126,6 +126,28 @@ static int cmd_query(const LatModule *mod, bool as_json) {
     return 0;
 }
 
+static const char *field_type_name(LatScalarType t) {
+    switch (t) {
+        case LAT_TYPE_F32: return "f32";
+        case LAT_TYPE_U8:  return "u8";
+        case LAT_TYPE_U16: return "u16";
+        case LAT_TYPE_I16: return "i16";
+        case LAT_TYPE_I32: return "i32";
+    }
+    return "?";
+}
+
+/* diff-test and bench JIT plans and call them in-process with the 1D stream ABI (diff-test also
+ * has a block harness). Returns why a plan cannot run that way, or NULL if it can. */
+static const char *host_run_skip_reason(const LatModule *mod, const LatPlan *pl, bool allow_block) {
+    if (pl->target != LAT_TARGET_CPU_X64 && pl->target != LAT_TARGET_MACOS_X64) {
+        return "target is not x86-64 (check GPU/arm64 plans with build / spirv-dis)";
+    }
+    if (mod->kernels[pl->kernel_idx].is_2d) return "2D stencil plans use the (w, h, stride) ABI";
+    if (pl->block_size > 0 && !allow_block) return "block plans use the (src, dst, strides) ABI";
+    return NULL;
+}
+
 static int cmd_emit_ir(const LatModule *mod, const char *plan_name) {
     int pidx = lat_find_plan(mod, plan_name);
     if (pidx < 0) {
@@ -190,6 +212,9 @@ static int cmd_emit_ir(const LatModule *mod, const char *plan_name) {
                     break;
                 case LAT_OP_FMA:
                     printf(" %%%d, %%%d, %%%d\n", in->arg0, in->arg1, in->arg2);
+                    break;
+                case LAT_OP_ROUND_SAT:
+                    printf(" %%%d (as %s)\n", in->arg0, field_type_name((LatScalarType)in->arg1));
                     break;
                 default:
                     printf("\n");
@@ -340,7 +365,11 @@ static int cmd_diff_test(const LatModule *mod, const char *kernel_name, bool as_
 
     for (int i = 0; i < mod->plan_count; i++) {
         if (mod->plans[i].kernel_idx != kidx) continue;
-        if (mod->plans[i].target != LAT_TARGET_CPU_X64) continue; /* GPU plans validated via build/spirv-dis */
+        const char *skip = host_run_skip_reason(mod, &mod->plans[i], true);
+        if (skip) {
+            if (!as_json) printf("  [SKIP] %-18s  %s\n", mod->plans[i].name, skip);
+            continue;
+        }
         LatDiffResult res;
         if (!lat_run_diff_test(mod, kidx, i, &res)) {
             fprintf(stderr, "error: failed to run diff-test for plan '%s'\n", mod->plans[i].name);
@@ -367,6 +396,10 @@ static int cmd_diff_test(const LatModule *mod, const char *kernel_name, bool as_
         tested++;
     }
     if (as_json) printf("],\"all_passed\":%s}\n", all_ok ? "true" : "false");
+    if (tested == 0) {
+        fprintf(stderr, "error: no plan of kernel '%s' can be diff-tested on this host\n", kernel_name);
+        return 1;
+    }
     return all_ok ? 0 : 1;
 }
 
@@ -392,6 +425,11 @@ static int cmd_bench(const LatModule *mod, const char *kernel_name,
 
     for (int i = 0; i < mod->plan_count; i++) {
         if (mod->plans[i].kernel_idx != kidx) continue;
+        const char *skip = host_run_skip_reason(mod, &mod->plans[i], false);
+        if (skip) {
+            if (!as_json) printf("  %-18s  skipped: %s\n", mod->plans[i].name, skip);
+            continue;
+        }
         LatBenchResult res;
         if (!lat_run_bench(mod, kidx, i, count, iters, &res)) {
             fprintf(stderr, "error: benchmark failed for plan '%s'\n", mod->plans[i].name);

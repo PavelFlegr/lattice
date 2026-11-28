@@ -19,6 +19,7 @@
 (extern fclose (f))
 (extern malloc (n))
 (extern calloc (n sz))
+(extern realloc (p n))
 (extern free (p))
 (extern memcpy (dst src n))
 (extern strcmp (a b))
@@ -33,7 +34,7 @@
 (const T_STR    3)
 (const T_ATOM   4)
 
-; Compiler state offsets (136 bytes)
+; Compiler state offsets (152 bytes)
 (const C_SRC       0)
 (const C_POS       8)
 (const C_TKIND    16)
@@ -51,15 +52,38 @@
 (const C_LOCALS  112)
 (const C_LCNT    120)
 (const C_FRAME   128)
+(const C_TCAP    136)
+(const C_RCAP    144)
+
+; Initial .text/.rodata capacities; both buffers grow on demand
+(const TEXT_INIT_CAP 262144)
+(const RO_INIT_CAP    65536)
+
+; Longest string literal or atom the 256-byte token buffer holds
+(const MAX_TOK_LEN 250)
 
 ; ELF64 constants
 (const R_PC32   2)
 (const R_PLT32  4)
 
 ; --- Byte & Integer Emitters ---
+
+; Double the buffer whose pointer lives at c+ptr_slot (capacity at c+cap_slot)
+; until it can hold `need` bytes.
+(fn grow_buf (c ptr_slot cap_slot need)
+    (let cap (load64 (+ c cap_slot)))
+    (if (>= cap need) (return 0))
+    (while (< cap need) (set cap (* cap 2)))
+    (let nbuf (realloc (load64 (+ c ptr_slot)) cap))
+    (if (== nbuf 0) (do (printf "error: out of memory\n" 0 0 0 0 0) (exit 1)))
+    (store64 (+ c ptr_slot) nbuf)
+    (store64 (+ c cap_slot) cap)
+    (return 0))
+
 (fn eb (c b)
-    (let buf (load64 (+ c C_TEXT)))
     (let len (load64 (+ c C_TLEN)))
+    (if (>= len (load64 (+ c C_TCAP))) (grow_buf c C_TEXT C_TCAP (+ len 1)))
+    (let buf (load64 (+ c C_TEXT)))
     (store8 (+ buf len) b)
     (store64 (+ c C_TLEN) (+ len 1))
     (return 0))
@@ -82,8 +106,9 @@
     (return 0))
 
 (fn add_ro (c s len)
-    (let buf (load64 (+ c C_RO)))
     (let off (load64 (+ c C_RLEN)))
+    (grow_buf c C_RO C_RCAP (+ off (+ len 1)))
+    (let buf (load64 (+ c C_RO)))
     (memcpy (+ buf off) s len)
     (store8 (+ buf (+ off len)) 0)
     (store64 (+ c C_RLEN) (+ off (+ len 1)))
@@ -187,6 +212,12 @@
     (if (== ch 13) (return 1))
     (return 0))
 
+; Reject rather than silently truncate an over-long token
+(fn tok_too_long (what)
+    (printf "error: %s exceeds maximum length (250 bytes)\n" what 0 0 0 0)
+    (exit 1)
+    (return 0))
+
 (fn next_tok (c)
     (let src (load64 (+ c C_SRC)))
     (let pos (load64 (+ c C_POS)))
@@ -221,7 +252,9 @@
                         (if (== e 110) (set b 10)
                             (if (== e 116) (set b 9)
                                 (if (== e 48) (set b 0) (set b e))))))
-                (if (< n 250) (do (store8 (+ buf n) b) (set n (+ n 1))))
+                (if (>= n MAX_TOK_LEN) (tok_too_long "string literal"))
+                (store8 (+ buf n) b)
+                (set n (+ n 1))
                 (set pos (+ pos 1)))
             (if (== (load8 (+ src pos)) 34) (set pos (+ pos 1)))
             (store8 (+ buf n) 0)
@@ -238,7 +271,9 @@
                 (store64 (+ c C_POS) pos)
                 (store64 (+ c C_TKIND) T_ATOM)
                 (return n)))
-        (if (< n 250) (do (store8 (+ buf n) b) (set n (+ n 1))))
+        (if (>= n MAX_TOK_LEN) (tok_too_long "atom"))
+        (store8 (+ buf n) b)
+        (set n (+ n 1))
         (set pos (+ pos 1)))
     (return 0))
 
@@ -732,9 +767,13 @@
     (write_shdr1 sh 7 52 1 0 off_shdrs) (write_shdr2 sh 7 0         0 0  1)
 
     (let f (fopen out_path "wb"))
-    (fwrite img 1 total_sz f)
+    (if (== f 0)
+        (do (printf "error: cannot open output '%s'\n" out_path 0 0 0 0) (return 1)))
+    (let nw (fwrite img 1 total_sz f))
     (fclose f)
     (free img) (free shstr) (free relas) (free syms) (free strtab)
+    (if (!= nw total_sz)
+        (do (printf "error: failed to write '%s'\n" out_path 0 0 0 0) (return 1)))
     (printf "[lats-selfhost] Built %s (%ld funcs, %ld B .text, %ld relocs)\n" out_path fcnt tlen rcnt 0)
     (return 0))
 
@@ -755,8 +794,10 @@
     (let c (calloc 1 256))
     (store64 (+ c C_SRC) src)
     (store64 (+ c C_TBUF) (calloc 1 256))
-    (store64 (+ c C_TEXT) (calloc 1 262144))
-    (store64 (+ c C_RO) (calloc 1 65536))
+    (store64 (+ c C_TEXT) (calloc 1 TEXT_INIT_CAP))
+    (store64 (+ c C_TCAP) TEXT_INIT_CAP)
+    (store64 (+ c C_RO) (calloc 1 RO_INIT_CAP))
+    (store64 (+ c C_RCAP) RO_INIT_CAP)
     (store64 (+ c C_FUNCS) (calloc 256 88))
     (store64 (+ c C_RELOCS) (calloc 4096 32))
     (store64 (+ c C_CONSTS) (calloc 256 72))
@@ -764,5 +805,4 @@
 
     (next_tok c)
     (parse_top c)
-    (write_elf64 c out_path)
-    (return 0))
+    (return (write_elf64 c out_path)))

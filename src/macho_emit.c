@@ -19,7 +19,6 @@
 
 #define MH_MAGIC_64               0xFEEDFACFu
 #define MH_OBJECT                 1u
-#define MH_SUBSECTIONS_VIA_SYMS   0x2000u
 
 #define CPU_TYPE_X86_64           0x01000007u
 #define CPU_SUBTYPE_X86_64_ALL    3u
@@ -88,8 +87,11 @@ static uint32_t log2_u32(size_t a) {
 }
 
 bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool is_arm64) {
-    bool has_ro  = (obj->rodata_size > 0);
-    bool has_bss = (obj->bss_size > 0);
+    /* A section referenced by a relocation must exist (and get its L_ symbol)
+     * even when empty, e.g. a zero-size global; otherwise the reloc would fall
+     * back to symbol 0, an unrelated symbol. */
+    bool has_ro  = obj->rodata_size > 0 || lat_obj_references_section(obj, -1);
+    bool has_bss = obj->bss_size > 0 || lat_obj_references_section(obj, -2);
     uint32_t nsects = 1u + (has_ro ? 1u : 0u) + (has_bss ? 1u : 0u);
     uint8_t ro_sect_idx  = has_ro ? 2 : 0;
     uint8_t bss_sect_idx = has_bss ? (has_ro ? 3 : 2) : 0;
@@ -205,7 +207,10 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
     mh.filetype   = MH_OBJECT;
     mh.ncmds      = 3;
     mh.sizeofcmds = sizeofcmds;
-    mh.flags      = MH_SUBSECTIONS_VIA_SYMS;
+    /* No MH_SUBSECTIONS_VIA_SYMBOLS: parallel-plan dispatchers reach their
+     * __lat_w_* workers through unrelocated rip-relative displacements, so ld64
+     * must not reorder or dead-strip individual functions. */
+    mh.flags      = 0;
 
     /* 2. LC_SEGMENT_64 + Sections */
     SegmentCmd64 seg;

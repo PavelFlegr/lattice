@@ -124,6 +124,105 @@ static bool fits_i32(int64_t v) {
     return v >= -2147483648LL && v <= 2147483647LL;
 }
 
+int32_t p0_cbr_aux(P0CmpOp cc, int32_t label) {
+    if (!p0_cbr_label_fits(label)) {
+        /* A truncated label would jump to an unrelated block, so stop instead of miscompiling. */
+        fprintf(stderr, "internal error: CBR_CMP label %d exceeds the 16-bit label field\n", (int)label);
+        abort();
+    }
+    return ((int32_t)cc << 16) | label;
+}
+
+/* Label targeted by a branch instruction, or -1 if the instruction does not branch. */
+static int32_t p0_branch_label(const P0Inst *in) {
+    switch (in->op) {
+        case P0_BR: case P0_CBR_ZERO: case P0_CBR_NONZERO: return in->aux;
+        case P0_CBR_CMP: case P0_CBR_CMP_IMM:              return p0_cbr_label(in->aux);
+        default:                                           return -1;
+    }
+}
+
+/* Map label id -> index of its LABEL instruction (-1 if absent). Caller frees. */
+static int *p0_label_positions(const P0Func *fn) {
+    int nl = fn->label_count;
+    int *lbl_pos = (int *)malloc((size_t)(nl > 0 ? nl : 1) * sizeof(int));
+    for (int l = 0; l < nl; l++) lbl_pos[l] = -1;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (!in->dead && in->op == P0_LABEL && in->aux >= 0 && in->aux < nl) lbl_pos[in->aux] = i;
+    }
+    return lbl_pos;
+}
+
+/*
+ * Is the unconditional BR at back_idx the back edge of a natural loop? Returns the
+ * index of the header LABEL, or -1. A backward BR alone is not enough: switch
+ * lowering jumps back to a `default` that sits in skipped-over code. We require:
+ *   - the header is entered by falling through from the preceding instruction,
+ *     so code placed right before the header runs once on loop entry;
+ *   - no branch outside [hdr, back_idx] targets a label inside it, so the region
+ *     has a single entry and back_idx is the last back edge to the header.
+ */
+static int p0_natural_loop_header(const P0Func *fn, const int *lbl_pos, int back_idx) {
+    const P0Inst *br = &fn->insts[back_idx];
+    if (br->dead || br->op != P0_BR || br->aux < 0 || br->aux >= fn->label_count) return -1;
+    int hdr = lbl_pos[br->aux];
+    if (hdr < 0 || hdr >= back_idx) return -1;
+
+    for (int k = hdr - 1; k >= 0; k--) {
+        const P0Inst *prev = &fn->insts[k];
+        if (prev->dead) continue;
+        if (prev->op == P0_BR || prev->op == P0_RET) return -1;
+        break;
+    }
+
+    for (int j = 0; j < fn->inst_count; j++) {
+        if (j >= hdr && j <= back_idx) continue;
+        const P0Inst *in = &fn->insts[j];
+        if (in->dead) continue;
+        int32_t lbl = p0_branch_label(in);
+        if (lbl < 0 || lbl >= fn->label_count) continue;
+        int pos = lbl_pos[lbl];
+        if (pos >= hdr && pos <= back_idx) return -1;
+    }
+    return hdr;
+}
+
+/*
+ * Set of vregs written since the last block boundary. The per-block passes keep
+ * per-vreg facts (known constant, defining instruction, copy alias) that become
+ * invalid at every LABEL. Resetting all vreg_count entries per label made the
+ * passes O(labels * vregs); resetting just the touched entries keeps them linear.
+ */
+typedef struct {
+    int32_t *vregs;
+    bool    *in_set;
+    int      count;
+} P0TouchedSet;
+
+static void touched_init(P0TouchedSet *ts, int nv) {
+    ts->vregs = (int32_t *)malloc((size_t)nv * sizeof(int32_t));
+    ts->in_set = (bool *)calloc((size_t)nv, sizeof(bool));
+    ts->count = 0;
+}
+
+static void touched_add(P0TouchedSet *ts, int32_t v) {
+    if (ts->in_set[v]) return;
+    ts->in_set[v] = true;
+    ts->vregs[ts->count++] = v;
+}
+
+/* Forget the set's contents; the caller resets its own per-vreg arrays first. */
+static void touched_clear(P0TouchedSet *ts) {
+    for (int j = 0; j < ts->count; j++) ts->in_set[ts->vregs[j]] = false;
+    ts->count = 0;
+}
+
+static void touched_free(P0TouchedSet *ts) {
+    free(ts->vregs);
+    free(ts->in_set);
+}
+
 /* ============================================================================
  * Pass 1: IR-Level Function Inlining
  * ============================================================================ */
@@ -141,9 +240,7 @@ static void remap_inst_vregs(P0Inst *in, int32_t vbase, int32_t lbase) {
                in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
         in->aux += lbase;
     } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
-        int cc = in->aux >> 16;
-        int lbl = (in->aux & 0xFFFF) + lbase;
-        in->aux = (cc << 16) | (lbl & 0xFFFF);
+        in->aux = p0_cbr_aux(p0_cbr_cc(in->aux), p0_cbr_label(in->aux) + lbase);
     }
 }
 
@@ -167,9 +264,12 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
             if (in.dead) continue;
             if (in.op == P0_CALL) {
                 P0Func *cal = p0_mod_find(mod, in.aux);
+                /* Callee labels are renumbered from lbase; together with the return label they
+                 * must stay encodable in a CBR_CMP label field. */
+                bool labels_fit = cal && p0_cbr_label_fits(fn->label_count + cal->label_count);
                 if (cal && cal != fn && cal->inst_count <= 160 && cal->stack_buf_bytes == 0 &&
                     (int)in.imm == cal->param_count && in.imm <= 8 &&
-                    out_cnt + cal->inst_count < 4096) {
+                    out_cnt + cal->inst_count < 4096 && labels_fit) {
                     int32_t vbase = fn->vreg_count;
                     for (int v = 0; v < cal->vreg_count; v++) {
                         p0_new_vreg(fn, cal->vreg_is_local[v]);
@@ -284,6 +384,8 @@ static bool p0_pass_constfold(P0Func *fn) {
     int64_t *kval = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
     int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
     for (int i = 0; i < nv; i++) def_idx[i] = -1;
+    P0TouchedSet touched;
+    touched_init(&touched, nv);
 
     bool changed = false;
 
@@ -292,8 +394,11 @@ static bool p0_pass_constfold(P0Func *fn) {
         if (in->dead) continue;
 
         if (in->op == P0_LABEL) {
-            memset(has_k, 0, (size_t)nv * sizeof(bool));
-            for (int v = 0; v < nv; v++) def_idx[v] = -1;
+            for (int j = 0; j < touched.count; j++) {
+                has_k[touched.vregs[j]] = false;
+                def_idx[touched.vregs[j]] = -1;
+            }
+            touched_clear(&touched);
             continue;
         }
 
@@ -460,9 +565,11 @@ static bool p0_pass_constfold(P0Func *fn) {
                 has_k[in->dst] = false;
             }
             def_idx[in->dst] = i;
+            touched_add(&touched, in->dst);
         }
     }
 
+    touched_free(&touched);
     free(has_k);
     free(kval);
     free(def_idx);
@@ -478,13 +585,16 @@ static bool p0_pass_rotates(P0Func *fn) {
     if (nv <= 0) return false;
     int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
     for (int i = 0; i < nv; i++) def_idx[i] = -1;
+    P0TouchedSet touched;
+    touched_init(&touched, nv);
     bool changed = false;
 
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         if (in->op == P0_LABEL) {
-            for (int v = 0; v < nv; v++) def_idx[v] = -1;
+            for (int j = 0; j < touched.count; j++) def_idx[touched.vregs[j]] = -1;
+            touched_clear(&touched);
             continue;
         }
 
@@ -516,16 +626,20 @@ static bool p0_pass_rotates(P0Func *fn) {
                 int32_t x1 = shl->src0;
                 int32_t x2 = shr->src0;
                 bool shr_in_masked32 = false;
+                /* Where the right shift's operand actually reads x (the mask, if any, reads it earlier) */
+                int pos_shr_reads_x = pos_shr;
                 if (x2 >= 0 && def_idx[x2] >= 0) {
                     P0Inst *m2 = &fn->insts[def_idx[x2]];
                     if (m2->op == P0_AND_IMM && (uint64_t)m2->imm == 0xFFFFFFFFULL) {
+                        pos_shr_reads_x = def_idx[x2];
                         x2 = m2->src0;
                         shr_in_masked32 = true;
                     }
                 }
                 if (x1 == x2 && x1 >= 0) {
-                    /* Ensure x1 was not redefined between the earlier shift and this OR/XOR */
-                    int first_pos = (pos_shl < pos_shr) ? pos_shl : pos_shr;
+                    /* Both shifts must see the same x, and the rotate (placed here) must see it too:
+                     * x must not be redefined anywhere between its earliest read and this OR/XOR. */
+                    int first_pos = (pos_shl < pos_shr_reads_x) ? pos_shl : pos_shr_reads_x;
                     bool clobbered = false;
                     for (int k = first_pos + 1; k < i; k++) {
                         if (!fn->insts[k].dead && fn->insts[k].dst == x1) { clobbered = true; break; }
@@ -545,9 +659,13 @@ static bool p0_pass_rotates(P0Func *fn) {
             }
         }
 
-        if (in->dst >= 0) def_idx[in->dst] = i;
+        if (in->dst >= 0) {
+            def_idx[in->dst] = i;
+            touched_add(&touched, in->dst);
+        }
     }
 
+    touched_free(&touched);
     free(def_idx);
     return changed;
 }
@@ -563,14 +681,20 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
     bool *aliased_tgt = (bool *)calloc((size_t)nv, sizeof(bool));
     int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
     for (int i = 0; i < nv; i++) { alias[i] = i; def_idx[i] = -1; }
+    /* Every vreg with alias[v] != v, def_idx[v] >= 0 or aliased_tgt[v] is in this set. */
+    P0TouchedSet touched;
+    touched_init(&touched, nv);
     bool changed = false;
 
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         if (in->op == P0_LABEL) {
-            for (int v = 0; v < nv; v++) { alias[v] = v; def_idx[v] = -1; }
-            memset(aliased_tgt, 0, (size_t)nv * sizeof(bool));
+            for (int j = 0; j < touched.count; j++) {
+                int32_t v = touched.vregs[j];
+                alias[v] = v; def_idx[v] = -1; aliased_tgt[v] = false;
+            }
+            touched_clear(&touched);
             continue;
         }
 
@@ -602,15 +726,16 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
                         break;
                     }
                 }
-                if (!clobbered) {
+                /* Labels too large for the fused form stay as CBR_ZERO/NONZERO (full-width label). */
+                if (!clobbered && p0_cbr_label_fits(in->aux)) {
                     P0CmpOp cc = (P0CmpOp)ci->aux;
                     if (in->op == P0_CBR_ZERO) cc = p0_invert_cc(cc);
-                    int lbl = in->aux;
+                    int32_t lbl = in->aux;
                     in->op = (ci->op == P0_CMP) ? P0_CBR_CMP : P0_CBR_CMP_IMM;
                     in->src0 = ci->src0;
                     in->src1 = ci->src1;
                     in->imm = ci->imm;
-                    in->aux = ((int)cc << 16) | (lbl & 0xFFFF);
+                    in->aux = p0_cbr_aux(cc, lbl);
                     changed = true;
                 }
             }
@@ -619,7 +744,9 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
         /* Invalidate aliases pointing to in->dst ONLY if in->dst was actually aliased */
         if (in->dst >= 0) {
             if (aliased_tgt[in->dst]) {
-                for (int v = 0; v < nv; v++) {
+                /* Only touched vregs can hold an alias, so scanning the set suffices. */
+                for (int j = 0; j < touched.count; j++) {
+                    int32_t v = touched.vregs[j];
                     if (alias[v] == in->dst) alias[v] = v;
                 }
                 aliased_tgt[in->dst] = false;
@@ -627,14 +754,19 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
             if (in->op == P0_MOV && in->src0 >= 0) {
                 int32_t root = alias[in->src0];
                 alias[in->dst] = root;
-                if (root != in->dst) aliased_tgt[root] = true;
+                if (root != in->dst) {
+                    aliased_tgt[root] = true;
+                    touched_add(&touched, root);
+                }
             } else {
                 alias[in->dst] = in->dst;
             }
             def_idx[in->dst] = i;
+            touched_add(&touched, in->dst);
         }
     }
 
+    touched_free(&touched);
     free(alias);
     free(aliased_tgt);
     free(def_idx);
@@ -642,8 +774,108 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
 }
 
 /* ============================================================================
+ * Counted-Loop Recognition (shared by loop BCE and unrolling)
+ * ============================================================================ */
+
+/* The lowered shape of `while iv < limit { body }` after CMP+CBR fusion and DCE:
+ *   hdr:  LABEL L
+ *   cond: CBR_CMP[_IMM] iv, GE, limit -> exit
+ *         body...
+ *   back: BR L
+ */
+typedef struct {
+    int     hdr;
+    int     cond;
+    int     back;
+    int32_t iv;
+} P0CountedLoop;
+
+static int p0_next_live(const P0Func *fn, int idx) {
+    for (int k = idx + 1; k < fn->inst_count; k++) {
+        if (!fn->insts[k].dead) return k;
+    }
+    return -1;
+}
+
+static bool p0_match_counted_loop(const P0Func *fn, const int *lbl_pos, int back_idx, P0CountedLoop *out) {
+    int hdr = p0_natural_loop_header(fn, lbl_pos, back_idx);
+    if (hdr < 0) return false;
+    int cond = p0_next_live(fn, hdr);
+    if (cond < 0 || cond >= back_idx) return false;
+    const P0Inst *ci = &fn->insts[cond];
+    if ((ci->op != P0_CBR_CMP && ci->op != P0_CBR_CMP_IMM) || p0_cbr_cc(ci->aux) != P0_CC_GE) return false;
+    if (ci->src0 < 0) return false;
+    out->hdr = hdr;
+    out->cond = cond;
+    out->back = back_idx;
+    out->iv = ci->src0;
+    return true;
+}
+
+/*
+ * Does the write to iv at index w only add a positive constant to it? Accepts
+ * `iv = ADD_IMM iv, k` and the form the lowerer emits for `iv = iv + k`:
+ * `t = ADD_IMM iv, k; iv = MOV t` with no other write to iv in between.
+ */
+static bool p0_is_iv_increment(const P0Func *fn, int w, int32_t iv) {
+    const P0Inst *wi = &fn->insts[w];
+    if (wi->op == P0_ADD_IMM) return wi->src0 == iv && wi->imm > 0;
+    if (wi->op != P0_MOV || wi->src0 < 0) return false;
+    for (int k = w - 1; k >= 0; k--) {
+        const P0Inst *pi = &fn->insts[k];
+        if (pi->dead) continue;
+        if (pi->op == P0_LABEL || pi->dst == iv) return false;
+        if (pi->dst == wi->src0) return pi->op == P0_ADD_IMM && pi->src0 == iv && pi->imm > 0;
+    }
+    return false;
+}
+
+/* Is iv set to a non-negative constant on the straight-line path into the loop header? */
+static bool p0_iv_starts_nonneg(const P0Func *fn, int hdr, int32_t iv) {
+    for (int k = hdr - 1; k >= 0; k--) {
+        const P0Inst *pi = &fn->insts[k];
+        if (pi->dead) continue;
+        if (pi->op == P0_LABEL) return false;
+        if (pi->dst == iv) return pi->op == P0_CONST && pi->imm >= 0;
+    }
+    return false;
+}
+
+/* ============================================================================
  * Pass 5: Bounds-Check Elimination (BCE)
  * ============================================================================ */
+
+/*
+ * Prove 0 <= iv < limit at the top of each iteration of `while iv < limit` (limit an
+ * imm32 > 0): iv starts at a constant >= 0, every write to it in the body adds a
+ * positive imm32, and the body has no inner loop, so one iteration adds a bounded
+ * amount to a value below limit and iv cannot wrap negative. That fact only holds
+ * until iv is first written, so only checks in the header's straight-line block
+ * that precede any write to iv are removed.
+ */
+static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedLoop *loop) {
+    const P0Inst *ci = &fn->insts[loop->cond];
+    if (ci->op != P0_CBR_CMP_IMM || ci->imm <= 0) return;
+    int64_t limit = ci->imm;
+    int32_t iv = loop->iv;
+    if (!p0_iv_starts_nonneg(fn, loop->hdr, iv)) return;
+
+    for (int k = loop->cond + 1; k < loop->back; k++) {
+        const P0Inst *bi = &fn->insts[k];
+        if (bi->dead) continue;
+        if (bi->dst == iv && !p0_is_iv_increment(fn, k, iv)) return;
+        int32_t lbl = p0_branch_label(bi);
+        bool is_back_edge = lbl >= 0 && lbl < fn->label_count && lbl_pos[lbl] >= 0 && lbl_pos[lbl] <= k;
+        if (is_back_edge && lbl_pos[lbl] != loop->hdr) return; /* inner loop */
+    }
+
+    for (int k = loop->cond + 1; k < loop->back; k++) {
+        P0Inst *bi = &fn->insts[k];
+        if (bi->dead) continue;
+        if (bi->op == P0_LABEL || bi->dst == iv) break;
+        if (bi->op == P0_BOUNDS_CHK && bi->src0 == iv && limit <= bi->imm) bi->dead = true;
+    }
+}
 
 static void p0_pass_bce(P0Func *fn) {
     int nv = fn->vreg_count;
@@ -652,11 +884,14 @@ static void p0_pass_bce(P0Func *fn) {
     /* 1. Eliminate statically safe bounds checks (const or bitmask < arr_len) */
     int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
     for (int i = 0; i < nv; i++) def_idx[i] = -1;
+    P0TouchedSet touched;
+    touched_init(&touched, nv);
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         if (in->op == P0_LABEL) {
-            for (int v = 0; v < nv; v++) def_idx[v] = -1;
+            for (int j = 0; j < touched.count; j++) def_idx[touched.vregs[j]] = -1;
+            touched_clear(&touched);
             continue;
         }
         if (in->op == P0_BOUNDS_CHK && in->src0 >= 0 && def_idx[in->src0] >= 0) {
@@ -670,74 +905,21 @@ static void p0_pass_bce(P0Func *fn) {
                 continue;
             }
         }
-        if (in->dst >= 0) def_idx[in->dst] = i;
+        if (in->dst >= 0) {
+            def_idx[in->dst] = i;
+            touched_add(&touched, in->dst);
+        }
     }
+    touched_free(&touched);
     free(def_idx);
 
-    /* 2. Loop-based BCE: while iv < limit (where iv starts >= 0 and only increments by +1) */
-    int nl = fn->label_count;
-    if (nl <= 0) return;
-    int *lbl_pos = (int *)malloc((size_t)nl * sizeof(int));
-    for (int l = 0; l < nl; l++) lbl_pos[l] = -1;
+    /* 2. Loop-based BCE for counted loops */
+    if (fn->label_count <= 0) return;
+    int *lbl_pos = p0_label_positions(fn);
     for (int i = 0; i < fn->inst_count; i++) {
-        if (!fn->insts[i].dead && fn->insts[i].op == P0_LABEL) lbl_pos[fn->insts[i].aux] = i;
+        P0CountedLoop loop;
+        if (p0_match_counted_loop(fn, lbl_pos, i, &loop)) p0_bce_counted_loop(fn, lbl_pos, &loop);
     }
-
-    for (int i = 0; i < fn->inst_count; i++) {
-        P0Inst *br = &fn->insts[i];
-        if (br->dead || br->op != P0_BR) continue;
-        int hdr = lbl_pos[br->aux];
-        if (hdr < 0 || hdr >= i) continue;
-
-        /* Find header condition right after hdr: CBR_CMP_IMM(iv, GE, limit, exit_lbl) */
-        int cond_idx = -1;
-        for (int k = hdr + 1; k < i && k <= hdr + 3; k++) {
-            if (fn->insts[k].dead) continue;
-            if (fn->insts[k].op == P0_CBR_CMP_IMM && (fn->insts[k].aux >> 16) == P0_CC_GE) {
-                cond_idx = k;
-                break;
-            }
-            break;
-        }
-        if (cond_idx < 0) continue;
-        int32_t iv = fn->insts[cond_idx].src0;
-        int64_t limit = fn->insts[cond_idx].imm;
-        if (iv < 0 || limit <= 0) continue;
-
-        /* Verify iv was initialized to a non-negative constant before hdr */
-        bool init_nonneg = false;
-        for (int k = hdr - 1; k >= 0; k--) {
-            P0Inst *pi = &fn->insts[k];
-            if (pi->dead) continue;
-            if (pi->op == P0_LABEL) break;
-            if (pi->dst == iv) {
-                if (pi->op == P0_CONST && pi->imm >= 0) init_nonneg = true;
-                break;
-            }
-        }
-        if (!init_nonneg) continue;
-
-        /* Verify inside loop [hdr..i] iv is only modified by iv = iv + k (k > 0) */
-        bool iv_monotonic = true;
-        for (int k = hdr + 1; k < i; k++) {
-            P0Inst *bi = &fn->insts[k];
-            if (bi->dead || bi->dst != iv) continue;
-            if (!(bi->op == P0_ADD_IMM && bi->src0 == iv && bi->imm > 0)) {
-                iv_monotonic = false;
-                break;
-            }
-        }
-        if (!iv_monotonic) continue;
-
-        /* Eliminate all P0_BOUNDS_CHK(iv, arr_len) with limit <= arr_len! */
-        for (int k = cond_idx + 1; k < i; k++) {
-            P0Inst *bi = &fn->insts[k];
-            if (!bi->dead && bi->op == P0_BOUNDS_CHK && bi->src0 == iv && limit <= bi->imm) {
-                bi->dead = true;
-            }
-        }
-    }
-
     free(lbl_pos);
 }
 
@@ -749,34 +931,31 @@ static void p0_pass_licm(P0Func *fn) {
     int nl = fn->label_count;
     int nv = fn->vreg_count;
     if (nl <= 0 || nv <= 0 || fn->inst_count <= 4) return;
-    int *lbl_pos = (int *)malloc((size_t)nl * sizeof(int));
-    for (int l = 0; l < nl; l++) lbl_pos[l] = -1;
+    int *lbl_pos = p0_label_positions(fn);
     int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
-        if (in->dead) continue;
-        if (in->op == P0_LABEL) lbl_pos[in->aux] = i;
-        if (in->dst >= 0 && in->dst < nv) def_cnt[in->dst]++;
+        if (!in->dead && in->dst >= 0 && in->dst < nv) def_cnt[in->dst]++;
     }
 
-    bool *hoist = (bool *)calloc((size_t)fn->inst_count, sizeof(bool));
+    /* hoist_to[k]: header index instruction k moves in front of (-1 = stays).
+     * loop_end[h]: back-edge index of the loop headed at h, bounding where its hoisted insts live. */
     int *hoist_to = (int *)malloc((size_t)fn->inst_count * sizeof(int));
-    for (int i = 0; i < fn->inst_count; i++) hoist_to[i] = -1;
+    int *loop_end = (int *)malloc((size_t)fn->inst_count * sizeof(int));
+    for (int i = 0; i < fn->inst_count; i++) { hoist_to[i] = -1; loop_end[i] = -1; }
     bool any = false;
 
     for (int i = 0; i < fn->inst_count; i++) {
-        P0Inst *br = &fn->insts[i];
-        if (br->dead || br->op != P0_BR) continue;
-        int hdr = lbl_pos[br->aux];
-        if (hdr < 0 || hdr >= i) continue;
+        int hdr = p0_natural_loop_header(fn, lbl_pos, i);
+        if (hdr < 0) continue;
         for (int k = hdr + 1; k < i; k++) {
             P0Inst *in = &fn->insts[k];
-            if (in->dead || hoist[k]) continue;
+            if (in->dead || hoist_to[k] >= 0) continue;
             if ((in->op == P0_LEA_SYM || (in->op == P0_CONST && !fits_i32(in->imm))) &&
                 in->dst >= 0 && in->dst < nv &&
                 !fn->vreg_is_local[in->dst] && def_cnt[in->dst] == 1) {
-                hoist[k] = true;
                 hoist_to[k] = hdr;
+                loop_end[hdr] = i;
                 any = true;
             }
         }
@@ -786,10 +965,10 @@ static void p0_pass_licm(P0Func *fn) {
         P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 16) * sizeof(P0Inst));
         int oc = 0;
         for (int i = 0; i < fn->inst_count; i++) {
-            for (int k = 0; k < fn->inst_count; k++) {
-                if (hoist[k] && hoist_to[k] == i) out[oc++] = fn->insts[k];
+            for (int k = i + 1; k < loop_end[i]; k++) {
+                if (hoist_to[k] == i) out[oc++] = fn->insts[k];
             }
-            if (!hoist[i]) out[oc++] = fn->insts[i];
+            if (hoist_to[i] < 0) out[oc++] = fn->insts[i];
         }
         free(fn->insts);
         fn->insts = out;
@@ -797,8 +976,8 @@ static void p0_pass_licm(P0Func *fn) {
         fn->inst_cap = fn->inst_count + 16;
     }
     free(def_cnt);
-    free(hoist);
     free(hoist_to);
+    free(loop_end);
     free(lbl_pos);
 }
 
@@ -806,135 +985,114 @@ static void p0_pass_licm(P0Func *fn) {
  * Pass 6: 4x Unrolling for Simple Counted Loops
  * ============================================================================ */
 
-static void p0_pass_unroll4(P0Func *fn) {
-    int nl = fn->label_count;
-    if (nl <= 0 || fn->inst_count > 1024) return;
-    int *lbl_pos = (int *)malloc((size_t)nl * sizeof(int));
-    for (int l = 0; l < nl; l++) lbl_pos[l] = -1;
-    for (int i = 0; i < fn->inst_count; i++) {
-        if (!fn->insts[i].dead && fn->insts[i].op == P0_LABEL) lbl_pos[fn->insts[i].aux] = i;
+/*
+ * Is the loop body (cond, back) straight-line code whose only write to iv is a
+ * final `iv = iv + 1`, with a loop-invariant limit? Then four consecutive
+ * iterations can run back to back once iv + 3 < limit is known.
+ */
+static bool p0_unrollable_body(const P0Func *fn, const P0CountedLoop *loop) {
+    const P0Inst *ci = &fn->insts[loop->cond];
+    int32_t iv = loop->iv;
+    int32_t lim_v = (ci->op == P0_CBR_CMP) ? ci->src1 : -1;
+    int body_len = 0, iv_writes = 0, last_live = -1;
+
+    for (int k = loop->cond + 1; k < loop->back; k++) {
+        const P0Inst *bi = &fn->insts[k];
+        if (bi->dead) continue;
+        body_len++;
+        last_live = k;
+        if (bi->op == P0_LABEL || p0_branch_label(bi) >= 0 || bi->op == P0_RET || bi->op == P0_CALL) return false;
+        if (lim_v >= 0 && bi->dst == lim_v) return false;
+        if (bi->dst == iv) iv_writes++;
     }
+    if (body_len < 2 || body_len > 36 || iv_writes != 1 || last_live < 0) return false;
 
-    /* Find innermost simple counted loop */
-    int target_hdr = -1, target_cond = -1, target_back = -1;
-    int32_t target_iv = -1;
-    for (int i = 0; i < fn->inst_count; i++) {
-        P0Inst *br = &fn->insts[i];
-        if (br->dead || br->op != P0_BR) continue;
-        int hdr = lbl_pos[br->aux];
-        if (hdr < 0 || hdr >= i) continue;
+    const P0Inst *upd = &fn->insts[last_live];
+    if (upd->dst != iv || !p0_is_iv_increment(fn, last_live, iv)) return false;
+    if (upd->op == P0_ADD_IMM) return upd->imm == 1;
+    for (int k = last_live - 1; k > loop->cond; k--) {
+        const P0Inst *pi = &fn->insts[k];
+        if (!pi->dead && pi->dst == upd->src0) return pi->imm == 1;
+    }
+    return false;
+}
 
-        /* Check header exit branch: CBR_CMP or CBR_CMP_IMM with CC_GE */
-        int cond_idx = -1;
-        for (int k = hdr + 1; k < i; k++) {
-            if (fn->insts[k].dead) continue;
-            if ((fn->insts[k].op == P0_CBR_CMP || fn->insts[k].op == P0_CBR_CMP_IMM) &&
-                (fn->insts[k].aux >> 16) == P0_CC_GE) {
-                cond_idx = k;
-            }
-            break;
-        }
-        if (cond_idx < 0) continue;
-        int body_len = 0;
-        bool simple = true;
-        int32_t iv = fn->insts[cond_idx].src0;
-        int32_t lim_v = (fn->insts[cond_idx].op == P0_CBR_CMP) ? fn->insts[cond_idx].src1 : -1;
-        int iv_updates = 0;
-        int last_iv_idx = -1;
+static P0Inst p0_make_inst(P0Op op, int32_t dst, int32_t src0, int32_t src1, int64_t imm, int32_t aux) {
+    P0Inst in = {0};
+    in.op = op; in.dst = dst; in.src0 = src0; in.src1 = src1; in.src2 = -1;
+    in.imm = imm; in.aux = aux;
+    return in;
+}
 
-        for (int k = cond_idx + 1; k < i; k++) {
-            P0Inst *bi = &fn->insts[k];
-            if (bi->dead) continue;
-            body_len++;
-            if (bi->op == P0_LABEL || bi->op == P0_BR || bi->op == P0_CBR_CMP ||
-                bi->op == P0_CBR_CMP_IMM || bi->op == P0_CBR_ZERO || bi->op == P0_CBR_NONZERO ||
-                bi->op == P0_RET || bi->op == P0_CALL) {
-                simple = false; break;
-            }
-            if (lim_v >= 0 && bi->dst == lim_v) { simple = false; break; }
-            if (bi->dst == iv) {
-                if (bi->op == P0_ADD_IMM && bi->src0 == iv && bi->imm == 1) {
-                    iv_updates++;
-                    last_iv_idx = k;
-                } else {
-                    simple = false; break;
-                }
-            }
-        }
-        if (simple && body_len >= 2 && body_len <= 36 && iv_updates == 1 && last_iv_idx == i - 1) {
-            target_hdr = hdr;
-            target_cond = cond_idx;
-            target_back = i;
-            target_iv = iv;
-            break;
-        }
+/*
+ * Unroll the first simple counted loop 4x. The original loop is kept as the
+ * scalar tail; in front of it we emit
+ *       if (limit < 3) goto tail          ; keeps limit - 3 from wrapping
+ *       lim_m3 = limit - 3
+ *   u4: if (iv >= lim_m3) goto tail
+ *       body x4                           ; fresh temps per copy
+ *       goto u4
+ *   tail: <original loop>
+ */
+static void p0_pass_unroll4(P0Func *fn) {
+    if (fn->label_count <= 0 || fn->inst_count > 1024) return;
+    int *lbl_pos = p0_label_positions(fn);
+    P0CountedLoop loop;
+    bool found = false;
+    for (int i = 0; i < fn->inst_count && !found; i++) {
+        found = p0_match_counted_loop(fn, lbl_pos, i, &loop) && p0_unrollable_body(fn, &loop);
     }
     free(lbl_pos);
-    if (target_hdr < 0) return;
+    if (!found) return;
 
-    /* Emit 4x unrolled pre-loop right before target_hdr, keeping original loop as scalar tail! */
-    P0Inst cond = fn->insts[target_cond];
+    int32_t tail_lbl = fn->insts[loop.hdr].aux;
+    if (!p0_cbr_label_fits(tail_lbl)) return;
     int32_t u4_lbl = p0_new_label(fn);
-    int32_t tail_lbl = fn->insts[target_hdr].aux;
+
+    P0Inst cond = fn->insts[loop.cond];
     int32_t lim_m3 = p0_new_vreg(fn, false);
 
     P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 200) * sizeof(P0Inst));
     int oc = 0;
 
-    /* Prefix before loop */
-    for (int i = 0; i < target_hdr; i++) out[oc++] = fn->insts[i];
+    for (int i = 0; i < loop.hdr; i++) out[oc++] = fn->insts[i];
 
-    /* Compute limit - 3 once in preheader (handles both imm and vreg limit) */
+    /* Compute limit - 3 once in the preheader (imm32 limit folds; a vreg limit is guarded) */
     if (cond.op == P0_CBR_CMP_IMM) {
-        P0Inst c_in = {0};
-        c_in.op = P0_CONST; c_in.dst = lim_m3; c_in.src0 = -1; c_in.src1 = -1; c_in.src2 = -1;
-        c_in.imm = cond.imm - 3;
-        out[oc++] = c_in;
+        out[oc++] = p0_make_inst(P0_CONST, lim_m3, -1, -1, cond.imm - 3, 0);
     } else {
-        P0Inst s_in = {0};
-        s_in.op = P0_SUB_IMM; s_in.dst = lim_m3; s_in.src0 = cond.src1; s_in.src1 = -1; s_in.src2 = -1;
-        s_in.imm = 3;
-        out[oc++] = s_in;
+        out[oc++] = p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, 3, p0_cbr_aux(P0_CC_LT, tail_lbl));
+        out[oc++] = p0_make_inst(P0_SUB_IMM, lim_m3, cond.src1, -1, 3, 0);
     }
 
-    /* L_u4: if (iv >= limit - 3) goto tail_lbl */
-    P0Inst lb = {0};
-    lb.op = P0_LABEL; lb.dst = -1; lb.src0 = -1; lb.src1 = -1; lb.src2 = -1; lb.aux = u4_lbl;
-    out[oc++] = lb;
-
-    P0Inst chk = {0};
-    chk.op = P0_CBR_CMP; chk.dst = -1; chk.src0 = target_iv; chk.src1 = lim_m3; chk.src2 = -1;
-    chk.aux = (P0_CC_GE << 16) | (tail_lbl & 0xFFFF);
-    out[oc++] = chk;
+    out[oc++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, u4_lbl);
+    out[oc++] = p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m3, 0, p0_cbr_aux(P0_CC_GE, tail_lbl));
 
     /* 4 copies of body, remapping non-local temp vregs cleanly per copy */
     int old_nv = fn->vreg_count;
     int32_t *vmap = (int32_t *)malloc((size_t)old_nv * sizeof(int32_t));
     for (int u = 0; u < 4; u++) {
         for (int v = 0; v < old_nv; v++) vmap[v] = v;
-        for (int k = target_cond + 1; k < target_back; k++) {
+        for (int k = loop.cond + 1; k < loop.back; k++) {
             P0Inst bi = fn->insts[k];
             if (bi.dead) continue;
             if (bi.src0 >= 0 && bi.src0 < old_nv) bi.src0 = vmap[bi.src0];
             if (bi.src1 >= 0 && bi.src1 < old_nv) bi.src1 = vmap[bi.src1];
             if (bi.src2 >= 0 && bi.src2 < old_nv) bi.src2 = vmap[bi.src2];
             if (bi.dst >= 0 && bi.dst < old_nv && !fn->vreg_is_local[bi.dst]) {
-                int32_t nv = p0_new_vreg(fn, false);
-                vmap[bi.dst] = nv;
-                bi.dst = nv;
+                int32_t fresh = p0_new_vreg(fn, false);
+                vmap[bi.dst] = fresh;
+                bi.dst = fresh;
             }
             out[oc++] = bi;
         }
     }
     free(vmap);
 
-    P0Inst br_u4 = {0};
-    br_u4.op = P0_BR; br_u4.dst = -1; br_u4.src0 = -1; br_u4.src1 = -1; br_u4.src2 = -1;
-    br_u4.aux = u4_lbl;
-    out[oc++] = br_u4;
+    out[oc++] = p0_make_inst(P0_BR, -1, -1, -1, 0, u4_lbl);
 
     /* Original scalar tail loop + rest of function */
-    for (int i = target_hdr; i < fn->inst_count; i++) out[oc++] = fn->insts[i];
+    for (int i = loop.hdr; i < fn->inst_count; i++) out[oc++] = fn->insts[i];
 
     free(fn->insts);
     fn->insts = out;
@@ -991,6 +1149,8 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
         bool c3 = p0_pass_copyprop_and_fuse(fn);
         if (!c1 && !c2 && !c3) break;
     }
+    /* The loop passes match `LABEL; CBR_CMP` headers, so first drop the CMPs left dead by fusion. */
+    p0_pass_dce(fn);
     p0_pass_bce(fn);
     p0_pass_licm(fn);
     p0_pass_unroll4(fn);

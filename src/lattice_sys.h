@@ -29,6 +29,8 @@ typedef struct {
 typedef struct {
     size_t text_offset;
     int line;
+    int file_index;     /* index into LatElfObject.source_files; ignored when
+                           source_file_count == 0 (all lines in source_file) */
 } LatLineEntry;
 
 typedef struct {
@@ -42,13 +44,17 @@ typedef struct {
     int func_count;
     const LatElfReloc *relocs;
     int reloc_count;
-    const char *source_file;
+    const char *source_file;          /* main file: DWARF compile-unit name */
+    const char *const *source_files;  /* optional per-file table (main + imports) */
+    int source_file_count;
     const LatLineEntry *lines;
     int line_count;
     uint16_t e_machine; /* 0 = EM_X86_64, EM_AARCH64 (183) for ARM64 */
 } LatElfObject;
 
 /* elf_emit.c & coff_emit.c */
+/* True when any relocation targets the given section pseudo-symbol (-1 or -2) */
+bool lat_obj_references_section(const LatElfObject *obj, int section_sym_index);
 bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj);
 bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
                          const char *entry_name);

@@ -278,14 +278,18 @@ static void next_tok(SysComp *c) {
     if (ch == '"') {
         c->pos++;
         size_t n = 0;
+        bool too_long = false;
         while (c->src[c->pos] && c->src[c->pos] != '"') {
             char v = (c->src[c->pos] == '\\') ? (c->pos++, read_escape(c)) : c->src[c->pos++];
-            if (n < 255) t->text[n++] = v;
+            if (n < sizeof(t->text) - 1) t->text[n++] = v;
+            else too_long = true;
         }
         if (c->src[c->pos] == '"') c->pos++;
         t->text[n] = '\0';
         t->ival = (int64_t)n;
         t->kind = STOK_STR;
+        /* Reject rather than silently truncate (matches `lattice compile`) */
+        if (too_long) sys_error(c, "string literal exceeds maximum length (255 bytes)");
         return;
     }
 
@@ -916,11 +920,10 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
             if (c->cur.kind == STOK_MINUS) { neg = true; next_tok(c); }
             int64_t val = neg ? -c->cur.ival : c->cur.ival;
             expect_tok(c, STOK_INT, "expected integer constant");
-            if (c->const_count < SYS_MAX_CONSTS) {
-                memcpy(c->consts[c->const_count].name, cname, 64);
-                c->consts[c->const_count].val = val;
-                c->const_count++;
-            }
+            if (c->const_count >= SYS_MAX_CONSTS) { sys_error(c, "too many constants"); break; }
+            memcpy(c->consts[c->const_count].name, cname, 64);
+            c->consts[c->const_count].val = val;
+            c->const_count++;
         } else if (accept_kw(c, "extern")) {
             if (!accept_kw(c, "fn")) { sys_error(c, "expected 'fn' after 'extern'"); break; }
             find_or_add_func(c, c->cur.text, true);

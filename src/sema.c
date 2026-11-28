@@ -1,5 +1,6 @@
 #include "lattice.h"
 
+#include <float.h>
 #include <string.h>
 
 /* 64-bit FNV-1a content hash for semantic graph nodes */
@@ -58,6 +59,7 @@ const char *lat_op_name(LatOp op) {
         case LAT_OP_CMP:         return "cmp.f32";
         case LAT_OP_MASK_AND:    return "mask.and";
         case LAT_OP_MASK_OR:     return "mask.or";
+        case LAT_OP_ROUND_SAT:   return "round_sat.f32";
     }
     return "unknown";
 }
@@ -69,6 +71,70 @@ const char *lat_reduce_name(LatReduceOp op) {
         case LAT_RED_MAX: return "max";
     }
     return "unknown";
+}
+
+static bool target_is_cpu(LatTarget t) {
+    return t == LAT_TARGET_CPU_X64 || t == LAT_TARGET_CPU_ARM64 ||
+           t == LAT_TARGET_MACOS_ARM64 || t == LAT_TARGET_MACOS_X64;
+}
+
+/* GPU emitters bind one buffer per field (SoA). */
+static void verify_target_support(LatModule *mod, const LatPlan *pl, const LatKernel *k) {
+    if (target_is_cpu(pl->target)) return;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
+            lat_add_diag(mod, pl->line, 1,
+                         "plan '%s': layout %s = aos is only supported on CPU targets "
+                         "(GPU targets bind one buffer per field; use soa)",
+                         pl->name, k->params[p].name);
+        }
+    }
+}
+
+/* Block kernels map each field of a single f32 table to one row of a block_size x block_size tile
+ * (src/dst pointers + row strides), so the table shape must fit that tile exactly. */
+static void verify_block_plan(LatModule *mod, const LatPlan *pl, const LatKernel *k) {
+    int bs = pl->block_size;
+    if (k->table_param_count != 1 || k->param_count != k->table_param_count + k->scalar_param_count) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': block = %dx%d kernels take exactly one table plus optional f32 scalars (no reductions)",
+                     pl->name, bs, bs);
+        return;
+    }
+    if (k->is_2d || k->where_inst >= 0) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': block = %dx%d kernels cannot use stencil offsets or 'where'",
+                     pl->name, bs, bs);
+    }
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+        const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+        if (tbl->field_count > bs) {
+            lat_add_diag(mod, pl->line, 1,
+                         "plan '%s': block = %dx%d holds %d rows but table '%s' has %d fields",
+                         pl->name, bs, bs, bs, tbl->name, tbl->field_count);
+        }
+        for (int f = 0; f < tbl->field_count; f++) {
+            if (tbl->fields[f].type != LAT_TYPE_F32) {
+                lat_add_diag(mod, pl->line, 1,
+                             "plan '%s': block kernels require f32 rows (field '%s.%s' is not f32)",
+                             pl->name, tbl->name, tbl->fields[f].name);
+                break;
+            }
+        }
+    }
+}
+
+void lat_field_type_range(LatScalarType t, float *lo, float *hi) {
+    switch (t) {
+        case LAT_TYPE_U8:  *lo = 0.0f;           *hi = 255.0f;        return;
+        case LAT_TYPE_U16: *lo = 0.0f;           *hi = 65535.0f;      return;
+        case LAT_TYPE_I16: *lo = -32768.0f;      *hi = 32767.0f;      return;
+        case LAT_TYPE_I32: *lo = -2147483648.0f; *hi = 2147483520.0f; return;
+        case LAT_TYPE_F32: break;
+    }
+    *lo = -FLT_MAX;
+    *hi = FLT_MAX;
 }
 
 bool lat_verify_and_hash(LatModule *mod) {
@@ -136,6 +202,9 @@ bool lat_verify_and_hash(LatModule *mod) {
             h = fnv_u32(h, (uint32_t)in->arg1);
             h = fnv_u32(h, (uint32_t)in->arg2);
             h = fnv_bytes(h, &in->imm_f32, sizeof(in->imm_f32));
+            h = fnv_u32(h, (uint32_t)(uint16_t)in->off_x);
+            h = fnv_u32(h, (uint32_t)(uint16_t)in->off_y);
+            h = fnv_u32(h, (uint32_t)in->dead);
         }
         k->content_hash = h;
     }
@@ -180,6 +249,9 @@ bool lat_verify_and_hash(LatModule *mod) {
             pl->layout_specified[pidx] = true;
         }
 
+        verify_target_support(mod, pl, k);
+        if (pl->block_size > 0) verify_block_plan(mod, pl, k);
+
         if (pl->vec_mode == LAT_VEC_AVX2) {
             for (int p = 0; p < k->param_count; p++) {
                 if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
@@ -206,6 +278,12 @@ bool lat_verify_and_hash(LatModule *mod) {
         h = fnv_u32(h, (uint32_t)pl->unroll);
         h = fnv_u32(h, (uint32_t)pl->fma);
         h = fnv_u32(h, (uint32_t)pl->parallel);
+        h = fnv_u32(h, (uint32_t)pl->fast_math);
+        h = fnv_u32(h, (uint32_t)pl->stream_store);
+        h = fnv_u32(h, (uint32_t)pl->block_size);
+        h = fnv_u32(h, (uint32_t)pl->transpose);
+        h = fnv_u32(h, (uint32_t)pl->target);
+        h = fnv_u32(h, (uint32_t)pl->workgroup_size);
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind == LAT_PARAM_TABLE) {
                 h = fnv_u32(h, (uint32_t)pl->layouts[p]);
@@ -229,7 +307,7 @@ static void remap_inst_args(LatInst *in, const int32_t *remap) {
             in->arg0 = remap[in->arg0];
             in->arg1 = remap[in->arg1];
             break;
-        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
             in->arg0 = remap[in->arg0];
             break;
         case LAT_OP_FMA:
@@ -257,7 +335,7 @@ static void mark_used(const LatInst *insts, int32_t idx, bool *used) {
             mark_used(insts, in->arg0, used);
             mark_used(insts, in->arg1, used);
             break;
-        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
             mark_used(insts, in->arg0, used);
             break;
         case LAT_OP_FMA:
@@ -345,7 +423,8 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
             /* no SSA value args */
         } else if (in.op == LAT_OP_STORE_FIELD || in.op == LAT_OP_EMIT_REDUCE) {
             in.arg2 = rw_map[remap[in.arg2]];
-        } else if (in.op == LAT_OP_NEG || in.op == LAT_OP_ABS || in.op == LAT_OP_SQRT) {
+        } else if (in.op == LAT_OP_NEG || in.op == LAT_OP_ABS || in.op == LAT_OP_SQRT ||
+                   in.op == LAT_OP_ROUND_SAT) {
             in.arg0 = rw_map[remap[in.arg0]];
         } else if (in.op == LAT_OP_FMA) {
             in.arg0 = rw_map[remap[in.arg0]];
@@ -565,7 +644,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 if (i > last_use[in->arg1]) last_use[in->arg1] = i;
                 break;
-            case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+            case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 break;
             case LAT_OP_FMA:

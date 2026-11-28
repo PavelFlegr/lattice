@@ -2,6 +2,7 @@
 #include "lattice.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,13 +63,17 @@ enum {
     SPV_OP_MEMBER_DECORATE   = 72,
     SPV_OP_COMPOSITE_CONSTR  = 80,
     SPV_OP_COMPOSITE_EXTRACT = 81,
+    SPV_OP_CONVERT_F_TO_S    = 110,
+    SPV_OP_CONVERT_S_TO_F    = 111,
     SPV_OP_FNEGATE           = 127,
     SPV_OP_FADD              = 129,
     SPV_OP_FSUB              = 131,
     SPV_OP_FMUL              = 133,
     SPV_OP_FDIV              = 136,
+    SPV_OP_IS_NAN            = 156,
     SPV_OP_LOGICAL_OR        = 166,
     SPV_OP_LOGICAL_AND       = 167,
+    SPV_OP_SELECT            = 169,
     SPV_OP_ULESS_THAN        = 176,
     SPV_OP_FORD_LT           = 184,
     SPV_OP_FORD_GT           = 186,
@@ -83,10 +88,12 @@ enum {
 
 /* GLSL.std.450 extended opcodes */
 enum {
+    GLSL_ROUND_EVEN = 2,
     GLSL_FABS = 4,
     GLSL_SQRT = 31,
     GLSL_FMIN = 37,
     GLSL_FMAX = 40,
+    GLSL_FCLAMP = 43,
     GLSL_FMA  = 50,
 };
 
@@ -111,6 +118,7 @@ enum {
     SPV_DEC_BINDING        = 33,
     SPV_DEC_DESCRIPTOR_SET = 34,
     SPV_DEC_OFFSET         = 35,
+    SPV_DEC_NO_CONTRACTION = 42,
 };
 
 typedef struct {
@@ -174,6 +182,10 @@ typedef struct {
     uint32_t t_ptr_in_f32, t_ptr_out_f32, t_ptr_out_vec4, t_ptr_in_uvec3;
     uint32_t t_ptr_unif_f32, t_ptr_pc_f32, t_ptr_pc_u32;
     uint32_t c_u32_0, c_f32_0, c_f32_1;
+    uint32_t t_s32;  /* declared on first use (ROUND_SAT) */
+
+    /* `fma = off`: decorate float arithmetic NoContraction so drivers can't fuse mul+add */
+    bool no_contraction;
 
     /* Cache for float constants */
     float fconsts[256];
@@ -213,32 +225,25 @@ static uint32_t spv_get_uconst(SpvGen *g, uint32_t v) {
     return id;
 }
 
+static uint32_t spv_emit_float_binop(SpvGen *g, uint32_t opcode, uint32_t res,
+                                     const LatInst *ins, const uint32_t *val_id) {
+    spv_op(&g->body, opcode, 5);
+    spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
+    spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
+    if (g->no_contraction) spv_decorate(&g->decos, res, SPV_DEC_NO_CONTRACTION, false, 0);
+    return res;
+}
+
 /* Emit pure SSA arithmetic/comparison instruction in SPIR-V */
 static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *val_id) {
     uint32_t res = spv_id(g);
     switch (ins->op) {
         case LAT_OP_CONST_F32:
             return spv_get_fconst(g, ins->imm_f32);
-        case LAT_OP_ADD:
-            spv_op(&g->body, SPV_OP_FADD, 5);
-            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
-            spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
-            return res;
-        case LAT_OP_SUB:
-            spv_op(&g->body, SPV_OP_FSUB, 5);
-            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
-            spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
-            return res;
-        case LAT_OP_MUL:
-            spv_op(&g->body, SPV_OP_FMUL, 5);
-            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
-            spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
-            return res;
-        case LAT_OP_DIV:
-            spv_op(&g->body, SPV_OP_FDIV, 5);
-            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
-            spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
-            return res;
+        case LAT_OP_ADD: return spv_emit_float_binop(g, SPV_OP_FADD, res, ins, val_id);
+        case LAT_OP_SUB: return spv_emit_float_binop(g, SPV_OP_FSUB, res, ins, val_id);
+        case LAT_OP_MUL: return spv_emit_float_binop(g, SPV_OP_FMUL, res, ins, val_id);
+        case LAT_OP_DIV: return spv_emit_float_binop(g, SPV_OP_FDIV, res, ins, val_id);
         case LAT_OP_NEG:
             spv_op(&g->body, SPV_OP_FNEGATE, 4);
             spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
@@ -275,6 +280,41 @@ static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *v
             spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
             spv_push(&g->body, val_id[ins->arg2]);
             return res;
+        case LAT_OP_ROUND_SAT: {
+            /* What a store + reload of the integer field yields (see round_saturate_to_field_type):
+             * NaN -> 0 first (FClamp and the int conversion are undefined on NaN), clamp to the
+             * field range, RoundEven, then through i32 so the result is +0 like the CPU path */
+            LatScalarType ft = (LatScalarType)ins->arg1;
+            if (ft == LAT_TYPE_F32) return val_id[ins->arg0];
+            float lo, hi;
+            lat_field_type_range(ft, &lo, &hi);
+            uint32_t c_lo = spv_get_fconst(g, lo), c_hi = spv_get_fconst(g, hi);
+            if (!g->t_s32) {
+                g->t_s32 = spv_id(g);
+                spv_op(&g->types, SPV_OP_TYPE_INT, 4); spv_push(&g->types, g->t_s32);
+                spv_push(&g->types, 32); spv_push(&g->types, 1);
+            }
+            uint32_t is_nan = res, no_nan = spv_id(g), clamped = spv_id(g), rounded = spv_id(g);
+            uint32_t as_int = spv_id(g), out = spv_id(g);
+            spv_op(&g->body, SPV_OP_IS_NAN, 4);
+            spv_push(&g->body, g->t_bool); spv_push(&g->body, is_nan); spv_push(&g->body, val_id[ins->arg0]);
+            spv_op(&g->body, SPV_OP_SELECT, 6);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, no_nan);
+            spv_push(&g->body, is_nan); spv_push(&g->body, g->c_f32_0); spv_push(&g->body, val_id[ins->arg0]);
+            spv_op(&g->body, SPV_OP_EXT_INST, 8);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, clamped);
+            spv_push(&g->body, g->glsl_ext); spv_push(&g->body, GLSL_FCLAMP);
+            spv_push(&g->body, no_nan); spv_push(&g->body, c_lo); spv_push(&g->body, c_hi);
+            spv_op(&g->body, SPV_OP_EXT_INST, 6);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, rounded);
+            spv_push(&g->body, g->glsl_ext); spv_push(&g->body, GLSL_ROUND_EVEN);
+            spv_push(&g->body, clamped);
+            spv_op(&g->body, SPV_OP_CONVERT_F_TO_S, 4);
+            spv_push(&g->body, g->t_s32); spv_push(&g->body, as_int); spv_push(&g->body, rounded);
+            spv_op(&g->body, SPV_OP_CONVERT_S_TO_F, 4);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, out); spv_push(&g->body, as_int);
+            return out;
+        }
         case LAT_OP_CMP: {
             uint32_t cop = SPV_OP_FORD_LT;
             if (ins->arg2 == LAT_CMP_LE) cop = SPV_OP_FORD_LE;
@@ -298,6 +338,44 @@ static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *v
         default:
             return 0;
     }
+}
+
+/*
+ * Vertex/fragment stages map table fields 0..3 onto gl_Position / the Location-0
+ * colour, and every written field >= 4 onto an extra scalar output. A fragment
+ * shader's extra outputs are colour attachments 1..N, and every API we target
+ * (Vulkan's guaranteed minimum, D3D12 SV_Target0-7, Metal color(0-7)) caps
+ * attachments at 8.
+ */
+#define GPU_MAX_COLOR_TARGETS 8
+
+static int gpu_count_extra_outputs(const LatModule *mod, const LatKernel *k) {
+    int n = 0;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind != LAT_PARAM_TABLE) continue;
+        const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+        for (int f = 4; f < tbl->field_count; f++) {
+            if (k->writes_mask[p] & (1u << f)) n++;
+        }
+    }
+    return n;
+}
+
+/* Shared vertex/fragment restrictions so SPIR-V and the text emitters accept the same kernels */
+static bool gpu_check_graphics_stage(const LatModule *mod, const LatKernel *k, const LatLowered *low,
+                                     bool is_fragment, const char *backend) {
+    if (low->where_inst >= 0) {
+        /* A skipped store would leave the stage outputs undefined, not unchanged */
+        fprintf(stderr, "%s backend error: 'where' predicates are only supported in compute shaders\n", backend);
+        return false;
+    }
+    if (is_fragment && 1 + gpu_count_extra_outputs(mod, k) > GPU_MAX_COLOR_TARGETS) {
+        fprintf(stderr, "%s backend error: fragment kernel '%s' writes %d fields past index 3; "
+                "at most %d extra colour outputs are supported\n",
+                backend, k->name, gpu_count_extra_outputs(mod, k), GPU_MAX_COLOR_TARGETS - 1);
+        return false;
+    }
+    return true;
 }
 
 bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us) {
@@ -325,10 +403,15 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
             }
         }
     }
+    if (pl->target != LAT_TARGET_SPIRV_COMP &&
+        !gpu_check_graphics_stage(mod, k, low, pl->target == LAT_TARGET_SPIRV_FRAG, "spirv")) {
+        return false;
+    }
 
     SpvGen g;
     memset(&g, 0, sizeof(g));
     g.next_id = 1;
+    g.no_contraction = !pl->fma;
 
     g.glsl_ext = spv_id(&g);
     uint32_t fn_main = spv_id(&g);
@@ -622,14 +705,21 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
 /* ============================================================================
  * NVIDIA CUDA PTX 7.0 Compute Emitter (Zero nvcc, Zero LLVM)
  * ============================================================================ */
-static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, bool fast_math) {
+/*
+ * ptxas may contract a mul.f32 + add.f32 pair into an FMA unless the ops carry an
+ * explicit rounding modifier, so `fma = off` emits .rn to keep GPU results bit-exact
+ * with the CPU reference.
+ */
+static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, const LatPlan *pl) {
     char sfx[8];
     if (lane < 0) sfx[0] = '\0';
     else snprintf(sfx, sizeof(sfx), "_%d", lane);
+    const char *rnd = pl->fma ? "" : ".rn";
+    bool fast_math = pl->fast_math;
     switch (ins->op) {
-        case LAT_OP_ADD: fprintf(f, "    add.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
-        case LAT_OP_SUB: fprintf(f, "    sub.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
-        case LAT_OP_MUL: fprintf(f, "    mul.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
+        case LAT_OP_ADD: fprintf(f, "    add%s.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", rnd, i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
+        case LAT_OP_SUB: fprintf(f, "    sub%s.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", rnd, i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
+        case LAT_OP_MUL: fprintf(f, "    mul%s.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", rnd, i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
         case LAT_OP_DIV: fprintf(f, "    div.%s.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", fast_math ? "approx" : "rn", i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
         case LAT_OP_MIN: fprintf(f, "    min.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
         case LAT_OP_MAX: fprintf(f, "    max.f32 %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx); break;
@@ -637,6 +727,29 @@ static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, bool
         case LAT_OP_ABS: fprintf(f, "    abs.f32 %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx); break;
         case LAT_OP_SQRT: fprintf(f, "    sqrt.%s.f32 %%f%d%s, %%f%d%s;\n", fast_math ? "approx" : "rn", i, sfx, ins->arg0, sfx); break;
         case LAT_OP_FMA: fprintf(f, "    fma.rn.f32 %%f%d%s, %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx, ins->arg2, sfx); break;
+        case LAT_OP_ROUND_SAT: {
+            /* What a store + reload of the integer field yields (see round_saturate_to_field_type).
+             * NaN -> 0 explicitly (min/max would return the bound instead), clamp to the same range
+             * as the CPU backends (i32 hi = 2147483520, not cvt's 2^31-1 saturation), then
+             * cvt.rni (round to nearest even) through s32 so the result is +0, never -0. */
+            LatScalarType ft = (LatScalarType)ins->arg1;
+            if (ft == LAT_TYPE_F32) {
+                fprintf(f, "    mov.f32 %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx);
+                break;
+            }
+            float lo, hi;
+            lat_field_type_range(ft, &lo, &hi);
+            uint32_t lo_bits, hi_bits;
+            memcpy(&lo_bits, &lo, 4);
+            memcpy(&hi_bits, &hi, 4);
+            fprintf(f, "    setp.nan.f32 %%prs, %%f%d%s, %%f%d%s;\n", ins->arg0, sfx, ins->arg0, sfx);
+            fprintf(f, "    selp.f32 %%f%d%s, 0f00000000, %%f%d%s, %%prs;\n", i, sfx, ins->arg0, sfx);
+            fprintf(f, "    max.f32 %%f%d%s, %%f%d%s, 0f%08X;\n", i, sfx, i, sfx, lo_bits);
+            fprintf(f, "    min.f32 %%f%d%s, %%f%d%s, 0f%08X;\n", i, sfx, i, sfx, hi_bits);
+            fprintf(f, "    cvt.rni.s32.f32 %%s0, %%f%d%s;\n", i, sfx);
+            fprintf(f, "    cvt.rn.f32.s32 %%f%d%s, %%s0;\n", i, sfx);
+            break;
+        }
         default: break;
     }
 }
@@ -692,6 +805,12 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
         }
     }
     fprintf(f, "    .reg .pred %%p<%d>;\n", num_preds);
+    for (int i = 0; i < low->inst_count; i++) {
+        if (!low->insts[i].dead && low->insts[i].op == LAT_OP_ROUND_SAT) {
+            fprintf(f, "    .reg .pred %%prs;\n");  /* ROUND_SAT NaN test */
+            break;
+        }
+    }
     fprintf(f, "    .reg .b32  %%r<16>;\n");
     fprintf(f, "    .reg .u32  %%u<8>;\n");
     fprintf(f, "    .reg .s32  %%s<8>;\n");
@@ -745,7 +864,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
                 fprintf(f, "    st.global%s.v4.f32 [%%rd1], {%%f%d_0, %%f%d_1, %%f%d_2, %%f%d_3};\n",
                         st_hint, ins->arg2, ins->arg2, ins->arg2, ins->arg2);
             } else {
-                for (int l = 0; l < 4; l++) ptx_emit_alu_lane(f, ins, i, l, pl->fast_math);
+                for (int l = 0; l < 4; l++) ptx_emit_alu_lane(f, ins, i, l, pl);
             }
         }
         fprintf(f, "    bra L_EXIT;\nL_TAIL:\n");
@@ -771,7 +890,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
                 fprintf(f, "    add.u64 %%rd1, %%rd%d, %%rd0;\n", b + 2);
                 fprintf(f, "    st.global%s.f32 [%%rd1], %%f%d;\n", st_hint, ins->arg2);
             } else {
-                ptx_emit_alu_lane(f, ins, i, -1, pl->fast_math);
+                ptx_emit_alu_lane(f, ins, i, -1, pl);
             }
         }
         fprintf(f, "    add.u32 %%r4, %%r4, 1;\n    bra L_TAIL_LOOP;\n");
@@ -860,7 +979,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
                 fprintf(f, "    or.pred %%p%d, %%p%d, %%p%d;\n", pred_map[i], pred_map[ins->arg0], pred_map[ins->arg1]);
                 break;
             default:
-                ptx_emit_alu_lane(f, ins, i, -1, pl->fast_math);
+                ptx_emit_alu_lane(f, ins, i, -1, pl);
                 break;
         }
     }
@@ -911,24 +1030,99 @@ static void fmt_f32_lit(char *buf, size_t sz, float v, bool suffix_f) {
     }
 }
 
-static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, const char *ind) {
+/*
+ * Non-finite constants: %g prints "inf"/"nan", which no shading language parses, so
+ * rebuild the value from its IEEE-754 bits instead.
+ */
+static void emit_f32_const_stmt(FILE *f, ShLang lang, float v, int i, const char *ind) {
+    if (isfinite(v)) {
+        char lit[48];
+        fmt_f32_lit(lit, sizeof(lit), v, lang != SH_WGSL);
+        if (lang == SH_WGSL) fprintf(f, "%slet v%d: f32 = %s;\n", ind, i, lit);
+        else fprintf(f, "%sfloat v%d = %s;\n", ind, i, lit);
+        return;
+    }
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    switch (lang) {
+        case SH_WGSL:
+            /* A const-expression that evaluates to inf/NaN is a WGSL shader-creation error,
+             * so route the bits through a runtime `let` before the bitcast. */
+            fprintf(f, "%slet v%d_bits: u32 = 0x%08xu;\n", ind, i, bits);
+            fprintf(f, "%slet v%d: f32 = bitcast<f32>(v%d_bits);\n", ind, i, i);
+            break;
+        case SH_GLSL: fprintf(f, "%sfloat v%d = uintBitsToFloat(0x%08xu);\n", ind, i, bits); break;
+        case SH_MSL:  fprintf(f, "%sfloat v%d = as_type<float>(0x%08xu);\n", ind, i, bits); break;
+        case SH_HLSL: fprintf(f, "%sfloat v%d = asfloat(0x%08xu);\n", ind, i, bits); break;
+    }
+}
+
+/*
+ * ROUND_SAT: the value a store + reload of the integer field yields (round_saturate_to_field_type).
+ * NaN -> 0 is tested on the bits, since WGSL and Metal/fast-math compilers may fold x != x and
+ * isnan() away; it happens first because clamp() and float->int conversions are not defined on
+ * NaN. Clamp to the CPU backends' range (i32 hi = 2147483520), round half to even (WGSL round,
+ * GLSL roundEven, MSL rint, HLSL round all tie to even), then go through int so the result is
+ * +0, never -0. No mul/add here, so `precise` is not needed.
+ */
+static void emit_round_sat_text(FILE *f, ShLang lang, const LatInst *ins, int i, const char *ind) {
+    LatScalarType ft = (LatScalarType)ins->arg1;
+    int a = ins->arg0;
+    if (ft == LAT_TYPE_F32) {
+        if (lang == SH_WGSL) fprintf(f, "%slet v%d: f32 = v%d;\n", ind, i, a);
+        else fprintf(f, "%sfloat v%d = v%d;\n", ind, i, a);
+        return;
+    }
+    float lo, hi;
+    lat_field_type_range(ft, &lo, &hi);
+    char lo_s[48], hi_s[48];
+    fmt_f32_lit(lo_s, sizeof(lo_s), lo, lang != SH_WGSL);
+    fmt_f32_lit(hi_s, sizeof(hi_s), hi, lang != SH_WGSL);
+    switch (lang) {
+        case SH_WGSL:
+            fprintf(f, "%slet v%d_nn: f32 = select(v%d, 0.0, (bitcast<u32>(v%d) & 0x7fffffffu) > 0x7f800000u);\n",
+                    ind, i, a, a);
+            fprintf(f, "%slet v%d: f32 = f32(i32(round(clamp(v%d_nn, %s, %s))));\n", ind, i, i, lo_s, hi_s);
+            break;
+        case SH_GLSL:
+            fprintf(f, "%sfloat v%d_nn = ((floatBitsToUint(v%d) & 0x7fffffffu) > 0x7f800000u) ? 0.0f : v%d;\n",
+                    ind, i, a, a);
+            fprintf(f, "%sfloat v%d = float(int(roundEven(clamp(v%d_nn, %s, %s))));\n", ind, i, i, lo_s, hi_s);
+            break;
+        case SH_MSL:
+            fprintf(f, "%sfloat v%d_nn = ((as_type<uint>(v%d) & 0x7fffffffu) > 0x7f800000u) ? 0.0f : v%d;\n",
+                    ind, i, a, a);
+            fprintf(f, "%sfloat v%d = float(int(rint(clamp(v%d_nn, %s, %s))));\n", ind, i, i, lo_s, hi_s);
+            break;
+        case SH_HLSL:
+            fprintf(f, "%sfloat v%d_nn = ((asuint(v%d) & 0x7fffffffu) > 0x7f800000u) ? 0.0f : v%d;\n",
+                    ind, i, a, a);
+            fprintf(f, "%sfloat v%d = (float)(int)round(clamp(v%d_nn, %s, %s));\n", ind, i, i, lo_s, hi_s);
+            break;
+    }
+}
+
+/*
+ * `precise_arith` (GLSL/HLSL with fma = off) declares arithmetic results `precise`,
+ * which forbids the driver from contracting a*b+c into an FMA.
+ */
+static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, const char *ind,
+                               bool precise_arith) {
     const char *fdecl = (lang == SH_WGSL) ? "let" : "float";
     const char *bdecl = (lang == SH_WGSL) ? "let" : "bool";
+    const char *adecl = precise_arith ? "precise float" : fdecl;
     const char *fma_fn = (lang == SH_HLSL) ? "mad" : "fma";
     switch (ins->op) {
-        case LAT_OP_CONST_F32: {
-            char lit[48];
-            fmt_f32_lit(lit, sizeof(lit), ins->imm_f32, lang != SH_WGSL);
-            fprintf(f, "%s%s v%d = %s;\n", ind, fdecl, i, lit);
+        case LAT_OP_CONST_F32:
+            emit_f32_const_stmt(f, lang, ins->imm_f32, i, ind);
             break;
-        }
         case LAT_OP_LOAD_SCALAR:
             fprintf(f, "%s%s v%d = pc.s%d;\n", ind, fdecl, i, ins->arg0);
             break;
-        case LAT_OP_ADD: fprintf(f, "%s%s v%d = v%d + v%d;\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
-        case LAT_OP_SUB: fprintf(f, "%s%s v%d = v%d - v%d;\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
-        case LAT_OP_MUL: fprintf(f, "%s%s v%d = v%d * v%d;\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
-        case LAT_OP_DIV: fprintf(f, "%s%s v%d = v%d / v%d;\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_ADD: fprintf(f, "%s%s v%d = v%d + v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_SUB: fprintf(f, "%s%s v%d = v%d - v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_MUL: fprintf(f, "%s%s v%d = v%d * v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_DIV: fprintf(f, "%s%s v%d = v%d / v%d;\n", ind, adecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MIN: fprintf(f, "%s%s v%d = min(v%d, v%d);\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MAX: fprintf(f, "%s%s v%d = max(v%d, v%d);\n", ind, fdecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_NEG: fprintf(f, "%s%s v%d = -v%d;\n", ind, fdecl, i, ins->arg0); break;
@@ -943,6 +1137,7 @@ static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, 
         }
         case LAT_OP_MASK_AND: fprintf(f, "%s%s v%d = (v%d && v%d);\n", ind, bdecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MASK_OR:  fprintf(f, "%s%s v%d = (v%d || v%d);\n", ind, bdecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_ROUND_SAT: emit_round_sat_text(f, lang, ins, i, ind); break;
         default: break;
     }
 }
@@ -980,8 +1175,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
             }
         }
     }
-    if (stage != ST_COMP && low->where_inst >= 0) {
-        fprintf(stderr, "shader backend error: 'where' predicates are only supported in compute shaders\n");
+    if (stage != ST_COMP && !gpu_check_graphics_stage(mod, k, low, stage == ST_FRAG, "shader")) {
         return false;
     }
 
@@ -1014,6 +1208,11 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
         }
     }
 
+    /* Fragment fields >= 4 become colour targets 1..N (matching the SPIR-V path), which
+     * needs a struct return in WGSL/MSL/HLSL; GLSL declares them as plain outputs. */
+    bool frag_extra_out = (stage == ST_FRAG && nout_extra > 0);
+    bool precise_arith = !pl->fma && (lang == SH_GLSL || lang == SH_HLSL);
+
     /* Header & Resource Declarations */
     if (lang == SH_WGSL) {
         fprintf(f, "// Generated by Lattice GPU Backend (WGSL)\n");
@@ -1031,15 +1230,23 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
             fprintf(f, "\n@compute @workgroup_size(%d, 1, 1)\nfn main(@builtin(global_invocation_id) gid3: vec3<u32>) {\n", pl->workgroup_size);
             fprintf(f, "    let gid: u32 = gid3.x;\n    if (gid >= pc.count) { return; }\n");
         } else {
-            fprintf(f, "struct StageIn {\n");
-            for (int i = 0; i < nin; i++) fprintf(f, "    @location(%d) in%d: f32,\n", i, i);
-            fprintf(f, "};\n");
+            /* WGSL forbids empty structs, so a stage with no field reads takes no input */
+            if (nin > 0) {
+                fprintf(f, "struct StageIn {\n");
+                for (int i = 0; i < nin; i++) fprintf(f, "    @location(%d) in%d: f32,\n", i, i);
+                fprintf(f, "};\n");
+            }
+            const char *in_param = (nin > 0) ? "inp: StageIn" : "";
             if (stage == ST_VERT) {
                 fprintf(f, "struct StageOut {\n    @builtin(position) pos: vec4<f32>,\n");
                 for (int i = 0; i < nout_extra; i++) fprintf(f, "    @location(%d) out%d: f32,\n", i, i);
-                fprintf(f, "};\n\n@vertex\nfn main(inp: StageIn) -> StageOut {\n    var o: StageOut;\n");
+                fprintf(f, "};\n\n@vertex\nfn main(%s) -> StageOut {\n    var o: StageOut;\n", in_param);
+            } else if (frag_extra_out) {
+                fprintf(f, "struct FragOut {\n    @location(0) color: vec4<f32>,\n");
+                for (int i = 0; i < nout_extra; i++) fprintf(f, "    @location(%d) out%d: f32,\n", i + 1, i);
+                fprintf(f, "};\n\n@fragment\nfn main(%s) -> FragOut {\n    var o: FragOut;\n", in_param);
             } else {
-                fprintf(f, "\n@fragment\nfn main(inp: StageIn) -> @location(0) vec4<f32> {\n");
+                fprintf(f, "\n@fragment\nfn main(%s) -> @location(0) vec4<f32> {\n", in_param);
             }
         }
     } else if (lang == SH_GLSL) {
@@ -1056,6 +1263,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                 for (int i = 0; i < nout_extra; i++) fprintf(f, "layout(location = %d) out float out%d;\n", i, i);
             } else {
                 fprintf(f, "layout(location = 0) out vec4 fragColor;\n");
+                for (int i = 0; i < nout_extra; i++) fprintf(f, "layout(location = %d) out float out%d;\n", i + 1, i);
             }
         }
         if (stage == ST_COMP || k->scalar_param_count > 0) {
@@ -1083,17 +1291,31 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
             fprintf(f, "    constant Params& pc [[buffer(%d)]],\n    uint gid [[thread_position_in_grid]]) {\n", nbufs);
             fprintf(f, "    if (gid >= pc.count) return;\n");
         } else {
-            fprintf(f, "struct StageIn {\n");
-            for (int i = 0; i < nin; i++) fprintf(f, "    float in%d [[attribute(%d)]];\n", i, i);
-            fprintf(f, "};\n");
+            /* Vertex inputs are vertex attributes; fragment inputs are the interpolated
+             * varyings, matched to the vertex StageOut members by their user(locN) name. */
+            if (nin > 0) {
+                fprintf(f, "struct StageIn {\n");
+                for (int i = 0; i < nin; i++) {
+                    if (stage == ST_VERT) fprintf(f, "    float in%d [[attribute(%d)]];\n", i, i);
+                    else fprintf(f, "    float in%d [[user(loc%d)]];\n", i, i);
+                }
+                fprintf(f, "};\n");
+            }
+            char params[96];
+            snprintf(params, sizeof(params), "%s%s%s",
+                     nin > 0 ? "StageIn inp [[stage_in]]" : "",
+                     (nin > 0 && k->scalar_param_count > 0) ? ", " : "",
+                     k->scalar_param_count > 0 ? "constant Params& pc [[buffer(0)]]" : "");
             if (stage == ST_VERT) {
                 fprintf(f, "struct StageOut {\n    float4 pos [[position]];\n");
                 for (int i = 0; i < nout_extra; i++) fprintf(f, "    float out%d [[user(loc%d)]];\n", i, i);
-                fprintf(f, "};\n\nvertex StageOut %s(StageIn inp [[stage_in]]%s) {\n    StageOut o;\n",
-                        k->name, k->scalar_param_count > 0 ? ", constant Params& pc [[buffer(0)]]" : "");
+                fprintf(f, "};\n\nvertex StageOut %s(%s) {\n    StageOut o;\n", k->name, params);
+            } else if (frag_extra_out) {
+                fprintf(f, "struct FragOut {\n    float4 color [[color(0)]];\n");
+                for (int i = 0; i < nout_extra; i++) fprintf(f, "    float out%d [[color(%d)]];\n", i, i + 1);
+                fprintf(f, "};\n\nfragment FragOut %s(%s) {\n    FragOut o;\n", k->name, params);
             } else {
-                fprintf(f, "\nfragment float4 %s(StageIn inp [[stage_in]]%s) {\n",
-                        k->name, k->scalar_param_count > 0 ? ", constant Params& pc [[buffer(0)]]" : "");
+                fprintf(f, "\nfragment float4 %s(%s) {\n", k->name, params);
             }
         }
     } else {
@@ -1114,15 +1336,22 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
             fprintf(f, "\n[numthreads(%d, 1, 1)]\nvoid main(uint3 gid3 : SV_DispatchThreadID) {\n", pl->workgroup_size);
             fprintf(f, "    uint gid = gid3.x;\n    if (gid >= count) return;\n");
         } else {
-            fprintf(f, "struct StageIn {\n");
-            for (int i = 0; i < nin; i++) fprintf(f, "    float in%d : TEXCOORD%d;\n", i, i);
-            fprintf(f, "};\n");
+            if (nin > 0) {
+                fprintf(f, "struct StageIn {\n");
+                for (int i = 0; i < nin; i++) fprintf(f, "    float in%d : TEXCOORD%d;\n", i, i);
+                fprintf(f, "};\n");
+            }
+            const char *in_param = (nin > 0) ? "StageIn inp" : "";
             if (stage == ST_VERT) {
                 fprintf(f, "struct StageOut {\n    float4 pos : SV_Position;\n");
                 for (int i = 0; i < nout_extra; i++) fprintf(f, "    float out%d : TEXCOORD%d;\n", i, i);
-                fprintf(f, "};\n\nStageOut main(StageIn inp) {\n    StageOut o;\n");
+                fprintf(f, "};\n\nStageOut main(%s) {\n    StageOut o;\n", in_param);
+            } else if (frag_extra_out) {
+                fprintf(f, "struct FragOut {\n    float4 color : SV_Target0;\n");
+                for (int i = 0; i < nout_extra; i++) fprintf(f, "    float out%d : SV_Target%d;\n", i, i + 1);
+                fprintf(f, "};\n\nFragOut main(%s) {\n    FragOut o;\n", in_param);
             } else {
-                fprintf(f, "\nfloat4 main(StageIn inp) : SV_Target0 {\n");
+                fprintf(f, "\nfloat4 main(%s) : SV_Target0 {\n", in_param);
             }
         }
     }
@@ -1170,12 +1399,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                 }
             }
         } else if (ins->op != LAT_OP_EMIT_REDUCE) {
-            /* WGSL doesn't use trailing 'f' on float literals */
-            if (ins->op == LAT_OP_CONST_F32 && lang == SH_WGSL) {
-                fprintf(f, "%slet v%d: f32 = %.9g;\n", ind, i, (double)ins->imm_f32);
-            } else {
-                emit_ssa_stmt_text(f, lang, ins, i, ind);
-            }
+            emit_ssa_stmt_text(f, lang, ins, i, ind, precise_arith);
         }
     }
 
@@ -1185,10 +1409,15 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
         if (lang == SH_WGSL) fprintf(f, "    o.pos = vec4<f32>(%s, %s, %s, %s);\n    return o;\n", out_c[0], out_c[1], out_c[2], out_c[3]);
         else if (lang == SH_GLSL) fprintf(f, "    gl_Position = vec4(%s, %s, %s, %s);\n", out_c[0], out_c[1], out_c[2], out_c[3]);
         else fprintf(f, "    o.pos = float4(%s, %s, %s, %s);\n    return o;\n", out_c[0], out_c[1], out_c[2], out_c[3]);
+    } else if (stage == ST_FRAG && lang == SH_GLSL) {
+        fprintf(f, "    fragColor = vec4(%s, %s, %s, %s);\n", out_c[0], out_c[1], out_c[2], out_c[3]);
     } else if (stage == ST_FRAG) {
-        if (lang == SH_WGSL) fprintf(f, "    return vec4<f32>(%s, %s, %s, %s);\n", out_c[0], out_c[1], out_c[2], out_c[3]);
-        else if (lang == SH_GLSL) fprintf(f, "    fragColor = vec4(%s, %s, %s, %s);\n", out_c[0], out_c[1], out_c[2], out_c[3]);
-        else fprintf(f, "    return float4(%s, %s, %s, %s);\n", out_c[0], out_c[1], out_c[2], out_c[3]);
+        const char *vec4_ty = (lang == SH_WGSL) ? "vec4<f32>" : "float4";
+        if (frag_extra_out) {
+            fprintf(f, "    o.color = %s(%s, %s, %s, %s);\n    return o;\n", vec4_ty, out_c[0], out_c[1], out_c[2], out_c[3]);
+        } else {
+            fprintf(f, "    return %s(%s, %s, %s, %s);\n", vec4_ty, out_c[0], out_c[1], out_c[2], out_c[3]);
+        }
     }
     fprintf(f, "}\n");
 
@@ -1200,55 +1429,175 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
 }
 
 /* ============================================================================
- * Built-in SPIR-V Structural Validator & Disassembler (`lattice spirv-dis`)
+ * Built-in SPIR-V Validator & Disassembler (`lattice spirv-dis`)
+ *
+ * Covers what our own emitter can get wrong: instruction framing, opcodes outside
+ * the subset Lattice emits, per-opcode operand counts, id bounds / single
+ * definition / dangling references, the required Capability + MemoryModel +
+ * EntryPoint, and the logical-layout section order. It is not a substitute for
+ * spirv-val (no type or control-flow checking).
  * ============================================================================ */
-static const char *spv_op_name(uint32_t op) {
-    switch (op) {
-        case SPV_OP_EXT_INST_IMPORT: return "OpExtInstImport";
-        case SPV_OP_EXT_INST:        return "OpExtInst";
-        case SPV_OP_MEMORY_MODEL:    return "OpMemoryModel";
-        case SPV_OP_ENTRY_POINT:     return "OpEntryPoint";
-        case SPV_OP_EXECUTION_MODE:  return "OpExecutionMode";
-        case SPV_OP_CAPABILITY:      return "OpCapability";
-        case SPV_OP_TYPE_VOID:       return "OpTypeVoid";
-        case SPV_OP_TYPE_BOOL:       return "OpTypeBool";
-        case SPV_OP_TYPE_INT:        return "OpTypeInt";
-        case SPV_OP_TYPE_FLOAT:      return "OpTypeFloat";
-        case SPV_OP_TYPE_VECTOR:     return "OpTypeVector";
-        case SPV_OP_TYPE_RUNTIME_ARR:return "OpTypeRuntimeArray";
-        case SPV_OP_TYPE_STRUCT:     return "OpTypeStruct";
-        case SPV_OP_TYPE_POINTER:    return "OpTypePointer";
-        case SPV_OP_TYPE_FUNCTION:   return "OpTypeFunction";
-        case SPV_OP_CONSTANT:        return "OpConstant";
-        case SPV_OP_FUNCTION:        return "OpFunction";
-        case SPV_OP_FUNCTION_END:    return "OpFunctionEnd";
-        case SPV_OP_VARIABLE:        return "OpVariable";
-        case SPV_OP_LOAD:            return "OpLoad";
-        case SPV_OP_STORE:           return "OpStore";
-        case SPV_OP_ACCESS_CHAIN:    return "OpAccessChain";
-        case SPV_OP_DECORATE:        return "OpDecorate";
-        case SPV_OP_MEMBER_DECORATE: return "OpMemberDecorate";
-        case SPV_OP_COMPOSITE_CONSTR:return "OpCompositeConstruct";
-        case SPV_OP_COMPOSITE_EXTRACT:return "OpCompositeExtract";
-        case SPV_OP_FNEGATE:         return "OpFNegate";
-        case SPV_OP_FADD:            return "OpFAdd";
-        case SPV_OP_FSUB:            return "OpFSub";
-        case SPV_OP_FMUL:            return "OpFMul";
-        case SPV_OP_FDIV:            return "OpFDiv";
-        case SPV_OP_LOGICAL_OR:      return "OpLogicalOr";
-        case SPV_OP_LOGICAL_AND:     return "OpLogicalAnd";
-        case SPV_OP_ULESS_THAN:      return "OpULessThan";
-        case SPV_OP_FORD_LT:         return "OpFOrdLessThan";
-        case SPV_OP_FORD_GT:         return "OpFOrdGreaterThan";
-        case SPV_OP_FORD_LE:         return "OpFOrdLessThanEqual";
-        case SPV_OP_FORD_GE:         return "OpFOrdGreaterThanEqual";
-        case SPV_OP_SELECTION_MERGE: return "OpSelectionMerge";
-        case SPV_OP_LABEL:           return "OpLabel";
-        case SPV_OP_BRANCH:          return "OpBranch";
-        case SPV_OP_BRANCH_COND:     return "OpBranchConditional";
-        case SPV_OP_RETURN:          return "OpReturn";
-        default:                     return "OpUnknown";
+
+/* Logical layout sections (SPIR-V spec 2.4), in the order they must appear */
+typedef enum {
+    SPV_SEC_CAPABILITY = 0,
+    SPV_SEC_EXT_IMPORT,
+    SPV_SEC_MEMORY_MODEL,
+    SPV_SEC_ENTRY_POINT,
+    SPV_SEC_EXEC_MODE,
+    SPV_SEC_ANNOTATION,
+    SPV_SEC_GLOBAL,     /* types, constants, global variables */
+    SPV_SEC_FUNCTION,
+} SpvSection;
+
+/*
+ * `operands` describes the words after the optional result type / result id:
+ *   'i' id, 'l' literal word, 's' nul-terminated literal string;
+ *   a '*' after a kind repeats it zero or more times (optional / variadic operands).
+ */
+typedef struct {
+    uint16_t op;
+    const char *name;
+    bool has_type;
+    bool has_result;
+    const char *operands;
+    SpvSection section;
+} SpvOpInfo;
+
+static const SpvOpInfo SPV_OP_TABLE[] = {
+    { SPV_OP_CAPABILITY,        "OpCapability",           false, false, "l",    SPV_SEC_CAPABILITY },
+    { SPV_OP_EXT_INST_IMPORT,   "OpExtInstImport",        false, true,  "s",    SPV_SEC_EXT_IMPORT },
+    { SPV_OP_MEMORY_MODEL,      "OpMemoryModel",          false, false, "ll",   SPV_SEC_MEMORY_MODEL },
+    { SPV_OP_ENTRY_POINT,       "OpEntryPoint",           false, false, "lisi*", SPV_SEC_ENTRY_POINT },
+    { SPV_OP_EXECUTION_MODE,    "OpExecutionMode",        false, false, "il*",  SPV_SEC_EXEC_MODE },
+    { SPV_OP_DECORATE,          "OpDecorate",             false, false, "il*",  SPV_SEC_ANNOTATION },
+    { SPV_OP_MEMBER_DECORATE,   "OpMemberDecorate",       false, false, "ill*", SPV_SEC_ANNOTATION },
+    { SPV_OP_TYPE_VOID,         "OpTypeVoid",             false, true,  "",     SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_BOOL,         "OpTypeBool",             false, true,  "",     SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_INT,          "OpTypeInt",              false, true,  "ll",   SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_FLOAT,        "OpTypeFloat",            false, true,  "l",    SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_VECTOR,       "OpTypeVector",           false, true,  "il",   SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_RUNTIME_ARR,  "OpTypeRuntimeArray",     false, true,  "i",    SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_STRUCT,       "OpTypeStruct",           false, true,  "i*",   SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_POINTER,      "OpTypePointer",          false, true,  "li",   SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_FUNCTION,     "OpTypeFunction",         false, true,  "ii*",  SPV_SEC_GLOBAL },
+    { SPV_OP_CONSTANT,          "OpConstant",             true,  true,  "ll*",  SPV_SEC_GLOBAL },
+    { SPV_OP_VARIABLE,          "OpVariable",             true,  true,  "li*",  SPV_SEC_GLOBAL },
+    { SPV_OP_FUNCTION,          "OpFunction",             true,  true,  "li",   SPV_SEC_FUNCTION },
+    { SPV_OP_FUNCTION_END,      "OpFunctionEnd",          false, false, "",     SPV_SEC_FUNCTION },
+    { SPV_OP_LABEL,             "OpLabel",                false, true,  "",     SPV_SEC_FUNCTION },
+    { SPV_OP_LOAD,              "OpLoad",                 true,  true,  "il*",  SPV_SEC_FUNCTION },
+    { SPV_OP_STORE,             "OpStore",                false, false, "iil*", SPV_SEC_FUNCTION },
+    { SPV_OP_ACCESS_CHAIN,      "OpAccessChain",          true,  true,  "ii*",  SPV_SEC_FUNCTION },
+    { SPV_OP_COMPOSITE_CONSTR,  "OpCompositeConstruct",   true,  true,  "i*",   SPV_SEC_FUNCTION },
+    { SPV_OP_COMPOSITE_EXTRACT, "OpCompositeExtract",     true,  true,  "il*",  SPV_SEC_FUNCTION },
+    { SPV_OP_EXT_INST,          "OpExtInst",              true,  true,  "ili*", SPV_SEC_FUNCTION },
+    { SPV_OP_CONVERT_F_TO_S,    "OpConvertFToS",          true,  true,  "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_CONVERT_S_TO_F,    "OpConvertSToF",          true,  true,  "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_FNEGATE,           "OpFNegate",              true,  true,  "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_FADD,              "OpFAdd",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FSUB,              "OpFSub",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FMUL,              "OpFMul",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FDIV,              "OpFDiv",                 true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_IS_NAN,            "OpIsNan",                true,  true,  "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_LOGICAL_OR,        "OpLogicalOr",            true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_LOGICAL_AND,       "OpLogicalAnd",           true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_SELECT,            "OpSelect",               true,  true,  "iii",  SPV_SEC_FUNCTION },
+    { SPV_OP_ULESS_THAN,        "OpULessThan",            true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FORD_LT,           "OpFOrdLessThan",         true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FORD_GT,           "OpFOrdGreaterThan",      true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FORD_LE,           "OpFOrdLessThanEqual",    true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_FORD_GE,           "OpFOrdGreaterThanEqual", true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_SELECTION_MERGE,   "OpSelectionMerge",       false, false, "il",   SPV_SEC_FUNCTION },
+    { SPV_OP_BRANCH,            "OpBranch",               false, false, "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_BRANCH_COND,       "OpBranchConditional",    false, false, "iiil*", SPV_SEC_FUNCTION },
+    { SPV_OP_RETURN,            "OpReturn",               false, false, "",     SPV_SEC_FUNCTION },
+};
+
+/* The spec's universal limit on the id bound; also keeps the id tables a sane size */
+#define SPV_MAX_BOUND 0x3FFFFFu
+
+static const SpvOpInfo *spv_find_op(uint32_t op) {
+    for (size_t i = 0; i < sizeof(SPV_OP_TABLE) / sizeof(SPV_OP_TABLE[0]); i++) {
+        if (SPV_OP_TABLE[i].op == op) return &SPV_OP_TABLE[i];
     }
+    return NULL;
+}
+
+typedef struct {
+    uint32_t bound;
+    uint8_t *defined;     /* defined[id] != 0 once a result id has been seen */
+    uint32_t *refs;       /* every id operand, checked against `defined` at the end */
+    size_t ref_count, ref_cap;
+    int errors;
+} SpvValidator;
+
+static void spv_val_error(SpvValidator *v, size_t pos, const char *opname, const char *msg, uint32_t arg) {
+    fprintf(stderr, "spirv-val error: word %zu (%s): ", pos, opname);
+    fprintf(stderr, msg, arg);
+    fprintf(stderr, "\n");
+    v->errors++;
+}
+
+static void spv_val_ref(SpvValidator *v, size_t pos, const char *opname, uint32_t id) {
+    if (id == 0 || id >= v->bound) {
+        spv_val_error(v, pos, opname, "id %u is outside the bound", id);
+        return;
+    }
+    if (v->ref_count >= v->ref_cap) {
+        v->ref_cap = v->ref_cap ? v->ref_cap * 2 : 256;
+        v->refs = (uint32_t *)realloc(v->refs, v->ref_cap * sizeof(uint32_t));
+    }
+    v->refs[v->ref_count++] = id;
+}
+
+static void spv_val_def(SpvValidator *v, size_t pos, const char *opname, uint32_t id) {
+    if (id == 0 || id >= v->bound) {
+        spv_val_error(v, pos, opname, "result id %u is outside the bound", id);
+        return;
+    }
+    if (v->defined[id]) spv_val_error(v, pos, opname, "result id %u is defined more than once", id);
+    v->defined[id] = 1;
+}
+
+/* Walks one instruction's operands against its layout string, recording id defs/uses */
+static void spv_val_operands(SpvValidator *v, const SpvOpInfo *info, const uint32_t *w, size_t pos, uint32_t wc) {
+    uint32_t k = 1;
+    if (info->has_type) {
+        if (k >= wc) { spv_val_error(v, pos, info->name, "missing result type", 0); return; }
+        spv_val_ref(v, pos, info->name, w[pos + k++]);
+    }
+    if (info->has_result) {
+        if (k >= wc) { spv_val_error(v, pos, info->name, "missing result id", 0); return; }
+        spv_val_def(v, pos, info->name, w[pos + k++]);
+    }
+    for (const char *d = info->operands; *d; d++) {
+        bool repeat = (d[1] == '*');
+        if (!repeat && k >= wc) {
+            spv_val_error(v, pos, info->name, "too few operands (%u words)", wc);
+            return;
+        }
+        while (k < wc) {
+            if (*d == 'i') {
+                spv_val_ref(v, pos, info->name, w[pos + k++]);
+            } else if (*d == 'l') {
+                k++;
+            } else {
+                /* Literal string: runs through the first word containing a nul byte */
+                bool terminated = false;
+                while (k < wc && !terminated) {
+                    uint32_t sw = w[pos + k++];
+                    for (int b = 0; b < 4; b++) {
+                        if (((sw >> (b * 8)) & 0xFFu) == 0) terminated = true;
+                    }
+                }
+                if (!terminated) spv_val_error(v, pos, info->name, "unterminated literal string", 0);
+            }
+            if (!repeat) break;
+        }
+        if (repeat) d++;
+    }
+    if (k != wc) spv_val_error(v, pos, info->name, "too many operands (%u words)", wc);
 }
 
 int lat_spirv_disassemble_and_validate(const char *spv_path) {
@@ -1271,9 +1620,25 @@ int lat_spirv_disassemble_and_validate(const char *spv_path) {
         free(w); return 1;
     }
     uint32_t bound = w[3];
+    if (bound == 0 || bound > SPV_MAX_BOUND) {
+        fprintf(stderr, "spirv-val error: invalid id bound %u\n", bound);
+        free(w); return 1;
+    }
+    if (w[4] != 0) {
+        fprintf(stderr, "spirv-val error: reserved header word (schema) must be 0, got %u\n", w[4]);
+        free(w); return 1;
+    }
     printf("; SPIR-V v%u.%u  bound=%u  words=%zu (%ld B)\n",
            (w[1] >> 16) & 0xFF, (w[1] >> 8) & 0xFF, bound, nwords, sz);
 
+    SpvValidator v;
+    memset(&v, 0, sizeof(v));
+    v.bound = bound;
+    v.defined = (uint8_t *)calloc(bound, 1);
+
+    int capabilities = 0, memory_models = 0, entry_points = 0;
+    SpvSection section = SPV_SEC_CAPABILITY;
+    bool in_function = false;
     size_t pos = 5;
     int insts = 0;
     while (pos < nwords) {
@@ -1281,15 +1646,55 @@ int lat_spirv_disassemble_and_validate(const char *spv_path) {
         uint32_t op = w[pos] & 0xFFFFu;
         if (wc == 0 || pos + wc > nwords) {
             fprintf(stderr, "spirv-val error: truncated opcode %u at word %zu\n", op, pos);
-            free(w); return 1;
+            free(w); free(v.defined); free(v.refs); return 1;
         }
-        printf("  %-24s", spv_op_name(op));
+        const SpvOpInfo *info = spv_find_op(op);
+        printf("  %-24s", info ? info->name : "OpUnknown");
         for (uint32_t k = 1; k < wc; k++) printf(" %u", w[pos + k]);
         printf("\n");
+
+        if (!info) {
+            spv_val_error(&v, pos, "OpUnknown", "opcode %u is not part of the subset Lattice emits", op);
+        } else {
+            spv_val_operands(&v, info, w, pos, wc);
+            if (op == SPV_OP_CAPABILITY) capabilities++;
+            if (op == SPV_OP_MEMORY_MODEL) memory_models++;
+            if (op == SPV_OP_ENTRY_POINT) entry_points++;
+
+            /* Function-local OpVariable is the one global-section opcode allowed in a body */
+            bool local_var = (op == SPV_OP_VARIABLE && in_function);
+            if (!local_var) {
+                if (info->section < section) {
+                    spv_val_error(&v, pos, info->name, "out of logical-layout order (section %u)", info->section);
+                } else {
+                    section = info->section;
+                }
+            }
+            if (op == SPV_OP_FUNCTION) {
+                if (in_function) spv_val_error(&v, pos, info->name, "nested OpFunction", 0);
+                in_function = true;
+            } else if (op == SPV_OP_FUNCTION_END) {
+                if (!in_function) spv_val_error(&v, pos, info->name, "OpFunctionEnd without OpFunction", 0);
+                in_function = false;
+            } else if (info->section == SPV_SEC_FUNCTION && !in_function) {
+                spv_val_error(&v, pos, info->name, "instruction outside a function body", 0);
+            }
+        }
         pos += wc;
         insts++;
     }
-    printf("; [SPIR-V VALID] %d instructions, 0 structural errors\n", insts);
-    free(w);
-    return 0;
+
+    if (in_function) spv_val_error(&v, pos, "module", "missing OpFunctionEnd", 0);
+    if (capabilities == 0) spv_val_error(&v, pos, "module", "missing OpCapability", 0);
+    if (memory_models != 1) spv_val_error(&v, pos, "module", "expected exactly one OpMemoryModel, found %u", (uint32_t)memory_models);
+    if (entry_points == 0) spv_val_error(&v, pos, "module", "missing OpEntryPoint", 0);
+    for (size_t r = 0; r < v.ref_count; r++) {
+        if (!v.defined[v.refs[r]]) spv_val_error(&v, pos, "module", "id %u is used but never defined", v.refs[r]);
+    }
+
+    int errors = v.errors;
+    if (errors == 0) printf("; [SPIR-V VALID] %d instructions, 0 errors\n", insts);
+    else printf("; [SPIR-V INVALID] %d instructions, %d errors\n", insts, errors);
+    free(w); free(v.defined); free(v.refs);
+    return errors == 0 ? 0 : 1;
 }

@@ -23,6 +23,7 @@
 #define LAT_MAX_DIAGS      128
 #define LAT_MAX_LOCALS     256
 #define LAT_MAX_REDUCTIONS 8
+#define LAT_MAX_STAGES     16
 
 typedef enum {
     LAT_TYPE_F32 = 0,
@@ -77,6 +78,10 @@ typedef enum {
     LAT_OP_CMP,           /* arg0 = lhs, arg1 = rhs, arg2 = LatCmpOp => mask */
     LAT_OP_MASK_AND,      /* arg0 = mask_a, arg1 = mask_b */
     LAT_OP_MASK_OR,       /* arg0 = mask_a, arg1 = mask_b */
+    LAT_OP_ROUND_SAT,     /* arg0 = val, arg1 = LatScalarType: the value a store to that integer
+                           * field type followed by a reload yields (round-to-nearest-even,
+                           * saturate to the type's range, NaN -> 0). Emitted by pipeline
+                           * store-to-load forwarding through non-f32 fields. */
 } LatOp;
 
 typedef enum {
@@ -161,6 +166,11 @@ typedef struct {
 } LatInst;
 
 typedef struct {
+    int kernel_idx;                /* stage kernel */
+    int arg_map[LAT_MAX_PARAMS];   /* stage param index -> pipeline param index */
+} LatPipelineStage;
+
+typedef struct {
     char name[LAT_MAX_NAME];
     int line;
     LatParam params[LAT_MAX_PARAMS];
@@ -183,6 +193,11 @@ typedef struct {
     uint32_t reads_mask[LAT_MAX_PARAMS];
     uint32_t writes_mask[LAT_MAX_PARAMS];
     uint32_t emitted_reduce_mask;
+
+    /* Pipelines only: the fused stages, kept so diff-test can check the fused kernel against
+     * running each stage kernel in sequence (stage_count == 0 for plain kernels). */
+    int stage_count;
+    LatPipelineStage stages[LAT_MAX_STAGES];
 
     uint64_t content_hash;
 } LatKernel;
@@ -288,6 +303,8 @@ bool lat_verify_and_hash(LatModule *mod);
 bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLowered *out);
 const char *lat_op_name(LatOp op);
 const char *lat_reduce_name(LatReduceOp op);
+/* Saturation bounds of an integer field type, as f32 (i32 hi is the largest f32 below 2^31) */
+void lat_field_type_range(LatScalarType t, float *lo, float *hi);
 int lat_find_table(const LatModule *mod, const char *name);
 int lat_find_kernel(const LatModule *mod, const char *name);
 int lat_find_plan(const LatModule *mod, const char *name);

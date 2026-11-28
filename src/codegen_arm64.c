@@ -320,6 +320,33 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
             ab_emit(b, (neon ? 0x6EA1F800u : 0x1E21C000u) | ((uint32_t)rn << 5) | (uint32_t)rd);
             break;
         }
+        case LAT_OP_ROUND_SAT: {
+            /* Same fcvtn[su] + saturating narrow as the store, then widen back to f32 (4S forms
+             * are fine for the scalar tail too: lane 0 carries the value) */
+            int rn = map_vreg(low->reg_of[in->arg0]);
+            LatScalarType ft = (LatScalarType)in->arg1;
+            if (ft == LAT_TYPE_U8 || ft == LAT_TYPE_U16) {
+                ab_emit(b, 0x6E21A800u | ((uint32_t)rn << 5) | 30u);     /* fcvtnu v30.4s, vn.4s */
+                ab_emit(b, 0x2E614800u | (30u << 5) | 30u);              /* uqxtn v30.4h, v30.4s */
+                if (ft == LAT_TYPE_U8) {
+                    ab_emit(b, 0x2E214800u | (30u << 5) | 30u);          /* uqxtn v30.8b, v30.8h */
+                    ab_emit(b, 0x2F08A400u | (30u << 5) | 30u);          /* uxtl v30.8h, v30.8b */
+                }
+                ab_emit(b, 0x2F10A400u | (30u << 5) | 30u);              /* uxtl v30.4s, v30.4h */
+                ab_emit(b, 0x6E21D800u | (30u << 5) | (uint32_t)rd);     /* ucvtf vd.4s, v30.4s */
+            } else if (ft == LAT_TYPE_I16) {
+                ab_emit(b, 0x4E21A800u | ((uint32_t)rn << 5) | 30u);     /* fcvtns v30.4s, vn.4s */
+                ab_emit(b, 0x0E614800u | (30u << 5) | 30u);              /* sqxtn v30.4h, v30.4s */
+                ab_emit(b, 0x0F10A400u | (30u << 5) | 30u);              /* sxtl v30.4s, v30.4h */
+                ab_emit(b, 0x4E21D800u | (30u << 5) | (uint32_t)rd);     /* scvtf vd.4s, v30.4s */
+            } else if (ft == LAT_TYPE_I32) {
+                ab_emit(b, 0x4E21A800u | ((uint32_t)rn << 5) | 30u);     /* fcvtns v30.4s, vn.4s */
+                ab_emit(b, 0x4E21D800u | (30u << 5) | (uint32_t)rd);     /* scvtf vd.4s, v30.4s */
+            } else if (rd != rn) {
+                ab_emit(b, a64_mov_v16b(rd, rn));
+            }
+            break;
+        }
         case LAT_OP_FMA: {
             int ra = map_vreg(low->reg_of[in->arg0]);
             int rb = map_vreg(low->reg_of[in->arg1]);

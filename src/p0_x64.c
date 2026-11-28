@@ -89,7 +89,7 @@ void p0_regalloc(P0Func *fn) {
             if (in->op == P0_BR || in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
                 target = in->aux;
             } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
-                target = in->aux & 0xFFFF;
+                target = p0_cbr_label(in->aux);
             }
             if (target >= 0 && target < nl) {
                 int hdr = lbl_pos[target];
@@ -483,7 +483,8 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
 
     /* Label offset table & branch patch list */
     int nl = fn->label_count > 0 ? fn->label_count : 1;
-    size_t *lbl_off = (size_t *)calloc((size_t)nl, sizeof(size_t));
+    size_t *lbl_off = (size_t *)malloc((size_t)nl * sizeof(size_t));
+    for (int l = 0; l < nl; l++) lbl_off[l] = SIZE_MAX; /* not placed yet */
     typedef struct { size_t patch_off; int label; } BPatch;
     BPatch *patches = (BPatch *)malloc((size_t)(fn->inst_count + 16) * sizeof(BPatch));
     int patch_cnt = 0;
@@ -1063,9 +1064,9 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 } else {
                     emit_alu_imm(t, 7, s0, (int32_t)in->imm);
                 }
-                eb(t, 0x0F); eb(t, cc_to_jcc((P0CmpOp)(in->aux >> 16)));
+                eb(t, 0x0F); eb(t, cc_to_jcc(p0_cbr_cc(in->aux)));
                 patches[patch_cnt].patch_off = *t->text_len;
-                patches[patch_cnt].label = in->aux & 0xFFFF;
+                patches[patch_cnt].label = p0_cbr_label(in->aux);
                 patch_cnt++;
                 e32(t, 0);
                 break;
@@ -1106,7 +1107,14 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
     }
 
     for (int p = 0; p < patch_cnt; p++) {
-        size_t dst_off = lbl_off[patches[p].label];
+        int lbl = patches[p].label;
+        if (lbl < 0 || lbl >= nl || lbl_off[lbl] == SIZE_MAX) {
+            /* A branch to a missing label means the IR is corrupt (e.g. a truncated label);
+             * stop rather than emit a jump to an arbitrary offset. */
+            fprintf(stderr, "internal error: %s: branch to undefined IR label %d\n", fn->name, lbl);
+            abort();
+        }
+        size_t dst_off = lbl_off[lbl];
         int32_t rel = (int32_t)((int64_t)dst_off - (int64_t)(patches[p].patch_off + 4));
         p32(t, patches[p].patch_off, rel);
     }

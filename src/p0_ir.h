@@ -12,9 +12,9 @@
  *   1. IR-level function inlining (remaps vregs & labels; enables cross-call opt)
  *   2. Constant folding & algebraic simplification (x+0, x*2^k -> x<<k, x^x -> 0, ...)
  *   3. Rotate idiom selection ((x << k) | (x >>> (W - k)) -> rol32/ror32/rol64/ror64)
- *   4. Copy propagation & local Value Numbering (CSE)
- *   5. Bounds-check elimination (proves 0 <= i < len in counted @safe loops)
- *   6. Loop-Invariant Code Motion (LICM) + 4x counted loop unrolling + loop rotation
+ *   4. Copy propagation & fused compare+branch formation
+ *   5. Bounds-check elimination (constant/masked indices; loop-header checks of a counted @safe loop)
+ *   6. Loop-Invariant Code Motion (LICM) of large constants/addresses + 4x counted loop unrolling
  *   7. Dead Code Elimination (DCE)
  *   8. Global linear-scan register allocation over 13 x86-64 GPRs (callee-saved aware)
  *   9. Direct x86-64 machine code emission (fused cmp+jcc, lea, rol/ror, minimal prologue)
@@ -88,8 +88,8 @@ typedef enum {
     P0_CALL,        /* dst = call func_idx (aux = fidx, imm = nargs, args in call_args[]) */
     P0_LABEL,       /* label_id = aux */
     P0_BR,          /* goto label aux */
-    P0_CBR_CMP,     /* if (src0 <cc> src1) goto label_true (aux & 0xFFFF) else fallthrough; cc = aux >> 16 */
-    P0_CBR_CMP_IMM, /* if (src0 <cc> imm32) goto label_true (aux & 0xFFFF); cc = aux >> 16 */
+    P0_CBR_CMP,     /* if (src0 <cc> src1) goto label_true else fallthrough; aux = p0_cbr_aux(cc, label) */
+    P0_CBR_CMP_IMM, /* if (src0 <cc> imm32) goto label_true; aux = p0_cbr_aux(cc, label) */
     P0_CBR_ZERO,    /* if (src0 == 0) goto label aux */
     P0_CBR_NONZERO, /* if (src0 != 0) goto label aux */
     P0_RET,         /* return src0 (or 0 if src0 < 0) */
@@ -107,6 +107,24 @@ typedef enum {
     P0_CC_UGT = 8,
     P0_CC_UGE = 9,
 } P0CmpOp;
+
+/*
+ * CBR_CMP(_IMM) pack the condition code and the branch label into one aux field:
+ * cc in the high bits, label in the low 16 bits. Labels above P0_CBR_LABEL_MAX
+ * cannot be encoded, so producers must check p0_cbr_label_fits() first (and fall
+ * back to CBR_ZERO/CBR_NONZERO, skip the transform, or give up on IR lowering).
+ * p0_cbr_aux() aborts instead of silently truncating the label into a wrong jump.
+ */
+#define P0_CBR_LABEL_MAX 0xFFFF
+
+static inline bool p0_cbr_label_fits(int32_t label) {
+    return label >= 0 && label <= P0_CBR_LABEL_MAX;
+}
+
+int32_t p0_cbr_aux(P0CmpOp cc, int32_t label);
+
+static inline int32_t p0_cbr_label(int32_t aux) { return aux & P0_CBR_LABEL_MAX; }
+static inline P0CmpOp p0_cbr_cc(int32_t aux)    { return (P0CmpOp)(aux >> 16); }
 
 typedef struct {
     P0Op    op;

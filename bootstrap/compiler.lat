@@ -105,6 +105,16 @@ const ST_LOOPS       = 176
 const ST_LOOP_DEPTH  = 184
 const LOOP_STRIDE    = 2064
 
+# Fixed table capacities (must match SYS_MAX_* in src/sys_compiler.c so that
+# both stage0 and the self-hosted stages reject the same oversized inputs)
+const MAX_FUNCS      = 512
+const MAX_RELOCS     = 16384
+const MAX_CONSTS     = 1024
+const MAX_LOCALS     = 256
+const MAX_LOOPS      = 64
+const MAX_BREAKS     = 256
+const MAX_STR_LEN    = 255   # token text buffer is 256 bytes including NUL
+
 const R_X86_64_PC32  = 2
 const R_X86_64_PLT32 = 4
 
@@ -181,6 +191,7 @@ fn add_rodata(st, s, slen) {
 
 fn add_reloc(st, text_off, sym_idx, r_type, addend) {
     let cnt = load64(st + ST_RELOC_COUNT)
+    if cnt >= MAX_RELOCS { return fail(st, "too many relocations") }
     let base = load64(st + ST_RELOCS) + cnt * RELOC_STRIDE
     store64(base + 0, text_off)
     store64(base + 8, sym_idx)
@@ -208,6 +219,7 @@ fn find_or_add_func(st, name, is_extern) {
         }
         i = i + 1
     }
+    if cnt >= MAX_FUNCS { return fail(st, "too many functions") }
     let entry = funcs + cnt * FUNC_STRIDE
     copy_name64(entry, name)
     store64(entry + FUNC_OFF_OFFSET, 0)
@@ -244,6 +256,10 @@ fn find_local(st, name) {
 
 fn add_local(st, name) {
     let cnt = load64(st + ST_LOCAL_COUNT)
+    if cnt >= MAX_LOCALS {
+        fail(st, "too many locals")
+        return 1
+    }
     let slot = cnt + 1
     let entry = load64(st + ST_LOCALS) + cnt * LOCAL_STRIDE
     copy_name64(entry, name)
@@ -385,6 +401,7 @@ fn next_tok(st) {
     if ch == '"' {
         store64(st + ST_POS, pos + 1)
         let n = 0
+        let too_long = 0
         while 1 {
             let p2 = load64(st + ST_POS)
             let c2 = load8(src + p2)
@@ -397,15 +414,19 @@ fn next_tok(st) {
                 v = c2
                 store64(st + ST_POS, p2 + 1)
             }
-            if n < 255 {
+            if n < MAX_STR_LEN {
                 store8(tbuf + n, v)
                 n = n + 1
+            } else {
+                too_long = 1
             }
         }
         if load8(src + load64(st + ST_POS)) == '"' {
             store64(st + ST_POS, load64(st + ST_POS) + 1)
         }
         store8(tbuf + n, 0)
+        # Reject rather than silently truncate (matches `lattice compile`)
+        if too_long { fail(st, "string literal exceeds maximum length (255 bytes)") }
         store64(st + ST_TOK_IVAL, n)
         store64(st + ST_TOK_KIND, TOK_STR)
         return 0
@@ -886,6 +907,7 @@ fn parse_stmt(st) {
     }
     if accept_kw(st, "while") {
         let depth = load64(st + ST_LOOP_DEPTH)
+        if depth >= MAX_LOOPS { return fail(st, "maximum loop nesting exceeded") }
         let lp = load64(st + ST_LOOPS) + depth * LOOP_STRIDE
         let top = load64(st + ST_TEXT_LEN)
         store64(lp + 0, top)
@@ -917,9 +939,11 @@ fn parse_stmt(st) {
     }
     if accept_kw(st, "break") {
         let depth = load64(st + ST_LOOP_DEPTH)
+        if depth <= 0 { return fail(st, "break outside loop") }
         let lp = load64(st + ST_LOOPS) + (depth - 1) * LOOP_STRIDE
-        emit_b(st, 0xE9)
         let bcnt = load64(lp + 8)
+        if bcnt >= MAX_BREAKS { return fail(st, "too many breaks in loop") }
+        emit_b(st, 0xE9)
         store64(lp + 16 + bcnt * 8, load64(st + ST_TEXT_LEN))
         store64(lp + 8, bcnt + 1)
         emit_u32(st, 0)
@@ -927,6 +951,7 @@ fn parse_stmt(st) {
     }
     if accept_kw(st, "continue") {
         let depth = load64(st + ST_LOOP_DEPTH)
+        if depth <= 0 { return fail(st, "continue outside loop") }
         let lp = load64(st + ST_LOOPS) + (depth - 1) * LOOP_STRIDE
         let top = load64(lp + 0)
         emit_b(st, 0xE9)
@@ -1227,11 +1252,11 @@ fn main(argc, argv) {
     store64(st + ST_SRC, src)
     store64(st + ST_LINE, 1)
     store64(st + ST_TOK_TEXT, calloc(1, 256))
-    store64(st + ST_FUNCS, calloc(512, FUNC_STRIDE))
-    store64(st + ST_RELOCS, calloc(16384, RELOC_STRIDE))
-    store64(st + ST_CONSTS, calloc(1024, CONST_STRIDE))
-    store64(st + ST_LOCALS, calloc(256, LOCAL_STRIDE))
-    store64(st + ST_LOOPS, calloc(64, LOOP_STRIDE))
+    store64(st + ST_FUNCS, calloc(MAX_FUNCS, FUNC_STRIDE))
+    store64(st + ST_RELOCS, calloc(MAX_RELOCS, RELOC_STRIDE))
+    store64(st + ST_CONSTS, calloc(MAX_CONSTS, CONST_STRIDE))
+    store64(st + ST_LOCALS, calloc(MAX_LOCALS, LOCAL_STRIDE))
+    store64(st + ST_LOOPS, calloc(MAX_LOOPS, LOOP_STRIDE))
 
     next_tok(st)
 
@@ -1250,6 +1275,10 @@ fn main(argc, argv) {
             if neg { val = 0 - val }
             expect_tok(st, TOK_INT, "expected int constant")
             let ccnt = load64(st + ST_CONST_COUNT)
+            if ccnt >= MAX_CONSTS {
+                fail(st, "too many constants")
+                break
+            }
             let entry = load64(st + ST_CONSTS) + ccnt * CONST_STRIDE
             copy_name64(entry, cname)
             store64(entry + 64, val)

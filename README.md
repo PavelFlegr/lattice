@@ -36,8 +36,8 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 ## Capabilities
 
 ### 1. Plane 0 — Native Systems, Ring-0 & Hardware Primitives
-- **Direct x86-64 machine code + ELF64 (minimal `.debug_line`)**, **direct `ET_EXEC` linker** (`--direct-elf`, zero `gcc`/`ld`/`libc`), **macOS Mach-O 64-bit** (`--target=macos-x64`, `target = macos_arm64|macos_x64`), and **Windows x64 PE/COFF** (`--target=win64`).
-- **Low-level hardware & I/O primitives**: raw syscalls (`syscall0`–`syscall6`), `crc32q` (SSE4.2), `cas64` (`lock cmpxchg`), `atomic_add64`, `atomic_xchg64`, `prefetch`, `mfence`, `pause`, `clz64`/`ctz64`/`popcnt64`, `bswap16`/`32`/`64`, `pext64`/`bzhi64` (BMI2), and compile-time `(defmacro ...)` in `.lats`.
+- **Direct x86-64 machine code + ELF64 (minimal DWARF `.debug_line`/`.debug_info` for functions compiled on the direct path)**, **direct `ET_EXEC` linker** (`--direct-elf`, zero `gcc`/`ld`/`libc`), **macOS Mach-O 64-bit** (`--target=macos-x64`, `target = macos_arm64|macos_x64`), and **Windows x64 PE/COFF** (`--target=win64`).
+- **Low-level hardware & I/O primitives**: raw Linux syscalls (`syscall0`–`syscall6`; args in `rdi, rsi, rdx, r10, r8, r9`), `crc32q` (SSE4.2), `cas64` (`lock cmpxchg`), `atomic_add64`, `atomic_xchg64`, `prefetch`, `mfence`, `pause`, `clz64`/`ctz64`/`popcnt64`, `bswap16`/`32`/`64`, `pext64`/`bzhi64` (BMI2), and compile-time `(defmacro ...)` in `.lats`.
 - **Ring-0 / OS kernel mode**: `--mcmodel=kernel`, `--no-red-zone`, `--no-sse`, `--return-thunk` (retpoline + return thunks), `--safe-default`, `@align(N)`, `extern global`, `@safe`/`@trusted`/`@system`, and bare-metal CPU intrinsics (`rdmsr`/`wrmsr`, `cr0`–`cr4`, `invlpg`, `lgdt`/`lidt`/`ltr`, `swapgs`, `vmrun`).
 
 ### 2. Plane 1/2 — High-Performance CPU SIMD (x86-64 AVX2/FMA & AArch64 NEON)
@@ -45,18 +45,18 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 - **Vectorized AoS (interleaved) SIMD**: 2-channel `f32` (stereo PCM), 4-channel `f32` (RGBA float), 4-channel `u8` (RGBA8), and 3-channel `u8` (RGB24 via `vpshufb`).
 - **2D Strided Stencils (`(field img src dx dy)`)**: automatic `(width, height, stride)` ABI with border clamping on edges and zero-clamp AVX2 sliding-window interior.
 - **Fixed-Size Block Kernels (`block = 4x4|8x8`, `transpose = on`)**: register-resident block transforms with in-register AVX2 4×4 and 8×8 transpose for codecs (DCT/IDCT/Hadamard).
-- **Persistent Cache-Line-Aligned Futex Thread Pool (`parallel = N`)**: zero-syscall spin+futex dispatch for 1D and 2D plans, plus `stream_store = on` (`vmovntps` + `sfence`).
+- **Persistent Cache-Line-Aligned Futex Thread Pool (`parallel = N`)**: zero-syscall spin+futex dispatch for 1D and 2D plans in hosted Linux builds (macOS, Windows, and freestanding builds run plans single-threaded), plus `stream_store = on` (`vmovntps` + `sfence`).
 - **Multi-Stage Kernel Fusion (`pipeline`) & Algebraic Rewrites**: automatic store-to-load forwarding, constant folding, reciprocal hoisting, and `fast_math = on` rewrites.
 - **AArch64 + ARM NEON Backend (`target = arm64`, `vectorize = neon`)**: direct `EM_AARCH64` ELF64 `.o` emission with zero external assembler.
 
 ### 3. Plane 1/2 — 6 Zero-Dependency GPU Compute & Graphics Backends
 - **NVIDIA CUDA PTX 7.0 (`target = ptx`)**: 128-bit vectorized `v4.f32` loads/stores + scalar tail, `ld.global.nc` read-only cache hints, `st.global.cs` streaming stores, `fast_math` SFU `div.approx`/`sqrt.approx`, and native `u8`/`u16`/`i16`/`i32` hardware saturation (`cvt.rni.sat.*`).
   - **Live zero-SDK GPU execution in `lattice compile`**: embeds PTX in `.rodata` and dispatches via `dlopen("libcuda.so.1")` with module caching, **pinned host DMA (`gpu_alloc_pinned`)**, **persistent zero-copy device buffers (`gpu_alloc`)**, and **async CUDA streams (`gpu_stream_create`, `gpu_h2d_async`, `gpu_d2h_async`)** — measured at **~736 GB/s** sustained STREAM Triad on an RTX 5070 Ti.
-- **SPIR-V 1.0 (`spirv_compute`, `spirv_vertex`, `spirv_fragment`)** with built-in validator/disassembler (`lattice spirv-dis`) and `NonWritable`/`NonReadable` decorations.
+- **SPIR-V 1.0 (`spirv_compute`, `spirv_vertex`, `spirv_fragment`)** with a built-in disassembler and structural checker for the SPIR-V subset Lattice emits (`lattice spirv-dis`; not a full `spirv-val`) and `NonWritable`/`NonReadable` decorations.
 - **WGSL**, **GLSL 450**, **Apple Metal MSL**, and **DirectX 12 HLSL** (compute, vertex, and fragment stages with read-only / SRV `t#` / `readonly restrict` / `device const` qualifiers).
 
 ### 4. Verified Bit-Identical Self-Hosting Bootstrap
-- [bootstrap/compiler.lats](bootstrap/compiler.lats) is a **470-line self-hosting `.lats` → x86-64 ELF64 compiler** written in pure `.lats`.
+- [bootstrap/compiler.lats](bootstrap/compiler.lats) is a **808-line self-hosting `.lats` → x86-64 ELF64 compiler** written in pure `.lats`.
 - `make bootstrap-lats` compiles it across 3 stages and verifies **bit-for-bit identical SHA-256** (`stage2.o == stage3.o`).
 
 ---
@@ -72,7 +72,7 @@ Measured on **AMD Ryzen 7 5800X (8C/16T)** + **NVIDIA GeForce RTX 5070 Ti** via 
 | **Hardware `crc32q` Hashing** (`64M × 8B = 512 MB`) | **~5.0 GB/s** (`102 ms`) | Pure `.lats` loop using SSE4.2 `crc32q` intrinsic |
 | **GPU STREAM Triad** (`50× 16M floats`, async) | **~650–790 GB/s** | Zero-SDK PTX 7.0 (`ld.global.nc.v4.f32` + `st.global.cs.v4.f32`) |
 | **Pinned DMA + 2-Stream Async GPU Round-Trip** (`128 MiB`) | **~13–17 GB/s** | Full H2D + RTX 5070 Ti compute + D2H overlapped across 2 streams |
-| **Self-Hosting `.lats` Object Emission** (`45 funcs`, `.o`) | **~2.6 ms** | Direct x86-64 + ELF64/DWARF `.o` emission (zero LLVM/assembler; hosted executables link libc/pthread/runtime via `gcc`, while `--direct-elf` links standalone Linux `ET_EXEC` with zero `gcc`/`ld`) |
+| **Self-Hosting `.lats` Object Emission** (`45 funcs`, `.o`) | **~2.6 ms** | Direct x86-64 + ELF64 `.o` emission (zero LLVM/assembler; hosted executables link libc/pthread/runtime via `gcc`, while `--direct-elf` links standalone Linux `ET_EXEC` with zero `gcc`/`ld`) |
 
 Reproduce locally:
 ```bash
@@ -107,6 +107,18 @@ make test
 
 ---
 
+## Language Notes & Limits
+
+- **Identifiers** are limited to 63 characters; **string literals** to 255 bytes (250 in the self-hosted `compiler.lats`). Longer ones are compile errors, never silently truncated.
+- **Structs** cannot contain themselves by value; use a `ptr` field for links.
+- **`import`** accepts paths relative to the importing file or absolute paths.
+- **`extern fn`** return types `i32|u32|i16|u16|i8|u8|bool` are sign/zero-extended after the call. `lattice bindgen` emits these and skips struct/union-by-value, `long double`, and unknown-typedef signatures with a `# bindgen: skipped` comment.
+- **`.lats` `defmacro`** is hygienic for `let`-bound locals (renamed per expansion); `(where ...)` supports a top-level comparison joined by `&&`/`||` only in the first operand.
+- **GPU `fma = off`** (the default) forbids contraction: PTX `.rn` ops, SPIR-V `NoContraction`, GLSL/HLSL `precise`. Fragment fields 0–3 write color location 0; fields ≥ 4 write locations 1–7. `layout = aos` is CPU-only.
+- **Pipelines** forward stage results exactly as a sequential run would (narrow-type stores are clamped and rounded before forwarding, on CPU and GPU targets alike). Non-f32 (`u8`/`u16`/`i16`/`i32`) fields are supported on CPU and PTX; SPIR-V and the WGSL/GLSL/MSL/HLSL targets require f32 fields.
+
+---
+
 ## Architecture
 
 | File | Responsibility |
@@ -118,4 +130,4 @@ make test
 | `src/codegen_arm64.c` | Direct AArch64 + ARM NEON 128-bit SIMD machine code emitter |
 | `src/gpu_emit.c` | Direct zero-dependency SPIR-V 1.0, CUDA PTX 7.0 (`v4.f32`), WGSL, GLSL 450, Metal MSL, and DirectX 12 HLSL emitter |
 | `src/elf_emit.c` / `src/coff_emit.c` / `src/macho_emit.c` | Direct ELF64 (`EM_X86_64` & `EM_AARCH64`) + direct `ET_EXEC` + Win64 PE/COFF + macOS Mach-O 64-bit (`ARM64` & `x86_64`) |
-| `bootstrap/compiler.lats` | 470-line self-hosting `.lats` → x86-64 ELF64 compiler (`make bootstrap-lats`) |
+| `bootstrap/compiler.lats` | 808-line self-hosting `.lats` → x86-64 ELF64 compiler (`make bootstrap-lats`) |
