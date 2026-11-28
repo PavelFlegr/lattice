@@ -4818,6 +4818,17 @@ static bool run_program(char *const argv[]) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static void emit_c_str_literal(FILE *rf, const char *sym, const char *s) {
+    fprintf(rf, "static const char %s[] =\n\"", sym);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\') fputs("\\\\", rf);
+        else if (*p == '"') fputs("\\\"", rf);
+        else if (*p == '\n') fputs("\\n\"\n\"", rf);
+        else fputc(*p, rf);
+    }
+    fputs("\";\n", rf);
+}
+
 /* Link the emitted object (plus the optional generated runtime source) into a
  * hosted executable with gcc. `ldflags` is the space-separated list collected from
  * -l/-L/-Wl,/--ldflags options; each whitespace-separated word becomes one argv entry. */
@@ -4931,10 +4942,16 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                     uint32_t nbufs, nsc, wg, flags;
                     uint64_t rmask, wmask;
                     uint8_t  esz[64];
+                    uint32_t nred;
+                    uint8_t  red_ops[8];
                 } meta;
                 memset(&meta, 0, sizeof(meta));
                 bool all_f32 = true;
                 for (int p = 0; p < k->param_count; p++) {
+                    if (k->params[p].kind == LAT_PARAM_REDUCE && k->params[p].reduce_slot < 8) {
+                        meta.red_ops[k->params[p].reduce_slot] = (uint8_t)k->params[p].reduce_op;
+                        continue;
+                    }
                     if (k->params[p].kind != LAT_PARAM_TABLE) continue;
                     const LatTable *tbl = &mod->tables[k->params[p].table_idx];
                     for (int fi = 0; fi < tbl->field_count; fi++) {
@@ -4963,7 +4980,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 }
                 meta.nsc = (uint32_t)k->scalar_param_count;
                 meta.wg = (uint32_t)pl->workgroup_size;
-                meta.flags = (all_f32 && low.where_inst < 0) ? 1u : 0u;
+                meta.nred = (uint32_t)k->reduce_param_count;
+                meta.flags = (all_f32 && low.where_inst < 0 && k->reduce_param_count == 0) ? 1u : 0u;
                 size_t meta_ro = add_rodata_bytes(c, &meta, sizeof(meta), 8);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
@@ -4973,27 +4991,27 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[fidx].offset = stub_off;
                 int fn_cuda = find_or_add_func(c, "__lat_cuda_launch", true);
 
-                /* rdi=streams, rsi=scalars, rdx=flags(1=dev_ptrs), rcx=count
-                 * -> __lat_cuda_launch(rdi=ptx, rsi=entry, rdx=&meta|(flags?1:0), rcx=streams, r8=scalars, r9=count) */
-                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov rax, rdx */
+                /* rdi=streams, rsi=scalars, rdx=reds_or_flags, rcx=count
+                 * -> __lat_cuda_launch(rdi=ptx, rsi=entry, rdx=&meta, rcx=streams, r8=scalars, r9=count, [rsp]=reds_or_flags) */
+                emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 24); /* sub rsp, 24 (16B aligned) */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x14); emit_b(c, 0x24); /* mov [rsp], rdx */
                 emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xC9); /* mov r9, rcx */
                 emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xF0); /* mov r8, rsi */
                 emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xF9); /* mov rcx, rdi */
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x15); /* lea rdx, [rip+meta_ro] */
                 add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)meta_ro - 4);
                 emit_u32(c, 0);
-                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
-                emit_b(c, 0x74); emit_b(c, 0x04);                  /* jz +4 */
-                emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xCA); emit_b(c, 0x01); /* or rdx, 1 */
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x35); /* lea rsi, [rip+ent_ro] */
                 add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ent_ro - 4);
                 emit_u32(c, 0);
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D); /* lea rdi, [rip+ptx_ro] */
                 add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ptx_ro - 4);
                 emit_u32(c, 0);
-                emit_b(c, 0xE9);                                   /* jmp __lat_cuda_launch */
+                emit_b(c, 0xE8);                                   /* call __lat_cuda_launch */
                 add_reloc(c, c->text_len, fn_cuda, R_X86_64_PLT32, -4);
                 emit_u32(c, 0);
+                emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 24); /* add rsp, 24 */
+                emit_b(c, 0xC3);                                   /* ret */
                 c->funcs[fidx].size = c->text_len - stub_off;
                 has_cuda_plans = true;
                 plans_compiled++;
@@ -5093,6 +5111,15 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
             plans_compiled++;
         }
         free(mod);
+    }
+
+    if (!has_cuda_plans && !c->freestanding && !c->win64 && !opts->macos_x64) {
+        for (int fi = 0; fi < c->func_count; fi++) {
+            if (c->funcs[fi].is_extern && strncmp(c->funcs[fi].name, "gpu_", 4) == 0) {
+                has_cuda_plans = true;
+                break;
+            }
+        }
     }
 
     char obj_path[512];
@@ -5354,34 +5381,39 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        fprintf(stderr, \"lattice gpu: CUDA init failed\\n\"); exit(1);\n"
                         "    }\n"
                         "}\n"
-                        "typedef struct { uint32_t nbufs, nsc, wg, flags; uint64_t rmask, wmask; uint8_t esz[64]; } LatCuMeta;\n"
-                        "void __lat_cuda_launch(const char *ptx, const char *entry, uintptr_t meta_tagged,\n"
-                        "                       void **streams, const float *scalars, int64_t count) {\n"
+                        "typedef struct { uint32_t nbufs, nsc, wg, flags; uint64_t rmask, wmask; uint8_t esz[64]; uint32_t nred; uint8_t red_ops[8]; } LatCuMeta;\n"
+                        "static void *lat_cuda_get_fn(const char *ptx, const char *entry) {\n"
+                        "    lat_cuda_init();\n"
+                        "    for (int i = 0; i < g_cache_n; i++) if (g_cache[i].ptx == ptx) return g_cache[i].fn;\n"
+                        "    void *mod = NULL, *fn = NULL;\n"
+                        "    LAT_CU_CHK(p_modload(&mod, ptx), \"cuModuleLoadData\");\n"
+                        "    LAT_CU_CHK(p_modfn(&fn, mod, entry), \"cuModuleGetFunction\");\n"
+                        "    if (g_cache_n >= g_cache_cap) {\n"
+                        "        int nc = g_cache_cap ? g_cache_cap * 2 : 32;\n"
+                        "        LatCuMod *tmp = (LatCuMod *)realloc(g_cache, (size_t)nc * sizeof(LatCuMod));\n"
+                        "        if (!tmp) { fprintf(stderr, \"lattice gpu: OOM in module cache\\n\"); exit(1); }\n"
+                        "        g_cache = tmp; g_cache_cap = nc;\n"
+                        "    }\n"
+                        "    g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++;\n"
+                        "    return fn;\n"
+                        "}\n"
+                        "void __lat_cuda_launch(const char *ptx, const char *entry, const LatCuMeta *m,\n"
+                        "                       void **streams, const float *scalars, int64_t count, void *reds_or_flags) {\n"
                         "    if (count < 0 || count > 0xFFFFFFFFLL) {\n"
                         "        fprintf(stderr, \"lattice gpu: element count %lld out of 32-bit range\\n\", (long long)count); exit(1);\n"
                         "    }\n"
                         "    if (count == 0) return;\n"
-                        "    lat_cuda_init();\n"
-                        "    void *fn = NULL;\n"
-                        "    for (int i = 0; i < g_cache_n; i++) if (g_cache[i].ptx == ptx) { fn = g_cache[i].fn; break; }\n"
-                        "    if (!fn) {\n"
-                        "        void *mod = NULL;\n"
-                        "        LAT_CU_CHK(p_modload(&mod, ptx), \"cuModuleLoadData\");\n"
-                        "        LAT_CU_CHK(p_modfn(&fn, mod, entry), \"cuModuleGetFunction\");\n"
-                        "        if (g_cache_n >= g_cache_cap) {\n"
-                        "            int nc = g_cache_cap ? g_cache_cap * 2 : 32;\n"
-                        "            LatCuMod *tmp = (LatCuMod *)realloc(g_cache, (size_t)nc * sizeof(LatCuMod));\n"
-                        "            if (!tmp) { fprintf(stderr, \"lattice gpu: OOM in module cache\\n\"); exit(1); }\n"
-                        "            g_cache = tmp; g_cache_cap = nc;\n"
-                        "        }\n"
-                        "        g_cache[g_cache_n].ptx = ptx; g_cache[g_cache_n].mod = mod; g_cache[g_cache_n].fn = fn; g_cache_n++;\n"
-                        "    }\n"
-                        "    int dev_ptrs = (int)(meta_tagged & 1u);\n"
-                        "    const LatCuMeta *m = (const LatCuMeta *)(meta_tagged & ~(uintptr_t)1u);\n"
+                        "    void *fn = lat_cuda_get_fn(ptx, entry);\n"
                         "    int nbufs = (int)m->nbufs, nsc = (int)m->nsc, wg = (int)m->wg, is_v4 = (int)(m->flags & 1u);\n"
-                        "    if (nbufs > 64 || nsc > 32) { fprintf(stderr, \"lattice gpu: too many kernel arguments\\n\"); exit(1); }\n"
+                        "    int nred = (int)m->nred;\n"
+                        "    int dev_ptrs = (nred == 0 && ((uintptr_t)reds_or_flags & 1u) != 0);\n"
+                        "    float *host_reds = (nred > 0) ? (float *)reds_or_flags : NULL;\n"
+                        "    if (nbufs > 64 || nsc > 32 || nred > 8) { fprintf(stderr, \"lattice gpu: too many kernel arguments\\n\"); exit(1); }\n"
                         "    if (wg < 1) wg = 256;\n"
-                        "    uint64_t dbufs[64]; size_t bbytes[64]; void *args[97]; float sc_copy[32]; uint32_t cnt32 = (uint32_t)count;\n"
+                        "    uint64_t dbufs[64]; size_t bbytes[64]; void *args[98]; float sc_copy[32]; uint32_t cnt32 = (uint32_t)count;\n"
+                        "    uint64_t nthreads = is_v4 ? ((uint64_t)count + 3ULL) / 4ULL : (uint64_t)count;\n"
+                        "    unsigned grid = (unsigned)((nthreads + (uint64_t)wg - 1ULL) / (uint64_t)wg);\n"
+                        "    uint64_t d_red = 0; size_t red_bytes = (size_t)grid * (size_t)nred * sizeof(float);\n"
                         "    int na = 0;\n"
                         "    for (int b = 0; b < nbufs; b++) {\n"
                         "        size_t esz = m->esz[b] ? (size_t)m->esz[b] : 4u;\n"
@@ -5394,15 +5426,38 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "        }\n"
                         "        args[na++] = &dbufs[b];\n"
                         "    }\n"
+                        "    if (nred > 0) {\n"
+                        "        LAT_CU_CHK(p_alloc(&d_red, red_bytes), \"cuMemAlloc(red)\");\n"
+                        "        args[na++] = &d_red;\n"
+                        "    }\n"
                         "    for (int s = 0; s < nsc; s++) { sc_copy[s] = scalars[s]; args[na++] = &sc_copy[s]; }\n"
                         "    args[na++] = &cnt32;\n"
-                        "    uint64_t nthreads = is_v4 ? ((uint64_t)count + 3ULL) / 4ULL : (uint64_t)count;\n"
-                        "    unsigned grid = (unsigned)((nthreads + (uint64_t)wg - 1ULL) / (uint64_t)wg);\n"
                         "    LAT_CU_CHK(p_launch(fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel\");\n"
                         "    if (!dev_ptrs) {\n"
                         "        for (int b = 0; b < nbufs; b++) if (m->wmask & (1ULL << b)) LAT_CU_CHK(p_d2ha(streams[b], dbufs[b], bbytes[b], g_cur_stream), \"cuMemcpyDtoHAsync\");\n"
+                        "        float *h_partials = NULL;\n"
+                        "        if (nred > 0) {\n"
+                        "            h_partials = (float *)malloc(red_bytes);\n"
+                        "            LAT_CU_CHK(p_d2ha(h_partials, d_red, red_bytes, g_cur_stream), \"cuMemcpyDtoHAsync(red)\");\n"
+                        "        }\n"
                         "        if (g_cur_stream) LAT_CU_CHK(p_ssync(g_cur_stream), \"cuStreamSynchronize\");\n"
                         "        else LAT_CU_CHK(p_sync(), \"cuCtxSynchronize\");\n"
+                        "        if (nred > 0) {\n"
+                        "            if (host_reds && h_partials) {\n"
+                        "                for (int r = 0; r < nred; r++) {\n"
+                        "                    float acc = (m->red_ops[r] == 1) ? (1.0f/0.0f) : (m->red_ops[r] == 2) ? (-1.0f/0.0f) : 0.0f;\n"
+                        "                    for (unsigned blk = 0; blk < grid; blk++) {\n"
+                        "                        float v = h_partials[(size_t)blk * (size_t)nred + (size_t)r];\n"
+                        "                        if (m->red_ops[r] == 1) { if (v < acc) acc = v; }\n"
+                        "                        else if (m->red_ops[r] == 2) { if (v > acc) acc = v; }\n"
+                        "                        else acc += v;\n"
+                        "                    }\n"
+                        "                    host_reds[r] = acc;\n"
+                        "                }\n"
+                        "            }\n"
+                        "            free(h_partials);\n"
+                        "            LAT_CU_CHK(p_free(d_red), \"cuMemFree(red)\");\n"
+                        "        }\n"
                         "        for (int b = 0; b < nbufs; b++) LAT_CU_CHK(p_free(dbufs[b]), \"cuMemFree\");\n"
                         "    }\n"
                         "}\n"
@@ -5420,6 +5475,78 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "void gpu_set_stream(void *s) { g_cur_stream = s; }\n"
                         "void gpu_sync(void) { if (p_sync) LAT_CU_CHK(p_sync(), \"cuCtxSynchronize\"); }\n";
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
+                    /* Emit zero-SDK LLM PTX kernels (Tensor Core BF16/FP8 GEMM, RMSNorm, Softmax) on demand */
+                    bool need_bf16 = false, need_fp8 = false, need_rms = false, need_sm = false;
+                    for (int fi = 0; fi < c->func_count; fi++) {
+                        if (!c->funcs[fi].is_extern) continue;
+                        if (strcmp(c->funcs[fi].name, "gpu_gemm_bf16") == 0) need_bf16 = true;
+                        else if (strcmp(c->funcs[fi].name, "gpu_gemm_fp8") == 0) need_fp8 = true;
+                        else if (strcmp(c->funcs[fi].name, "gpu_rmsnorm_f32") == 0) need_rms = true;
+                        else if (strcmp(c->funcs[fi].name, "gpu_softmax_f32") == 0) need_sm = true;
+                    }
+                    if (need_bf16) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_gemm_bf16(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_gemm_bf16", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_gemm_bf16(uint64_t d_C, uint64_t d_A, uint64_t d_B, int64_t M, int64_t N, int64_t K) {\n"
+                                "    if (M <= 0 || N <= 0 || K <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_gemm_bf16, \"lat_gemm_bf16\");\n"
+                                "    uint32_t m32 = (uint32_t)M, n32 = (uint32_t)N, k32 = (uint32_t)K;\n"
+                                "    void *args[6] = { &d_C, &d_A, &d_B, &m32, &n32, &k32 };\n"
+                                "    unsigned gx = (n32 + 63u) / 64u, gy = (m32 + 63u) / 64u;\n"
+                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 128, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_bf16)\");\n"
+                                "}\n", rf);
+                        }
+                    }
+                    if (need_fp8) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_gemm_fp8(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_gemm_fp8", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_gemm_fp8(uint64_t d_C, uint64_t d_A, uint64_t d_B, int64_t M, int64_t N, int64_t K) {\n"
+                                "    if (M <= 0 || N <= 0 || K <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_gemm_fp8, \"lat_gemm_fp8\");\n"
+                                "    uint32_t m32 = (uint32_t)M, n32 = (uint32_t)N, k32 = (uint32_t)K;\n"
+                                "    void *args[6] = { &d_C, &d_A, &d_B, &m32, &n32, &k32 };\n"
+                                "    unsigned gx = (n32 + 63u) / 64u, gy = (m32 + 63u) / 64u;\n"
+                                "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, 128, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(gemm_fp8)\");\n"
+                                "}\n", rf);
+                        }
+                    }
+                    if (need_rms) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_rmsnorm(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_rmsnorm", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_rmsnorm_f32(uint64_t d_out, uint64_t d_in, uint64_t d_w, int64_t rows, int64_t cols, int64_t eps_bits) {\n"
+                                "    if (rows <= 0 || cols <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_rmsnorm, \"lat_rmsnorm_f32\");\n"
+                                "    uint32_t c32 = (uint32_t)cols, eb = (uint32_t)eps_bits;\n"
+                                "    float eps; __builtin_memcpy(&eps, &eb, 4);\n"
+                                "    void *args[5] = { &d_out, &d_in, &d_w, &c32, &eps };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (unsigned)rows, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(rmsnorm)\");\n"
+                                "}\n", rf);
+                        }
+                    }
+                    if (need_sm) {
+                        char *ptx = NULL; size_t plen = 0;
+                        if (lat_emit_ptx_softmax(&ptx, &plen)) {
+                            emit_c_str_literal(rf, "k_ptx_softmax", ptx);
+                            free(ptx);
+                            fputs(
+                                "void gpu_softmax_f32(uint64_t d_out, uint64_t d_in, int64_t rows, int64_t cols) {\n"
+                                "    if (rows <= 0 || cols <= 0) return;\n"
+                                "    void *fn = lat_cuda_get_fn(k_ptx_softmax, \"lat_softmax_f32\");\n"
+                                "    uint32_t c32 = (uint32_t)cols;\n"
+                                "    void *args[3] = { &d_out, &d_in, &c32 };\n"
+                                "    LAT_CU_CHK(p_launch(fn, (unsigned)rows, 1, 1, 256, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel(softmax)\");\n"
+                                "}\n", rf);
+                        }
+                    }
                 }
                 if (fclose(rf) != 0) ok = false;
             }
