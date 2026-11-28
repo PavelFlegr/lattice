@@ -53,6 +53,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj);
 bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
                          const char *entry_name);
 bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj);
+bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool is_arm64);
 
 /* sys_compiler.c (stage0 exact-match bootstrap compiler) */
 bool lat_compile_sys_file(const char *in_path, const char *out_obj_path);
@@ -61,6 +62,7 @@ typedef struct {
     bool link_exe;
     bool freestanding;
     bool win64;
+    bool macos_x64;
     bool sanitize;
     bool direct_elf;
     bool mcmodel_kernel;

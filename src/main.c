@@ -277,9 +277,10 @@ static int cmd_build(const LatModule *mod, const char *plan_name,
         return 0;
     }
 
+    bool is_arm64 = (pl->target == LAT_TARGET_CPU_ARM64 || pl->target == LAT_TARGET_MACOS_ARM64);
+    bool is_macho = (pl->target == LAT_TARGET_MACOS_ARM64 || pl->target == LAT_TARGET_MACOS_X64);
     LatCompiled comp;
-    bool ok_c = (pl->target == LAT_TARGET_CPU_ARM64) ? lat_compile_arm64(&low, &comp)
-                                                     : lat_compile_x64(&low, &comp);
+    bool ok_c = is_arm64 ? lat_compile_arm64(&low, &comp) : lat_compile_x64(&low, &comp);
     if (!ok_c) {
         fprintf(stderr, "error: native codegen failed\n");
         return 1;
@@ -292,17 +293,19 @@ static int cmd_build(const LatModule *mod, const char *plan_name,
         snprintf(sym, sizeof(sym), "lat_%s_%s", k->name, pl->name);
     }
 
-    bool is_arm64 = (pl->target == LAT_TARGET_CPU_ARM64);
-    bool ok = is_arm64 ? lat_write_elf64_object_arm64(out_path, sym, comp.code, comp.code_size)
+    bool ok = is_macho ? lat_write_macho64_object(out_path, sym, comp.code, comp.code_size, is_arm64)
+            : is_arm64 ? lat_write_elf64_object_arm64(out_path, sym, comp.code, comp.code_size)
                        : lat_write_elf64_object(out_path, sym, comp.code, comp.code_size);
     if (!ok) {
-        fprintf(stderr, "error: failed to write ELF64 object '%s'\n", out_path);
+        fprintf(stderr, "error: failed to write object '%s'\n", out_path);
         lat_free_compiled(&comp);
         return 1;
     }
 
-    printf("Built %s ELF64 object %s (symbol '%s', %zu bytes .text, compiled in %.1f us)\n",
-           is_arm64 ? "AArch64/NEON" : "x86-64", out_path, sym, comp.code_size, comp.compile_us);
+    printf("Built %s object %s (symbol '%s', %zu bytes .text, compiled in %.1f us)\n",
+           is_macho ? (is_arm64 ? "macOS ARM64/NEON Mach-O" : "macOS x86-64 Mach-O")
+                    : (is_arm64 ? "Linux AArch64/NEON ELF64" : "Linux x86-64 ELF64"),
+           out_path, sym, comp.code_size, comp.compile_us);
     lat_free_compiled(&comp);
     return 0;
 }
@@ -444,6 +447,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--json") == 0) as_json = true;
         else if (strcmp(argv[i], "--freestanding") == 0) copts.freestanding = true;
         else if (strcmp(argv[i], "--target=win64") == 0) copts.win64 = true;
+        else if (strcmp(argv[i], "--target=macos-x64") == 0 || strcmp(argv[i], "--target=macos") == 0) copts.macos_x64 = true;
         else if (strcmp(argv[i], "--sanitize") == 0) copts.sanitize = true;
         else if (strcmp(argv[i], "--direct-elf") == 0) copts.direct_elf = true;
         else if (strcmp(argv[i], "--mcmodel=kernel") == 0) { copts.mcmodel_kernel = true; copts.freestanding = true; }

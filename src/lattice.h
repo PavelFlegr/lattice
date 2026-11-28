@@ -108,6 +108,8 @@ typedef enum {
     LAT_TARGET_HLSL_VERT  = 15,/* DirectX 12 HLSL Vertex (.hlsl) */
     LAT_TARGET_HLSL_FRAG  = 16,/* DirectX 12 HLSL Fragment (.hlsl) */
     LAT_TARGET_CPU_ARM64  = 17,/* AArch64 + ARM NEON 128-bit SIMD ELF64 (.o) */
+    LAT_TARGET_MACOS_ARM64= 18,/* Apple Silicon macOS Mach-O 64-bit ARM64/NEON (.o) */
+    LAT_TARGET_MACOS_X64  = 19,/* Intel macOS Mach-O 64-bit x86-64/AVX2 (.o) */
 } LatTarget;
 
 typedef struct {
@@ -308,6 +310,8 @@ bool lat_write_elf64_object(const char *out_path, const char *symbol_name,
                             const uint8_t *code, size_t code_size);
 bool lat_write_elf64_object_arm64(const char *out_path, const char *symbol_name,
                                   const uint8_t *code, size_t code_size);
+bool lat_write_macho64_object(const char *out_path, const char *symbol_name,
+                              const uint8_t *code, size_t code_size, bool is_arm64);
 
 /* runtime.c */
 typedef struct {

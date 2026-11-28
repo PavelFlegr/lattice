@@ -3472,7 +3472,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     }
 
     char obj_path[512];
-    if (opts->link_exe) {
+    if (opts->link_exe && !opts->win64 && !opts->macos_x64 && !opts->direct_elf) {
         snprintf(obj_path, sizeof(obj_path), "/tmp/lat_unified_%d.o", (int)getpid());
     } else {
         snprintf(obj_path, sizeof(obj_path), "%s", out_path);
@@ -3499,12 +3499,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         ok = lat_write_elf64_exe(out_path, &obj, "main");
     } else if (opts->win64) {
         ok = lat_write_coff64_object(obj_path, &obj);
+    } else if (opts->macos_x64) {
+        ok = lat_write_macho64_multi(obj_path, &obj, false);
     } else {
         ok = lat_write_elf64_multi(obj_path, &obj);
     }
     double compile_ms = now_ms() - t0;
 
-    if (ok && opts->link_exe && !opts->win64 && !opts->direct_elf) {
+    if (ok && opts->link_exe && !opts->win64 && !opts->macos_x64 && !opts->direct_elf) {
         char cmd[2400];
         if (has_cuda_plans || has_par_plans) {
             char rt_path[256];
@@ -3769,7 +3771,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     if (ok) {
         printf("Compiled %s -> %s in %.2f ms (%d funcs, %d AVX2/dataflow plans, %zu B .text, %d structs%s%s)\n",
                in_path, out_path, compile_ms, c->func_count, plans_compiled, c->text_len, c->struct_count,
-               opts->direct_elf ? ", direct ET_EXEC" : (opts->win64 ? ", Win64 PE/COFF" : ", ELF64+DWARF"),
+               opts->direct_elf ? ", direct ET_EXEC" : (opts->win64 ? ", Win64 PE/COFF" : (opts->macos_x64 ? ", macOS Mach-O" : ", ELF64+DWARF")),
                opts->return_thunk ? "+retthunk" : "");
     }
 

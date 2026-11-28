@@ -12,7 +12,9 @@ kernel axpy(v: table Vec, scale: f32) {
     v.c = v.a * scale + v.b
 }
 
-plan arm64_neon_axpy for axpy { layout v = soa  target = arm64  vectorize = neon  fma = on }
+plan arm64_neon_axpy  for axpy { layout v = soa  target = arm64       vectorize = neon  fma = on }
+plan macos_arm64_axpy for axpy { layout v = soa  target = macos_arm64 vectorize = neon  fma = on }
+plan macos_x64_axpy   for axpy { layout v = soa  target = macos_x64   vectorize = avx2  fma = on }
 
 table YuvPlane {
     y_in: u8

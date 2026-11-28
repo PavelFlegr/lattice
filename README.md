@@ -36,7 +36,7 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 ## Capabilities
 
 ### 1. Plane 0 — Native Systems, Ring-0 & Hardware Primitives
-- **Direct x86-64 machine code + ELF64/DWARF v4**, **direct `ET_EXEC` linker** (`--direct-elf`, zero `gcc`/`ld`/`libc`), and **Windows x64 PE/COFF** (`--target=win64`).
+- **Direct x86-64 machine code + ELF64/DWARF v4**, **direct `ET_EXEC` linker** (`--direct-elf`, zero `gcc`/`ld`/`libc`), **macOS Mach-O 64-bit** (`--target=macos-x64`, `target = macos_arm64|macos_x64`), and **Windows x64 PE/COFF** (`--target=win64`).
 - **Low-level hardware & I/O primitives**: raw syscalls (`syscall0`–`syscall6`), `crc32q` (SSE4.2), `cas64` (`lock cmpxchg`), `atomic_add64`, `atomic_xchg64`, `prefetch`, `mfence`, `pause`, `clz64`/`ctz64`/`popcnt64`, `bswap16`/`32`/`64`, `pext64`/`bzhi64` (BMI2), and compile-time `(defmacro ...)` in `.lats`.
 - **Ring-0 / OS kernel mode**: `--mcmodel=kernel`, `--no-red-zone`, `--no-sse`, `--return-thunk` (retpoline + return thunks), `--safe-default`, `@align(N)`, `extern global`, `@safe`/`@trusted`/`@system`, and bare-metal CPU intrinsics (`rdmsr`/`wrmsr`, `cr0`–`cr4`, `invlpg`, `lgdt`/`lidt`/`ltr`, `swapgs`, `vmrun`).
 
@@ -97,5 +97,5 @@ make test
 | `src/codegen_x64.c` | Direct x86-64 AVX2/FMA emitter (SoA, vectorized AoS, `u8`/`u16`/`i16`/`i32`, 2D stencils, `4x4`/`8x8` blocks + transpose, `vmovntps`) |
 | `src/codegen_arm64.c` | Direct AArch64 + ARM NEON 128-bit SIMD machine code emitter |
 | `src/gpu_emit.c` | Direct zero-dependency SPIR-V 1.0, CUDA PTX 7.0 (`v4.f32`), WGSL, GLSL 450, Metal MSL, and DirectX 12 HLSL emitter |
-| `src/elf_emit.c` / `src/coff_emit.c` | Direct ELF64 (`EM_X86_64` & `EM_AARCH64`) + DWARF v4 + direct `ET_EXEC` linker + Win64 PE/COFF writer |
+| `src/elf_emit.c` / `src/coff_emit.c` / `src/macho_emit.c` | Direct ELF64 (`EM_X86_64` & `EM_AARCH64`) + DWARF v4 + direct `ET_EXEC` + Win64 PE/COFF + macOS Mach-O 64-bit (`ARM64` & `x86_64`) |
 | `bootstrap/compiler.lats` | 470-line self-hosting `.lats` → x86-64 ELF64 compiler (`make bootstrap-lats`) |

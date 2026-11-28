@@ -827,6 +827,8 @@ static bool parse_plan(Parser *p) {
             if (!expect_ident(p, val, "target name")) return false;
             if (strcmp(val, "cpu") == 0 || strcmp(val, "x64") == 0) pl->target = LAT_TARGET_CPU_X64;
             else if (strcmp(val, "arm64") == 0 || strcmp(val, "aarch64") == 0 || strcmp(val, "neon") == 0) pl->target = LAT_TARGET_CPU_ARM64;
+            else if (strcmp(val, "macos_arm64") == 0 || strcmp(val, "darwin_arm64") == 0) pl->target = LAT_TARGET_MACOS_ARM64;
+            else if (strcmp(val, "macos_x64") == 0 || strcmp(val, "darwin_x64") == 0) pl->target = LAT_TARGET_MACOS_X64;
             else if (strcmp(val, "spirv_compute") == 0 || strcmp(val, "spirv") == 0) pl->target = LAT_TARGET_SPIRV_COMP;
             else if (strcmp(val, "ptx") == 0 || strcmp(val, "cuda") == 0) pl->target = LAT_TARGET_PTX;
             else if (strcmp(val, "spirv_vertex") == 0 || strcmp(val, "vertex") == 0) pl->target = LAT_TARGET_SPIRV_VERT;
