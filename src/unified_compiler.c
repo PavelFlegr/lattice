@@ -5564,6 +5564,16 @@ static const struct {
       "    void *args[6] = { &d_C, &d_A, &d_B, &m32, &n32, &k32 };\n"
       "    lat_cu_launch(\"cuLaunchKernel(gemm_fp8)\", fn, lat_cu_blocks(n32, 128), lat_cu_blocks(m32, 128), 256, 1, args);\n"
       "}\n" },
+    { "gpu_gemm_fp8_ex", GPU_MOD_GEMM_FP8,
+      "void gpu_gemm_fp8_ex(uint64_t d_C, uint64_t d_A, uint64_t d_B, uint64_t d_sA, uint64_t d_sB, int64_t m_n, int64_t k_flags) {\n"
+      "    uint32_t m32 = (uint32_t)((uint64_t)m_n >> 32), n32 = (uint32_t)m_n;\n"
+      "    uint32_t fl  = (uint32_t)((uint64_t)k_flags >> 32), k32 = (uint32_t)k_flags;\n"
+      "    if (m32 == 0 || n32 == 0) return;\n"
+      "    static const char *const k_en[4] = { \"lat_gemm_fp8_ex0\", \"lat_gemm_fp8_ex1\", \"lat_gemm_fp8_ex2\", \"lat_gemm_fp8_ex3\" };\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_gemm_fp8, k_en[fl & 3]);\n"
+      "    void *args[9] = { &d_C, &d_A, &d_B, &m32, &n32, &k32, &d_sA, &d_sB, &fl };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(gemm_fp8_ex)\", fn, lat_cu_blocks(n32, 128), lat_cu_blocks(m32, 128), 256, 1, args);\n"
+      "}\n" },
     { "gpu_gemm_bf16_ex", GPU_MOD_GEMM_BF16,
       "void gpu_gemm_bf16_ex(uint64_t d_C, uint64_t d_A, uint64_t d_B, int64_t M, int64_t N, int64_t K, int64_t flags) {\n"
       "    uint32_t m32 = lat_cu_dim(\"gpu_gemm_bf16_ex\", M), n32 = lat_cu_dim(\"gpu_gemm_bf16_ex\", N), k32 = lat_cu_dim(\"gpu_gemm_bf16_ex\", K);\n"
@@ -5755,6 +5765,32 @@ static const struct {
       "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_fp8_accum_scaled\");\n"
       "    void *args[5] = { &dst, &src, &sa, &sb, &n32 };\n"
       "    lat_cu_launch(\"cuLaunchKernel(fp8_accum_sc)\", fn, lat_cu_blocks(n32, 256), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_f32_to_fp8_scaled", GPU_MOD_FP8_OPS,
+      "void gpu_f32_to_fp8_scaled(uint64_t dst, uint64_t src, uint64_t scale, int64_t n) {\n"
+      "    uint32_t n32 = lat_cu_dim(\"gpu_f32_to_fp8_scaled\", n);\n"
+      "    if (n32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_f32_to_fp8_scaled\");\n"
+      "    void *args[4] = { &dst, &src, &scale, &n32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(f32_to_fp8_sc)\", fn, lat_cu_blocks(n32, 256), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_rmsnorm_fp8", GPU_MOD_FP8_OPS,
+      "void gpu_rmsnorm_fp8(uint64_t d_out_f32, uint64_t d_out_fp8, uint64_t d_scales, uint64_t d_in, uint64_t d_w, int64_t rows_cols, int64_t eps_bits) {\n"
+      "    uint32_t r32 = (uint32_t)((uint64_t)rows_cols >> 32), c32 = (uint32_t)rows_cols;\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_rmsnorm_fp8\");\n"
+      "    uint32_t eb = (uint32_t)eps_bits;\n"
+      "    float eps; __builtin_memcpy(&eps, &eb, 4);\n"
+      "    void *args[7] = { &d_out_f32, &d_out_fp8, &d_scales, &d_in, &d_w, &c32, &eps };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(rmsnorm_fp8)\", fn, r32, 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_relu2_fp8", GPU_MOD_FP8_OPS,
+      "void gpu_relu2_fp8(uint64_t d_out_f32, uint64_t d_out_fp8, uint64_t d_scales, uint64_t d_in, int64_t rows, int64_t cols) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_relu2_fp8\", rows), c32 = lat_cu_dim(\"gpu_relu2_fp8\", cols);\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_relu2_fp8\");\n"
+      "    void *args[5] = { &d_out_f32, &d_out_fp8, &d_scales, &d_in, &c32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(relu2_fp8)\", fn, r32, 1, 256, 1, args);\n"
       "}\n" },
 };
 
