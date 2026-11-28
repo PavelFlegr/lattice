@@ -86,6 +86,9 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_CLZ64: case P0_CTZ64: case P0_POPCNT64:
         case P0_BSWAP32: case P0_BSWAP64: case P0_CRC32Q:
         case P0_CMP: case P0_CMP_IMM:
+        case P0_F32_ADD: case P0_F32_SUB: case P0_F32_MUL: case P0_F32_DIV:
+        case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG:
+        case P0_F32_FROM_INT: case P0_F32_TO_INT:
         case P0_LEA_SYM: case P0_LEA_FRAME:
             return true;
         default:
@@ -708,11 +711,16 @@ static void p0_pass_bce(P0Func *fn) {
 
 static void p0_pass_licm(P0Func *fn) {
     int nl = fn->label_count;
-    if (nl <= 0 || fn->inst_count <= 4) return;
+    int nv = fn->vreg_count;
+    if (nl <= 0 || nv <= 0 || fn->inst_count <= 4) return;
     int *lbl_pos = (int *)malloc((size_t)nl * sizeof(int));
     for (int l = 0; l < nl; l++) lbl_pos[l] = -1;
+    int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
     for (int i = 0; i < fn->inst_count; i++) {
-        if (!fn->insts[i].dead && fn->insts[i].op == P0_LABEL) lbl_pos[fn->insts[i].aux] = i;
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->op == P0_LABEL) lbl_pos[in->aux] = i;
+        if (in->dst >= 0 && in->dst < nv) def_cnt[in->dst]++;
     }
 
     bool *hoist = (bool *)calloc((size_t)fn->inst_count, sizeof(bool));
@@ -729,7 +737,8 @@ static void p0_pass_licm(P0Func *fn) {
             P0Inst *in = &fn->insts[k];
             if (in->dead || hoist[k]) continue;
             if ((in->op == P0_LEA_SYM || (in->op == P0_CONST && !fits_i32(in->imm))) &&
-                in->dst >= 0 && !fn->vreg_is_local[in->dst]) {
+                in->dst >= 0 && in->dst < nv &&
+                !fn->vreg_is_local[in->dst] && def_cnt[in->dst] == 1) {
                 hoist[k] = true;
                 hoist_to[k] = hdr;
                 any = true;
@@ -750,6 +759,7 @@ static void p0_pass_licm(P0Func *fn) {
         fn->insts = out;
         fn->inst_count = oc;
     }
+    free(def_cnt);
     free(hoist);
     free(hoist_to);
     free(lbl_pos);

@@ -63,6 +63,15 @@ typedef enum {
     P0_CRC32Q,      /* dst = crc32q(src0, src1) */
     P0_CMP,         /* dst = (src0 <cc> src1) ? 1 : 0; aux = P0CmpOp */
     P0_CMP_IMM,     /* dst = (src0 <cc> imm32) ? 1 : 0; aux = P0CmpOp */
+    P0_F32_ADD,     /* dst = f32_add(src0, src1) (IEEE-754 bits in low 32b) */
+    P0_F32_SUB,     /* dst = f32_sub(src0, src1) */
+    P0_F32_MUL,     /* dst = f32_mul(src0, src1) */
+    P0_F32_DIV,     /* dst = f32_div(src0, src1) */
+    P0_F32_LT,      /* dst = f32_lt(src0, src1) ? 1 : 0 (NaN-safe) */
+    P0_F32_GT,      /* dst = f32_gt(src0, src1) ? 1 : 0 (NaN-safe) */
+    P0_F32_NEG,     /* dst = src0 ^ 0x80000000 (32-bit zero-extended) */
+    P0_F32_FROM_INT,/* dst = f32_from_int(src0) */
+    P0_F32_TO_INT,  /* dst = f32_to_int(src0) */
     P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */
     P0_LOAD16,      /* dst = *(uint16_t*)(src0 + imm) */
     P0_LOAD32,      /* dst = *(uint32_t*)(src0 + imm) */

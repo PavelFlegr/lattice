@@ -2999,7 +2999,7 @@ static int32_t p0b_primary(P0Build *b) {
     int64_t cur_alen = 0;
     bool cur_signed = false;
 
-    if (c->cur.kind == UTOK_INT) {
+    if (c->cur.kind == UTOK_INT || c->cur.kind == UTOK_FLOAT) {
         res = p0_new_vreg(b->fn, false);
         p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->cur.ival, 0));
         next_tok(c);
@@ -3111,6 +3111,31 @@ static int32_t p0b_primary(P0Build *b) {
                 P0Inst sel = p0_mk(P0_SELECT, res, cond, vt, 0, 0);
                 sel.src2 = vf;
                 p0_emit(b->fn, sel);
+            } else if (strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
+                       strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
+                       strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0) {
+                if (c->no_sse) { b->abort = true; b->depth--; return -1; }
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[4] == 'a') ? P0_F32_ADD : (name[4] == 's') ? P0_F32_SUB :
+                          (name[4] == 'm') ? P0_F32_MUL : (name[4] == 'd') ? P0_F32_DIV :
+                          (name[4] == 'l') ? P0_F32_LT  : P0_F32_GT;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, 0));
+            } else if (strcmp(name, "f32_neg") == 0 || strcmp(name, "f32_from_int") == 0 ||
+                       strcmp(name, "f32_to_int") == 0) {
+                if (c->no_sse && name[4] != 'n') { b->abort = true; b->depth--; return -1; }
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[4] == 'n') ? P0_F32_NEG :
+                          (name[4] == 'f') ? P0_F32_FROM_INT : P0_F32_TO_INT;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, -1, 0, 0));
             } else if (strcmp(name, "sizeof") == 0) {
                 if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
                 int sidx = find_struct(c, c->cur.text);
@@ -3238,12 +3263,23 @@ static int32_t p0b_primary(P0Build *b) {
             if (b->fn->is_safe && cur_alen > 0) {
                 p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, cur_alen, 0));
             }
-            if (cur_sidx >= 0) { b->abort = true; break; } /* struct-array element ptr: use fallback */
-            if (cur_esz != 1 && cur_esz != 2 && cur_esz != 4 && cur_esz != 8) { b->abort = true; break; }
-            int32_t out = p0_new_vreg(b->fn, false);
-            p0_emit(b->fn, p0_mk(P0_LOAD_IDX, out, res, idx, 0, cur_signed ? -cur_esz : cur_esz));
-            res = out;
-            cur_sidx = -1; cur_esz = 8; cur_alen = 0; cur_signed = false;
+            if (cur_sidx >= 0) {
+                /* Struct-array element pointer: res + idx * cur_esz */
+                int32_t stride_v = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_CONST, stride_v, -1, -1, cur_esz, 0));
+                int32_t off = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_MUL, off, idx, stride_v, 0, 0));
+                int32_t eptr = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_ADD, eptr, res, off, 0, 0));
+                res = eptr;
+                cur_esz = 8; cur_alen = 0; cur_signed = false;
+            } else {
+                if (cur_esz != 1 && cur_esz != 2 && cur_esz != 4 && cur_esz != 8) { b->abort = true; break; }
+                int32_t out = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_LOAD_IDX, out, res, idx, 0, cur_signed ? -cur_esz : cur_esz));
+                res = out;
+                cur_sidx = -1; cur_esz = 8; cur_alen = 0; cur_signed = false;
+            }
         }
     }
 
@@ -3427,6 +3463,7 @@ static void p0b_stmt(P0Build *b) {
                 if (c->err || c->cur.kind != UTOK_RBRACK || cnt <= 0 || cnt > 65536) { b->abort = true; b->depth--; return; }
                 next_tok(c);
                 int esz = 8;
+                int elem_sidx = -1;
                 bool esigned = false;
                 if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
                 if (strcmp(c->cur.text, "u8") == 0) esz = 1;
@@ -3435,12 +3472,18 @@ static void p0b_stmt(P0Build *b) {
                 else if (strcmp(c->cur.text, "i16") == 0) { esz = 2; esigned = true; }
                 else if (strcmp(c->cur.text, "u32") == 0) esz = 4;
                 else if (strcmp(c->cur.text, "i32") == 0) { esz = 4; esigned = true; }
-                else if (strcmp(c->cur.text, "i64") == 0 || strcmp(c->cur.text, "u64") == 0) esz = 8;
-                else { b->abort = true; b->depth--; return; }
+                else if (strcmp(c->cur.text, "f32") == 0) esz = 4;
+                else if (strcmp(c->cur.text, "i64") == 0 || strcmp(c->cur.text, "u64") == 0 ||
+                         strcmp(c->cur.text, "f64") == 0 || strcmp(c->cur.text, "ptr") == 0) esz = 8;
+                else {
+                    elem_sidx = find_struct(c, c->cur.text);
+                    if (elem_sidx < 0) { b->abort = true; b->depth--; return; }
+                    esz = c->structs[elem_sidx].total_size;
+                }
                 next_tok(c);
                 int32_t bytes = (int32_t)(((cnt * esz) + 7) & ~7LL);
                 b->fn->stack_buf_bytes += bytes;
-                int lidx = p0b_add_loc(b, name, -1, esz, cnt);
+                int lidx = p0b_add_loc(b, name, elem_sidx, esz, cnt);
                 b->locs[lidx].arr_signed = esigned;
                 p0_emit(b->fn, p0_mk(P0_LEA_FRAME, b->locs[lidx].vreg, -1, -1, b->fn->stack_buf_bytes, 0));
                 b->depth--;
@@ -3526,11 +3569,65 @@ static void p0b_stmt(P0Build *b) {
         return;
     }
 
-    if (c->cur.kind == UTOK_IDENT && (strcmp(c->cur.text, "switch") == 0 || strcmp(c->cur.text, "match") == 0)) {
+    if (accept_kw(c, "switch")) {
+        int32_t disc = p0b_expr(b);
+        if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        int32_t l_end = p0_new_label(b->fn);
+        while (!b->abort && c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) {
+            if (accept_kw(c, "case")) {
+                int64_t val = 0;
+                if (c->cur.kind == UTOK_IDENT) {
+                    int cidx = find_const(c, c->cur.text);
+                    if (cidx < 0) { b->abort = true; break; }
+                    val = c->consts[cidx].val;
+                    next_tok(c);
+                } else {
+                    bool neg = false;
+                    if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
+                    if (c->cur.kind != UTOK_INT) { b->abort = true; break; }
+                    val = neg ? -c->cur.ival : c->cur.ival;
+                    next_tok(c);
+                }
+                if (c->cur.kind != UTOK_COLON) { b->abort = true; break; }
+                next_tok(c);
+                int32_t l_next = p0_new_label(b->fn);
+                if (val >= -2147483648LL && val <= 2147483647LL) {
+                    p0_emit(b->fn, p0_mk(P0_CBR_CMP_IMM, -1, disc, -1, val,
+                                         (P0_CC_NE << 16) | (l_next & 0xFFFF)));
+                } else {
+                    int32_t kv = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_CONST, kv, -1, -1, val, 0));
+                    p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, disc, kv, 0,
+                                         (P0_CC_NE << 16) | (l_next & 0xFFFF)));
+                }
+                if (c->cur.kind == UTOK_LBRACE) p0b_block(b);
+                else p0b_stmt(b);
+                p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
+                p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_next));
+            } else if (accept_kw(c, "default")) {
+                if (c->cur.kind != UTOK_COLON) { b->abort = true; break; }
+                next_tok(c);
+                if (c->cur.kind == UTOK_LBRACE) p0b_block(b);
+                else p0b_stmt(b);
+                p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
+            } else {
+                b->abort = true;
+                break;
+            }
+        }
+        if (b->abort || c->cur.kind != UTOK_RBRACE) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
+        b->depth--;
+        return;
+    }
+
+    if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "match") == 0) {
         b->abort = true; b->depth--; return;
     }
 
-    /* Assignments: x = expr, arr[i] = expr, p->field = expr */
+    /* Assignments: x = expr, arr[i] = expr, p->field = expr, p->arr[i]->field = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
         char name[64]; copy_str64(name, c->cur.text); next_tok(c);
@@ -3544,7 +3641,7 @@ static void p0b_stmt(P0Build *b) {
             b->depth--;
             return;
         }
-        if (c->cur.kind == UTOK_LBRACK) {
+        if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
             int lidx = p0b_find_loc(b, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
             int32_t base = -1; int esz = 8; int64_t alen = 0; int sidx = -1;
@@ -3557,45 +3654,66 @@ static void p0b_stmt(P0Build *b) {
                 esz = c->globals[gidx].elem_size > 0 ? c->globals[gidx].elem_size : 8;
                 alen = c->globals[gidx].arr_len; sidx = c->globals[gidx].struct_idx;
             }
-            if (base >= 0 && sidx < 0 && (esz == 1 || esz == 2 || esz == 4 || esz == 8)) {
-                next_tok(c);
-                int32_t idx = p0b_expr(b);
-                if (c->cur.kind == UTOK_RBRACK) {
-                    next_tok(c);
-                    if (c->cur.kind == UTOK_EQ) {
+            if (base >= 0) {
+                while (!b->abort && (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK)) {
+                    if (c->cur.kind == UTOK_ARROW) {
                         next_tok(c);
-                        int32_t val = p0b_expr(b);
-                        if (b->fn->is_safe && alen > 0) {
-                            p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, alen, 0));
-                        }
-                        P0Inst si = p0_mk(P0_STORE_IDX, -1, base, idx, 0, esz);
-                        si.src2 = val;
-                        p0_emit(b->fn, si);
-                        b->depth--;
-                        return;
-                    }
-                }
-            }
-            c->pos = sp; c->line = sl; c->cur = st;
-            b->abort = true; b->depth--; return;
-        }
-        if (c->cur.kind == UTOK_ARROW) {
-            int lidx = p0b_find_loc(b, name);
-            if (lidx >= 0 && b->locs[lidx].struct_idx >= 0) {
-                next_tok(c);
-                if (c->cur.kind == UTOK_IDENT) {
-                    int fidx = find_struct_field(&c->structs[b->locs[lidx].struct_idx], c->cur.text);
-                    if (fidx >= 0 && !c->structs[b->locs[lidx].struct_idx].fields[fidx].is_array) {
-                        const UStructField *sf = &c->structs[b->locs[lidx].struct_idx].fields[fidx];
+                        if (sidx < 0 || c->cur.kind != UTOK_IDENT) { b->abort = true; break; }
+                        int fidx = find_struct_field(&c->structs[sidx], c->cur.text);
+                        if (fidx < 0) { b->abort = true; break; }
+                        const UStructField *sf = &c->structs[sidx].fields[fidx];
                         next_tok(c);
-                        if (c->cur.kind == UTOK_EQ) {
+                        if (sf->is_array) {
+                            int32_t ptr = p0_new_vreg(b->fn, false);
+                            p0_emit(b->fn, p0_mk(P0_ADD_IMM, ptr, base, -1, sf->offset, 0));
+                            base = ptr;
+                            sidx = sf->elem_struct;
+                            esz = sf->elem_size;
+                            alen = sf->elem_size > 0 ? (int64_t)(sf->size / sf->elem_size) : 0;
+                        } else if (c->cur.kind == UTOK_EQ) {
                             next_tok(c);
                             int32_t val = p0b_expr(b);
                             P0Op op = (sf->size == 1) ? P0_STORE8 : (sf->size == 2) ? P0_STORE16 :
                                       (sf->size == 4) ? P0_STORE32 : P0_STORE64;
-                            p0_emit(b->fn, p0_mk(op, -1, b->locs[lidx].vreg, val, sf->offset, 0));
+                            p0_emit(b->fn, p0_mk(op, -1, base, val, sf->offset, 0));
                             b->depth--;
                             return;
+                        } else if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
+                            int32_t ptr = p0_new_vreg(b->fn, false);
+                            p0_emit(b->fn, p0_mk(P0_LOAD64, ptr, base, -1, sf->offset, 0));
+                            base = ptr;
+                            sidx = sf->elem_struct;
+                            esz = 8; alen = 0;
+                        } else {
+                            b->abort = true; break;
+                        }
+                    } else {
+                        next_tok(c);
+                        int32_t idx = p0b_expr(b);
+                        if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
+                        next_tok(c);
+                        if (b->fn->is_safe && alen > 0) {
+                            p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, alen, 0));
+                        }
+                        if (sidx >= 0) {
+                            int32_t stride_v = p0_new_vreg(b->fn, false);
+                            p0_emit(b->fn, p0_mk(P0_CONST, stride_v, -1, -1, esz, 0));
+                            int32_t off = p0_new_vreg(b->fn, false);
+                            p0_emit(b->fn, p0_mk(P0_MUL, off, idx, stride_v, 0, 0));
+                            int32_t eptr = p0_new_vreg(b->fn, false);
+                            p0_emit(b->fn, p0_mk(P0_ADD, eptr, base, off, 0, 0));
+                            base = eptr;
+                            esz = 8; alen = 0;
+                        } else if (c->cur.kind == UTOK_EQ && (esz == 1 || esz == 2 || esz == 4 || esz == 8)) {
+                            next_tok(c);
+                            int32_t val = p0b_expr(b);
+                            P0Inst si = p0_mk(P0_STORE_IDX, -1, base, idx, 0, esz);
+                            si.src2 = val;
+                            p0_emit(b->fn, si);
+                            b->depth--;
+                            return;
+                        } else {
+                            b->abort = true; break;
                         }
                     }
                 }

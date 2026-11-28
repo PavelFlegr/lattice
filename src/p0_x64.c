@@ -230,6 +230,11 @@ static void erex(P0EmitTarget *t, int w, int r, int x, int b) {
     if (rex != 0x40) eb(t, rex);
 }
 
+static void erex_force(P0EmitTarget *t, int w, int r, int x, int b) {
+    uint8_t rex = (uint8_t)(0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1));
+    eb(t, rex);
+}
+
 static void emov_rr(P0EmitTarget *t, int dst, int src) {
     if (dst == src) return;
     erex(t, 1, src >> 3, 0, dst >> 3);
@@ -809,6 +814,77 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 break;
             }
 
+            case P0_F32_ADD:
+            case P0_F32_SUB:
+            case P0_F32_MUL:
+            case P0_F32_DIV:
+            case P0_F32_LT:
+            case P0_F32_GT: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                /* movd xmm0, s0_32 */
+                eb(t, 0x66); erex(t, 0, 0, 0, s0 >> 3); eb(t, 0x0F); eb(t, 0x6E);
+                eb(t, (uint8_t)(0xC0 | (s0 & 7)));
+                /* movd xmm1, s1_32 */
+                eb(t, 0x66); erex(t, 0, 0, 0, s1 >> 3); eb(t, 0x0F); eb(t, 0x6E);
+                eb(t, (uint8_t)(0xC8 | (s1 & 7)));
+                if (in->op == P0_F32_LT || in->op == P0_F32_GT) {
+                    /* ucomiss xmm1, xmm0 (lt) or ucomiss xmm0, xmm1 (gt); seta al; movzx d, al */
+                    eb(t, 0x0F); eb(t, 0x2E); eb(t, in->op == P0_F32_LT ? 0xC8 : 0xC1);
+                    eb(t, 0x0F); eb(t, 0x97); eb(t, 0xC0);
+                    erex(t, 1, d >> 3, 0, 0); eb(t, 0x0F); eb(t, 0xB6);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | 0));
+                } else {
+                    uint8_t fop = (in->op == P0_F32_ADD) ? 0x58 : (in->op == P0_F32_SUB) ? 0x5C :
+                                  (in->op == P0_F32_MUL) ? 0x59 : 0x5E;
+                    eb(t, 0xF3); eb(t, 0x0F); eb(t, fop); eb(t, 0xC1);
+                    /* movd d_32, xmm0 */
+                    eb(t, 0x66); erex(t, 0, 0, 0, d >> 3); eb(t, 0x0F); eb(t, 0x7E);
+                    eb(t, (uint8_t)(0xC0 | (d & 7)));
+                }
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_F32_NEG: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                if (d != s0) {
+                    erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
+                    eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
+                }
+                /* xor d_32, 0x80000000 */
+                erex(t, 0, 0, 0, d >> 3); eb(t, 0x81); eb(t, (uint8_t)(0xF0 | (d & 7)));
+                e32(t, 0x80000000u);
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_F32_FROM_INT: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                /* cvtsi2ss xmm0, s0_64; movd d_32, xmm0 */
+                eb(t, 0xF3); erex(t, 1, 0, 0, s0 >> 3); eb(t, 0x0F); eb(t, 0x2A);
+                eb(t, (uint8_t)(0xC0 | (s0 & 7)));
+                eb(t, 0x66); erex(t, 0, 0, 0, d >> 3); eb(t, 0x0F); eb(t, 0x7E);
+                eb(t, (uint8_t)(0xC0 | (d & 7)));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_F32_TO_INT: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                /* movd xmm0, s0_32; cvttss2si d_64, xmm0 */
+                eb(t, 0x66); erex(t, 0, 0, 0, s0 >> 3); eb(t, 0x0F); eb(t, 0x6E);
+                eb(t, (uint8_t)(0xC0 | (s0 & 7)));
+                eb(t, 0xF3); erex(t, 1, d >> 3, 0, 0); eb(t, 0x0F); eb(t, 0x2C);
+                eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | 0));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
             case P0_LOAD8:
             case P0_LOAD16:
             case P0_LOAD32:
@@ -855,7 +931,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
                 if (in->op == P0_STORE8) {
-                    if (s1 >= 4 || s0 >= 8) erex(t, 0, s1 >> 3, 0, s0 >> 3);
+                    if (s1 >= 4 || s0 >= 8) erex_force(t, 0, s1 >> 3, 0, s0 >> 3);
                     eb(t, 0x88);
                 } else if (in->op == P0_STORE16) {
                     eb(t, 0x66);
@@ -878,7 +954,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s2 = load_vreg(t, fn, callee_cnt, in->src2, G_RDX);
                 int sc = (in->aux == 1) ? 0 : (in->aux == 2) ? 1 : (in->aux == 4) ? 2 : 3;
                 if (in->aux == 1) {
-                    if (s2 >= 4 || s1 >= 8 || s0 >= 8) erex(t, 0, s2 >> 3, s1 >> 3, s0 >> 3);
+                    if (s2 >= 4 || s1 >= 8 || s0 >= 8) erex_force(t, 0, s2 >> 3, s1 >> 3, s0 >> 3);
                     eb(t, 0x88);
                 } else if (in->aux == 2) {
                     eb(t, 0x66);
