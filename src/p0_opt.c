@@ -76,13 +76,13 @@ void p0_mod_free(P0Module *m) {
 static bool p0_op_is_pure(P0Op op) {
     switch (op) {
         case P0_CONST: case P0_MOV:
-        case P0_ADD: case P0_SUB: case P0_MUL:
+        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
         case P0_AND: case P0_OR: case P0_XOR:
         case P0_SHL: case P0_ASHR: case P0_LSHR:
         case P0_ADD_IMM: case P0_SUB_IMM: case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM:
         case P0_SHL_IMM: case P0_ASHR_IMM: case P0_LSHR_IMM:
         case P0_ROL32: case P0_ROR32: case P0_ROL64: case P0_ROR64:
-        case P0_NEG: case P0_NOT: case P0_LNOT:
+        case P0_NEG: case P0_NOT: case P0_NOT32: case P0_LNOT: case P0_SELECT:
         case P0_CLZ64: case P0_CTZ64: case P0_POPCNT64:
         case P0_BSWAP32: case P0_BSWAP64: case P0_CRC32Q:
         case P0_CMP: case P0_CMP_IMM:
@@ -95,12 +95,16 @@ static bool p0_op_is_pure(P0Op op) {
 
 static P0CmpOp p0_invert_cc(P0CmpOp cc) {
     switch (cc) {
-        case P0_CC_EQ: return P0_CC_NE;
-        case P0_CC_NE: return P0_CC_EQ;
-        case P0_CC_LT: return P0_CC_GE;
-        case P0_CC_LE: return P0_CC_GT;
-        case P0_CC_GT: return P0_CC_LE;
-        case P0_CC_GE: return P0_CC_LT;
+        case P0_CC_EQ:  return P0_CC_NE;
+        case P0_CC_NE:  return P0_CC_EQ;
+        case P0_CC_LT:  return P0_CC_GE;
+        case P0_CC_LE:  return P0_CC_GT;
+        case P0_CC_GT:  return P0_CC_LE;
+        case P0_CC_GE:  return P0_CC_LT;
+        case P0_CC_ULT: return P0_CC_UGE;
+        case P0_CC_ULE: return P0_CC_UGT;
+        case P0_CC_UGT: return P0_CC_ULE;
+        case P0_CC_UGE: return P0_CC_ULT;
     }
     return P0_CC_NE;
 }
@@ -246,12 +250,16 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
 
 static int64_t eval_cmp(P0CmpOp cc, int64_t a, int64_t b) {
     switch (cc) {
-        case P0_CC_EQ: return a == b;
-        case P0_CC_NE: return a != b;
-        case P0_CC_LT: return a < b;
-        case P0_CC_LE: return a <= b;
-        case P0_CC_GT: return a > b;
-        case P0_CC_GE: return a >= b;
+        case P0_CC_EQ:  return a == b;
+        case P0_CC_NE:  return a != b;
+        case P0_CC_LT:  return a < b;
+        case P0_CC_LE:  return a <= b;
+        case P0_CC_GT:  return a > b;
+        case P0_CC_GE:  return a >= b;
+        case P0_CC_ULT: return (uint64_t)a < (uint64_t)b;
+        case P0_CC_ULE: return (uint64_t)a <= (uint64_t)b;
+        case P0_CC_UGT: return (uint64_t)a > (uint64_t)b;
+        case P0_CC_UGE: return (uint64_t)a >= (uint64_t)b;
     }
     return 0;
 }
@@ -286,9 +294,11 @@ static bool p0_pass_constfold(P0Func *fn) {
             bool folded = true;
             int64_t res = 0;
             switch (in->op) {
-                case P0_ADD:  res = v0 + v1; break;
-                case P0_SUB:  res = v0 - v1; break;
-                case P0_MUL:  res = v0 * v1; break;
+                case P0_ADD:   res = v0 + v1; break;
+                case P0_SUB:   res = v0 - v1; break;
+                case P0_ADD32: res = (int64_t)(uint32_t)((uint32_t)v0 + (uint32_t)v1); break;
+                case P0_SUB32: res = (int64_t)(uint32_t)((uint32_t)v0 - (uint32_t)v1); break;
+                case P0_MUL:   res = v0 * v1; break;
                 case P0_SDIV: if (v1 != 0 && !(v0 == INT64_MIN && v1 == -1)) res = v0 / v1; else folded = false; break;
                 case P0_SREM: if (v1 != 0 && !(v0 == INT64_MIN && v1 == -1)) res = v0 % v1; else folded = false; break;
                 case P0_AND:  res = v0 & v1; break;
@@ -311,6 +321,7 @@ static bool p0_pass_constfold(P0Func *fn) {
                 case P0_MOV:      res = v0; break;
                 case P0_NEG:      res = -v0; break;
                 case P0_NOT:      res = ~v0; break;
+                case P0_NOT32:    res = (int64_t)(uint32_t)(~(uint32_t)v0); break;
                 case P0_LNOT:     res = !v0; break;
                 case P0_ADD_IMM:  res = v0 + in->imm; break;
                 case P0_SUB_IMM:  res = v0 - in->imm; break;

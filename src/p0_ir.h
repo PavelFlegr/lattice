@@ -27,6 +27,8 @@ typedef enum {
     P0_MOV,         /* dst = src0 */
     P0_ADD,         /* dst = src0 + src1 */
     P0_SUB,         /* dst = src0 - src1 */
+    P0_ADD32,       /* dst = (uint32_t)(src0 + src1) (zero-extended to 64-bit) */
+    P0_SUB32,       /* dst = (uint32_t)(src0 - src1) (zero-extended to 64-bit) */
     P0_MUL,         /* dst = src0 * src1 */
     P0_SDIV,        /* dst = src0 / src1 */
     P0_SREM,        /* dst = src0 % src1 */
@@ -50,7 +52,9 @@ typedef enum {
     P0_ROR64,       /* dst = ror64(src0, src1) or imm if src1 < 0 */
     P0_NEG,         /* dst = -src0 */
     P0_NOT,         /* dst = ~src0 */
+    P0_NOT32,       /* dst = (uint32_t)~src0 (zero-extended to 64-bit) */
     P0_LNOT,        /* dst = !src0 */
+    P0_SELECT,      /* dst = src0 ? src1 : src2 */
     P0_CLZ64,       /* dst = lzcnt(src0) */
     P0_CTZ64,       /* dst = tzcnt(src0) */
     P0_POPCNT64,    /* dst = popcnt(src0) */
@@ -89,6 +93,10 @@ typedef enum {
     P0_CC_LE = 3,
     P0_CC_GT = 4,
     P0_CC_GE = 5,
+    P0_CC_ULT = 6,
+    P0_CC_ULE = 7,
+    P0_CC_UGT = 8,
+    P0_CC_UGE = 9,
 } P0CmpOp;
 
 typedef struct {

@@ -329,24 +329,32 @@ static int dst_reg(const P0Func *fn, int32_t v, int scratch) {
 
 static uint8_t cc_to_jcc(P0CmpOp cc) {
     switch (cc) {
-        case P0_CC_EQ: return 0x84;
-        case P0_CC_NE: return 0x85;
-        case P0_CC_LT: return 0x8C;
-        case P0_CC_LE: return 0x8E;
-        case P0_CC_GT: return 0x8F;
-        case P0_CC_GE: return 0x8D;
+        case P0_CC_EQ:  return 0x84;
+        case P0_CC_NE:  return 0x85;
+        case P0_CC_LT:  return 0x8C;
+        case P0_CC_LE:  return 0x8E;
+        case P0_CC_GT:  return 0x8F;
+        case P0_CC_GE:  return 0x8D;
+        case P0_CC_ULT: return 0x82;
+        case P0_CC_ULE: return 0x86;
+        case P0_CC_UGT: return 0x87;
+        case P0_CC_UGE: return 0x83;
     }
     return 0x84;
 }
 
 static uint8_t cc_to_setcc(P0CmpOp cc) {
     switch (cc) {
-        case P0_CC_EQ: return 0x94;
-        case P0_CC_NE: return 0x95;
-        case P0_CC_LT: return 0x9C;
-        case P0_CC_LE: return 0x9E;
-        case P0_CC_GT: return 0x9F;
-        case P0_CC_GE: return 0x9D;
+        case P0_CC_EQ:  return 0x94;
+        case P0_CC_NE:  return 0x95;
+        case P0_CC_LT:  return 0x9C;
+        case P0_CC_LE:  return 0x9E;
+        case P0_CC_GT:  return 0x9F;
+        case P0_CC_GE:  return 0x9D;
+        case P0_CC_ULT: return 0x92;
+        case P0_CC_ULE: return 0x96;
+        case P0_CC_UGT: return 0x97;
+        case P0_CC_UGE: return 0x93;
     }
     return 0x94;
 }
@@ -530,6 +538,75 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 }
                 emov_rr(t, d, s0);
                 erex(t, 1, s1 >> 3, 0, d >> 3); eb(t, 0x29); eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_ADD32: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                if (d == s1 && d != s0) { int tmp = s0; s0 = s1; s1 = tmp; }
+                /* mov d32, s0_32; add d32, s1_32 (auto zero-extends to 64-bit) */
+                if (d != s0) {
+                    erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
+                    eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
+                }
+                erex(t, 0, s1 >> 3, 0, d >> 3); eb(t, 0x01);
+                eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_SUB32: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                if (d == s1 && d != s0) {
+                    emov_rr(t, G_RDX, s1);
+                    s1 = G_RDX;
+                }
+                if (d != s0) {
+                    erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
+                    eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
+                }
+                erex(t, 0, s1 >> 3, 0, d >> 3); eb(t, 0x29);
+                eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_NOT32: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                if (d != s0) {
+                    erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
+                    eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
+                }
+                erex(t, 0, 0, 0, d >> 3); eb(t, 0xF7);
+                eb(t, (uint8_t)(0xD0 | (d & 7)));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_SELECT: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int s2 = load_vreg(t, fn, callee_cnt, in->src2, G_RDX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                /* test s0, s0 (sets ZF without modifying regs); mov does not affect flags */
+                erex(t, 1, s0 >> 3, 0, s0 >> 3); eb(t, 0x85);
+                eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (s0 & 7)));
+                if (d == s1) {
+                    /* cmove d, s2 */
+                    erex(t, 1, d >> 3, 0, s2 >> 3); eb(t, 0x0F); eb(t, 0x44);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s2 & 7)));
+                } else {
+                    emov_rr(t, d, s2);
+                    /* cmovne d, s1 */
+                    erex(t, 1, d >> 3, 0, s1 >> 3); eb(t, 0x0F); eb(t, 0x45);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s1 & 7)));
+                }
                 store_vreg(t, fn, callee_cnt, in->dst, d);
                 break;
             }

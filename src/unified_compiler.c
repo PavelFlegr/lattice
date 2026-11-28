@@ -3069,6 +3069,48 @@ static int32_t p0b_primary(P0Build *b) {
                           (strcmp(name, "bswap32") == 0) ? P0_BSWAP32 : P0_BSWAP64;
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(op, res, a0, -1, 0, 0));
+            } else if (strcmp(name, "add32") == 0 || strcmp(name, "sub32") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(name[0] == 'a' ? P0_ADD32 : P0_SUB32, res, a0, a1, 0, 0));
+            } else if (strcmp(name, "not32") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_NOT32, res, a0, -1, 0, 0));
+            } else if (strcmp(name, "ult") == 0 || strcmp(name, "ule") == 0 ||
+                       strcmp(name, "ugt") == 0 || strcmp(name, "uge") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0CmpOp cc = (name[1] == 'l' && name[2] == 't') ? P0_CC_ULT :
+                             (name[1] == 'l' && name[2] == 'e') ? P0_CC_ULE :
+                             (name[1] == 'g' && name[2] == 't') ? P0_CC_UGT : P0_CC_UGE;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_CMP, res, a0, a1, 0, (int32_t)cc));
+            } else if (strcmp(name, "select") == 0) {
+                int32_t cond = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t vt = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t vf = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                P0Inst sel = p0_mk(P0_SELECT, res, cond, vt, 0, 0);
+                sel.src2 = vf;
+                p0_emit(b->fn, sel);
             } else if (strcmp(name, "sizeof") == 0) {
                 if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
                 int sidx = find_struct(c, c->cur.text);
@@ -3078,15 +3120,32 @@ static int32_t p0b_primary(P0Build *b) {
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->structs[sidx].total_size, 0));
+            } else if (strcmp(name, "offsetof") == 0) {
+                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                int sidx = find_struct(c, c->cur.text);
+                if (sidx < 0) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                int fidx = find_struct_field(&c->structs[sidx], c->cur.text);
+                if (fidx < 0) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->structs[sidx].fields[fidx].offset, 0));
             } else if (strcmp(name, "assert") == 0 || strcmp(name, "call_fn") == 0 ||
                        strcmp(name, "fn_addr") == 0 || strcmp(name, "va_arg") == 0 ||
+                       strcmp(name, "udiv") == 0 || strcmp(name, "umod") == 0 ||
                        strncmp(name, "syscall", 7) == 0 || strncmp(name, "f32_", 4) == 0 ||
                        strncmp(name, "f64_", 4) == 0 || strncmp(name, "atomic_", 7) == 0 ||
                        strcmp(name, "cas64") == 0 || strcmp(name, "prefetch") == 0 ||
                        strcmp(name, "mfence") == 0 || strcmp(name, "pause") == 0 ||
                        strcmp(name, "pext64") == 0 || strcmp(name, "bzhi64") == 0 ||
                        strcmp(name, "bswap16") == 0 || strcmp(name, "bounds_check") == 0 ||
-                       strcmp(name, "inb") == 0 || strcmp(name, "outb") == 0 ||
+                       strcmp(name, "inb") == 0 || strcmp(name, "inw") == 0 || strcmp(name, "inl") == 0 ||
+                       strcmp(name, "outb") == 0 || strcmp(name, "outw") == 0 || strcmp(name, "outl") == 0 ||
                        strcmp(name, "rdmsr") == 0 || strcmp(name, "wrmsr") == 0 ||
                        strcmp(name, "rdtsc") == 0 || strncmp(name, "read_cr", 7) == 0 ||
                        strncmp(name, "write_cr", 8) == 0 || strcmp(name, "cli") == 0 ||
