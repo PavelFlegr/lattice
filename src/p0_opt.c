@@ -95,6 +95,7 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_F32_MIN: case P0_F32_MAX:
         case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG: case P0_F32_SQRT:
         case P0_F32_FROM_INT: case P0_F32_TO_INT:
+        case P0_GPU_SREG: case P0_GPU_FMA: case P0_GPU_MATH: case P0_GPU_CVT:
         case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_FMADD: case P0_VF32_DIV:
         case P0_VF32X2_PACK: case P0_VF32X2_SPLAT: case P0_VF32X2_ADD: case P0_VF32X2_SUB:
         case P0_VF32X2_MUL: case P0_VF32X2_DIV: case P0_VF32X2_HADD:
@@ -269,7 +270,7 @@ static void remap_inst_vregs(P0Inst *in, int32_t vbase, int32_t lbase) {
     if (in->src0 >= 0) in->src0 += vbase;
     if (in->src1 >= 0) in->src1 += vbase;
     if (in->src2 >= 0) in->src2 += vbase;
-    if (in->op == P0_CALL) {
+    if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
         for (int a = 0; a < (int)in->imm && a < 8; a++) {
             if (in->call_args[a] >= 0) in->call_args[a] += vbase;
         }
@@ -341,7 +342,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                 /* Avoid bloating cold loop helpers called at many sites (e.g. varint slow paths),
                  * while allowing larger single/dual-site callees to inline cleanly. */
                 int max_live = (cal_loop && sites >= 3) ? 30 : (sites <= 2 ? 750 : 160);
-                if (cal && cal != fn && cal_live <= max_live &&
+                if (cal && !cal->is_gpu && cal != fn && cal_live <= max_live &&
                     fn->stack_buf_bytes + cal->stack_buf_bytes <= 2048 &&
                     (int)in.imm == cal->param_count && in.imm <= 8 &&
                     out_cnt + cal_live < 8192 && labels_fit) {
@@ -478,7 +479,7 @@ static void p0_pass_promote_single_def(P0Func *fn) {
                 if (i > max_use[v]) max_use[v] = i;
             }
         }
-        if (in->op == P0_CALL) {
+        if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
             for (int a = 0; a < (int)in->imm && a < 8; a++) {
                 int32_t v = in->call_args[a];
                 if (v >= 0 && v < nv) {
@@ -1071,7 +1072,7 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
         if (in->src0 >= 0) uses[in->src0]++;
         if (in->src1 >= 0) uses[in->src1]++;
         if (in->src2 >= 0) uses[in->src2]++;
-        if (in->op == P0_CALL) {
+        if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
             for (int a = 0; a < (int)in->imm && a < 8; a++) {
                 if (in->call_args[a] >= 0) uses[in->call_args[a]]++;
             }
@@ -1574,7 +1575,7 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
         if (in->src0 >= 0 && alias[in->src0] != in->src0) { in->src0 = alias[in->src0]; changed = true; }
         if (in->src1 >= 0 && alias[in->src1] != in->src1) { in->src1 = alias[in->src1]; changed = true; }
         if (in->src2 >= 0 && alias[in->src2] != in->src2) { in->src2 = alias[in->src2]; changed = true; }
-        if (in->op == P0_CALL) {
+        if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
             for (int a = 0; a < (int)in->imm && a < 8; a++) {
                 if (in->call_args[a] >= 0 && alias[in->call_args[a]] != in->call_args[a]) {
                     in->call_args[a] = alias[in->call_args[a]];
@@ -5004,7 +5005,7 @@ static void p0_pass_dce(P0Func *fn) {
             if (in->src0 >= 0) uses[in->src0]++;
             if (in->src1 >= 0) uses[in->src1]++;
             if (in->src2 >= 0) uses[in->src2]++;
-            if (in->op == P0_CALL) {
+            if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
                 for (int a = 0; a < (int)in->imm && a < 8; a++) {
                     if (in->call_args[a] >= 0) uses[in->call_args[a]]++;
                 }
@@ -5700,6 +5701,18 @@ static void p0_pass_iv_sr(P0Func *fn) {
  * ============================================================================ */
 
 void p0_optimize_func(P0Module *mod, P0Func *fn) {
+    if (fn->is_gpu) {
+        if (mod) p0_inline_calls(mod, fn);
+        p0_pass_promote_single_def(fn);
+        for (int p = 0; p < 3; p++) {
+            bool c1 = p0_pass_constfold(fn);
+            bool c2 = p0_pass_copyprop_and_fuse(fn);
+            bool c3 = p0_pass_coalesce_moves(fn);
+            if (!c1 && !c2 && !c3) break;
+        }
+        p0_pass_dce(fn);
+        return;
+    }
     if (mod) p0_inline_calls(mod, fn);
     p0_pass_promote_single_def(fn);
     for (int p = 0; p < 2; p++) {

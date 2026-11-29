@@ -157,7 +157,42 @@ typedef enum {
     P0_CBR_ZERO,    /* if (src0 == 0) goto label aux */
     P0_CBR_NONZERO, /* if (src0 != 0) goto label aux */
     P0_RET,         /* return src0 (or 0 if src0 < 0) */
+    /* GPU / PTX kernel primitives (valid in @gpu fn, lowered by p0_ptx.c) */
+    P0_GPU_SREG,    /* dst = special reg (aux = P0GpuSreg) */
+    P0_GPU_BAR,     /* aux=0: bar.sync src0; aux=1: bar.warp.sync src0 */
+    P0_GPU_SMEM_LD, /* dst = ld.shared.{u8,u16,u32,u64} [src0 + imm]; aux = size */
+    P0_GPU_SMEM_ST, /* st.shared.{u8,u16,u32,u64} [src0 + imm], src1; aux = size */
+    P0_GPU_V4_LD,   /* aux=0: ld.global.v4.u32, aux=1: ld.shared.v4.u32; src0=dst_local, src1=addr */
+    P0_GPU_V4_ST,   /* aux=0: st.global.v4.u32, aux=1: st.shared.v4.u32; src0=addr, src1=src_local */
+    P0_GPU_CP_ASYNC,/* aux: 0=ca16,1=cg16,2=cg16z(src2=sz),3=ca4,4=commit,5=wait(imm=n),6=wait_all */
+    P0_GPU_SHFL,    /* dst = shfl.sync.{bfly,down,up,idx}.b32(src0, src1); aux = mode */
+    P0_GPU_BALLOT,  /* dst = vote.sync.ballot.b32(src0=mask, src1=pred != 0) */
+    P0_GPU_ATOMIC,  /* dst = atom.global.{add.f32,add.u32,cas.b32}(src0=ptr, src1, src2); aux=kind */
+    P0_GPU_FMA,     /* dst = fma.rn.f32(src0, src1, src2) */
+    P0_GPU_MATH,    /* dst = {ex2,lg2,rcp,rsqrt,abs}.f32(src0); aux = kind */
+    P0_GPU_CVT,     /* dst = bf16/f16/fp8 conversion(src0, src1); aux = kind */
+    P0_GPU_LDMATRIX,/* ldmatrix.sync.aligned.m8n8.{x4,x4.trans,x2,x2.trans}(src0=dst_local, src1=smem) */
+    P0_GPU_MMA,     /* mma.sync.aligned.{m16n8k16_bf16,m16n8k16_f16,m16n8k32_fp8}(call_args[0..3]=d,a,b,c) */
 } P0Op;
+
+typedef enum {
+    P0_GPU_SREG_TID_X = 0,
+    P0_GPU_SREG_TID_Y = 1,
+    P0_GPU_SREG_TID_Z = 2,
+    P0_GPU_SREG_NTID_X = 3,
+    P0_GPU_SREG_NTID_Y = 4,
+    P0_GPU_SREG_NTID_Z = 5,
+    P0_GPU_SREG_CTAID_X = 6,
+    P0_GPU_SREG_CTAID_Y = 7,
+    P0_GPU_SREG_CTAID_Z = 8,
+    P0_GPU_SREG_NCTAID_X = 9,
+    P0_GPU_SREG_NCTAID_Y = 10,
+    P0_GPU_SREG_NCTAID_Z = 11,
+    P0_GPU_SREG_LANEID = 12,
+    P0_GPU_SREG_WARPID = 13,
+    P0_GPU_SREG_ACTIVEMASK = 14,
+    P0_GPU_SREG_SMEM_PTR = 15,
+} P0GpuSreg;
 
 typedef enum {
     P0_CC_EQ = 0,
@@ -214,6 +249,7 @@ typedef struct {
     int     label_count;
     int     stack_buf_bytes; /* extra stack space for local arrays/structs */
     bool    is_safe;
+    bool    is_gpu;
     bool    has_calls;
     int     decl_line;    /* line of `fn name(`: the prologue is credited to it */
     int     decl_file;
@@ -280,5 +316,8 @@ void p0_optimize_func(P0Module *mod, P0Func *fn);
 /* Global linear-scan register allocation & x86-64 emission (p0_x64.c) */
 void p0_regalloc(const P0Module *mod, P0Func *fn);
 bool p0_emit_x64(P0Func *fn, P0EmitTarget *tgt, size_t *out_off, size_t *out_size);
+
+/* Direct NVIDIA CUDA PTX emission for @gpu functions (p0_ptx.c) */
+bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len);
 
 #endif /* LATTICE_P0_IR_H */

@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -g
 LDFLAGS = -lm -lpthread
 
-SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/macho_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/lats_frontend.c src/ssa_opt.c src/cbindgen.c src/p0_opt.c src/p0_x64.c src/file_io.c
+SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/macho_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/lats_frontend.c src/ssa_opt.c src/cbindgen.c src/p0_opt.c src/p0_x64.c src/p0_ptx.c src/file_io.c
 OBJS = $(SRCS:.c=.o)
 TARGET = lattice
 
