@@ -1,11 +1,12 @@
 # Regression tests for the r7-lower-flags fixes (B5 @safe, C5 rodata, C6 f32 builtins, ...).
 # Run: ./lattice compile examples/r7_lower_flags_test.lat -o /tmp/r7_lower_flags && /tmp/r7_lower_flags
-# Programs the compiler must reject, each naming the expected error on its first line:
+# Programs the compiler must reject, each naming the expected error (and any extra
+# compile flags) in its first lines:
 #   for f in examples/r7_lower_flags_reject/*.lat; do
-#     exp=$(sed -n 's/^# expect-error: //p' "$f")
-#     ./lattice compile "$f" -o /tmp/r7_reject.o 2>&1 | grep -qF "$exp" || { echo "FAIL $f"; exit 1; }
+#     exp=$(sed -n 's/^# expect-error: //p' "$f"); flags=$(sed -n 's/^# flags: //p' "$f")
+#     ./lattice compile "$f" -o /tmp/r7_reject.o $flags 2>&1 | grep -qF "$exp" || { echo "FAIL $f"; exit 1; }
 #   done
-# Other files: r7_lower_flags_{nosse,thunk,sanitize}_test.lat (flags in their headers).
+# Other files: r7_lower_flags_{nosse,thunk,sanitize,f32}_test.lat (commands in their headers).
 
 struct S { a: i64  arr: [4]i64 }
 

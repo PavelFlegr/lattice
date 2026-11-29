@@ -1895,6 +1895,7 @@ static UValKind builtin_or_extern_result_kind(const UComp *c, const char *name) 
     static const struct { const char *name; UValKind kind; } BUILTINS[] = {
         { "f32_from_int", VK_F32 }, { "f32_from_f64", VK_F32 }, { "f32_neg", VK_F32 },
         { "f32_add", VK_F32 }, { "f32_sub", VK_F32 }, { "f32_mul", VK_F32 }, { "f32_div", VK_F32 },
+        { "f32_min", VK_F32 }, { "f32_max", VK_F32 }, { "f32_sqrt", VK_F32 },
         { "f64_from_int", VK_F64 }, { "f64_from_f32", VK_F64 },
         { "f64_add", VK_F64 }, { "f64_sub", VK_F64 }, { "f64_mul", VK_F64 }, { "f64_div", VK_F64 },
         { "f32_to_int", VK_INT }, { "f64_to_int", VK_INT }, { "f32_lt", VK_INT }, { "f32_gt", VK_INT },
@@ -2290,6 +2291,28 @@ static void parse_primary(UComp *c) {
                     emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, op); emit_b(c, 0xC1);
                     emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
                 }
+                return;
+            }
+            /* f32_min/f32_max(a, b): minss/maxss a, b, so like the IR path a NaN in either operand
+             * (or a pair of zeros) yields b */
+            if (strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0) {
+                require_sse(c, name);
+                parse_expr(c); emit_push_reg(c, GPR_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RCX); /* rcx = a, rax = b */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1); /* movd xmm0, ecx */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8); /* movd xmm1, eax */
+                emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, name[5] == 'i' ? 0x5D : 0x5F); emit_b(c, 0xC1); /* minss/maxss xmm0, xmm1 */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
+                return;
+            }
+            if (strcmp(name, "f32_sqrt") == 0) {
+                require_sse(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0); /* movd xmm0, eax */
+                emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x51); emit_b(c, 0xC0); /* sqrtss xmm0, xmm0 */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
                 return;
             }
             /* f64 conversions & arithmetic: f64_from_f32, f32_from_f64, f64_from_int, f64_to_int, f64_add/sub/mul/div */
@@ -3842,6 +3865,7 @@ static bool is_pure_leaf_builtin(const char *name) {
            strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
            strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
            strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0 ||
+           strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0 || strcmp(name, "f32_sqrt") == 0 ||
            strcmp(name, "f64_from_f32") == 0 || strcmp(name, "f32_from_f64") == 0 ||
            strcmp(name, "f64_from_int") == 0 || strcmp(name, "f64_to_int") == 0 ||
            strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||

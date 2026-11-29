@@ -1,0 +1,4 @@
+# expect-error: floating-point/SSE operation 'f32_max' forbidden under --no-sse
+# flags: --no-sse --no-red-zone
+fn f(x) { return f32_max(x, x) }
+fn main() { return f(0) }
