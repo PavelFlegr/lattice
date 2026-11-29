@@ -46,6 +46,7 @@ DEFAULT_MAX_REGRESS = 0.10  # victims self-time with wall clock, so this is loos
 # Output comparisons. "u8": byte images; "rgb8": packed 0x00BBGGRR u32 pixels; "f32": floats.
 # max_diff is per element (per channel for rgb8; relative to max(1, |ref|) for f32); max_frac bounds how many elements may differ
 # at all, so a bug touching a few hundred outputs fails even if each difference is small.
+# max_outlier_frac (default 0) is the fraction that may exceed max_diff, e.g. silhouette flips.
 EXACT = {"format": "u8", "max_diff": 0, "max_frac": 0.0}
 VICTIMS = [
     # name, description, kind, dumps {env var: (which reference, comparison)}
@@ -57,18 +58,19 @@ VICTIMS = [
     ("06_ripgrep",        "SWAR Literal Search (640 MiB)",           "cpu", {}),
     ("07_bvh_pathtracer", "2-Level BVH Ray Tracer (512^2 x10)",      "cpu+gpu", {
         "VICTIM_DUMP": EXACT,
-        # rcp/rsqrt.approx can move silhouette pixels and shift shading by a level.
-        # PROVISIONAL limits: not yet measured on the GPU (it was hung when these were written).
-        "VICTIM_DUMP_GPU": {"format": "u8", "max_diff": 2, "max_frac": 0.002},
+        # rcp/rsqrt.approx shift shading by a level or two, and they plus the kernel's different
+        # summation order can flip a silhouette pixel between hit and background (any value).
+        # Measured 2026-11-29 (RTX 5070 Ti): 100 pixels differ (0.04%), 2 of them silhouette flips.
+        "VICTIM_DUMP_GPU": {"format": "u8", "max_diff": 2, "max_frac": 0.002, "max_outlier_frac": 0.0001},
     }),
     ("08a_llm_layer",     "Transformer Block (@gpu fn TC BF16)",     "gpu", {
         # |out| up to ~10; rsqrt.approx can flip a bf16 rounding of one activation (~4e-3 * |W|),
-        # and the tensor-core sum order differs. PROVISIONAL: not yet measured on the GPU.
+        # and the tensor-core sum order differs. Measured 2026-11-29: max 9.3e-4.
         "VICTIM_DUMP": {"format": "f32", "max_diff": 2e-3, "max_frac": 1.0},
     }),
     ("08b_3dgs_raster",   "3D Gaussian Splatting (@gpu fn 512^2)",   "gpu", {
         # ex2.approx vs exp2f: an occasional channel rounds to the neighbouring level.
-        # PROVISIONAL: not yet measured on the GPU.
+        # Measured 2026-11-29: 6 channels differ, by 1.
         "VICTIM_DUMP": {"format": "rgb8", "max_diff": 1, "max_frac": 0.001},
     }),
 ]
@@ -126,9 +128,14 @@ def compare_dump(name: str, env_var: str, lat_path: str, ref_path: str, spec: di
     worst_at = diffs.index(worst)
     n_diff = sum(1 for d in diffs if d != 0)
     frac = n_diff / len(ref)
-    bad = worst > spec["max_diff"] or frac > spec["max_frac"] or any(d != d for d in diffs)
-    summary = (f"{name} {env_var}: {n_diff}/{len(ref)} elements differ, max |diff| {worst:g} "
-               f"at {worst_at} (limit {spec['max_diff']:g}, {spec['max_frac']:.2%})")
+    # Outliers: elements past max_diff. Only specs with max_outlier_frac tolerate any.
+    outliers = sum(1 for d in diffs if d > spec["max_diff"])
+    outlier_frac = outliers / len(ref)
+    bad = (outlier_frac > spec.get("max_outlier_frac", 0.0) or frac > spec["max_frac"]
+           or any(d != d for d in diffs))
+    summary = (f"{name} {env_var}: {n_diff}/{len(ref)} elements differ, {outliers} past "
+               f"{spec['max_diff']:g}, max |diff| {worst:g} at {worst_at} "
+               f"(limits: {spec['max_frac']:.2%} differing, {spec.get('max_outlier_frac', 0.0):.3%} past)")
     if bad:
         raise VictimError(f"OUTPUT MISMATCH {summary}: lattice={lat[worst_at]!r} reference={ref[worst_at]!r}")
     return summary
@@ -236,6 +243,12 @@ def main() -> int:
 
     if not os.path.exists(LATTICE) or shutil.which("clang") is None:
         print("error: needs ./lattice (run make) and clang", file=sys.stderr)
+        return 1
+
+    names = [v[0] for v in VICTIMS]
+    if args.only and args.only not in names:
+        # A typo would otherwise run nothing and still report PASS
+        print(f"error: --only {args.only}: no such victim (one of {', '.join(names)})", file=sys.stderr)
         return 1
 
     rows, failures = {}, []

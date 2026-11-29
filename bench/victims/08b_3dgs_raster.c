@@ -73,13 +73,13 @@ int main(void) {
     uint32_t *fb = calloc((size_t)npix, 4);
     gen_gaussians(g, ngauss);
 
-    /* The CPU takes ~150 ms per frame, so time 2 frames and report time per frame (the
-     * Lattice GPU build also reports per frame, averaged over 50). */
+    /* The CPU takes ~450 ms per frame, so time 2 frames. Like the Lattice GPU build (50
+     * frames), report the total time and the frame count: the harness divides. */
     int frames = 2;
     int64_t t0 = now_ns();
     for (int f = 0; f < frames; f++) raster_cpu(fb, g, ngauss, w, h);
     int64_t t1 = now_ns();
-    int64_t us_per_frame = (t1 - t0) / 1000 / frames;
+    int64_t elapsed_us = (t1 - t0) / 1000;
 
     int64_t chk = 0;
     for (int i = 0; i < npix; i++) {
@@ -88,7 +88,7 @@ int main(void) {
     }
     dump_output("VICTIM_DUMP", fb, (size_t)npix * 4);
     printf("RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=%d\n",
-           (long long)us_per_frame, (long long)chk, frames);
+           (long long)elapsed_us, (long long)chk, frames);
     free(g); free(fb);
     return 0;
 }

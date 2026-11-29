@@ -14,3 +14,5 @@
 *.latb
 *.elf
 *.out
+__pycache__/
+*.pyc

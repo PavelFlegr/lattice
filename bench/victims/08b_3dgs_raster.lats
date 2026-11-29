@@ -6,7 +6,7 @@
 ;     front-to-back alpha blending with early transmittance exit (T < 0.004)
 ;   - 08b_3dgs_raster.c is a single-threaded scalar CPU reference with the same formula (fma,
 ;     exp2 of -log2(e)*d2); it uses exp2f where the GPU uses ex2.approx, so run_victims.py
-;     compares every pixel with a tolerance of 1 level per channel. Both print time per frame.
+;     compares every pixel with a tolerance of 1 level per channel. Both print total time and frame count; the harness divides.
 ; =============================================================================
 (extern calloc (n sz))
 (extern free (p))
@@ -150,7 +150,7 @@
         (let px (load32 (+ h_fb (* i 4))))
         (set chk (+ chk (+ (& px 255) (+ (& (>> px 8) 255) (& (>> px 16) 255)))))
         (set i (+ i 1)))
-    (printf "RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=%lld\n" (/ elapsed_us iters) chk iters)
+    (printf "RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=%lld\n" elapsed_us chk iters)
     (gpu_free d_g) (gpu_free d_fb)
     (free h_g) (free h_fb)
     (return 0))
