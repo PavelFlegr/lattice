@@ -86,6 +86,8 @@ Reproduce locally:
 ./benchmarks/run_benchmarks.sh
 ```
 
+**Compiler comparison and gate** (`bench/`): `python3 bench/perf_loop.py` compares 5 workloads (ChaCha20, BLAKE2b, X25519, SoA f32 physics, grid stencil) against `clang`/`gcc -O3 -march=native -ffp-contract=off` with the same algorithm, sizes and 64-byte-aligned data. Every run must print exactly `bench/workloads/<name>.expected`, and times are the minimum of 7 runs of user+sys CPU time after a warm-up. `bench/gate.sh` fails on a mismatch, a missing input or a slowdown of more than 5% against `bench/baseline.json` (locked 2026-11-29 under heavy machine load: geomean 0.93x clang, physics 1.01x). `bench/victims/run_victims.py` runs 9 larger programs and checks their full outputs against C references. Its GPU rows compare an `@gpu fn` kernel (approximate rcp/rsqrt/ex2, bf16 tensor cores) with the **single-threaded scalar C** reference, so a "100x faster" there is GPU vs one CPU core, not a compiler comparison.
+
 ---
 
 ## Build & Quick Start

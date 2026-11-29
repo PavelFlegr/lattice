@@ -259,7 +259,7 @@ def main() -> int:
     if args.check or args.update_baseline:
         if baseline:
             regressions = check_baseline(rows, baseline, args.max_regress)
-        elif args.check:
+        elif args.check and not args.update_baseline:  # first lock creates it
             failures.append(f"no {BASELINE_PATH}")
     for msg in regressions:
         print(msg, file=sys.stderr)
