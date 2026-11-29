@@ -79,7 +79,7 @@ Measured on **AMD Ryzen 7 5800X (8C/16T)** + **NVIDIA GeForce RTX 5070 Ti** via 
 | **Pinned DMA + 2-Stream Async GPU Round-Trip** (`128 MiB`) | **27–31 GB/s** | Full H2D + RTX 5070 Ti compute + D2H overlapped across 2 streams |
 | **Self-Hosting `.lats` Object Emission** (`compiler.lats`, 61 funcs) | **~1.7 ms** | The self-hosted compiler writing its own `.o`, whole process wall time (median of 30) |
 
-`lattice bench` is a separate kernel timer: it runs `parallel` plans on threads it creates for every call, not on the persistent pool compiled programs use, so its multi-threaded figures do not predict theirs. It does not check results; use `lattice diff-test` for that.
+`lattice bench` is a separate kernel timer: it runs `parallel` plans on its own persistent pthread pool (condition-variable wake-up, threads reused across calls), not on the futex pool compiled programs use, so its multi-threaded figures do not predict theirs. It does not check results; use `lattice diff-test` for that.
 
 Reproduce locally:
 ```bash
