@@ -458,6 +458,14 @@ static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
     return idx;
 }
 
+/* Does the program define a function (not just call or declare one) named `name`? */
+static bool defines_function(const UComp *c, const char *name) {
+    for (int i = 0; i < c->func_count; i++) {
+        if (strcmp(c->funcs[i].name, name) == 0) return !c->funcs[i].is_extern;
+    }
+    return false;
+}
+
 static int find_const(const UComp *c, const char *name);
 static int find_global(const UComp *c, const char *name);
 
@@ -5361,6 +5369,11 @@ static void parse_fn(UComp *c) {
         u_errf(c, "'%s' is reserved and cannot name a function", name);
         return;
     }
+    /* The compiler's own symbols (plan workers, runtime entry points) use this prefix */
+    if (strncmp(name, "__lat_", 6) == 0) {
+        u_errf(c, "function names starting with '__lat_' are reserved for the compiler ('%s')", name);
+        return;
+    }
     expect_tok(c, UTOK_IDENT, "expected function name");
     expect_tok(c, UTOK_LPAREN, "expected '('");
 
@@ -6730,6 +6743,11 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         for (int i = 0; i < mod->plan_count; i++) {
             const LatPlan *pl = &mod->plans[i];
             const LatKernel *k = &mod->kernels[pl->kernel_idx];
+            if (defines_function(c, pl->name)) {
+                fprintf(stderr, "error: plan '%s' has the same name as a function\n", pl->name);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+                return false;
+            }
             LatLowered low;
             if (!lat_lower_plan(mod, pl->kernel_idx, i, &low)) {
                 fprintf(stderr, "error: failed to lower plan '%s'\n", pl->name);
