@@ -6118,10 +6118,17 @@ static const struct {
       "    uint32_t r32 = lat_cu_dim(\"gpu_linear_ce_f32\", rows), v32 = lat_cu_dim(\"gpu_linear_ce_f32\", vocab);\n"
       "    if (r32 == 0 || v32 == 0) return;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_linear_ce, \"lat_linear_ce_f32\");\n"
-      "    float sc;\n"
-      "    if (scale_bits == 0) { sc = 1.0f / (float)rows; }\n"
-      "    else { uint32_t sb = (uint32_t)scale_bits; __builtin_memcpy(&sc, &sb, 4); }\n"
-      "    void *args[5] = { &d_loss, &d_logits, &d_targets, &v32, &sc };\n"
+      "    float sc = 0.0f;\n"
+      "    uint64_t d_scale = 0;\n"
+      "    if (scale_bits == 0) {\n"
+      "        /* Mean over the rows that are not ignored, like PyTorch's reduction='mean'. The count depends\n"
+      "         * on device data, so a kernel computes 1/count into stream scratch read by the CE kernel. */\n"
+      "        void *mean_fn = lat_cuda_get_fn(k_ptx_linear_ce, \"lat_ce_mean_scale\");\n"
+      "        d_scale = lat_cu_scratch(LAT_CU_SCRATCH_CE_SCALE, 4);\n"
+      "        void *margs[4] = { &d_scale, &d_targets, &r32, &v32 };\n"
+      "        lat_cu_launch(\"cuLaunchKernel(ce_mean_scale)\", mean_fn, 1, 1, 256, 1, margs);\n"
+      "    } else { uint32_t sb = (uint32_t)scale_bits; __builtin_memcpy(&sc, &sb, 4); }\n"
+      "    void *args[6] = { &d_loss, &d_logits, &d_targets, &v32, &sc, &d_scale };\n"
       "    lat_cu_launch(\"cuLaunchKernel(linear_ce)\", fn, r32, 1, 256, 1, args);\n"
       "}\n" },
     { "gpu_rmsnorm_f32", GPU_MOD_RMSNORM,
@@ -6188,15 +6195,18 @@ static const struct {
       "    lat_cu_launch(\"cuLaunchKernel(add)\", fn, lat_cu_blocks(n32, 256), 1, 256, 1, args);\n"
       "}\n" },
     { "gpu_rmsnorm_bwd_f32", GPU_MOD_LLM_OPS,
+      "/* Deprecated: assumes the forward pass used eps = 1e-6; use gpu_rmsnorm_bwd_eps_f32 */\n"
       "void gpu_rmsnorm_bwd_f32(uint64_t dx, uint64_t dw, uint64_t dy, uint64_t in, uint64_t w, int64_t rows_cols) {\n"
-      "    lat_rmsnorm_bwd(k_ptx_llm_ops, dx, dw, dy, in, w, rows_cols, 1e-6f);\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_rmsnorm_bwd_f32\");\n"
+      "    lat_rmsnorm_bwd(fn, \"gpu_rmsnorm_bwd_f32\", dx, dw, dy, in, w, rows_cols, 1e-6f);\n"
       "}\n" },
     { "gpu_rmsnorm_bwd_eps_f32", GPU_MOD_LLM_OPS,
       "/* For a forward pass run with another eps: the backward pass must use the same one */\n"
       "void gpu_rmsnorm_bwd_eps_f32(uint64_t dx, uint64_t dw, uint64_t dy, uint64_t in, uint64_t w, int64_t rows_cols, int64_t eps_bits) {\n"
       "    uint32_t eb = (uint32_t)eps_bits;\n"
       "    float eps; __builtin_memcpy(&eps, &eb, 4);\n"
-      "    lat_rmsnorm_bwd(k_ptx_llm_ops, dx, dw, dy, in, w, rows_cols, eps);\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_rmsnorm_bwd_f32\");\n"
+      "    lat_rmsnorm_bwd(fn, \"gpu_rmsnorm_bwd_eps_f32\", dx, dw, dy, in, w, rows_cols, eps);\n"
       "}\n" },
     { "gpu_sgd_update_f32", GPU_MOD_LLM_OPS,
       "void gpu_sgd_update_f32(uint64_t w, uint64_t dw, int64_t lr_bits, int64_t n) {\n"
@@ -6220,17 +6230,21 @@ static const struct {
       "void gpu_emb_fwd_f32(uint64_t out, uint64_t w, uint64_t toks, int64_t m, int64_t d) {\n"
       "    uint32_t m32 = lat_cu_dim(\"gpu_emb_fwd_f32\", m), d32 = lat_cu_dim(\"gpu_emb_fwd_f32\", d);\n"
       "    if (m32 == 0 || d32 == 0) return;\n"
+      "    if ((uint64_t)m32 * d32 > 0xFFFFFFFFu) lat_cu_bad_args(\"gpu_emb_fwd_f32\", \"m * d must fit in 32 bits\");\n"
+      "    uint32_t n32 = m32 * d32;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_emb_fwd_f32\");\n"
       "    void *args[5] = { &out, &w, &toks, &m32, &d32 };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(emb_fwd)\", fn, lat_cu_blocks((uint64_t)m32 * d32, 256), 1, 256, 1, args);\n"
+      "    lat_cu_launch(\"cuLaunchKernel(emb_fwd)\", fn, lat_cu_blocks(n32, 256), 1, 256, 1, args);\n"
       "}\n" },
     { "gpu_emb_bwd_f32", GPU_MOD_LLM_OPS,
       "void gpu_emb_bwd_f32(uint64_t gw, uint64_t dy, uint64_t toks, int64_t m, int64_t d) {\n"
       "    uint32_t m32 = lat_cu_dim(\"gpu_emb_bwd_f32\", m), d32 = lat_cu_dim(\"gpu_emb_bwd_f32\", d);\n"
       "    if (m32 == 0 || d32 == 0) return;\n"
+      "    if ((uint64_t)m32 * d32 > 0xFFFFFFFFu) lat_cu_bad_args(\"gpu_emb_bwd_f32\", \"m * d must fit in 32 bits\");\n"
+      "    uint32_t n32 = m32 * d32;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_emb_bwd_f32\");\n"
       "    void *args[5] = { &gw, &dy, &toks, &m32, &d32 };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(emb_bwd)\", fn, lat_cu_blocks((uint64_t)m32 * d32, 256), 1, 256, 1, args);\n"
+      "    lat_cu_launch(\"cuLaunchKernel(emb_bwd)\", fn, lat_cu_blocks(n32, 256), 1, 256, 1, args);\n"
       "}\n" },
     { "gpu_axpby_f32", GPU_MOD_LLM_OPS,
       "void gpu_axpby_f32(uint64_t out, uint64_t a, uint64_t b, int64_t sa_bits, int64_t sb_bits, int64_t n) {\n"
@@ -6253,6 +6267,7 @@ static const struct {
       "    lat_cu_launch(\"cuLaunchKernel(scale)\", fn, lat_cu_blocks(n32, 256), 1, 256, 1, args);\n"
       "}\n" },
     { "gpu_sumsq_f32", GPU_MOD_LLM_OPS,
+      "/* Adds sum(x[i]^2) to out[0] (atomically, so zero out[0] first) */\n"
       "void gpu_sumsq_f32(uint64_t out, uint64_t x, int64_t n) {\n"
       "    uint32_t n32 = lat_cu_dim(\"gpu_sumsq_f32\", n);\n"
       "    if (n32 == 0) return;\n"
@@ -6277,63 +6292,69 @@ static const struct {
       "}\n" },
     { "gpu_qkv_prep_bf16", GPU_MOD_LLM_OPS,
       "void gpu_qkv_prep_bf16(uint64_t q, uint64_t k, uint64_t v, uint64_t qkv, uint64_t qnw, uint64_t knw, uint64_t cs, int64_t bs_nh_nkv) {\n"
-      "    uint32_t B = (uint32_t)(((uint64_t)bs_nh_nkv >> 44) & 0xFFFFFu);\n"
-      "    uint32_t S = (uint32_t)(((uint64_t)bs_nh_nkv >> 24) & 0xFFFFFu);\n"
-      "    uint32_t nh = (uint32_t)(((uint64_t)bs_nh_nkv >> 12) & 0xFFFu);\n"
-      "    uint32_t nkv = (uint32_t)((uint64_t)bs_nh_nkv & 0xFFFu);\n"
-      "    if (B == 0 || S == 0 || nh == 0 || nkv == 0) return;\n"
+      "    LatAttnDims d;\n"
+      "    if (!lat_attn_dims(\"gpu_qkv_prep_bf16\", bs_nh_nkv, &d)) return;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_qkv_prep_bf16\");\n"
-      "    void *args[10] = { &q, &k, &v, &qkv, &qnw, &knw, &cs, &S, &nh, &nkv };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(qkv_prep)\", fn, B * S, nh, 32, 1, args);\n"
+      "    void *args[10] = { &q, &k, &v, &qkv, &qnw, &knw, &cs, &d.S, &d.nh, &d.nkv };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(qkv_prep)\", fn, d.B * d.S, d.nh, 32, 1, args);\n"
       "}\n" },
     { "gpu_attn_tr_f32", GPU_MOD_LLM_OPS,
       "void gpu_attn_tr_f32(uint64_t out, uint64_t in, int64_t b_s, int64_t h_dir) {\n"
       "    uint32_t B = (uint32_t)((uint64_t)b_s >> 32), S = (uint32_t)b_s;\n"
       "    uint32_t H = (uint32_t)((uint64_t)h_dir >> 32), dir = (uint32_t)h_dir;\n"
+      "    if (dir > 1) lat_cu_bad_args(\"gpu_attn_tr_f32\", \"h_dir must be (H << 32) | dir with dir 0 ([B,H,S,64] -> [B,S,H,64]) or 1 (back)\");\n"
       "    uint64_t tot = (uint64_t)B * S * H * 64u;\n"
       "    if (tot == 0) return;\n"
+      "    if (tot > 0xFFFFFFFFu) lat_cu_bad_args(\"gpu_attn_tr_f32\", \"B * S * H * 64 must fit in 32 bits\");\n"
+      "    uint32_t tot32 = (uint32_t)tot;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_attn_tr_f32\");\n"
       "    void *args[6] = { &out, &in, &B, &S, &H, &dir };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(attn_tr)\", fn, lat_cu_blocks(tot, 256), 1, 256, 1, args);\n"
+      "    lat_cu_launch(\"cuLaunchKernel(attn_tr)\", fn, lat_cu_blocks(tot32, 256), 1, 256, 1, args);\n"
       "}\n" },
     { "gpu_flash_attn_bwd_bf16", GPU_MOD_LLM_OPS,
       "void gpu_flash_attn_bwd_bf16(uint64_t dq, uint64_t dk, uint64_t dv, uint64_t q, uint64_t k, uint64_t v, uint64_t o_do_ptr, int64_t bh_s) {\n"
-      "    static uint64_t s_lse = 0; static size_t s_lse_cap = 0;\n"
       "    uint32_t BH = (uint32_t)((uint64_t)bh_s >> 32), S = (uint32_t)bh_s;\n"
       "    if (BH == 0 || S == 0) return;\n"
-      "    size_t need = (size_t)BH * S * 12u;\n"
-      "    if (need > s_lse_cap) { lat_cuda_init(); if (s_lse) p_free(s_lse); LAT_CU_CHK(p_alloc(&s_lse, need), \"cuMemAlloc(fab_lse)\"); s_lse_cap = need; }\n"
+      "    /* The kernels index heads by grid y and form element offsets in 32 bits, so launch in slices of\n"
+      "     * at most 65535 heads whose (heads * S * 64) elements fit in u32 */\n"
+      "    uint64_t head_elems = (uint64_t)S * 64u;\n"
+      "    uint64_t fit = 0xFFFFFFFFu / head_elems;\n"
+      "    if (fit == 0) lat_cu_bad_args(\"gpu_flash_attn_bwd_bf16\", \"S * 64 must fit in 32 bits\");\n"
+      "    uint32_t max_heads = fit < LAT_CU_MAX_GRID_Y ? (uint32_t)fit : LAT_CU_MAX_GRID_Y;\n"
       "    uint64_t *od = (uint64_t *)(uintptr_t)o_do_ptr;\n"
-      "    uint64_t o = od[0], d_o = od[1];\n"
       "    void *fn1 = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_fab_dq_bf16\");\n"
-      "    void *a1[8] = { &dq, &s_lse, &q, &k, &v, &o, &d_o, &S };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(fab_dq)\", fn1, lat_cu_blocks(S, 4), BH, 128, 1, a1);\n"
       "    void *fn2 = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_fab_dkv_bf16\");\n"
-      "    void *a2[8] = { &dk, &dv, &s_lse, &q, &k, &v, &d_o, &S };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(fab_dkv)\", fn2, lat_cu_blocks(S, 4), BH, 128, 1, a2);\n"
+      "    /* (row max, 1 / row sum, D) per query row, passed from the dQ kernel to the dK/dV kernel */\n"
+      "    uint64_t lse = lat_cu_scratch(LAT_CU_SCRATCH_FAB_LSE, (size_t)(max_heads < BH ? max_heads : BH) * S * 12u);\n"
+      "    for (uint32_t h0 = 0; h0 < BH; ) {\n"
+      "        uint32_t nh = BH - h0 < max_heads ? BH - h0 : max_heads;\n"
+      "        uint64_t first = (uint64_t)h0 * head_elems;\n"
+      "        uint64_t q0 = q + first * 2, k0 = k + first * 2, v0 = v + first * 2;\n"
+      "        uint64_t o0 = od[0] + first * 4, do0 = od[1] + first * 4;\n"
+      "        uint64_t dq0 = dq + first * 4, dk0 = dk + first * 4, dv0 = dv + first * 4;\n"
+      "        void *a1[8] = { &dq0, &lse, &q0, &k0, &v0, &o0, &do0, &S };\n"
+      "        lat_cu_launch(\"cuLaunchKernel(fab_dq)\", fn1, lat_cu_blocks(S, 4), nh, 128, 1, a1);\n"
+      "        void *a2[8] = { &dk0, &dv0, &lse, &q0, &k0, &v0, &do0, &S };\n"
+      "        lat_cu_launch(\"cuLaunchKernel(fab_dkv)\", fn2, lat_cu_blocks(S, 4), nh, 128, 1, a2);\n"
+      "        h0 += nh;\n"
+      "    }\n"
       "}\n" },
     { "gpu_q_bwd_f32", GPU_MOD_LLM_OPS,
       "void gpu_q_bwd_f32(uint64_t dqkv, uint64_t gqnw, uint64_t dq, uint64_t qkv, uint64_t qnw, uint64_t cs, int64_t bs_nh_nkv) {\n"
-      "    uint32_t B = (uint32_t)(((uint64_t)bs_nh_nkv >> 44) & 0xFFFFFu);\n"
-      "    uint32_t S = (uint32_t)(((uint64_t)bs_nh_nkv >> 24) & 0xFFFFFu);\n"
-      "    uint32_t nh = (uint32_t)(((uint64_t)bs_nh_nkv >> 12) & 0xFFFu);\n"
-      "    uint32_t nkv = (uint32_t)((uint64_t)bs_nh_nkv & 0xFFFu);\n"
-      "    uint32_t qkv_dim = (nh + 2u * nkv) * 64u;\n"
-      "    if (B == 0 || S == 0 || nh == 0) return;\n"
+      "    LatAttnDims d;\n"
+      "    if (!lat_attn_dims(\"gpu_q_bwd_f32\", bs_nh_nkv, &d)) return;\n"
+      "    uint32_t qkv_dim = (d.nh + 2u * d.nkv) * 64u;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_q_bwd_f32\");\n"
-      "    void *args[9] = { &dqkv, &gqnw, &dq, &qkv, &qnw, &cs, &S, &nh, &qkv_dim };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(q_bwd)\", fn, B * S, nh, 32, 1, args);\n"
+      "    void *args[9] = { &dqkv, &gqnw, &dq, &qkv, &qnw, &cs, &d.S, &d.nh, &qkv_dim };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(q_bwd)\", fn, d.B * d.S, d.nh, 32, 1, args);\n"
       "}\n" },
     { "gpu_kv_bwd_f32", GPU_MOD_LLM_OPS,
       "void gpu_kv_bwd_f32(uint64_t dqkv, uint64_t gknw, uint64_t dk, uint64_t dv, uint64_t qkv, uint64_t knw, uint64_t cs, int64_t bs_nh_nkv) {\n"
-      "    uint32_t B = (uint32_t)(((uint64_t)bs_nh_nkv >> 44) & 0xFFFFFu);\n"
-      "    uint32_t S = (uint32_t)(((uint64_t)bs_nh_nkv >> 24) & 0xFFFFFu);\n"
-      "    uint32_t nh = (uint32_t)(((uint64_t)bs_nh_nkv >> 12) & 0xFFFu);\n"
-      "    uint32_t nkv = (uint32_t)((uint64_t)bs_nh_nkv & 0xFFFu);\n"
-      "    if (B == 0 || S == 0 || nh == 0 || nkv == 0) return;\n"
+      "    LatAttnDims d;\n"
+      "    if (!lat_attn_dims(\"gpu_kv_bwd_f32\", bs_nh_nkv, &d)) return;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_kv_bwd_f32\");\n"
-      "    void *args[10] = { &dqkv, &gknw, &dk, &dv, &qkv, &knw, &cs, &S, &nh, &nkv };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(kv_bwd)\", fn, B * S, nkv, 32, 1, args);\n"
+      "    void *args[10] = { &dqkv, &gknw, &dk, &dv, &qkv, &knw, &cs, &d.S, &d.nh, &d.nkv };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(kv_bwd)\", fn, d.B * d.S, d.nkv, 32, 1, args);\n"
       "}\n" },
     { "gpu_f32_to_fp8_rowwise", GPU_MOD_FP8_OPS,
       "void gpu_f32_to_fp8_rowwise(uint64_t dst, uint64_t scales, uint64_t src, int64_t rows, int64_t cols) {\n"
@@ -6423,19 +6444,14 @@ static const struct {
     { "gpu_relu2_bwd_fp8", GPU_MOD_FP8_OPS,
       "void gpu_relu2_bwd_fp8(uint64_t d_out_fp8, uint64_t d_out_fp8_t, uint64_t d_scale, uint64_t d_grad_out, uint64_t d_pre, int64_t rows, int64_t cols) {\n"
       "    uint32_t r32 = lat_cu_dim(\"gpu_relu2_bwd_fp8\", rows), c32 = lat_cu_dim(\"gpu_relu2_bwd_fp8\", cols);\n"
-      "    if (r32 == 0 || c32 == 0) return;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_relu2_bwd_fp8\");\n"
-      "    void *args[7] = { &d_out_fp8, &d_out_fp8_t, &d_scale, &d_grad_out, &d_pre, &r32, &c32 };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(relu2_bwd_fp8)\", fn, lat_cu_blocks(c32, 32), lat_cu_blocks(r32, 32), 32, 8, args);\n"
+      "    lat_fp8_dual(fn, \"cuLaunchKernel(relu2_bwd_fp8)\", d_out_fp8, d_out_fp8_t, d_scale, d_grad_out, d_pre, r32, c32);\n"
       "}\n" },
     { "gpu_f32_to_fp8_dual", GPU_MOD_FP8_OPS,
       "void gpu_f32_to_fp8_dual(uint64_t d_out_fp8, uint64_t d_out_fp8_t, uint64_t d_scale, uint64_t d_src, int64_t rows, int64_t cols) {\n"
       "    uint32_t r32 = lat_cu_dim(\"gpu_f32_to_fp8_dual\", rows), c32 = lat_cu_dim(\"gpu_f32_to_fp8_dual\", cols);\n"
-      "    if (r32 == 0 || c32 == 0) return;\n"
-      "    uint64_t zero_pre = 0;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_relu2_bwd_fp8\");\n"
-      "    void *args[7] = { &d_out_fp8, &d_out_fp8_t, &d_scale, &d_src, &zero_pre, &r32, &c32 };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(f32_to_fp8_dual)\", fn, lat_cu_blocks(c32, 32), lat_cu_blocks(r32, 32), 32, 8, args);\n"
+      "    lat_fp8_dual(fn, \"cuLaunchKernel(f32_to_fp8_dual)\", d_out_fp8, d_out_fp8_t, d_scale, d_src, 0, r32, c32);\n"
       "}\n" },
 };
 
@@ -6444,6 +6460,33 @@ static bool calls_extern(const UComp *c, const char *name) {
         if (c->funcs[i].is_extern && strcmp(c->funcs[i].name, name) == 0) return true;
     }
     return false;
+}
+
+/* Does the PTX module define `.entry name(`? */
+static bool ptx_defines_entry(const char *ptx, const char *name, size_t name_len) {
+    for (const char *p = strstr(ptx, ".entry "); p; p = strstr(p + 1, ".entry ")) {
+        const char *q = p + strlen(".entry ");
+        if (strncmp(q, name, name_len) == 0 && q[name_len] == '(') return true;
+    }
+    return false;
+}
+
+/*
+ * Every kernel a wrapper launches appears in its C source as a string literal "lat_..." (passed
+ * to lat_cuda_get_fn). Check each one against the generated module, so that a wrapper whose
+ * kernel is missing fails the build instead of dying with cuModuleGetFunction at run time.
+ */
+static bool gpu_wrapper_entries_exist(const char *op_name, const char *wrapper, const char *ptx) {
+    for (const char *p = strstr(wrapper, "\"lat_"); p; p = strstr(p + 1, "\"lat_")) {
+        const char *name = p + 1;
+        size_t len = strcspn(name, "\"");
+        if (!ptx_defines_entry(ptx, name, len)) {
+            fprintf(stderr, "internal error: built-in GPU op %s launches kernel '%.*s', which its PTX module does not define\n",
+                    op_name, (int)len, name);
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Write only the wrappers the program declares as extern (so it may define the other gpu_* names
@@ -6459,6 +6502,15 @@ static bool emit_gpu_llm_wrappers(const UComp *c, FILE *rf) {
                 if (!k_gpu_modules[m].emit_ptx(&ptx, &len)) {
                     fprintf(stderr, "error: failed to emit PTX for %s\n", k_gpu_ops[op].name);
                     return false;
+                }
+                /* Check all the module's wrappers, not only the ones used, so any program that uses
+                 * the module catches a stale wrapper */
+                for (size_t other = 0; other < sizeof(k_gpu_ops) / sizeof(k_gpu_ops[0]); other++) {
+                    if ((int)k_gpu_ops[other].module == m &&
+                        !gpu_wrapper_entries_exist(k_gpu_ops[other].name, k_gpu_ops[other].wrapper, ptx)) {
+                        free(ptx);
+                        return false;
+                    }
                 }
                 emit_c_str_literal(rf, k_gpu_modules[m].ptx_symbol, ptx);
                 free(ptx);
@@ -7323,16 +7375,78 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "static inline void lat_cu_launch(const char *what, void *fn, unsigned gx, unsigned gy, unsigned bx, unsigned by, void **args) {\n"
                         "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
                         "}\n"
+                        "/* Device scratch for wrapper temporaries, one buffer per (stream, slot). Work on one stream runs\n"
+                        " * in order, so the next call on that stream may reuse the buffer, but streams never share one.\n"
+                        " * Growing frees the old buffer, which a previously captured CUDA graph may still use. */\n"
+                        "enum { LAT_CU_SCRATCH_CE_SCALE, LAT_CU_SCRATCH_FAB_LSE };\n"
+                        "typedef struct { void *stream; int slot; uint64_t ptr; size_t cap; } LatCuScratch;\n"
+                        "static LatCuScratch *g_scratch;\n"
+                        "static int g_scratch_n, g_scratch_cap;\n"
+                        "static pthread_mutex_t g_scratch_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+                        "static uint64_t lat_cu_scratch(int slot, size_t bytes) {\n"
+                        "    lat_cuda_init();\n"
+                        "    pthread_mutex_lock(&g_scratch_mu);\n"
+                        "    LatCuScratch *e = NULL;\n"
+                        "    for (int i = 0; i < g_scratch_n && !e; i++) {\n"
+                        "        if (g_scratch[i].stream == g_cur_stream && g_scratch[i].slot == slot) e = &g_scratch[i];\n"
+                        "    }\n"
+                        "    if (!e) {\n"
+                        "        if (g_scratch_n >= g_scratch_cap) {\n"
+                        "            int nc = g_scratch_cap ? g_scratch_cap * 2 : 8;\n"
+                        "            LatCuScratch *tmp = (LatCuScratch *)realloc(g_scratch, (size_t)nc * sizeof(LatCuScratch));\n"
+                        "            if (!tmp) { fprintf(stderr, \"lattice gpu: OOM in scratch table\\n\"); exit(1); }\n"
+                        "            g_scratch = tmp; g_scratch_cap = nc;\n"
+                        "        }\n"
+                        "        e = &g_scratch[g_scratch_n++];\n"
+                        "        e->stream = g_cur_stream; e->slot = slot; e->ptr = 0; e->cap = 0;\n"
+                        "    }\n"
+                        "    if (bytes > e->cap) {\n"
+                        "        if (e->ptr) LAT_CU_CHK(p_free(e->ptr), \"cuMemFree(scratch)\");\n"
+                        "        LAT_CU_CHK(p_alloc(&e->ptr, bytes), \"cuMemAlloc(scratch)\");\n"
+                        "        e->cap = bytes;\n"
+                        "    }\n"
+                        "    uint64_t ptr = e->ptr;\n"
+                        "    pthread_mutex_unlock(&g_scratch_mu);\n"
+                        "    return ptr;\n"
+                        "}\n"
+                        "/* bs_nh_nkv = (B << 44) | (S << 24) | (nh << 12) | nkv for the attention ops (head dim 64).\n"
+                        " * Returns 0 for an empty shape. The kernels form element offsets in 32 bits. */\n"
+                        "typedef struct { uint32_t B, S, nh, nkv; } LatAttnDims;\n"
+                        "static inline int lat_attn_dims(const char *op, int64_t bs_nh_nkv, LatAttnDims *d) {\n"
+                        "    uint64_t p = (uint64_t)bs_nh_nkv;\n"
+                        "    d->B = (uint32_t)((p >> 44) & 0xFFFFFu); d->S = (uint32_t)((p >> 24) & 0xFFFFFu);\n"
+                        "    d->nh = (uint32_t)((p >> 12) & 0xFFFu); d->nkv = (uint32_t)(p & 0xFFFu);\n"
+                        "    if (d->B == 0 || d->S == 0 || d->nh == 0) return 0;\n"
+                        "    if (d->nkv == 0 || d->nh % d->nkv != 0) lat_cu_bad_args(op, \"nh must be a multiple of nkv (bs_nh_nkv = B << 44 | S << 24 | nh << 12 | nkv)\");\n"
+                        "    if ((uint64_t)d->B * d->S * d->nh * 64u > 0xFFFFFFFFu) lat_cu_bad_args(op, \"B * S * nh * 64 must fit in 32 bits\");\n"
+                        "    return 1;\n"
+                        "}\n"
                         "/* CUDA limits gridDim.y to 65535, so wrappers that index by grid y launch in slices */\n"
                         "#define LAT_CU_MAX_GRID_Y 65535u\n"
-                        "static inline void lat_rmsnorm_bwd(const char *ptx, uint64_t dx, uint64_t dw, uint64_t dy, uint64_t in, uint64_t w,\n"
+                        "/* The helpers below take the kernel the wrapper looked up, so that every wrapper names the\n"
+                        " * entry points it launches (the compiler checks those names against the PTX module) */\n"
+                        "static inline void lat_rmsnorm_bwd(void *fn, const char *op, uint64_t dx, uint64_t dw, uint64_t dy, uint64_t in, uint64_t w,\n"
                         "                                   int64_t rows_cols, float eps) {\n"
                         "    uint32_t r32 = (uint32_t)((uint64_t)rows_cols >> 32), c32 = (uint32_t)rows_cols;\n"
                         "    if (c32 == 0) return;\n"
-                        "    if (r32 == 0) lat_cu_bad_args(\"gpu_rmsnorm_bwd_f32\", \"rows_cols must be (rows << 32) | cols\");\n"
-                        "    void *fn = lat_cuda_get_fn(ptx, \"lat_rmsnorm_bwd_f32\");\n"
+                        "    if (r32 == 0) lat_cu_bad_args(op, \"rows_cols must be (rows << 32) | cols\");\n"
                         "    void *args[7] = { &dx, &dw, &dy, &in, &w, &c32, &eps };\n"
                         "    lat_cu_launch(\"cuLaunchKernel(rmsnorm_bwd)\", fn, r32, 1, 256, 1, args);\n"
+                        "}\n"
+                        "/* lat_relu2_bwd_fp8 quantises src (times ReLU^2' of pre when pre != 0) to fp8 [rows, cols] and\n"
+                        " * its transpose [cols, rows]. Grid y covers 32 rows per block, so larger inputs go in row slices. */\n"
+                        "static inline void lat_fp8_dual(void *fn, const char *what, uint64_t out, uint64_t out_t, uint64_t scale, uint64_t src,\n"
+                        "                                uint64_t pre, uint32_t r32, uint32_t c32) {\n"
+                        "    if (r32 == 0 || c32 == 0) return;\n"
+                        "    for (uint32_t r0 = 0; r0 < r32; ) {\n"
+                        "        uint32_t nr = r32 - r0 < LAT_CU_MAX_GRID_Y * 32u ? r32 - r0 : LAT_CU_MAX_GRID_Y * 32u;\n"
+                        "        uint64_t first = (uint64_t)r0 * c32;\n"
+                        "        uint64_t o = out ? out + first : 0, ot = out_t ? out_t + r0 : 0;\n"
+                        "        uint64_t s = src + first * 4, p = pre ? pre + first * 4 : 0;\n"
+                        "        void *args[8] = { &o, &ot, &scale, &s, &p, &nr, &c32, &r32 }; /* r32 = row stride of out_t */\n"
+                        "        lat_cu_launch(what, fn, lat_cu_blocks(c32, 32), lat_cu_blocks(nr, 32), 32, 8, args);\n"
+                        "        r0 += nr;\n"
+                        "    }\n"
                         "}\n";
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
                     if (!emit_gpu_llm_wrappers(c, rf)) ok = false;
