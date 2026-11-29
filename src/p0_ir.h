@@ -96,6 +96,13 @@ typedef enum {
     P0_VI64_ASHR_IMM,  /* dst(ymm) = i64x4 ashr(src0, imm) */
     P0_VI64_LSHR_IMM,  /* dst(ymm) = vpsrlq(src0, imm) */
     P0_VI64_SHL_IMM,   /* dst(ymm) = vpsllq(src0, imm) */
+    P0_VI64_ROR_IMM,   /* dst(ymm) = i64x4 ror(src0, imm) */
+    P0_VI64_PERMQ,     /* dst(ymm) = vpermq(src0, imm8) */
+    P0_VI64_PSHUFB,    /* dst(ymm) = vpshufb(src0, src1) */
+    P0_VI64_ROR_MASK,  /* dst(ymm) = byte-rotate shuffle mask for imm (16 or 24) */
+    P0_VI64_PACK2,     /* dst(xmm) = [src0(gp), src1(gp)] via vmovq + vpinsrq */
+    P0_VI64_PACK2_IDX, /* dst(xmm) = [*(u64*)(src0+src1*8), *(u64*)(src0+src2*8)] via mem vmovq + vpinsrq */
+    P0_VI64_COMBINE2,  /* dst(ymm) = [src0(xmm), src1(xmm)] via vinserti128 */
     P0_VI64_PMULUDQ,   /* dst(ymm) = vpmuludq(src0, src1) */
     P0_VI64_CMPGT,     /* dst(ymm) = vpcmpgtq(src0, src1) */
     P0_VI64_BLENDV,    /* dst(ymm) = vpblendvb(src2, src1, mask=src0) */
@@ -201,6 +208,8 @@ typedef struct {
     P0Func **funcs;
     int      func_count;
     int      func_cap;
+    const uint8_t *rodata;
+    size_t         rodata_len;
 } P0Module;
 
 /* Reloc callback for emitter so p0_x64.c stays decoupled from UComp internals */

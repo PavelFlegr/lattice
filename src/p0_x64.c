@@ -308,14 +308,29 @@ void p0_regalloc(P0Func *fn) {
                 if (in->src2 >= 0) has_f32[in->src2] = true;
                 if (in->dst >= 0) has_f32[in->dst] = true;
                 break;
+            case P0_VI64_PACK2:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->src1 >= 0) non_f32[in->src1] = true;
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                break;
+            case P0_VI64_PACK2_IDX:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->src1 >= 0) non_f32[in->src1] = true;
+                if (in->src2 >= 0) non_f32[in->src2] = true;
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                break;
             case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
             case P0_VI64_AND: case P0_VI64_OR: case P0_VI64_XOR:
-            case P0_VI64_PMULUDQ: case P0_VI64_CMPGT:
+            case P0_VI64_COMBINE2: case P0_VI64_PSHUFB: case P0_VI64_PMULUDQ: case P0_VI64_CMPGT:
                 if (in->dst >= 0) has_f32[in->dst] = true;
                 if (in->src0 >= 0) has_f32[in->src0] = true;
                 if (in->src1 >= 0) has_f32[in->src1] = true;
                 break;
+            case P0_VI64_ROR_MASK:
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                break;
             case P0_VI64_ASHR_IMM: case P0_VI64_LSHR_IMM: case P0_VI64_SHL_IMM:
+            case P0_VI64_ROR_IMM: case P0_VI64_PERMQ:
                 if (in->dst >= 0) has_f32[in->dst] = true;
                 if (in->src0 >= 0) has_f32[in->src0] = true;
                 break;
@@ -964,7 +979,17 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 bool dx = vreg_is_xmm(fn, in->dst);
                 bool sx = vreg_is_xmm(fn, in->src0);
                 if (dx && sx) {
-                    emovss_rr(t, vreg_xmm(fn, in->dst), vreg_xmm(fn, in->src0));
+                    int yd = vreg_xmm(fn, in->dst), ys = vreg_xmm(fn, in->src0);
+                    if (yd != ys) {
+                        if (used_avx2) {
+                            /* vmovdqa yd, ys (256-bit, preserves full ymm/xmm register) */
+                            evex3(t, yd >> 3, 0, ys >> 3, 1, 0, 0, 1, 1);
+                            eb(t, 0x6F);
+                            eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (ys & 7)));
+                        } else {
+                            emovss_rr(t, yd, ys);
+                        }
+                    }
                 } else if (dx) {
                     int g = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                     emovd_xr(t, vreg_xmm(fn, in->dst), g);
@@ -1611,6 +1636,123 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 eb(t, 0x73);
                 eb(t, (uint8_t)(0xC0 | (reg_ext << 3) | (y0 & 7)));
                 eb(t, (uint8_t)(in->imm & 63));
+                break;
+            }
+
+            case P0_VI64_ROR_IMM: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                uint8_t sh = (uint8_t)(in->imm & 63);
+                if (sh == 32) {
+                    /* vpshufd yd, y0, 0xB1 (1-cycle 32-bit swap within each 64-bit lane!) */
+                    evex3(t, yd >> 3, 0, y0 >> 3, 1, 0, 0, 1, 1);
+                    eb(t, 0x70);
+                    eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y0 & 7)));
+                    eb(t, 0xB1);
+                } else if (sh == 63) {
+                    /* vpsrlq ymm0, y0, 63; vpaddq yd, y0, y0 (runs in parallel on ALU port!); vpor yd, yd, ymm0 */
+                    evex3(t, 0, 0, y0 >> 3, 1, 0, 0, 1, 1);
+                    eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y0 & 7))); eb(t, 63);
+                    evex3(t, yd >> 3, 0, y0 >> 3, 1, 0, y0, 1, 1);
+                    eb(t, 0xD4); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y0 & 7)));
+                    evex3(t, yd >> 3, 0, 0, 1, 0, yd, 1, 1);
+                    eb(t, 0xEB); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0));
+                } else if (sh > 0) {
+                    /* vpsrlq ymm0, y0, sh; vpsllq yd, y0, 64-sh; vpor yd, yd, ymm0 */
+                    evex3(t, 0, 0, y0 >> 3, 1, 0, 0, 1, 1);
+                    eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y0 & 7))); eb(t, sh);
+                    evex3(t, 0, 0, y0 >> 3, 1, 0, yd, 1, 1);
+                    eb(t, 0x73); eb(t, (uint8_t)(0xF0 | (y0 & 7))); eb(t, (uint8_t)(64 - sh));
+                    evex3(t, yd >> 3, 0, 0, 1, 0, yd, 1, 1);
+                    eb(t, 0xEB); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0));
+                }
+                break;
+            }
+
+            case P0_VI64_PSHUFB: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vpshufb yd, y0, y1 */
+                evex3(t, yd >> 3, 0, y1 >> 3, 2, 0, y0, 1, 1);
+                eb(t, 0x00);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                break;
+            }
+
+            case P0_VI64_ROR_MASK: {
+                used_avx2 = true;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                uint64_t lo = (in->imm == 16) ? 0x0100070605040302ULL : 0x0201000706050403ULL;
+                uint64_t hi = lo + 0x0808080808080808ULL;
+                emov_ri64(t, G_RAX, lo);
+                emov_ri64(t, G_RCX, hi);
+                /* vmovq xd, rax; vpinsrq xd, xd, rcx, 1; vinserti128 yd, yd, xd, 1 */
+                evex3(t, yd >> 3, 0, 0, 1, 1, 0, 0, 1);
+                eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | G_RAX));
+                evex3(t, yd >> 3, 0, 0, 3, 1, yd, 0, 1);
+                eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | G_RCX)); eb(t, 1);
+                evex3(t, yd >> 3, 0, yd >> 3, 3, 0, yd, 1, 1);
+                eb(t, 0x38); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (yd & 7))); eb(t, 1);
+                break;
+            }
+
+            case P0_VI64_PERMQ: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vpermq yd, y0, imm8 */
+                evex3(t, yd >> 3, 0, y0 >> 3, 3, 1, 0, 1, 1);
+                eb(t, 0x00);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y0 & 7)));
+                eb(t, (uint8_t)(in->imm & 0xFF));
+                break;
+            }
+
+            case P0_VI64_PACK2: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vmovq xd, s0; vpinsrq xd, xd, s1, 1 */
+                evex3(t, yd >> 3, 0, s0 >> 3, 1, 1, 0, 0, 1);
+                eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (s0 & 7)));
+                evex3(t, yd >> 3, 0, s1 >> 3, 3, 1, yd, 0, 1);
+                eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (s1 & 7))); eb(t, 1);
+                break;
+            }
+
+            case P0_VI64_PACK2_IDX: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                if (s0 == G_RCX) { emov_rr(t, G_RAX, G_RCX); s0 = G_RAX; }
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vmovq xd, [s0 + s1*8] */
+                evex3(t, yd >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 0, 2);
+                eb(t, 0x7E);
+                emodrm_sib_disp(t, yd, s0, s1, 3, (int32_t)in->imm);
+                /* vpinsrq xd, xd, [s0 + s2*8], 1 */
+                int s2 = load_vreg(t, fn, callee_cnt, in->src2, G_RCX);
+                evex3(t, yd >> 3, s2 >> 3, s0 >> 3, 3, 1, yd, 0, 1);
+                eb(t, 0x22);
+                emodrm_sib_disp(t, yd, s0, s2, 3, (int32_t)in->imm);
+                eb(t, 1);
+                break;
+            }
+
+            case P0_VI64_COMBINE2: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vinserti128 yd, y0, x1, 1 */
+                evex3(t, yd >> 3, 0, y1 >> 3, 3, 0, y0, 1, 1);
+                eb(t, 0x38);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                eb(t, 1);
                 break;
             }
 

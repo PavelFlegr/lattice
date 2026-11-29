@@ -5915,6 +5915,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         tgt.line_ctx = c;
         tgt.add_line = p0_line_cb;
         tgt.return_thunk = c->return_thunk;
+        c->p0_mod.rodata = c->rodata;
+        c->p0_mod.rodata_len = c->rodata_len;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);
