@@ -40,6 +40,7 @@ typedef enum {
     P0_LSHR,        /* dst = src0 >>> src1 (unsigned) */
     P0_ADD_IMM,     /* dst = src0 + imm32 */
     P0_SUB_IMM,     /* dst = src0 - imm32 */
+    P0_MUL_IMM,     /* dst = src0 * imm32 */
     P0_AND_IMM,     /* dst = src0 & imm32 */
     P0_OR_IMM,      /* dst = src0 | imm32 */
     P0_XOR_IMM,     /* dst = src0 ^ imm32 */

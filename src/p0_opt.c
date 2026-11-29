@@ -83,7 +83,7 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
         case P0_AND: case P0_OR: case P0_XOR:
         case P0_SHL: case P0_ASHR: case P0_LSHR:
-        case P0_ADD_IMM: case P0_SUB_IMM: case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM:
+        case P0_ADD_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM:
         case P0_SHL_IMM: case P0_ASHR_IMM: case P0_LSHR_IMM:
         case P0_ROL32: case P0_ROR32: case P0_ROL64: case P0_ROR64:
         case P0_NEG: case P0_NOT: case P0_NOT32: case P0_LNOT: case P0_SELECT:
@@ -456,6 +456,7 @@ static bool p0_pass_constfold(P0Func *fn) {
                 case P0_LNOT:     res = !v0; break;
                 case P0_ADD_IMM:  res = (int64_t)((uint64_t)v0 + (uint64_t)in->imm); break;
                 case P0_SUB_IMM:  res = (int64_t)((uint64_t)v0 - (uint64_t)in->imm); break;
+                case P0_MUL_IMM:  res = (int64_t)((uint64_t)v0 * (uint64_t)in->imm); break;
                 case P0_AND_IMM:  res = v0 & in->imm; break;
                 case P0_OR_IMM:   res = v0 | in->imm; break;
                 case P0_XOR_IMM:  res = v0 ^ in->imm; break;
@@ -492,6 +493,7 @@ static bool p0_pass_constfold(P0Func *fn) {
                 if (v1 == 0) { in->op = P0_CONST; in->src0 = -1; in->src1 = -1; in->imm = 0; changed = true; }
                 else if (v1 == 1) { in->op = P0_MOV; in->src1 = -1; changed = true; }
                 else if (is_pow2_i64(v1, &sh)) { in->op = P0_SHL_IMM; in->src1 = -1; in->imm = sh; changed = true; }
+                else { in->op = P0_MUL_IMM; in->src1 = -1; in->imm = v1; changed = true; }
             } else if (in->op == P0_AND) {
                 if (v1 == 0) { in->op = P0_CONST; in->src0 = -1; in->src1 = -1; in->imm = 0; }
                 else if (v1 == -1) { in->op = P0_MOV; in->src1 = -1; }
@@ -521,10 +523,17 @@ static bool p0_pass_constfold(P0Func *fn) {
                 in->op = P0_CBR_CMP_IMM; in->src1 = -1; in->imm = v1; changed = true;
             }
         } else if (k0 && fits_i32(v0) &&
-                   (in->op == P0_ADD || in->op == P0_AND || in->op == P0_OR || in->op == P0_XOR)) {
+                   (in->op == P0_ADD || in->op == P0_MUL || in->op == P0_AND || in->op == P0_OR || in->op == P0_XOR)) {
+            int sh = 0;
             int32_t other = in->src1;
             in->src0 = other; in->src1 = -1; in->imm = v0;
             if (in->op == P0_ADD) in->op = (v0 == 0) ? P0_MOV : P0_ADD_IMM;
+            else if (in->op == P0_MUL) {
+                if (v0 == 0) { in->op = P0_CONST; in->src0 = -1; in->imm = 0; }
+                else if (v0 == 1) { in->op = P0_MOV; }
+                else if (is_pow2_i64(v0, &sh)) { in->op = P0_SHL_IMM; in->imm = sh; }
+                else { in->op = P0_MUL_IMM; }
+            }
             else if (in->op == P0_AND) in->op = (v0 == -1) ? P0_MOV : P0_AND_IMM;
             else if (in->op == P0_OR) in->op = (v0 == 0) ? P0_MOV : P0_OR_IMM;
             else if (in->op == P0_XOR) in->op = (v0 == 0) ? P0_MOV : P0_XOR_IMM;
@@ -2108,7 +2117,7 @@ static bool p0_cse_eligible(P0Op op) {
     switch (op) {
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
         case P0_AND: case P0_OR: case P0_XOR: case P0_SHL: case P0_LSHR: case P0_ASHR:
-        case P0_ADD_IMM: case P0_SUB_IMM: case P0_SHL_IMM: case P0_LSHR_IMM: case P0_ASHR_IMM:
+        case P0_ADD_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SHL_IMM: case P0_LSHR_IMM: case P0_ASHR_IMM:
         case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM: case P0_LEA_FRAME:
         case P0_LOAD8: case P0_LOAD16: case P0_LOAD32: case P0_LOAD64: case P0_LOAD_IDX:
             return true;

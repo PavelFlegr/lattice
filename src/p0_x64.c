@@ -1101,13 +1101,35 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 break;
             }
 
+            case P0_MUL_IMM: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                /* 3-address imul d, s0, imm8/imm32 */
+                erex(t, 1, d >> 3, 0, s0 >> 3);
+                if (in->imm >= -128 && in->imm <= 127) {
+                    eb(t, 0x6B);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s0 & 7)));
+                    eb(t, (uint8_t)(int8_t)in->imm);
+                } else {
+                    eb(t, 0x69);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s0 & 7)));
+                    e32(t, (uint32_t)(int32_t)in->imm);
+                }
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
             case P0_SUB_IMM:
             case P0_AND_IMM:
             case P0_OR_IMM:
             case P0_XOR_IMM: {
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int d = dst_reg(fn, in->dst, G_RAX);
-                if (in->op == P0_AND_IMM && in->imm == 0xFFFFFFFFLL) {
+                if (in->op == P0_SUB_IMM && d != s0 && in->imm >= -2147483647LL && in->imm <= 2147483647LL) {
+                    /* 3-address lea d, [s0 - imm32] */
+                    erex(t, 1, d >> 3, 0, s0 >> 3); eb(t, 0x8D);
+                    emodrm_base_disp(t, d, s0, (int32_t)(-in->imm));
+                } else if (in->op == P0_AND_IMM && in->imm == 0xFFFFFFFFLL) {
                     /* Zero-extend 32 -> 64 in 2 bytes via mov d32, s0_32 */
                     erex(t, 0, s0 >> 3, 0, d >> 3);
                     eb(t, 0x89);
