@@ -5044,6 +5044,38 @@ static void p0_pass_rotate_loops(P0Func *fn) {
         }
         if (hdr_refs != 1) continue;
 
+        /* Check for 2-guard loop header: hdr: CBR c1 -> exit; CBR c2 -> exit; body; BR hdr; exit: */
+        int cond2 = p0_next_live(fn, cond);
+        bool two_guard = (cond2 >= 0 && cond2 < i &&
+                          (fn->insts[cond2].op == P0_CBR_CMP || fn->insts[cond2].op == P0_CBR_CMP_IMM) &&
+                          p0_cbr_label(fn->insts[cond2].aux) == exit_lbl);
+        if (two_guard) {
+            /* Rotate 2-guard loop: move hdr after cond2; replace BR hdr with [c1 -> exit; invert(c2) -> hdr] */
+            P0Inst c1 = *ci;
+            P0Inst c2 = fn->insts[cond2];
+            P0Inst lbl_inst = fn->insts[hdr];
+            fn->insts[hdr] = c1;
+            fn->insts[cond] = c2;
+            fn->insts[cond2] = lbl_inst;
+            lbl_pos[hdr_lbl] = cond2;
+            P0Inst back2 = c2;
+            back2.aux = p0_cbr_aux(p0_invert_cc(p0_cbr_cc(c2.aux)), hdr_lbl);
+            /* Insert c1 before back2 at index i */
+            if (fn->inst_count + 1 >= fn->inst_cap) {
+                fn->inst_cap = fn->inst_cap ? fn->inst_cap * 2 : 128;
+                fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+            }
+            memmove(&fn->insts[i + 2], &fn->insts[i + 1], (size_t)(fn->inst_count - (i + 1)) * sizeof(P0Inst));
+            fn->inst_count++;
+            fn->insts[i] = c1;
+            fn->insts[i + 1] = back2;
+            /* Refresh lbl_pos after shift */
+            free(lbl_pos);
+            lbl_pos = p0_label_positions(fn);
+            i++;
+            continue;
+        }
+
         P0CmpOp back_cc = p0_invert_cc(p0_cbr_cc(ci->aux));
         P0Inst back_cond = *ci;
         back_cond.aux = p0_cbr_aux(back_cc, hdr_lbl);

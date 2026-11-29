@@ -232,6 +232,8 @@ typedef struct {
     bool   *vreg_is_local;/* true for mutable locals (cannot be blindly copy-propagated across stores/loops) */
     int     spill_count;
     uint16_t used_callee_mask; /* bitmask of callee-saved regs (RBX, R12..R15) used */
+    uint16_t clobber_mask;     /* IPRA: bitmask of caller-saved GPRs actually clobbered by this func */
+    bool     has_regalloc;     /* true once p0_regalloc has completed */
 } P0Func;
 
 typedef struct {
@@ -276,7 +278,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn);
 void p0_optimize_func(P0Module *mod, P0Func *fn);
 
 /* Global linear-scan register allocation & x86-64 emission (p0_x64.c) */
-void p0_regalloc(P0Func *fn);
+void p0_regalloc(const P0Module *mod, P0Func *fn);
 bool p0_emit_x64(P0Func *fn, P0EmitTarget *tgt, size_t *out_off, size_t *out_size);
 
 #endif /* LATTICE_P0_IR_H */

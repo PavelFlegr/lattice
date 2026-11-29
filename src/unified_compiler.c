@@ -5810,13 +5810,19 @@ static const struct {
       "}\n" },
     { "gpu_flash_attn_bwd_bf16", GPU_MOD_LLM_OPS,
       "void gpu_flash_attn_bwd_bf16(uint64_t dq, uint64_t dk, uint64_t dv, uint64_t q, uint64_t k, uint64_t v, uint64_t o_do_ptr, int64_t bh_s) {\n"
+      "    static uint64_t s_lse = 0; static size_t s_lse_cap = 0;\n"
       "    uint32_t BH = (uint32_t)((uint64_t)bh_s >> 32), S = (uint32_t)bh_s;\n"
       "    if (BH == 0 || S == 0) return;\n"
+      "    size_t need = (size_t)BH * S * 12u;\n"
+      "    if (need > s_lse_cap) { lat_cuda_init(); if (s_lse) p_free(s_lse); LAT_CU_CHK(p_alloc(&s_lse, need), \"cuMemAlloc(fab_lse)\"); s_lse_cap = need; }\n"
       "    uint64_t *od = (uint64_t *)(uintptr_t)o_do_ptr;\n"
       "    uint64_t o = od[0], d_o = od[1];\n"
-      "    void *fn = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_flash_attn_bwd_bf16\");\n"
-      "    void *args[9] = { &dq, &dk, &dv, &q, &k, &v, &o, &d_o, &S };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(flash_attn_bwd)\", fn, lat_cu_blocks(S, 4), BH, 128, 1, args);\n"
+      "    void *fn1 = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_fab_dq_bf16\");\n"
+      "    void *a1[8] = { &dq, &s_lse, &q, &k, &v, &o, &d_o, &S };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(fab_dq)\", fn1, lat_cu_blocks(S, 4), BH, 128, 1, a1);\n"
+      "    void *fn2 = lat_cuda_get_fn(k_ptx_llm_ops, \"lat_fab_dkv_bf16\");\n"
+      "    void *a2[8] = { &dk, &dv, &s_lse, &q, &k, &v, &d_o, &S };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(fab_dkv)\", fn2, lat_cu_blocks(S, 4), BH, 128, 1, a2);\n"
       "}\n" },
     { "gpu_q_bwd_f32", GPU_MOD_LLM_OPS,
       "void gpu_q_bwd_f32(uint64_t dqkv, uint64_t gqnw, uint64_t dq, uint64_t qkv, uint64_t qnw, uint64_t cs, int64_t bs_nh_nkv) {\n"
@@ -6051,7 +6057,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);
-            p0_regalloc(fn);
+            p0_regalloc(&c->p0_mod, fn);
             size_t foff = 0, fsz = 0;
             p0_emit_x64(fn, &tgt, &foff, &fsz);
             c->funcs[fn->fidx].offset = foff;

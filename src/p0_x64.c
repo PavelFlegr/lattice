@@ -27,11 +27,12 @@ static bool is_callee_saved(int r) {
  * ============================================================================ */
 
 typedef struct {
-    int32_t vreg;
-    int     start;
-    int     end;
-    int64_t weight;
-    bool    crosses_call;
+    int32_t  vreg;
+    int      start;
+    int      end;
+    int64_t  weight;
+    bool     crosses_call;
+    uint16_t clobber_mask;
 } LiveInt;
 
 static int cmp_live_start(const void *a, const void *b) {
@@ -60,7 +61,7 @@ static void extend_param_live_ranges(const P0Func *fn, int *st, int *en, int nv)
     }
 }
 
-void p0_regalloc(P0Func *fn) {
+void p0_regalloc(const P0Module *mod, P0Func *fn) {
     int nv = fn->vreg_count;
     free(fn->vreg_reg);
     free(fn->vreg_spill);
@@ -194,7 +195,7 @@ void p0_regalloc(P0Func *fn) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         int d = loop_depth[i] > 3 ? 3 : loop_depth[i];
-        int64_t w = (int64_t)1 << (d * 3); /* 1, 8, 64, 512 */
+        int64_t w = (int64_t)1 << (d * 2); /* 1, 4, 16, 64 */
         if (in->dst >= 0 && in->dst < nv) vweight[in->dst] += w;
         if (in->src0 >= 0 && in->src0 < nv) vweight[in->src0] += w;
         if (in->src1 >= 0 && in->src1 < nv) vweight[in->src1] += w;
@@ -208,11 +209,26 @@ void p0_regalloc(P0Func *fn) {
     free(loop_depth);
     free(lbl_pos);
 
-    /* Collect call positions */
+    /* Collect call positions and IPRA clobber masks */
+    const uint16_t ALL_CALLER_MASK = (uint16_t)((1u << G_RAX) | (1u << G_RCX) | (1u << G_RDX) |
+        (1u << G_RSI) | (1u << G_RDI) | (1u << G_R8) | (1u << G_R9) | (1u << G_R10) | (1u << G_R11));
     int *call_pos = (int *)malloc((size_t)(fn->inst_count + 1) * sizeof(int));
+    uint16_t *call_clobber = (uint16_t *)malloc((size_t)(fn->inst_count + 1) * sizeof(uint16_t));
     int call_cnt = 0;
     for (int i = 0; i < fn->inst_count; i++) {
-        if (!fn->insts[i].dead && fn->insts[i].op == P0_CALL) call_pos[call_cnt++] = i;
+        const P0Inst *in = &fn->insts[i];
+        if (!in->dead && in->op == P0_CALL) {
+            call_pos[call_cnt] = i;
+            const P0Func *cal = mod ? p0_mod_find(mod, in->aux) : NULL;
+            if (cal && cal->has_regalloc && !cal->has_calls) {
+                uint16_t cm = cal->clobber_mask;
+                for (int a = 0; a < (int)in->imm && a < 6; a++) cm |= (uint16_t)(1u << SYSV_ARGS[a]);
+                call_clobber[call_cnt] = cm;
+            } else {
+                call_clobber[call_cnt] = ALL_CALLER_MASK;
+            }
+            call_cnt++;
+        }
     }
 
     LiveInt *ivs = (LiveInt *)malloc((size_t)nv * sizeof(LiveInt));
@@ -220,20 +236,26 @@ void p0_regalloc(P0Func *fn) {
     for (int v = 0; v < nv; v++) {
         if (st[v] < 0) continue;
         bool xcall = false;
+        uint16_t cmask = 0;
         for (int c = 0; c < call_cnt; c++) {
-            if (st[v] < call_pos[c] && en[v] > call_pos[c]) { xcall = true; break; }
+            if (st[v] < call_pos[c] && en[v] > call_pos[c]) {
+                xcall = true;
+                cmask |= call_clobber[c];
+            }
         }
         ivs[iv_cnt].vreg = v;
         ivs[iv_cnt].start = st[v];
         ivs[iv_cnt].end = en[v];
         ivs[iv_cnt].weight = vweight[v];
         ivs[iv_cnt].crosses_call = xcall;
+        ivs[iv_cnt].clobber_mask = cmask;
         iv_cnt++;
     }
     free(vweight);
     free(st);
     free(en);
     free(call_pos);
+    free(call_clobber);
 
     /* Identify pure-f32 vregs that never cross a P0_CALL and allocate them to xmm2..xmm15 (encoded as 18..31) */
     bool *has_f32 = (bool *)calloc((size_t)nv, sizeof(bool));
@@ -440,64 +462,88 @@ void p0_regalloc(P0Func *fn) {
     }
     if (xiv_cnt > 0) {
         qsort(xivs, (size_t)xiv_cnt, sizeof(LiveInt), cmp_live_start);
-        LiveInt xact[16];
-        int xact_cnt = 0;
-        bool xused[16];
-        memset(xused, 0, sizeof(xused));
-        for (int i = 0; i < xiv_cnt; i++) {
-            LiveInt cur = xivs[i];
-            int w = 0;
-            for (int a = 0; a < xact_cnt; a++) {
-                if (xact[a].end <= cur.start) {
-                    int xr = fn->vreg_reg[xact[a].vreg] - 16;
-                    if (xr >= 0 && xr < 16) xused[xr] = false;
-                } else {
-                    xact[w++] = xact[a];
-                }
+        /* Try 15 XMM regs (xmm1..xmm15) first; keep it if zero XMM spills and no op needs xmm1 scratch */
+        bool need_xmm1_scratch = false;
+        for (int i = 0; i < fn->inst_count; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead) continue;
+            if (in->op == P0_F32_NEG || in->op == P0_VI64_MUL || in->op == P0_VI64_ASHR_IMM) {
+                need_xmm1_scratch = true; break;
             }
-            xact_cnt = w;
-            int chosen = -1;
-            if (cur.start >= 0 && cur.start < fn->inst_count) {
-                const P0Inst *di = &fn->insts[cur.start];
-                if (di->dst == cur.vreg && di->src0 >= 0 && di->src0 < nv) {
-                    int hr = fn->vreg_reg[di->src0];
-                    if (hr >= 18 && hr < 32 && !xused[hr - 16]) chosen = hr - 16;
-                }
+            if ((in->op == P0_F32_ADD || in->op == P0_F32_SUB || in->op == P0_F32_MUL ||
+                 in->op == P0_F32_DIV || in->op == P0_F32_MIN || in->op == P0_F32_MAX ||
+                 in->op == P0_F32_LT  || in->op == P0_F32_GT  || in->op == P0_CBR_F32 ||
+                 in->op == P0_VF32X2_PACK) &&
+                in->src1 >= 0 && !is_xmm_class[in->src1]) {
+                need_xmm1_scratch = true; break;
             }
-            if (chosen < 0) {
-                for (int xr = 2; xr < 16; xr++) {
-                    if (!xused[xr]) { chosen = xr; break; }
-                }
-            }
-            if (chosen >= 0) {
-                fn->vreg_reg[cur.vreg] = 16 + chosen;
-                xused[chosen] = true;
-                xact[xact_cnt++] = cur;
-            } else {
-                /* Evict active XMM interval with lowest weight (or <=2x weight if much longer-lived) */
-                int victim = -1;
+        }
+        int x_min_start = need_xmm1_scratch ? 2 : 1;
+        for (int xatt = 0; xatt < 2; xatt++) {
+            int xmin = (xatt == 0) ? x_min_start : 2;
+            if (xatt == 0 && xmin == 2) continue;
+            for (int i = 0; i < xiv_cnt; i++) { fn->vreg_reg[xivs[i].vreg] = -1; fn->vreg_spill[xivs[i].vreg] = 0; }
+            fn->spill_count = 0;
+            LiveInt xact[16];
+            int xact_cnt = 0;
+            bool xused[16];
+            memset(xused, 0, sizeof(xused));
+            for (int i = 0; i < xiv_cnt; i++) {
+                LiveInt cur = xivs[i];
+                int w = 0;
                 for (int a = 0; a < xact_cnt; a++) {
-                    bool better = (xact[a].weight < cur.weight) ||
-                                  (xact[a].weight == cur.weight && xact[a].end > cur.end) ||
-                                  (xact[a].weight <= 64 && xact[a].weight <= cur.weight * 2 && xact[a].end > cur.end + 32);
-                    if (better) {
-                        if (victim < 0 || xact[a].weight < xact[victim].weight ||
-                            (xact[a].weight == xact[victim].weight && xact[a].end > xact[victim].end)) {
-                            victim = a;
-                        }
+                    if (xact[a].end <= cur.start) {
+                        int xr = fn->vreg_reg[xact[a].vreg] - 16;
+                        if (xr >= 0 && xr < 16) xused[xr] = false;
+                    } else {
+                        xact[w++] = xact[a];
                     }
                 }
-                if (victim >= 0) {
-                    int xr = fn->vreg_reg[xact[victim].vreg];
-                    fn->vreg_reg[xact[victim].vreg] = -2;
-                    fn->vreg_spill[xact[victim].vreg] = ++fn->spill_count;
-                    fn->vreg_reg[cur.vreg] = xr;
-                    xact[victim] = cur;
+                xact_cnt = w;
+                int chosen = -1;
+                if (cur.start >= 0 && cur.start < fn->inst_count) {
+                    const P0Inst *di = &fn->insts[cur.start];
+                    if (di->dst == cur.vreg && di->src0 >= 0 && di->src0 < nv) {
+                        int hr = fn->vreg_reg[di->src0];
+                        if (hr >= 16 + xmin && hr < 32 && !xused[hr - 16]) chosen = hr - 16;
+                    }
+                }
+                if (chosen < 0) {
+                    for (int xr = xmin; xr < 16; xr++) {
+                        if (!xused[xr]) { chosen = xr; break; }
+                    }
+                }
+                if (chosen >= 0) {
+                    fn->vreg_reg[cur.vreg] = 16 + chosen;
+                    xused[chosen] = true;
+                    xact[xact_cnt++] = cur;
                 } else {
-                    fn->vreg_reg[cur.vreg] = -2;
-                    fn->vreg_spill[cur.vreg] = ++fn->spill_count;
+                    /* Evict active XMM interval with lowest weight (or <=2x weight if much longer-lived) */
+                    int victim = -1;
+                    for (int a = 0; a < xact_cnt; a++) {
+                        bool better = (xact[a].weight < cur.weight) ||
+                                      (xact[a].weight == cur.weight && xact[a].end > cur.end) ||
+                                      (xact[a].weight <= 64 && xact[a].weight <= cur.weight * 2 && xact[a].end > cur.end + 32);
+                        if (better) {
+                            if (victim < 0 || xact[a].weight < xact[victim].weight ||
+                                (xact[a].weight == xact[victim].weight && xact[a].end > xact[victim].end)) {
+                                victim = a;
+                            }
+                        }
+                    }
+                    if (victim >= 0) {
+                        int xr = fn->vreg_reg[xact[victim].vreg];
+                        fn->vreg_reg[xact[victim].vreg] = -2;
+                        fn->vreg_spill[xact[victim].vreg] = ++fn->spill_count;
+                        fn->vreg_reg[cur.vreg] = xr;
+                        xact[victim] = cur;
+                    } else {
+                        fn->vreg_reg[cur.vreg] = -2;
+                        fn->vreg_spill[cur.vreg] = ++fn->spill_count;
+                    }
                 }
             }
+            if (xatt == 0 && fn->spill_count == 0) break;
         }
     }
     int xmm_spills = fn->spill_count;
@@ -562,20 +608,24 @@ void p0_regalloc(P0Func *fn) {
         }
         act_cnt = w;
 
+        /* Leaf functions allocate ABI arg regs (RDI, RSI) first so R8..R11 stay unclobbered for IPRA! */
+        static const int LEAF_CALLER_REGS[8] = { G_RDI, G_RSI, G_R8, G_R9, G_R10, G_R11, G_RDX, G_RCX };
+        const int *cregs = fn->has_calls ? CALLER_REGS : LEAF_CALLER_REGS;
         /* Two-address register hint: if cur is defined by OP(src0, ...) and src0's register is now free, reuse it! */
         int chosen = -1;
         if (cur.start >= 0 && cur.start < fn->inst_count) {
             const P0Inst *di = &fn->insts[cur.start];
             if (di->dst == cur.vreg && di->src0 >= 0 && di->src0 < nv) {
                 int hr = fn->vreg_reg[di->src0];
-                if (hr >= 0 && hr < 16 && !reg_used[hr] && (!cur.crosses_call || is_callee_saved(hr))) {
+                if (hr >= 0 && hr < 16 && !reg_used[hr] && !(cur.clobber_mask & (1u << hr))) {
                     chosen = hr;
                 }
             }
         }
-        if (chosen < 0 && !cur.crosses_call) {
+        if (chosen < 0) {
             for (int k = 0; k < n_caller; k++) {
-                if (!reg_used[CALLER_REGS[k]]) { chosen = CALLER_REGS[k]; break; }
+                int r = cregs[k];
+                if (!reg_used[r] && !(cur.clobber_mask & (1u << r))) { chosen = r; break; }
             }
         }
         if (chosen < 0) {
@@ -594,7 +644,7 @@ void p0_regalloc(P0Func *fn) {
             int victim = -1;
             for (int a = 0; a < act_cnt; a++) {
                 int ar = fn->vreg_reg[active[a].vreg];
-                if (cur.crosses_call && !is_callee_saved(ar)) continue;
+                if (cur.clobber_mask & (1u << ar)) continue;
                 bool better = (active[a].weight < cur.weight) ||
                               (active[a].weight == cur.weight && active[a].end > cur.end) ||
                               (active[a].weight <= 64 && active[a].weight <= cur.weight * 2 && active[a].end > cur.end + 32);
@@ -621,6 +671,20 @@ void p0_regalloc(P0Func *fn) {
         /* Keep the 13-reg G_RCX allocation ONLY if it achieved zero GP spills (so G_RCX scratch is never needed) */
         if (try_rcx && fn->spill_count == xmm_spills) break;
     }
+
+    /* Record IPRA clobber mask for leaf functions */
+    if (!fn->has_calls) {
+        uint16_t cm = (uint16_t)((1u << G_RAX) | (1u << G_RCX) | (1u << G_RDX));
+        for (int p = 0; p < fn->param_count && p < 6; p++) cm |= (uint16_t)(1u << SYSV_ARGS[p]);
+        for (int v = 0; v < nv; v++) {
+            int r = fn->vreg_reg[v];
+            if (r >= 0 && r < 16 && !is_callee_saved(r)) cm |= (uint16_t)(1u << r);
+        }
+        fn->clobber_mask = cm;
+    } else {
+        fn->clobber_mask = ALL_CALLER_MASK;
+    }
+    fn->has_regalloc = true;
 
     free(is_xmm_class);
     free(ivs);
@@ -1065,11 +1129,13 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
     bool last_was_ret = false;
     bool used_avx2 = false;
     int rax_vreg = -1;
+    int last_cmp_s0 = -1, last_cmp_s1 = -1;
 
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead || in->op == P0_NOP || in->op == P0_PARAM) continue;
         last_was_ret = false;
+        if (in->op != P0_CBR_CMP) { last_cmp_s0 = -1; last_cmp_s1 = -1; }
         /* Labels emit no bytes; the instruction after them carries the row */
         if (in->op != P0_LABEL) note_src_pos(t, &last_pos, in->src_line, in->src_file);
         if (in->op != P0_CONST && in->op != P0_MOV && in->op != P0_ADD && in->op != P0_SUB &&
@@ -1152,6 +1218,21 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             }
 
             case P0_ADD: {
+                if (in->dst >= 0 && fn->vreg_reg[in->dst] < 0) {
+                    int reg_op = -1;
+                    if (in->src0 == in->dst && in->src1 >= 0 && fn->vreg_reg[in->src1] >= 0 && fn->vreg_reg[in->src1] < 16)
+                        reg_op = fn->vreg_reg[in->src1];
+                    else if (in->src1 == in->dst && in->src0 >= 0 && fn->vreg_reg[in->src0] >= 0 && fn->vreg_reg[in->src0] < 16)
+                        reg_op = fn->vreg_reg[in->src0];
+                    if (reg_op >= 0) {
+                        /* add [rbp + off], reg_op (1-inst RMW, preserves rax_vreg!) */
+                        erex(t, 1, reg_op >> 3, 0, 0);
+                        eb(t, 0x01);
+                        emodrm_base_disp(t, reg_op, G_RBP, spill_off(callee_cnt, fn->vreg_spill[in->dst]));
+                        if (rax_vreg == in->dst) rax_vreg = -1;
+                        break;
+                    }
+                }
                 int d = dst_reg(fn, in->dst, G_RAX);
                 int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                 if (fn->vreg_reg[in->src1] < 0) {
@@ -1412,6 +1493,21 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             }
 
             case P0_ADD_IMM: {
+                if (in->dst >= 0 && in->src0 == in->dst && fn->vreg_reg[in->dst] < 0) {
+                    int32_t off = spill_off(callee_cnt, fn->vreg_spill[in->dst]);
+                    erex(t, 1, 0, 0, 0);
+                    if (in->imm >= -128 && in->imm <= 127) {
+                        eb(t, 0x83);
+                        emodrm_base_disp(t, 0, G_RBP, off);
+                        eb(t, (uint8_t)(int8_t)in->imm);
+                    } else {
+                        eb(t, 0x81);
+                        emodrm_base_disp(t, 0, G_RBP, off);
+                        e32(t, (uint32_t)(int32_t)in->imm);
+                    }
+                    if (rax_vreg == in->dst) rax_vreg = -1;
+                    break;
+                }
                 int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                 int d = dst_reg(fn, in->dst, G_RAX);
                 if (d == s0) {
@@ -2476,12 +2572,19 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
 
             case P0_CBR_CMP:
             case P0_CBR_CMP_IMM: {
-                int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                 if (in->op == P0_CBR_CMP) {
-                    int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                    erex(t, 1, s1 >> 3, 0, s0 >> 3); eb(t, 0x39);
-                    eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (s0 & 7)));
+                    bool same_cmp = (in->src0 >= 0 && in->src1 >= 0 &&
+                                     in->src0 == last_cmp_s0 && in->src1 == last_cmp_s1 &&
+                                     fn->vreg_reg[in->src0] >= 0 && fn->vreg_reg[in->src1] >= 0);
+                    if (!same_cmp) {
+                        int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
+                        int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                        erex(t, 1, s1 >> 3, 0, s0 >> 3); eb(t, 0x39);
+                        eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (s0 & 7)));
+                        last_cmp_s0 = in->src0; last_cmp_s1 = in->src1;
+                    }
                 } else {
+                    int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                     emit_alu_imm(t, 7, s0, (int32_t)in->imm);
                 }
                 eb(t, 0x0F); eb(t, cc_to_jcc(p0_cbr_cc(in->aux)));
