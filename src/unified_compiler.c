@@ -5786,6 +5786,7 @@ static bool parse_file_into(UComp *c, const char *path) {
             expect_tok(c, UTOK_IDENT, "expected enum name");
             expect_tok(c, UTOK_LBRACE, "expected '{'");
             int64_t next_val = 0;
+            bool next_overflows = false; /* the previous member was INT64_MAX */
             while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
                 char ename[64];
                 copy_str64(ename, c->cur.text);
@@ -5798,9 +5799,13 @@ static bool parse_file_into(UComp *c, const char *path) {
                     next_val = apply_literal_sign(c->cur.ival, neg);
                     is_hex = c->cur.is_hex;
                     expect_tok(c, UTOK_INT, "expected enum integer value");
+                } else if (next_overflows) {
+                    u_errf(c, "enum member '%s' would be past the largest i64 value", ename);
+                    break;
                 }
                 add_const_entry(c, ename, next_val, is_hex);
-                next_val++;
+                next_overflows = (next_val == INT64_MAX);
+                if (!next_overflows) next_val++;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);
             }
             expect_tok(c, UTOK_RBRACE, "expected '}'");
