@@ -834,12 +834,12 @@ static bool p0_pass_constfold(P0Func *fn) {
              in->op == P0_LOAD_IDX || in->op == P0_STORE_IDX) &&
             in->src0 >= 0) {
             int dpos = (def_idx[in->src0] >= 0) ? def_idx[in->src0] : gdef[in->src0];
-            if (dpos >= 0 && dpos < i) {
-                P0Inst *di = &fn->insts[dpos];
+            P0Inst *di = (dpos >= 0 && dpos < i) ? &fn->insts[dpos] : NULL;
+            if (di && di->op == P0_ADD_IMM && di->src0 >= 0 && fits_i32(in->imm + di->imm)) {
                 bool base_ok = (dpos == def_idx[in->src0])
                     ? (!fn->vreg_is_local[di->src0] || def_idx[di->src0] < dpos)
                     : (!fn->vreg_is_local[di->src0] && gdef[di->src0] >= 0 && gdef[di->src0] < dpos);
-                if (di->op == P0_ADD_IMM && di->src0 >= 0 && fits_i32(in->imm + di->imm) && base_ok) {
+                if (base_ok) {
                     in->src0 = di->src0;
                     in->imm += di->imm;
                     changed = true;
