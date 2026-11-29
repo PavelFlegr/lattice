@@ -84,6 +84,25 @@ const char *lat_reduce_name(LatReduceOp op) {
     return "unknown";
 }
 
+static bool op_is_spirv_only(LatOp op) {
+    switch (op) {
+        case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST:
+        case LAT_OP_SAMPLE2D_CH: case LAT_OP_SAMPLE2D_SHAD: case LAT_OP_DISCARD:
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT:
+        case LAT_OP_EXP: case LAT_OP_POW:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int lat_find_spirv_only_inst(const LatLowered *low) {
+    for (int i = 0; i < low->inst_count; i++) {
+        if (!low->insts[i].dead && op_is_spirv_only(low->insts[i].op)) return i;
+    }
+    return -1;
+}
+
 static bool target_is_cpu(LatTarget t) {
     return t == LAT_TARGET_CPU_X64 || t == LAT_TARGET_CPU_ARM64 ||
            t == LAT_TARGET_MACOS_ARM64 || t == LAT_TARGET_MACOS_X64;

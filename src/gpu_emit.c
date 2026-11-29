@@ -656,6 +656,16 @@ static int gpu_count_extra_outputs(const LatModule *mod, const LatKernel *k) {
     return n;
 }
 
+/* Sema already rejects these kernels for non-SPIR-V plans; this keeps a backend from silently
+ * emitting nothing for an op it doesn't implement if a kernel gets here anyway. */
+static bool gpu_has_spirv_only_ops(const LatLowered *low, const char *backend) {
+    int i = lat_find_spirv_only_inst(low);
+    if (i < 0) return false;
+    fprintf(stderr, "%s backend error: kernel '%s' uses '%s', which only SPIR-V targets support\n",
+            backend, low->mod->kernels[low->kernel_idx].name, lat_op_name(low->insts[i].op));
+    return true;
+}
+
 /* Shared vertex/fragment restrictions so SPIR-V and the text emitters accept the same kernels */
 static bool gpu_check_graphics_stage(const LatModule *mod, const LatKernel *k, const LatLowered *low,
                                      bool is_fragment, const char *backend) {
@@ -1334,6 +1344,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
     const LatKernel *k = &mod->kernels[low->kernel_idx];
     const LatPlan *pl = &mod->plans[low->plan_idx];
 
+    if (gpu_has_spirv_only_ops(low, "ptx")) return false;
     if (k->is_2d) {
         fprintf(stderr, "ptx backend error: 2D stencil offsets are not supported on PTX target\n");
         return false;
@@ -4924,6 +4935,7 @@ bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *o
                      (pl->target == LAT_TARGET_WGSL_FRAG || pl->target == LAT_TARGET_GLSL_FRAG ||
                       pl->target == LAT_TARGET_MSL_FRAG  || pl->target == LAT_TARGET_HLSL_FRAG) ? ST_FRAG : ST_COMP);
 
+    if (gpu_has_spirv_only_ops(low, "shader")) return false;
     if (k->reduce_param_count > 0) {
         fprintf(stderr, "shader backend error: reductions are not supported on GPU shader targets\n");
         return false;

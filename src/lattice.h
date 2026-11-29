@@ -326,6 +326,10 @@ bool lat_verify_and_hash(LatModule *mod);
 bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLowered *out);
 const char *lat_op_name(LatOp op);
 const char *lat_reduce_name(LatReduceOp op);
+/* Index of the first live instruction only the SPIR-V backend implements (ubo / push_constant
+ * loads, texture samples, discard, sin/cos/floor/fract/exp/pow), or -1. The other backends
+ * refuse such kernels rather than emit nothing for those ops. */
+int lat_find_spirv_only_inst(const LatLowered *low);
 /* f32 range a saturating store + reload of the field type can produce (i32: [-2^31, 2^31]) */
 void lat_field_type_range(LatScalarType t, float *lo, float *hi);
 int lat_find_table(const LatModule *mod, const char *name);

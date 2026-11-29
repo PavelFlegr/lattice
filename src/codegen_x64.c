@@ -2075,6 +2075,13 @@ static size_t emit_nontemporal_alignment_check(CodeBuf *cb, const LatLowered *lo
 }
 
 bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from_r8) {
+    int gpu_only = lat_find_spirv_only_inst(low);
+    if (gpu_only >= 0) {
+        /* emit_single_inst has no code for these; sema rejects them for CPU plans */
+        fprintf(stderr, "x64 backend error: kernel '%s' uses '%s', which only SPIR-V targets support\n",
+                low->mod->kernels[low->kernel_idx].name, lat_op_name(low->insts[gpu_only].op));
+        return false;
+    }
     if (low->mod->plans[low->plan_idx].block_size > 0) {
         return lat_compile_x64_block(low, out);
     }

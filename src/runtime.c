@@ -139,19 +139,21 @@ static void eval_reference_with_magnitude(const LatModule *mod, int kernel_idx,
                 case LAT_OP_SQRT:        vals[i] = sqrtf(vals[in->arg0]); break;
                 case LAT_OP_FMA:         vals[i] = fmaf(vals[in->arg0], vals[in->arg1], vals[in->arg2]); break;
                 case LAT_OP_ROUND_SAT:   vals[i] = round_saturate_to_field_type(vals[in->arg0], (LatScalarType)in->arg1); break;
+                case LAT_OP_SIN:         vals[i] = sinf(vals[in->arg0]); break;
+                case LAT_OP_COS:         vals[i] = cosf(vals[in->arg0]); break;
+                case LAT_OP_FLOOR:       vals[i] = floorf(vals[in->arg0]); break;
+                case LAT_OP_FRACT:       vals[i] = vals[in->arg0] - floorf(vals[in->arg0]); break;
+                case LAT_OP_EXP:         vals[i] = expf(vals[in->arg0]); break;
+                case LAT_OP_POW:         vals[i] = powf(vals[in->arg0], vals[in->arg1]); break;
                 case LAT_OP_STORE_FIELD:
-                case LAT_OP_EMIT_REDUCE:
+                case LAT_OP_EMIT_REDUCE: break;
+                /* No host-side value: kernels using these only build for SPIR-V, and the CPU
+                 * backends refuse them, so diff-test never gets this far with one */
                 case LAT_OP_LOAD_UBO:
                 case LAT_OP_LOAD_PUSH_CONST:
                 case LAT_OP_SAMPLE2D_CH:
                 case LAT_OP_SAMPLE2D_SHAD:
-                case LAT_OP_DISCARD:
-                case LAT_OP_SIN:
-                case LAT_OP_COS:
-                case LAT_OP_FLOOR:
-                case LAT_OP_FRACT:
-                case LAT_OP_EXP:
-                case LAT_OP_POW: break;
+                case LAT_OP_DISCARD:     vals[i] = NAN; break;
             }
         }
         bool active = (k->where_inst >= 0) ? masks[k->where_inst] : true;

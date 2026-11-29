@@ -1196,6 +1196,53 @@ static int32_t forwarded_value(Parser *p, LatKernel *k, ForwardState *fw, int tp
 }
 
 /*
+ * Copies one stage instruction that is not a field load/store, scalar load or reduction into the
+ * fused kernel. Each operand is translated by what it is: SSA operands through `imap` (stage inst
+ * -> fused inst), parameter indices through `arg_map` (stage param -> pipeline param), and
+ * immediates (compare op, field index, field type, sample channel) unchanged. Every op is listed
+ * so a new one fails loudly here instead of being remapped as if its operands were instructions.
+ */
+static int32_t fuse_value_inst(Parser *p, LatKernel *k, const LatInst *in, const int32_t *imap,
+                               const int *arg_map, int line) {
+    int32_t fused = -1;
+    switch (in->op) {
+        case LAT_OP_CONST_F32:
+            return emit_inst(p, k, LAT_OP_CONST_F32, 0, 0, 0, in->imm_f32, line);
+        case LAT_OP_LOAD_UBO:
+        case LAT_OP_LOAD_PUSH_CONST:
+            return emit_inst(p, k, in->op, arg_map[in->arg0], in->arg1, 0, 0.0f, line);
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
+        case LAT_OP_DISCARD:
+            return emit_inst(p, k, in->op, imap[in->arg0], 0, 0, 0.0f, line);
+        case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
+        case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_POW:
+        case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
+            return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
+        case LAT_OP_FMA:
+            return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
+        case LAT_OP_CMP: /* arg2 is the compare op */
+            return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);
+        case LAT_OP_ROUND_SAT:
+            /* Only present when the stage is itself a pipeline; arg1 is a field type, not a value */
+            return emit_inst(p, k, in->op, imap[in->arg0], in->arg1, 0, 0.0f, line);
+        case LAT_OP_SAMPLE2D_CH: /* arg2 = channel, off_x = sampler param */
+            fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);
+            if (fused >= 0) k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
+            return fused;
+        case LAT_OP_SAMPLE2D_SHAD: /* arg2 = dref value, off_x = sampler param */
+            fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
+            if (fused >= 0) k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
+            return fused;
+        case LAT_OP_LOAD_FIELD: case LAT_OP_STORE_FIELD:
+        case LAT_OP_LOAD_SCALAR: case LAT_OP_EMIT_REDUCE:
+            break; /* fused by the caller, which tracks store-to-load forwarding */
+    }
+    lat_add_diag(p->mod, line, 1, "internal error: pipeline fusion cannot copy op '%s'", lat_op_name(in->op));
+    return -1;
+}
+
+/*
  * Multi-Stage Kernel Fusion: `pipeline name(params...) { stage1(...) stage2(...) }`
  * Fuses all stage kernels into ONE single LatKernel with automatic Store-to-Load
  * forwarding (intermediates stay in YMM/GPU registers; dead intermediate stores vanish!).
@@ -1268,7 +1315,9 @@ static bool parse_pipeline(Parser *p) {
                              sname, a + 1, actual->name);
                 return false;
             }
-            if (actual->kind == LAT_PARAM_TABLE && actual->table_idx != formal->table_idx) {
+            bool has_table_type = actual->kind == LAT_PARAM_TABLE || actual->kind == LAT_PARAM_UBO ||
+                                  actual->kind == LAT_PARAM_PUSH_CONST;
+            if (has_table_type && actual->table_idx != formal->table_idx) {
                 lat_add_diag(p->mod, line, 1, "stage '%s' arg %d ('%s') table type mismatch",
                              sname, a + 1, actual->name);
                 return false;
@@ -1353,23 +1402,15 @@ static bool parse_pipeline(Parser *p) {
                 int rslot = (rp_idx >= 0) ? k->params[rp_idx].reduce_slot : in->arg0;
                 k->emitted_reduce_mask |= (1u << rslot);
                 imap[i] = emit_inst(p, k, LAT_OP_EMIT_REDUCE, rslot, in->arg1, imap[in->arg2], 0.0f, line);
-            } else if (in->op == LAT_OP_CONST_F32) {
-                imap[i] = emit_inst(p, k, LAT_OP_CONST_F32, 0, 0, 0, in->imm_f32, line);
-            } else if (in->op == LAT_OP_NEG || in->op == LAT_OP_ABS || in->op == LAT_OP_SQRT) {
-                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], 0, 0, 0.0f, line);
-            } else if (in->op == LAT_OP_FMA) {
-                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
-            } else if (in->op == LAT_OP_CMP) {
-                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);
-            } else if (in->op == LAT_OP_ROUND_SAT) {
-                /* Only present when the stage is itself a pipeline; arg1 is a field type, not a value */
-                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], in->arg1, 0, 0.0f, line);
             } else {
-                imap[i] = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
+                imap[i] = fuse_value_inst(p, k, in, imap, arg_map, line);
             }
             if (imap[i] < 0) return false;
         }
         publish_stage_stores(p, k, &fw, pending, pending_count);
+        /* The target checks in sema read these, so the fused kernel must inherit them */
+        k->has_discard = k->has_discard || sk->has_discard;
+        k->has_spirv_math = k->has_spirv_math || sk->has_spirv_math;
         if (sk->where_inst >= 0) {
             int32_t w = imap[sk->where_inst];
             if (k->where_inst < 0) k->where_inst = w;
