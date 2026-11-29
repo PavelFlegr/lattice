@@ -316,6 +316,13 @@ fn skip_ws(st) {
     return 0
 }
 
+fn hex_digit_value(d) {
+    if d >= '0' && d <= '9' { return d - '0' }
+    if d >= 'a' && d <= 'f' { return d - 'a' + 10 }
+    if d >= 'A' && d <= 'F' { return d - 'A' + 10 }
+    return 0 - 1
+}
+
 fn read_escape(st) {
     let src = load64(st + ST_SRC)
     let pos = load64(st + ST_POS)
@@ -327,11 +334,36 @@ fn read_escape(st) {
     if ch == 'n' { return '\n' }
     if ch == 't' { return '\t' }
     if ch == 'r' { return '\r' }
-    if ch == '0' { return 0 }
     if ch == '\\' { return '\\' }
     if ch == '\'' { return '\'' }
     if ch == '"' { return '"' }
-    return ch
+    # \xHH and octal \o..\ooo (so \0 is NUL), as in stage0; anything else is an error
+    if ch == 'x' {
+        let hi = hex_digit_value(load8(src + pos + 1))
+        let lo = 0 - 1
+        if hi >= 0 { lo = hex_digit_value(load8(src + pos + 2)) }
+        if lo < 0 {
+            fail(st, "\\x escape needs two hex digits")
+            return 0
+        }
+        store64(st + ST_POS, pos + 3)
+        return hi * 16 + lo
+    }
+    if ch >= '0' && ch <= '7' {
+        let val = ch - '0'
+        let p = pos + 1
+        let ndigits = 1
+        while ndigits < 3 && load8(src + p) >= '0' && load8(src + p) <= '7' {
+            val = val * 8 + (load8(src + p) - '0')
+            p = p + 1
+            ndigits = ndigits + 1
+        }
+        store64(st + ST_POS, p)
+        if val > 255 { fail(st, "octal escape is larger than \\377") }
+        return val
+    }
+    fail(st, "unknown escape sequence")
+    return 0
 }
 
 fn next_tok(st) {
@@ -368,22 +400,29 @@ fn next_tok(st) {
 
     if is_digit(ch) {
         let val = 0
+        # Literals past 2^64-1 are errors rather than wrapping (2^63.. are bit patterns)
         if ch == '0' && (load8(src + pos + 1) == 'x' || load8(src + pos + 1) == 'X') {
             pos = pos + 2
+            let digits = 0
             while is_xdigit(load8(src + pos)) {
-                let d = load8(src + pos)
-                let v = 0
-                if d >= '0' && d <= '9' { v = d - '0' }
-                else if d >= 'a' && d <= 'f' { v = d - 'a' + 10 }
-                else { v = d - 'A' + 10 }
+                let v = hex_digit_value(load8(src + pos))
                 val = (val << 4) | v
+                if digits > 0 || v != 0 { digits = digits + 1 }
                 pos = pos + 1
             }
+            if digits > 16 { fail(st, "hex integer literal does not fit in 64 bits") }
         } else {
+            let overflow = 0
             while is_digit(load8(src + pos)) {
-                val = val * 10 + (load8(src + pos) - '0')
+                let d = load8(src + pos) - '0'
+                # val is unsigned; 2^64-1 = 1844674407370955161 * 10 + 5
+                if val < 0 || val > 1844674407370955161 || (val == 1844674407370955161 && d > 5) {
+                    overflow = 1
+                }
+                val = val * 10 + d
                 pos = pos + 1
             }
+            if overflow { fail(st, "integer literal does not fit in 64 bits") }
         }
         store64(st + ST_POS, pos)
         store64(st + ST_TOK_IVAL, val)

@@ -874,17 +874,43 @@ static void skip_ws(UComp *c) {
     }
 }
 
+static int hex_digit_value(char d) {
+    if (d >= '0' && d <= '9') return d - '0';
+    if (d >= 'a' && d <= 'f') return d - 'a' + 10;
+    if (d >= 'A' && d <= 'F') return d - 'A' + 10;
+    return -1;
+}
+
+/* After a backslash: \n \t \r \\ \' \", \xHH (two hex digits) and octal \o, \oo, \ooo
+ * (so \0 is NUL). Anything else is an error rather than standing for itself. */
 static char read_escape(UComp *c) {
     if (!c->src[c->pos]) { u_lex_err(c, "unterminated escape sequence"); return '\0'; }
     char ch = c->src[c->pos++];
     if (ch == 'n') return '\n';
     if (ch == 't') return '\t';
     if (ch == 'r') return '\r';
-    if (ch == '0') return '\0';
     if (ch == '\\') return '\\';
     if (ch == '\'') return '\'';
     if (ch == '"') return '"';
-    return ch;
+    if (ch == 'x') {
+        int hi = hex_digit_value(c->src[c->pos]);
+        int lo = (hi >= 0) ? hex_digit_value(c->src[c->pos + 1]) : -1;
+        if (lo < 0) { u_lex_err(c, "\\x escape needs two hex digits"); return '\0'; }
+        c->pos += 2;
+        return (char)(hi * 16 + lo);
+    }
+    if (ch >= '0' && ch <= '7') {
+        int val = ch - '0';
+        for (int i = 0; i < 2 && c->src[c->pos] >= '0' && c->src[c->pos] <= '7'; i++) {
+            val = val * 8 + (c->src[c->pos++] - '0');
+        }
+        if (val > 255) { u_lex_err(c, "octal escape is larger than \\377"); return '\0'; }
+        return (char)val;
+    }
+    char msg[64];
+    snprintf(msg, sizeof(msg), "unknown escape sequence '\\%c'", ch);
+    u_lex_err(c, msg);
+    return '\0';
 }
 
 /* A number running into identifier characters (`12abc`, `0x`, `1_000`) is one malformed
