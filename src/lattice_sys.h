@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "lattice.h" /* LatUnwindOp */
+
 /*
  * Plane-0 Systems Layer ("fn" + "extern fn" + "const")
  *
@@ -22,7 +24,8 @@ typedef struct {
 typedef struct {
     size_t text_offset; /* offset in .text where 32-bit disp sits */
     int sym_index;      /* >=0: funcs[idx], -1: .rodata section sym, -2: .bss section sym */
-    uint32_t r_type;    /* R_X86_64_PLT32 (4) or R_X86_64_PC32 (2) */
+    uint32_t r_type;    /* R_X86_64_PLT32 (4), R_X86_64_PC32 (2), or R_X86_64_REX_GOTPCRELX (42)
+                           on the disp32 of a `mov reg, [rip + disp32]` (REX.W 8B modrm) */
     int64_t addend;
 } LatElfReloc;
 
@@ -49,8 +52,29 @@ typedef struct {
     int source_file_count;
     const LatLineEntry *lines;
     int line_count;
+    /* x86-64 frame descriptions, sorted by text_offset. Each op belongs to the defined
+     * function whose range (offset, offset + size] contains it; a function without ops is
+     * frameless. */
+    bool unwind_tables;               /* emit unwind tables for every defined function */
+    const LatUnwindOp *unwind_ops;
+    int unwind_op_count;
     uint16_t e_machine; /* 0 = EM_X86_64, EM_AARCH64 (183) for ARM64 */
 } LatElfObject;
+
+/* Where an FDE's pc_begin field (in .eh_frame) must point: .text + text_off */
+typedef struct {
+    size_t field_off;
+    size_t text_off;
+} LatEhFramePcRef;
+
+/* Indices of the defined, non-empty functions in address order (malloc'd; NULL on OOM) */
+int *lat_defined_funcs_by_offset(const LatElfObject *obj, int *out_count);
+
+/* Build .eh_frame contents (one CIE, one FDE per defined function) from obj->unwind_ops.
+ * ptr_size is 4 (pcrel sdata4, ELF) or 8 (pcrel absptr, Mach-O). pc_begin fields are left
+ * zero; *out_refs lists them for the caller to relocate. Returns NULL on failure. */
+uint8_t *lat_build_eh_frame(const LatElfObject *obj, int ptr_size, size_t *out_len,
+                            LatEhFramePcRef **out_refs, int *out_ref_count);
 
 /* elf_emit.c & coff_emit.c */
 /* True when any relocation targets the given section pseudo-symbol (-1 or -2) */

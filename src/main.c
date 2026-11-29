@@ -355,9 +355,9 @@ static int cmd_build(const LatModule *mod, const char *plan_name,
         return 1;
     }
 
-    bool ok = is_macho ? lat_write_macho64_object(out_path, sym, comp.code, comp.code_size, is_arm64)
+    bool ok = is_macho ? lat_write_macho64_object(out_path, sym, &comp, is_arm64)
             : is_arm64 ? lat_write_elf64_object_arm64(out_path, sym, comp.code, comp.code_size)
-                       : lat_write_elf64_object(out_path, sym, comp.code, comp.code_size);
+                       : lat_write_elf64_object(out_path, sym, &comp);
     if (!ok) {
         fprintf(stderr, "error: failed to write object '%s'\n", out_path);
         lat_free_compiled(&comp);

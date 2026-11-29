@@ -307,6 +307,37 @@ typedef void (*LatKernelFn)(float **streams, const float *scalars,
                             float *reductions, int64_t count);
 
 #define LAT_MAX_RETURN_THUNK_JMPS 8
+/*
+ * Stack-frame effect of one x86-64 prologue/epilogue instruction, recorded at the text
+ * offset just past it. The object writers replay these to describe every function to
+ * unwinders: DWARF CFI in .eh_frame (ELF, Mach-O) and Win64 unwind codes (COFF).
+ * A function with no ops is frameless: rsp stays at the return address throughout.
+ * Registers use the hardware encoding (rax=0 .. r15=15).
+ */
+typedef enum {
+    LAT_UNWIND_PUSH,           /* push reg; reg is LAT_UNWIND_NO_REG for a temporary */
+    LAT_UNWIND_POP,            /* pop reg; reg is LAT_UNWIND_NO_REG for a temporary */
+    LAT_UNWIND_ALLOC,          /* sub rsp, value */
+    LAT_UNWIND_FREE,           /* add rsp, value */
+    LAT_UNWIND_SET_FRAME,      /* rbp = rsp + value: the frame pointer now locates the CFA */
+    LAT_UNWIND_SP_FROM_FRAME,  /* rsp = rbp + value (mov rsp, rbp / lea rsp, [rbp+value]) */
+    LAT_UNWIND_SAVE_REG,       /* mov [rsp + value], reg */
+    LAT_UNWIND_RESTORE_REG,    /* mov reg, [rbp + value] */
+    LAT_UNWIND_EPILOGUE_BEGIN, /* a return sequence starts; the body state is saved */
+    LAT_UNWIND_EPILOGUE_END,   /* past its ret/tail jump: the body state applies again */
+} LatUnwindKind;
+
+#define LAT_UNWIND_NO_REG 0xFF
+
+typedef struct {
+    size_t text_offset;
+    uint8_t kind;  /* LatUnwindKind */
+    uint8_t reg;
+    int32_t value;
+} LatUnwindOp;
+
+/* Upper bound on the ops of one Plane 1/2 kernel (fixed prologue + one epilogue) */
+#define LAT_MAX_KERNEL_UNWIND_OPS 24
 
 typedef struct {
     uint8_t *code;
@@ -318,6 +349,8 @@ typedef struct {
      * code offsets) is left 0 for the object writer to relocate */
     size_t return_thunk_jmps[LAT_MAX_RETURN_THUNK_JMPS];
     int return_thunk_jmp_count;
+    LatUnwindOp unwind_ops[LAT_MAX_KERNEL_UNWIND_OPS]; /* offsets relative to code */
+    int unwind_op_count;
 } LatCompiled;
 
 /* Diagnostics */
@@ -377,12 +410,12 @@ int  lat_spirv_disassemble_and_validate(const char *spv_path);
 void lat_free_compiled(LatCompiled *c);
 
 /* elf_emit.c */
-bool lat_write_elf64_object(const char *out_path, const char *symbol_name,
-                            const uint8_t *code, size_t code_size);
+/* One compiled x86-64 kernel as a relocatable object, with its unwind table */
+bool lat_write_elf64_object(const char *out_path, const char *symbol_name, const LatCompiled *kernel);
 bool lat_write_elf64_object_arm64(const char *out_path, const char *symbol_name,
                                   const uint8_t *code, size_t code_size);
 bool lat_write_macho64_object(const char *out_path, const char *symbol_name,
-                              const uint8_t *code, size_t code_size, bool is_arm64);
+                              const LatCompiled *kernel, bool is_arm64);
 
 /* runtime.c */
 typedef struct {

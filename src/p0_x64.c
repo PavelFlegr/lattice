@@ -1099,8 +1099,14 @@ static void emit_alu_imm(P0EmitTarget *t, uint8_t sub, int dst, int32_t imm) {
     }
 }
 
+/* Report the stack-frame effect of the instruction just emitted (for unwind tables) */
+static void note_unwind(P0EmitTarget *t, LatUnwindKind kind, int reg, int32_t value) {
+    if (t->add_unwind) t->add_unwind(t->unwind_ctx, *t->text_len, kind, reg, value);
+}
+
 static void emit_epilogue_p0(P0EmitTarget *t, bool no_frame, bool align32, const int *saved, int callee_cnt, int32_t frame_sz) {
     if (!no_frame) {
+        note_unwind(t, LAT_UNWIND_EPILOGUE_BEGIN, LAT_UNWIND_NO_REG, 0);
         if (align32) {
             if (callee_cnt == 0) {
                 eb(t, 0x48); eb(t, 0x89); eb(t, 0xEC); /* mov rsp, rbp */
@@ -1109,17 +1115,22 @@ static void emit_epilogue_p0(P0EmitTarget *t, bool no_frame, bool align32, const
                 eb(t, 0x8D);
                 emodrm_base_disp(t, G_RSP, G_RBP, -(callee_cnt * 8));
             }
+            note_unwind(t, LAT_UNWIND_SP_FROM_FRAME, G_RSP, -(callee_cnt * 8));
         } else if (frame_sz > 0) {
             eb(t, 0x48); eb(t, 0x81); eb(t, 0xC4); e32(t, (uint32_t)frame_sz);
+            note_unwind(t, LAT_UNWIND_FREE, G_RSP, frame_sz);
         }
         for (int i = callee_cnt - 1; i >= 0; i--) {
             int r = saved[i];
             if (r >= 8) eb(t, 0x41);
             eb(t, (uint8_t)(0x58 + (r & 7)));
+            note_unwind(t, LAT_UNWIND_POP, r, 0);
         }
         eb(t, 0x5D); /* pop rbp */
+        note_unwind(t, LAT_UNWIND_POP, G_RBP, 0);
     }
     eb(t, 0xC3); /* ret */
+    if (!no_frame) note_unwind(t, LAT_UNWIND_EPILOGUE_END, LAT_UNWIND_NO_REG, 0);
 }
 
 /* Tracks the last (line, file) reported to the line table so only changes are emitted */
@@ -1166,14 +1177,18 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
         }
 
         eb(t, 0x55);                                  /* push rbp */
+        note_unwind(t, LAT_UNWIND_PUSH, G_RBP, 0);
         eb(t, 0x48); eb(t, 0x89); eb(t, 0xE5);        /* mov rbp, rsp */
+        note_unwind(t, LAT_UNWIND_SET_FRAME, G_RBP, 0);
         for (int i = 0; i < callee_cnt; i++) {
             int r = saved[i];
             if (r >= 8) eb(t, 0x41);
             eb(t, (uint8_t)(0x50 + (r & 7)));
+            note_unwind(t, LAT_UNWIND_PUSH, r, 0);
         }
         if (frame_sz > 0) {
             eb(t, 0x48); eb(t, 0x81); eb(t, 0xEC); e32(t, (uint32_t)frame_sz);
+            note_unwind(t, LAT_UNWIND_ALLOC, G_RSP, frame_sz);
         }
         if (align32) {
             eb(t, 0x48); eb(t, 0x83); eb(t, 0xE4); eb(t, 0xE0); /* and rsp, -32 */

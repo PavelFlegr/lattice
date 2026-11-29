@@ -61,6 +61,9 @@ typedef struct {
     bool return_thunk;  /* see emit_ret */
     size_t return_thunk_jmps[LAT_MAX_RETURN_THUNK_JMPS];
     int return_thunk_jmp_count;
+    /* Prologue/epilogue stack effects, so object writers can describe the frame */
+    LatUnwindOp unwind_ops[LAT_MAX_KERNEL_UNWIND_OPS];
+    int unwind_op_count;
 } CodeBuf;
 
 static uint32_t f32_bits(float f) {
@@ -83,6 +86,22 @@ static void cb_init(CodeBuf *cb) {
     cb->nontemporal_stores = false;
     cb->return_thunk = false;
     cb->return_thunk_jmp_count = 0;
+    cb->unwind_op_count = 0;
+}
+
+/* Record the frame effect of the instruction just emitted */
+static void cb_unwind(CodeBuf *cb, LatUnwindKind kind, int reg, int32_t value) {
+    if (cb->unwind_op_count >= LAT_MAX_KERNEL_UNWIND_OPS) { cb->oom = true; return; }
+    LatUnwindOp *op = &cb->unwind_ops[cb->unwind_op_count++];
+    op->text_offset = cb->len;
+    op->kind = (uint8_t)kind;
+    op->reg = (uint8_t)reg;
+    op->value = value;
+}
+
+static void cb_copy_unwind(const CodeBuf *cb, LatCompiled *out) {
+    memcpy(out->unwind_ops, cb->unwind_ops, (size_t)cb->unwind_op_count * sizeof(LatUnwindOp));
+    out->unwind_op_count = cb->unwind_op_count;
 }
 
 static void cb_ensure(CodeBuf *cb, size_t extra) {
@@ -177,15 +196,18 @@ static void emit_modrm_sib_disp32(CodeBuf *cb, int reg, int base, int index, int
     emit32(cb, (uint32_t)disp);
 }
 
-/* Basic GPR ops */
+/* Basic GPR ops. push/pop only save and restore callee-saved registers in the
+ * kernel prologues/epilogues, so they record that for the unwind tables. */
 static void emit_push(CodeBuf *cb, int reg) {
     if (reg >= 8) emit8(cb, 0x41);
     emit8(cb, (uint8_t)(0x50 + (reg & 7)));
+    cb_unwind(cb, LAT_UNWIND_PUSH, reg, 0);
 }
 
 static void emit_pop(CodeBuf *cb, int reg) {
     if (reg >= 8) emit8(cb, 0x41);
     emit8(cb, (uint8_t)(0x58 + (reg & 7)));
+    cb_unwind(cb, LAT_UNWIND_POP, reg, 0);
 }
 
 static void emit_mov_rr(CodeBuf *cb, int dst, int src) {
@@ -1635,6 +1657,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
 
     emit_push(&cb, RBP);
     emit_mov_rr(&cb, RBP, RSP);
+    cb_unwind(&cb, LAT_UNWIND_SET_FRAME, RBP, 0);
     emit_push(&cb, RBX);
     emit_push(&cb, R12);
     emit_push(&cb, R13);
@@ -1644,6 +1667,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
     int frame_bytes = 56 + low->spill_count * 32;
     frame_bytes = ((frame_bytes + 15) & ~15) + 8;
     emit_sub_ri32(&cb, RSP, frame_bytes);
+    cb_unwind(&cb, LAT_UNWIND_ALLOC, RSP, frame_bytes);
 
     /* Save ABI args BEFORE stream pointer hoisting clobbers rdi/rsi/rdx/r8/r9 */
     emit_mov_rr(&cb, R12, RDI);           /* streams */
@@ -1816,6 +1840,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
     if (avx2) { emit8(&cb, 0xC5); emit8(&cb, 0xF8); emit8(&cb, 0x77); }
 
     emit_add_ri32(&cb, RSP, frame_bytes);
+    cb_unwind(&cb, LAT_UNWIND_FREE, RSP, frame_bytes);
     emit_pop(&cb, R15); emit_pop(&cb, R14); emit_pop(&cb, R13);
     emit_pop(&cb, R12); emit_pop(&cb, RBX); emit_pop(&cb, RBP);
     emit_ret(&cb);
@@ -1837,6 +1862,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
     out->code_size = cb.len;
     out->mmap_size = msz;
     out->fn = (LatKernelFn)mem;
+    cb_copy_unwind(&cb, out);
     out->compile_us = now_us() - t0;
     free(cb.buf);
     return true;
@@ -1877,6 +1903,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out, bool 
 
     emit_push(&cb, RBP);
     emit_mov_rr(&cb, RBP, RSP);
+    cb_unwind(&cb, LAT_UNWIND_SET_FRAME, RBP, 0);
     emit_push(&cb, RBX);
     emit_push(&cb, R12);
     emit_push(&cb, R13);
@@ -1888,6 +1915,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out, bool 
     int frame_bytes = tr_bytes + 8 + low->spill_count * 32;
     frame_bytes = ((frame_bytes + 15) & ~15) + 8;
     emit_sub_ri32(&cb, RSP, frame_bytes);
+    cb_unwind(&cb, LAT_UNWIND_ALLOC, RSP, frame_bytes);
 
     emit_mov_rr(&cb, R12, RDI);          /* src */
     emit_mov_rr(&cb, R14, RSI);          /* dst */
@@ -2018,6 +2046,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out, bool 
 
     emit8(&cb, 0xC5); emit8(&cb, 0xF8); emit8(&cb, 0x77); /* vzeroupper */
     emit_add_ri32(&cb, RSP, frame_bytes);
+    cb_unwind(&cb, LAT_UNWIND_FREE, RSP, frame_bytes);
     emit_pop(&cb, R15); emit_pop(&cb, R14); emit_pop(&cb, R13);
     emit_pop(&cb, R12); emit_pop(&cb, RBX); emit_pop(&cb, RBP);
     emit_ret(&cb);
@@ -2039,6 +2068,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out, bool 
     out->code_size = cb.len;
     out->mmap_size = msz;
     out->fn = (LatKernelFn)mem;
+    cb_copy_unwind(&cb, out);
     out->compile_us = now_us() - t0;
     free(cb.buf);
     return true;
@@ -2138,6 +2168,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     /* Prologue */
     emit_push(&cb, RBP);
     emit_mov_rr(&cb, RBP, RSP);
+    cb_unwind(&cb, LAT_UNWIND_SET_FRAME, RBP, 0);
     emit_push(&cb, RBX);
     emit_push(&cb, R12);
     emit_push(&cb, R13);
@@ -2149,6 +2180,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     /* Keep RSP 16-byte aligned (5 pushes = 40 bytes => frame_bytes % 16 == 8) */
     frame_bytes = ((frame_bytes + 15) & ~15) + 8;
     emit_sub_ri32(&cb, RSP, frame_bytes);
+    cb_unwind(&cb, LAT_UNWIND_ALLOC, RSP, frame_bytes);
 
     /* Save System V AMD64 ABI arguments before hoisting into rdi/rsi/rdx/r8..r10 */
     emit_mov_rr(&cb, R12, RDI);               /* streams    */
@@ -2276,6 +2308,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
 
     /* Epilogue */
     emit_add_ri32(&cb, RSP, frame_bytes);
+    cb_unwind(&cb, LAT_UNWIND_FREE, RSP, frame_bytes);
     emit_pop(&cb, R15);
     emit_pop(&cb, R14);
     emit_pop(&cb, R13);
@@ -2316,6 +2349,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     out->code_size = cb.len;
     out->mmap_size = msz;
     out->fn = (LatKernelFn)mem;
+    cb_copy_unwind(&cb, out);
     out->compile_us = now_us() - t0;
 
     free(cb.buf);

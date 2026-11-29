@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "lattice.h"
+
 /*
  * Lattice Plane-0 Optimizing 3-Address IR, Pass Pipeline, Linear-Scan RegAlloc & x86-64 Emitter
  *
@@ -289,6 +291,8 @@ typedef void (*P0EmitRelocFn)(void *ctx, size_t text_off, int sym_idx, uint32_t 
 /* Line-table callback: code from text_off onward comes from (line, file). Called with
  * non-decreasing text_off; NULL disables line recording. */
 typedef void (*P0EmitLineFn)(void *ctx, size_t text_off, int line, int file);
+/* Unwind callback: the instruction ending at text_off has this stack-frame effect */
+typedef void (*P0EmitUnwindFn)(void *ctx, size_t text_off, LatUnwindKind kind, int reg, int32_t value);
 
 typedef struct {
     uint8_t      **text;
@@ -298,6 +302,8 @@ typedef struct {
     P0EmitRelocFn  add_reloc;
     void          *line_ctx;
     P0EmitLineFn   add_line;
+    void          *unwind_ctx;
+    P0EmitUnwindFn add_unwind;
     bool           return_thunk;
 } P0EmitTarget;
 
