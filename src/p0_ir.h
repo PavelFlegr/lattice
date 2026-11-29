@@ -61,6 +61,7 @@ typedef enum {
     P0_CLZ64,       /* dst = lzcnt(src0) */
     P0_CTZ64,       /* dst = tzcnt(src0) */
     P0_POPCNT64,    /* dst = popcnt(src0) */
+    P0_BSWAP16,     /* dst = bswap16(src0 & 0xFFFF) */
     P0_BSWAP32,     /* dst = bswap32(src0) */
     P0_BSWAP64,     /* dst = bswap64(src0) */
     P0_CRC32Q,      /* dst = crc32q(src0, src1) */
@@ -70,9 +71,12 @@ typedef enum {
     P0_F32_SUB,     /* dst = f32_sub(src0, src1) */
     P0_F32_MUL,     /* dst = f32_mul(src0, src1) */
     P0_F32_DIV,     /* dst = f32_div(src0, src1) */
+    P0_F32_MIN,     /* dst = minss(src0, src1) */
+    P0_F32_MAX,     /* dst = maxss(src0, src1) */
     P0_F32_LT,      /* dst = f32_lt(src0, src1) ? 1 : 0 (NaN-safe) */
     P0_F32_GT,      /* dst = f32_gt(src0, src1) ? 1 : 0 (NaN-safe) */
     P0_F32_NEG,     /* dst = src0 ^ 0x80000000 (32-bit zero-extended) */
+    P0_F32_SQRT,    /* dst = sqrtss(src0) */
     P0_F32_FROM_INT,/* dst = f32_from_int(src0) */
     P0_F32_TO_INT,  /* dst = f32_to_int(src0) */
     P0_VF32_LOAD_IDX,  /* dst(ymm) = vmovups [src0 + src1*4 + disp] */
@@ -138,6 +142,7 @@ typedef enum {
     P0_BR,          /* goto label aux */
     P0_CBR_CMP,     /* if (src0 <cc> src1) goto label_true else fallthrough; aux = p0_cbr_aux(cc, label) */
     P0_CBR_CMP_IMM, /* if (src0 <cc> imm32) goto label_true; aux = p0_cbr_aux(cc, label) */
+    P0_CBR_F32,     /* if (ucomiss(src0, src1) <cc>) goto label_true; aux = p0_cbr_aux(cc, label) */
     P0_CBR_ZERO,    /* if (src0 == 0) goto label aux */
     P0_CBR_NONZERO, /* if (src0 != 0) goto label aux */
     P0_RET,         /* return src0 (or 0 if src0 < 0) */

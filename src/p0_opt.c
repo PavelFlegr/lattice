@@ -88,10 +88,11 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_ROL32: case P0_ROR32: case P0_ROL64: case P0_ROR64:
         case P0_NEG: case P0_NOT: case P0_NOT32: case P0_LNOT: case P0_SELECT: case P0_SELECT_CMP_IMM:
         case P0_CLZ64: case P0_CTZ64: case P0_POPCNT64:
-        case P0_BSWAP32: case P0_BSWAP64: case P0_CRC32Q:
+        case P0_BSWAP16: case P0_BSWAP32: case P0_BSWAP64: case P0_CRC32Q:
         case P0_CMP: case P0_CMP_IMM:
         case P0_F32_ADD: case P0_F32_SUB: case P0_F32_MUL: case P0_F32_DIV:
-        case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG:
+        case P0_F32_MIN: case P0_F32_MAX:
+        case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG: case P0_F32_SQRT:
         case P0_F32_FROM_INT: case P0_F32_TO_INT:
         case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_FMADD: case P0_VF32_DIV:
         case P0_VI64_SPLAT: case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
@@ -150,8 +151,21 @@ int32_t p0_cbr_aux(P0CmpOp cc, int32_t label) {
 static int32_t p0_branch_label(const P0Inst *in) {
     switch (in->op) {
         case P0_BR: case P0_CBR_ZERO: case P0_CBR_NONZERO: return in->aux;
-        case P0_CBR_CMP: case P0_CBR_CMP_IMM:              return p0_cbr_label(in->aux);
+        case P0_CBR_CMP: case P0_CBR_CMP_IMM: case P0_CBR_F32: return p0_cbr_label(in->aux);
         default:                                           return -1;
+    }
+}
+
+static void p0_set_branch_label(P0Inst *in, int32_t lbl) {
+    switch (in->op) {
+        case P0_BR: case P0_CBR_ZERO: case P0_CBR_NONZERO:
+            in->aux = lbl;
+            break;
+        case P0_CBR_CMP: case P0_CBR_CMP_IMM: case P0_CBR_F32:
+            in->aux = p0_cbr_aux(p0_cbr_cc(in->aux), lbl);
+            break;
+        default:
+            break;
     }
 }
 
@@ -259,7 +273,7 @@ static void remap_inst_vregs(P0Inst *in, int32_t vbase, int32_t lbase) {
     } else if (in->op == P0_LABEL || in->op == P0_BR ||
                in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
         in->aux += lbase;
-    } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
+    } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32) {
         in->aux = p0_cbr_aux(p0_cbr_cc(in->aux), p0_cbr_label(in->aux) + lbase);
     }
 }
@@ -384,6 +398,92 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
 }
 
 /* ============================================================================
+ * Pass 1b: Promote Immutable Single-Def Locals to SSA Vregs
+ * ============================================================================ */
+
+static void p0_pass_promote_single_def(P0Func *fn) {
+    int nv = fn->vreg_count;
+    if (nv <= 0 || fn->inst_count <= 0) return;
+
+    int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
+    int *def_pos = (int *)malloc((size_t)nv * sizeof(int));
+    int *min_use = (int *)malloc((size_t)nv * sizeof(int));
+    int *max_use = (int *)malloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) {
+        def_pos[v] = -1;
+        min_use[v] = fn->inst_count;
+        max_use[v] = -1;
+    }
+
+    int nl = fn->label_count;
+    int *lbl_pos = nl > 0 ? (int *)malloc((size_t)nl * sizeof(int)) : NULL;
+    for (int l = 0; l < nl; l++) lbl_pos[l] = -1;
+
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->op == P0_LABEL && in->aux >= 0 && in->aux < nl) lbl_pos[in->aux] = i;
+        if (in->dst >= 0 && in->dst < nv) {
+            def_cnt[in->dst]++;
+            def_pos[in->dst] = i;
+        }
+        int32_t srcs[3] = { in->src0, in->src1, in->src2 };
+        for (int s = 0; s < 3; s++) {
+            int32_t v = srcs[s];
+            if (v >= 0 && v < nv) {
+                if (i < min_use[v]) min_use[v] = i;
+                if (i > max_use[v]) max_use[v] = i;
+            }
+        }
+        if (in->op == P0_CALL) {
+            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+                int32_t v = in->call_args[a];
+                if (v >= 0 && v < nv) {
+                    if (i < min_use[v]) min_use[v] = i;
+                    if (i > max_use[v]) max_use[v] = i;
+                }
+            }
+        }
+    }
+
+    /* Collect all backedges (hdr < back) so we never promote a vreg defined inside a loop
+     * that is used outside that loop (unroll4 clones non-local vregs inside loops). */
+    int be_hdr[64], be_back[64], nbe = 0;
+    for (int i = 0; i < fn->inst_count && nbe < 64; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        int32_t lbl = p0_branch_label(in);
+        if (lbl >= 0 && lbl < nl && lbl_pos[lbl] >= 0 && lbl_pos[lbl] < i) {
+            be_hdr[nbe] = lbl_pos[lbl];
+            be_back[nbe] = i;
+            nbe++;
+        }
+    }
+
+    for (int v = 0; v < nv; v++) {
+        if (!fn->vreg_is_local[v] || def_cnt[v] != 1) continue;
+        int dp = def_pos[v];
+        if (max_use[v] >= 0 && min_use[v] <= dp) continue;
+        bool escapes_loop = false;
+        for (int b = 0; b < nbe; b++) {
+            if (dp >= be_hdr[b] && dp <= be_back[b]) {
+                if (max_use[v] > be_back[b] || min_use[v] < be_hdr[b]) {
+                    escapes_loop = true;
+                    break;
+                }
+            }
+        }
+        if (!escapes_loop) fn->vreg_is_local[v] = false;
+    }
+
+    free(lbl_pos);
+    free(def_cnt);
+    free(def_pos);
+    free(min_use);
+    free(max_use);
+}
+
+/* ============================================================================
  * Pass 2: Constant Folding, Algebraic Simplification & Addressing-Mode Folding
  * ============================================================================ */
 
@@ -407,9 +507,27 @@ static bool p0_pass_constfold(P0Func *fn) {
     int nv = fn->vreg_count;
     if (nv <= 0) return false;
     bool *has_k = (bool *)calloc((size_t)nv, sizeof(bool));
+    bool *global_k = (bool *)calloc((size_t)nv, sizeof(bool));
     int64_t *kval = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
     int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
+    int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
     for (int i = 0; i < nv; i++) def_idx[i] = -1;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead || in->dst < 0 || in->dst >= nv) continue;
+        def_cnt[in->dst]++;
+        def_idx[in->dst] = i;
+    }
+    for (int v = 0; v < nv; v++) {
+        if (def_cnt[v] == 1 && !fn->vreg_is_local[v] && def_idx[v] >= 0 &&
+            fn->insts[def_idx[v]].op == P0_CONST) {
+            global_k[v] = true;
+            has_k[v] = true;
+            kval[v] = fn->insts[def_idx[v]].imm;
+        }
+        def_idx[v] = -1;
+    }
+    free(def_cnt);
     P0TouchedSet touched;
     touched_init(&touched, nv);
 
@@ -421,8 +539,9 @@ static bool p0_pass_constfold(P0Func *fn) {
 
         if (in->op == P0_LABEL) {
             for (int j = 0; j < touched.count; j++) {
-                has_k[touched.vregs[j]] = false;
-                def_idx[touched.vregs[j]] = -1;
+                int32_t v = touched.vregs[j];
+                if (!global_k[v]) has_k[v] = false;
+                def_idx[v] = -1;
             }
             touched_clear(&touched);
             continue;
@@ -694,6 +813,7 @@ static bool p0_pass_constfold(P0Func *fn) {
 
     touched_free(&touched);
     free(has_k);
+    free(global_k);
     free(kval);
     free(def_idx);
     return changed;
@@ -1018,7 +1138,7 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
             const P0Inst *m = &fn->insts[k];
             if (m->dead) continue;
             if (m->op == P0_LABEL || m->op == P0_BR || m->op == P0_CBR_ZERO || m->op == P0_CBR_NONZERO ||
-                m->op == P0_CBR_CMP || m->op == P0_CBR_CMP_IMM || m->op == P0_RET) { ok = false; break; }
+                m->op == P0_CBR_CMP || m->op == P0_CBR_CMP_IMM || m->op == P0_CBR_F32 || m->op == P0_RET) { ok = false; break; }
             if (m->dst == tgt || m->src0 == tgt || m->src1 == tgt || m->src2 == tgt) { ok = false; break; }
             if (m->op == P0_CALL) {
                 for (int a = 0; a < (int)m->imm && a < 8; a++) {
@@ -1156,7 +1276,7 @@ static bool p0_pass_frame_forward(P0Func *fn) {
         if (in->dead) continue;
         if (in->op == P0_LABEL || in->op == P0_CALL || in->op == P0_BR ||
             in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
-            in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_RET) {
+            in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32 || in->op == P0_RET) {
             nslots = 0;
             continue;
         }
@@ -1252,10 +1372,47 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
     int nv = fn->vreg_count;
     if (nv <= 0) return false;
     int32_t *alias = (int32_t *)malloc((size_t)nv * sizeof(int32_t));
+    int32_t *global_alias = (int32_t *)malloc((size_t)nv * sizeof(int32_t));
     bool *aliased_tgt = (bool *)calloc((size_t)nv, sizeof(bool));
     int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
-    for (int i = 0; i < nv; i++) { alias[i] = i; def_idx[i] = -1; }
-    /* Every vreg with alias[v] != v, def_idx[v] >= 0 or aliased_tgt[v] is in this set. */
+    int *gdef = (int *)malloc((size_t)nv * sizeof(int));
+    int *gdef_cnt = (int *)calloc((size_t)nv, sizeof(int));
+    for (int i = 0; i < nv; i++) { alias[i] = i; global_alias[i] = i; def_idx[i] = -1; gdef[i] = -1; }
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead || in->dst < 0 || in->dst >= nv) continue;
+        gdef_cnt[in->dst]++;
+        gdef[in->dst] = i;
+    }
+    for (int v = 0; v < nv; v++) {
+        if (gdef_cnt[v] == 1 && !fn->vreg_is_local[v] && gdef[v] >= 0 &&
+            fn->insts[gdef[v]].op == P0_MOV && fn->insts[gdef[v]].src0 >= 0) {
+            int32_t cur = fn->insts[gdef[v]].src0;
+            int cur_pos = gdef[v];
+            for (int depth = 0; depth < 8 && cur >= 0 && cur < nv; depth++) {
+                if (gdef_cnt[cur] != 1 || fn->vreg_is_local[cur] || gdef[cur] < 0 || gdef[cur] >= cur_pos) {
+                    cur = -1;
+                    break;
+                }
+                if (fn->insts[gdef[cur]].op == P0_MOV && fn->insts[gdef[cur]].src0 >= 0) {
+                    int32_t nxt = fn->insts[gdef[cur]].src0;
+                    if (gdef_cnt[nxt] == 1 && !fn->vreg_is_local[nxt] && gdef[nxt] >= 0 && gdef[nxt] < gdef[cur]) {
+                        cur_pos = gdef[cur];
+                        cur = nxt;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (cur >= 0 && cur != v) {
+                global_alias[v] = cur;
+                alias[v] = cur;
+            }
+        }
+    }
+    free(gdef);
+    free(gdef_cnt);
+    /* Every vreg with alias[v] != global_alias[v], def_idx[v] >= 0 or aliased_tgt[v] is in this set. */
     P0TouchedSet touched;
     touched_init(&touched, nv);
     bool changed = false;
@@ -1266,7 +1423,7 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
         if (in->op == P0_LABEL) {
             for (int j = 0; j < touched.count; j++) {
                 int32_t v = touched.vregs[j];
-                alias[v] = v; def_idx[v] = -1; aliased_tgt[v] = false;
+                alias[v] = global_alias[v]; def_idx[v] = -1; aliased_tgt[v] = false;
             }
             touched_clear(&touched);
             continue;
@@ -1282,6 +1439,19 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
                     in->call_args[a] = alias[in->call_args[a]];
                     changed = true;
                 }
+            }
+        }
+
+        /* Simplify redundant bool != 0 to MOV so F32_GT/CMP can fuse across short-circuit &&/|| */
+        if (in->op == P0_CMP_IMM && in->imm == 0 && (P0CmpOp)in->aux == P0_CC_NE &&
+            in->src0 >= 0 && def_idx[in->src0] >= 0) {
+            P0Op sop = fn->insts[def_idx[in->src0]].op;
+            if (sop == P0_CMP || sop == P0_CMP_IMM || sop == P0_F32_LT || sop == P0_F32_GT || sop == P0_LNOT) {
+                in->op = P0_MOV;
+                in->src1 = -1;
+                in->imm = 0;
+                in->aux = 0;
+                changed = true;
             }
         }
 
@@ -1309,6 +1479,28 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
                     in->src0 = ci->src0;
                     in->src1 = ci->src1;
                     in->imm = ci->imm;
+                    in->aux = p0_cbr_aux(cc, lbl);
+                    changed = true;
+                }
+            } else if (ci->op == P0_F32_LT || ci->op == P0_F32_GT) {
+                bool clobbered = false;
+                for (int k = cpos + 1; k < i; k++) {
+                    P0Inst *mid = &fn->insts[k];
+                    if (mid->dead || mid->dst < 0) continue;
+                    if (mid->dst == ci->src0 || mid->dst == ci->src1) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if (!clobbered && p0_cbr_label_fits(in->aux)) {
+                    P0CmpOp cc = (in->op == P0_CBR_NONZERO) ? P0_CC_UGT : P0_CC_ULE;
+                    int32_t lbl = in->aux;
+                    int32_t xa = (ci->op == P0_F32_LT) ? ci->src1 : ci->src0;
+                    int32_t xb = (ci->op == P0_F32_LT) ? ci->src0 : ci->src1;
+                    in->op = P0_CBR_F32;
+                    in->src0 = xa;
+                    in->src1 = xb;
+                    in->imm = 0;
                     in->aux = p0_cbr_aux(cc, lbl);
                     changed = true;
                 }
@@ -1342,6 +1534,7 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
 
     touched_free(&touched);
     free(alias);
+    free(global_alias);
     free(aliased_tgt);
     free(def_idx);
     return changed;
@@ -1878,7 +2071,7 @@ static bool p0_pass_loop_sroa(P0Func *fn) {
             const P0Inst *in = &fn->insts[k];
             if (in->dead) continue;
             if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
-                in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CALL || in->op == P0_RET ||
+                in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32 || in->op == P0_CALL || in->op == P0_RET ||
                 in->op == P0_STORE_IDX || in->op == P0_LOAD_IDX) {
                 ok = false; break;
             }
@@ -2942,7 +3135,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             if (in->dead) continue;
             if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CALL || in->op == P0_RET ||
                 in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
-                in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
+                in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32) {
                 straight = false; break;
             }
         }
@@ -3448,7 +3641,7 @@ static void p0_pass_peel_last_iter(P0Func *fn) {
                 } else if (bi->op == P0_LABEL) {
                     if (k != elp && k != jp) { body_ok = false; break; }
                 } else if (bi->op == P0_CBR_ZERO || bi->op == P0_CBR_NONZERO ||
-                           bi->op == P0_CBR_CMP || bi->op == P0_CBR_CMP_IMM || bi->op == P0_BR) {
+                           bi->op == P0_CBR_CMP || bi->op == P0_CBR_CMP_IMM || bi->op == P0_CBR_F32 || bi->op == P0_BR) {
                     body_ok = false; break;
                 }
             }
@@ -3732,7 +3925,7 @@ static bool p0_pass_bb_cse(P0Func *fn) {
         /* Basic-block boundary resets tables */
         if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO ||
             in->op == P0_CBR_NONZERO || in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM ||
-            in->op == P0_CALL || in->op == P0_RET) {
+            in->op == P0_CBR_F32 || in->op == P0_CALL || in->op == P0_RET) {
             ntbl = 0;
             nst = 0;
             nbchk = 0;
@@ -3915,17 +4108,106 @@ static bool p0_pass_bb_cse(P0Func *fn) {
  * Pass 4c: If-Conversion (1-sided pure conditional update -> P0_SELECT / cmov)
  * ============================================================================ */
 
+static bool p0_pass_thread_jumps(P0Func *fn) {
+    int nl = fn->label_count;
+    int nv = fn->vreg_count;
+    if (nl <= 0 || nv <= 0 || fn->inst_count < 4) return false;
+
+    int *uses = (int *)calloc((size_t)nv, sizeof(int));
+    int *lbl_refs = (int *)calloc((size_t)nl, sizeof(int));
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
+        if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
+        if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
+        if (in->op == P0_CALL) {
+            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+                if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
+            }
+        }
+        int32_t lbl = p0_branch_label(in);
+        if (lbl >= 0 && lbl < nl) lbl_refs[lbl]++;
+    }
+
+    bool changed = false;
+    int prev_live = -1;
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+
+        /* Pattern: [BR L_end]; LABEL L_false; CONST t, K; LABEL L_end; CBR_ZERO/NONZERO t, L_skip */
+        if (in->op == P0_LABEL && in->aux >= 0 && in->aux < nl) {
+            int32_t l_false = in->aux;
+            int i1 = p0_next_live(fn, i);
+            int i2 = (i1 >= 0) ? p0_next_live(fn, i1) : -1;
+            int i3 = (i2 >= 0) ? p0_next_live(fn, i2) : -1;
+            if (i1 >= 0 && i2 >= 0 && i3 >= 0 &&
+                fn->insts[i1].op == P0_CONST && fn->insts[i1].dst >= 0 &&
+                fn->insts[i2].op == P0_LABEL && fn->insts[i2].aux >= 0 && fn->insts[i2].aux < nl &&
+                (fn->insts[i3].op == P0_CBR_ZERO || fn->insts[i3].op == P0_CBR_NONZERO) &&
+                fn->insts[i3].src0 == fn->insts[i1].dst &&
+                uses[fn->insts[i1].dst] == 1) {
+                int32_t l_end = fn->insts[i2].aux;
+                int32_t l_skip = fn->insts[i3].aux;
+                bool takes = (fn->insts[i3].op == P0_CBR_ZERO) ? (fn->insts[i1].imm == 0) : (fn->insts[i1].imm != 0);
+                if (takes && l_skip >= 0 && l_skip < nl && l_skip != l_false && p0_cbr_label_fits(l_skip)) {
+                    int redirected = 0;
+                    for (int j = 0; j < fn->inst_count; j++) {
+                        if (fn->insts[j].dead) continue;
+                        if (p0_branch_label(&fn->insts[j]) == l_false) {
+                            p0_set_branch_label(&fn->insts[j], l_skip);
+                            lbl_refs[l_false]--;
+                            lbl_refs[l_skip]++;
+                            redirected++;
+                        }
+                    }
+                    if (redirected > 0) changed = true;
+                    /* If preceded by BR L_end and L_false is now unreferenced, drop the dead join block */
+                    if (lbl_refs[l_false] == 0 && prev_live >= 0 &&
+                        fn->insts[prev_live].op == P0_BR && fn->insts[prev_live].aux == l_end) {
+                        fn->insts[prev_live].dead = true;
+                        lbl_refs[l_end]--;
+                        fn->insts[i].dead = true;
+                        fn->insts[i1].dead = true;
+                        if (lbl_refs[l_end] == 0) fn->insts[i2].dead = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!in->dead) prev_live = i;
+    }
+
+    free(uses);
+    free(lbl_refs);
+    return changed;
+}
+
 static bool p0_pass_if_convert(P0Func *fn) {
     int nl = fn->label_count;
+    int nv = fn->vreg_count;
     if (nl <= 0 || fn->inst_count < 4) return false;
 
     int *lbl_refs = (int *)calloc((size_t)nl, sizeof(int));
+    bool *is_k = nv > 0 ? (bool *)calloc((size_t)nv, sizeof(bool)) : NULL;
+    int64_t *kval = nv > 0 ? (int64_t *)calloc((size_t)nv, sizeof(int64_t)) : NULL;
+    int *dcnt = nv > 0 ? (int *)calloc((size_t)nv, sizeof(int)) : NULL;
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         int32_t lbl = p0_branch_label(in);
         if (lbl >= 0 && lbl < nl) lbl_refs[lbl]++;
+        if (in->dst >= 0 && in->dst < nv) {
+            dcnt[in->dst]++;
+            if (in->op == P0_CONST) { is_k[in->dst] = true; kval[in->dst] = in->imm; }
+            else { is_k[in->dst] = false; }
+        }
     }
+    for (int v = 0; v < nv; v++) {
+        if (dcnt[v] != 1) is_k[v] = false;
+    }
+    free(dcnt);
 
     bool any = false;
     P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 64) * sizeof(P0Inst));
@@ -3935,6 +4217,102 @@ static bool p0_pass_if_convert(P0Func *fn) {
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
+
+        if (in->op == P0_CBR_F32 && in->src0 >= 0 && in->src1 >= 0) {
+            P0CmpOp cc = p0_cbr_cc(in->aux);
+            int32_t else_lbl = p0_cbr_label(in->aux);
+            if ((cc == P0_CC_ULE || cc == P0_CC_UGT) &&
+                else_lbl >= 0 && else_lbl < nl && lbl_refs[else_lbl] == 1) {
+                int i1 = p0_next_live(fn, i);
+                /* Empty true branch: CBR_F32(x, y, ULE, L_else); BR L_join; LABEL L_else; MOV/CONST dst, fval; LABEL L_join */
+                if (cc == P0_CC_ULE && i1 >= 0 && fn->insts[i1].op == P0_BR) {
+                    int32_t join_lbl = fn->insts[i1].aux;
+                    int i2 = p0_next_live(fn, i1);
+                    int i3 = (i2 >= 0) ? p0_next_live(fn, i2) : -1;
+                    int i4 = (i3 >= 0) ? p0_next_live(fn, i3) : -1;
+                    if (i2 >= 0 && fn->insts[i2].op == P0_LABEL && fn->insts[i2].aux == else_lbl &&
+                        i3 >= 0 && (fn->insts[i3].op == P0_MOV || fn->insts[i3].op == P0_CONST) &&
+                        fn->insts[i3].dst >= 0 &&
+                        i4 >= 0 && fn->insts[i4].op == P0_LABEL && fn->insts[i4].aux == join_lbl) {
+                        int32_t dst = fn->insts[i3].dst;
+                        bool f_is_y = (fn->insts[i3].op == P0_MOV && fn->insts[i3].src0 == in->src1) ||
+                                      (fn->insts[i3].op == P0_CONST && is_k && is_k[in->src1] && kval[in->src1] == fn->insts[i3].imm);
+                        bool f_is_x = (fn->insts[i3].op == P0_MOV && fn->insts[i3].src0 == in->src0) ||
+                                      (fn->insts[i3].op == P0_CONST && is_k && is_k[in->src0] && kval[in->src0] == fn->insts[i3].imm);
+                        P0Op mop = P0_NOP;
+                        int32_t a = -1, b = -1;
+                        if (dst == in->src0 && f_is_y) { mop = P0_F32_MAX; a = in->src0; b = in->src1; }
+                        else if (dst == in->src1 && f_is_x) { mop = P0_F32_MIN; a = in->src1; b = in->src0; }
+                        if (mop != P0_NOP) {
+                            if (oc + 3 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                            out[oc++] = p0_at_src_of(p0_make_inst(mop, dst, a, b, 0, 0), in);
+                            if (join_lbl >= 0 && join_lbl < nl && lbl_refs[join_lbl] > 1) {
+                                out[oc++] = fn->insts[i4];
+                            }
+                            i = i4;
+                            any = true;
+                            continue;
+                        }
+                    }
+                }
+                if (i1 >= 0 && (fn->insts[i1].op == P0_MOV || fn->insts[i1].op == P0_CONST) && fn->insts[i1].dst >= 0) {
+                    int32_t dst = fn->insts[i1].dst;
+                    bool t_is_x = (fn->insts[i1].op == P0_MOV && fn->insts[i1].src0 == in->src0) ||
+                                  (fn->insts[i1].op == P0_CONST && is_k && is_k[in->src0] && kval[in->src0] == fn->insts[i1].imm);
+                    bool t_is_y = (fn->insts[i1].op == P0_MOV && fn->insts[i1].src0 == in->src1) ||
+                                  (fn->insts[i1].op == P0_CONST && is_k && is_k[in->src1] && kval[in->src1] == fn->insts[i1].imm);
+                    int i2 = p0_next_live(fn, i1);
+                    /* 1-sided: CBR_F32(x, y, ULE, L_skip); MOV/CONST dst, tval; LABEL L_skip */
+                    if (cc == P0_CC_ULE && i2 >= 0 && fn->insts[i2].op == P0_LABEL && fn->insts[i2].aux == else_lbl) {
+                        P0Op mop = P0_NOP;
+                        int32_t a = -1, b = -1;
+                        if (t_is_x && dst == in->src1) { mop = P0_F32_MAX; a = in->src0; b = in->src1; }
+                        else if (t_is_y && dst == in->src0) { mop = P0_F32_MIN; a = in->src1; b = in->src0; }
+                        if (mop != P0_NOP) {
+                            if (oc + 2 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                            out[oc++] = p0_at_src_of(p0_make_inst(mop, dst, a, b, 0, 0), in);
+                            i = i2;
+                            any = true;
+                            continue;
+                        }
+                    }
+                    /* Diamond: CBR_F32(x, y, cc, L_else); MOV/CONST dst, tval; BR L_join; LABEL L_else; MOV/CONST dst, fval; LABEL L_join */
+                    if (i2 >= 0 && fn->insts[i2].op == P0_BR) {
+                        int32_t join_lbl = fn->insts[i2].aux;
+                        int i3 = p0_next_live(fn, i2);
+                        int i4 = (i3 >= 0) ? p0_next_live(fn, i3) : -1;
+                        int i5 = (i4 >= 0) ? p0_next_live(fn, i4) : -1;
+                        if (i3 >= 0 && fn->insts[i3].op == P0_LABEL && fn->insts[i3].aux == else_lbl &&
+                            i4 >= 0 && (fn->insts[i4].op == P0_MOV || fn->insts[i4].op == P0_CONST) && fn->insts[i4].dst == dst &&
+                            i5 >= 0 && fn->insts[i5].op == P0_LABEL && fn->insts[i5].aux == join_lbl) {
+                            bool f_is_x = (fn->insts[i4].op == P0_MOV && fn->insts[i4].src0 == in->src0) ||
+                                          (fn->insts[i4].op == P0_CONST && is_k && is_k[in->src0] && kval[in->src0] == fn->insts[i4].imm);
+                            bool f_is_y = (fn->insts[i4].op == P0_MOV && fn->insts[i4].src0 == in->src1) ||
+                                          (fn->insts[i4].op == P0_CONST && is_k && is_k[in->src1] && kval[in->src1] == fn->insts[i4].imm);
+                            P0Op mop = P0_NOP;
+                            int32_t a = -1, b = -1;
+                            if (cc == P0_CC_ULE) {
+                                if (t_is_x && f_is_y) { mop = P0_F32_MAX; a = in->src0; b = in->src1; }
+                                else if (t_is_y && f_is_x) { mop = P0_F32_MIN; a = in->src1; b = in->src0; }
+                            } else {
+                                if (f_is_x && t_is_y) { mop = P0_F32_MAX; a = in->src0; b = in->src1; }
+                                else if (f_is_y && t_is_x) { mop = P0_F32_MIN; a = in->src1; b = in->src0; }
+                            }
+                            if (mop != P0_NOP) {
+                                if (oc + 3 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                                out[oc++] = p0_at_src_of(p0_make_inst(mop, dst, a, b, 0, 0), in);
+                                if (join_lbl >= 0 && join_lbl < nl && lbl_refs[join_lbl] > 1) {
+                                    out[oc++] = fn->insts[i5];
+                                }
+                                i = i5;
+                                any = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if ((in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) && in->src0 >= 0) {
             int32_t skip_lbl = p0_cbr_label(in->aux);
@@ -4006,6 +4384,8 @@ static bool p0_pass_if_convert(P0Func *fn) {
     }
 
     free(lbl_refs);
+    free(is_k);
+    free(kval);
     if (any) {
         free(fn->insts);
         fn->insts = out;
@@ -4108,7 +4488,7 @@ static bool p0_pass_le_idioms(P0Func *fn) {
 
         if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO ||
             in->op == P0_CBR_NONZERO || in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM ||
-            in->op == P0_CALL || in->op == P0_RET) {
+            in->op == P0_CBR_F32 || in->op == P0_CALL || in->op == P0_RET) {
             for (int j = 0; j < touched.count; j++) def_idx[touched.vregs[j]] = -1;
             touched_clear(&touched);
             last_mem_mod = i;
@@ -4382,6 +4762,7 @@ static void p0_pass_rotate_loops(P0Func *fn) {
 
 void p0_optimize_func(P0Module *mod, P0Func *fn) {
     if (mod) p0_inline_calls(mod, fn);
+    p0_pass_promote_single_def(fn);
     for (int p = 0; p < 2; p++) {
         bool c1 = p0_pass_constfold(fn);
         bool c2 = p0_pass_rotates(fn);
@@ -4402,10 +4783,15 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     }
     /* The loop passes match `LABEL; CBR_CMP` headers, so first drop the CMPs left dead by fusion. */
     p0_pass_dce(fn);
+    if (p0_pass_thread_jumps(fn)) {
+        p0_pass_copyprop_and_fuse(fn);
+        p0_pass_dce(fn);
+    }
     p0_pass_if_convert(fn);
     p0_pass_bce(mod, fn);
     p0_pass_bb_cse(fn);
     p0_pass_copyprop_and_fuse(fn);
+    p0_pass_if_convert(fn);
     p0_pass_le_idioms(fn);
     p0_pass_dce(fn);
     p0_pass_licm(fn);
