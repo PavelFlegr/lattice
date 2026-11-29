@@ -2245,11 +2245,10 @@ static P0Inst p0_make_inst(P0Op op, int32_t dst, int32_t src0, int32_t src1, int
  * falls through past loop.back. The exit label is often elsewhere (jump threading points it at
  * an outer header or an if/else join), so append `BR exit` unless the exit label comes next.
  */
-static void p0_emit_branch_to_loop_exit(const P0Func *fn, const P0CountedLoop *loop, P0Inst *out, int *oc) {
-    int32_t exit_lbl = p0_cbr_label(fn->insts[loop->cond].aux);
-    int next = p0_next_live(fn, loop->back);
+static void p0_emit_branch_to_loop_exit(const P0Func *fn, int back, int32_t exit_lbl, P0Inst *out, int *oc) {
+    int next = p0_next_live(fn, back);
     if (next >= 0 && fn->insts[next].op == P0_LABEL && fn->insts[next].aux == exit_lbl) return;
-    out[(*oc)++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, exit_lbl), &fn->insts[loop->back]);
+    out[(*oc)++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, exit_lbl), &fn->insts[back]);
 }
 
 /*
@@ -2277,10 +2276,6 @@ static bool p0_pass_loop_sroa(P0Func *fn) {
     for (int back = 0; back < fn->inst_count; back++) {
         P0CountedLoop loop;
         if (!p0_match_counted_loop(fn, lbl_pos, back, &loop)) continue;
-        int32_t exit_lbl = p0_cbr_label(fn->insts[loop.cond].aux);
-        int exit_pos = (exit_lbl >= 0 && exit_lbl < fn->label_count) ? lbl_pos[exit_lbl] : -1;
-        if (exit_pos <= loop.back) continue;
-
         bool ok = true;
         typedef struct { int32_t base_v; int64_t foff; int64_t disp; int sz; int32_t aux; bool stored; int32_t vreg; } LSlot;
         LSlot slots[24];
@@ -2330,12 +2325,13 @@ static bool p0_pass_loop_sroa(P0Func *fn) {
         for (int s = 0; s < nslots; s++) if (slots[s].stored) stored_cnt++;
         if (!ok || stored_cnt == 0) continue;
 
-        int exit_refs = 0;
-        for (int k = 0; k < fn->inst_count; k++) {
-            if (fn->insts[k].dead) continue;
-            if (p0_branch_label(&fn->insts[k]) == exit_lbl) exit_refs++;
-        }
-        if (exit_refs != 1) continue;
+        /* Write the slots back on the loop's own exit edge: the exit label may also be
+         * reached from paths that never ran the loop (an else branch falling into it). */
+        int32_t writeback_lbl = p0_new_label(fn);
+        if (!p0_cbr_label_fits(writeback_lbl)) continue;
+        P0Inst *cond = &fn->insts[loop.cond];
+        int32_t exit_lbl = p0_cbr_label(cond->aux);
+        cond->aux = p0_cbr_aux(p0_cbr_cc(cond->aux), writeback_lbl);
 
         for (int s = 0; s < nslots; s++) slots[s].vreg = p0_new_vreg(fn, true);
 
@@ -2358,7 +2354,7 @@ static bool p0_pass_loop_sroa(P0Func *fn) {
             }
         }
 
-        P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + nslots * 2 + 8) * sizeof(P0Inst));
+        P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + nslots * 2 + 10) * sizeof(P0Inst));
         int oc = 0;
         P0Inst hdr_ref = fn->insts[loop.hdr];
         for (int i = 0; i < fn->inst_count; i++) {
@@ -2370,13 +2366,15 @@ static bool p0_pass_loop_sroa(P0Func *fn) {
                 }
             }
             out[oc++] = fn->insts[i];
-            if (i == exit_pos) {
+            if (i == loop.back) {
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, writeback_lbl), &hdr_ref);
                 for (int s = 0; s < nslots; s++) {
                     if (!slots[s].stored) continue;
                     P0Op sop = (slots[s].sz == 1) ? P0_STORE8 : (slots[s].sz == 2) ? P0_STORE16 :
                                (slots[s].sz == 4) ? P0_STORE32 : P0_STORE64;
                     out[oc++] = p0_at_src_of(p0_make_inst(sop, -1, slots[s].base_v, slots[s].vreg, slots[s].disp, 0), &hdr_ref);
                 }
+                p0_emit_branch_to_loop_exit(fn, loop.back, exit_lbl, out, &oc);
             }
         }
         free(fn->insts);
@@ -3269,7 +3267,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                 /* The straight-line copy leaves iv where the loop would have: at the limit. */
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, loop.iv, -1, -1, cond.imm, 0), &fn->insts[last_live]);
                 if (exact_mul4) {
-                    p0_emit_branch_to_loop_exit(fn, &loop, out, &oc);
+                    p0_emit_branch_to_loop_exit(fn, loop.back, p0_cbr_label(cond.aux), out, &oc);
                 } else {
                     /* The original loop stays behind for the alias guard; it exits on its own. */
                     out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, p0_cbr_label(cond.aux)),
@@ -4060,7 +4058,7 @@ static void p0_pass_unroll4(P0Func *fn) {
         }
         if (full_unroll) {
             out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, loop.iv, -1, -1, cond.imm, 0), &fn->insts[last_live]);
-            p0_emit_branch_to_loop_exit(fn, &loop, out, &oc);
+            p0_emit_branch_to_loop_exit(fn, loop.back, p0_cbr_label(cond.aux), out, &oc);
         } else if (offset_unroll) {
             out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, 4, 0), &fn->insts[last_live]);
         }
