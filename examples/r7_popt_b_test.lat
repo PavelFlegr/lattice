@@ -1,5 +1,7 @@
 # Regression tests for Plane-0 optimizer / x64 fixes (review 7, r7-popt-b):
 #   A6  LE32 store idiom must not look through a MOV whose source was reassigned since
+#   A7  2-lane f32 SLP must not merge two stores across a possibly-aliasing store
+#   A8  2-lane f32 SLP must not read lane 0's scalar operands after they were reassigned
 # Run: ./lattice compile examples/r7_popt_b_test.lat -o /tmp/r7b && /tmp/r7b   (traps on failure)
 
 extern fn printf(fmt, a, b)
@@ -30,9 +32,65 @@ fn le32_store_shift_before_reassign(x) {
     return load32(buf)
 }
 
+# A7: q aliases buf + 16; the store through q must land between the two lane stores.
+fn slp2_store_alias(buf, q) {
+    let px = load32(buf + 0)
+    let py = load32(buf + 4)
+    let vx = load32(buf + 8)
+    let vy = load32(buf + 12)
+    let ax = f32_add(px, vx)
+    let ay = f32_add(py, vy)
+    let bx = f32_mul(ax, ax)
+    let by = f32_mul(ay, ay)
+    let cx = f32_sub(bx, vx)
+    let cy = f32_sub(by, vy)
+    store32(buf + 16, cx)
+    store32(q, 0x40000000)
+    store32(buf + 20, cy)
+    return load32(buf + 16)
+}
+
+# A8: k is reassigned between lane 0 and lane 1 of the multiply.
+fn slp2_operand_reassigned(buf, k, n) {
+    let i = 0
+    let acc = 0
+    while i < n {
+        let px = load32(buf + 0)
+        let py = load32(buf + 4)
+        let vx = load32(buf + 8)
+        let vy = load32(buf + 12)
+        let ax = f32_mul(px, k)
+        k = load32(buf + 24)
+        let ay = f32_mul(py, k)
+        let bx = f32_add(ax, vx)
+        let by = f32_add(ay, vy)
+        let cx = f32_mul(bx, bx)
+        let cy = f32_mul(by, by)
+        store32(buf + 16, cx)
+        store32(buf + 20, cy)
+        acc = acc + f32_to_int(load32(buf + 16)) * 1000 + f32_to_int(load32(buf + 20))
+        i = i + 1
+    }
+    return acc
+}
+
+fn slp2_init(buf) {
+    store32(buf + 0, 0x40400000)
+    store32(buf + 4, 0x40800000)
+    store32(buf + 8, 0x3f800000)
+    store32(buf + 12, 0x3f800000)
+    store32(buf + 24, 0x40400000)
+    return 0
+}
+
 fn main() {
     assert(le32_store_stale_copy(0x12345678) == 0x369d0378)
     assert(le32_store_shift_before_reassign(0x12345678) == 0x12345668)
+    let fbuf: [8]u32
+    slp2_init(fbuf)
+    assert(slp2_store_alias(fbuf, fbuf + 16) == 0x40000000)
+    slp2_init(fbuf)
+    assert(slp2_operand_reassigned(fbuf, 0x3f800000, 1) == 16169)
     printf("r7_popt_b_test: ok\n", 0, 0)
     return 0
 }

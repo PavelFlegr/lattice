@@ -5181,6 +5181,45 @@ static void p0_pass_rotate_loops(P0Func *fn) {
  * Pass 7c: 2-Lane f32 SLP Vectorization (vmovsd / vaddps / vsubps / vmulps / vmovlps)
  * ============================================================================ */
 
+/* True if a live instruction strictly between positions from and to writes v. */
+static bool p0_redefined_between(const P0Func *fn, int32_t v, int from, int to) {
+    for (int k = from + 1; k < to; k++) {
+        const P0Inst *in = &fn->insts[k];
+        if (!in->dead && in->dst == v) return true;
+    }
+    return false;
+}
+
+static int p0_scalar_store_width(P0Op op) {
+    switch (op) {
+        case P0_STORE8:  return 1;
+        case P0_STORE16: return 2;
+        case P0_STORE32: return 4;
+        case P0_STORE64: return 8;
+        default:         return 0;
+    }
+}
+
+/* Can the STORE32 `first` (at index i) be delayed to index j, where it is merged with its
+ * lane-1 partner into one 8-byte store?  Every memory access in between must provably not
+ * touch the 4 bytes `first` writes: loads block it, as do stores through a different base.
+ * An intervening store may itself be merged with a neighbour, so its range is widened by
+ * 4 bytes each way. */
+static bool p0_slp_store_can_sink(const P0Func *fn, int i, int j) {
+    const P0Inst *first = &fn->insts[i];
+    for (int k = i + 1; k < j; k++) {
+        const P0Inst *x = &fn->insts[k];
+        if (x->dead) continue;
+        if (x->dst == first->src0) return false;
+        if (p0_op_is_pure(x->op)) continue;
+        int width = p0_scalar_store_width(x->op);
+        if (width == 0 || x->src0 != first->src0) return false;
+        int64_t x_lo = x->imm - 4, x_hi = x->imm + width + 4;
+        if (x_lo < first->imm + 4 && first->imm < x_hi) return false;
+    }
+    return true;
+}
+
 static void p0_pass_slp_2xf32(P0Func *fn) {
     int nv = fn->vreg_count;
     if (nv <= 0 || fn->inst_count < 10) return;
@@ -5326,6 +5365,7 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                     if (b->dead) continue;
                     if (b->op == P0_STORE8 || b->op == P0_STORE16 || b->op == P0_STORE32 ||
                         b->op == P0_STORE64 || b->op == P0_STORE_IDX || b->op == P0_VF32X2_STORE) break;
+                    if (b->dst == a->src0) break; /* base reassigned: lane 1 reads a different address */
                     if (inst_paired[j - bb_start]) continue;
                     if (b->op == P0_LOAD32 && b->aux == 0 && b->dst >= 0 && b->src0 == a->src0 &&
                         b->imm == a->imm + 4 && def_cnt[b->dst] == 1 && b->dst != a->dst) {
@@ -5396,6 +5436,10 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                             }
                         }
                         if (p0 == -3) continue;
+                        /* The vector op is emitted at lane 1 (j), so lane 0's splat/packed scalar
+                         * operands are read there too; they must still hold lane 0's values. */
+                        if ((p0 < 0 && p0_redefined_between(fn, a0, i, j)) ||
+                            (p1 < 0 && p0_redefined_between(fn, a1, i, j))) continue;
                         /* Ensure no paired operand is itself a single-lane scalar from another pair */
                         bool conflict = false;
                         if (p0 == -2) {
@@ -5472,7 +5516,8 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                         if (b->op == P0_LOAD8 || b->op == P0_LOAD16 || b->op == P0_LOAD32 ||
                             b->op == P0_LOAD64 || b->op == P0_LOAD_IDX || b->op == P0_VF32X2_LOAD) break;
                         if (st_used[j - bb_start]) continue;
-                        if (b->op == P0_STORE32 && b->src0 == a->src0 && b->imm == a->imm + 4) {
+                        if (b->op == P0_STORE32 && b->src0 == a->src0 && b->imm == a->imm + 4 &&
+                            p0_slp_store_can_sink(fn, i, j)) {
                             for (int q = 0; q < np; q++) {
                                 if (a->src1 == pairs[q].v0 && b->src1 == pairs[q].v1) {
                                     stores[nst].st0 = i; stores[nst].st1 = j;
@@ -5508,6 +5553,15 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                     for (int i = bb_start; i < bb_end; i++) {
                         const P0Inst *in = &fn->insts[i];
                         if (in->dead) continue;
+
+                        /* A cached splat of a vreg is stale once that vreg is reassigned. */
+                        for (int s = 0; s < nsplat; s++) {
+                            if (in->dst >= 0 && splat_src[s] == in->dst) {
+                                splat_src[s] = splat_src[--nsplat];
+                                splat_vec[s] = splat_vec[nsplat];
+                                break;
+                            }
+                        }
 
                         /* Check if `i` is a paired instruction */
                         int pidx = -1;
