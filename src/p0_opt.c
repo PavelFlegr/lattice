@@ -2005,15 +2005,18 @@ static void p0_pass_bce(const P0Module *mod, P0Func *fn) {
                     orng[outer->iv] = true;
                     olo[outer->iv] = o_init;
                     ohi[outer->iv] = oci->imm - 1;
-                    /* Propagate straight-line affine expressions derived from outer->iv before inner->hdr */
-                    for (int k = outer->cond + 1; k < inner->hdr; k++) {
+                    /* Propagate straight-line affine expressions (including increments of
+                     * outer->iv itself) from the top of the outer body to inner->hdr */
+                    int k = outer->cond + 1;
+                    for (; k < inner->hdr; k++) {
                         const P0Inst *bi = &fn->insts[k];
                         if (bi->dead) continue;
-                        if (bi->op == P0_LABEL || bi->dst == outer->iv) break;
+                        if (bi->op == P0_LABEL) break;
                         p0_range_step(bi, nv, orng, olo, ohi);
                     }
-                    /* Clear any vreg that gets overwritten inside inner */
-                    for (int k = inner->hdr; k <= inner->back; k++) {
+                    /* Past a merge point the straight-line ranges no longer hold for vregs written
+                     * from there on, and any vreg overwritten inside inner varies within it */
+                    for (; k <= inner->back; k++) {
                         const P0Inst *bi = &fn->insts[k];
                         if (!bi->dead && bi->dst >= 0 && bi->dst < nv) orng[bi->dst] = false;
                     }
@@ -2419,6 +2422,17 @@ static void p0_resolve_base(const P0Func *fn, int before_pos, int32_t v, int32_t
     }
 }
 
+/*
+ * The vectorizers drop the per-element BOUNDS_CHK on iv after proving iv + width - 1 < len
+ * from the loop limit. That proves only the upper bound, so when checks were present a
+ * negative start must take the scalar tail, where the checks still trap.
+ */
+static void p0_emit_bounds_start_guard(int32_t iv, int64_t min_bchk, int32_t tail_lbl, const P0Inst *origin,
+                                       P0Inst *out, int *oc) {
+    if (min_bchk >= (1LL << 60)) return; /* no bounds checks in the body */
+    out[(*oc)++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, iv, -1, 0, p0_cbr_aux(P0_CC_LT, tail_lbl)), origin);
+}
+
 static void p0_pass_autovec_f32(P0Func *fn) {
     if (fn->label_count <= 0 || fn->inst_count > 1024 || fn->vreg_count <= 0) return;
     int min_pos = 0;
@@ -2603,6 +2617,7 @@ static void p0_pass_autovec_f32(P0Func *fn) {
             int vec_guard = vec_step - 1;
 
             /* Vector loop entry guards (exact bounds-check & limit preservation) */
+            p0_emit_bounds_start_guard(loop.iv, min_bchk, tail_lbl, &cond, out, &oc);
             if (cond.op == P0_CBR_CMP_IMM) {
                 int64_t eff = cond.imm;
                 if (min_bchk < eff) eff = min_bchk;
@@ -3004,6 +3019,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
             /* Entry guard for non-exact loops (skipped when full_unroll4) */
             int32_t lim_m3 = -1;
             if (!exact_mul4 && !full_unroll4) {
+                p0_emit_bounds_start_guard(loop.iv, min_bchk, tail_lbl, &cond, out, &oc);
                 if (cond.op == P0_CBR_CMP_IMM) {
                     int64_t eff = cond.imm;
                     if (min_bchk < eff) eff = min_bchk;
