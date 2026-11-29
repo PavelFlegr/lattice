@@ -128,6 +128,8 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             int target = -1;
             if (in->op == P0_BR || in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
                 target = in->aux;
+            } else if (in->op == P0_CBR_BITMASK) {
+                target = (in->aux < 0) ? -(in->aux + 1) : in->aux;
             } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
                 target = p0_cbr_label(in->aux);
             }
@@ -178,8 +180,10 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         int target = -1;
-        if (in->op == P0_BR || in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
+        if ((in->op == P0_BR && in->imm == 0) || in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
             target = in->aux;
+        } else if (in->op == P0_CBR_BITMASK) {
+            target = (in->aux < 0) ? -(in->aux + 1) : in->aux;
         } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
             target = p0_cbr_label(in->aux);
         }
@@ -424,7 +428,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             case P0_LOAD_IDX:
                 if (in->src0 >= 0) non_f32[in->src0] = true;
                 if (in->src1 >= 0) non_f32[in->src1] = true;
-                if (in->aux != 4 && in->dst >= 0) non_f32[in->dst] = true;
+                if ((in->aux & 0xFF) != 4 && in->dst >= 0) non_f32[in->dst] = true;
                 break;
             case P0_STORE32:
                 if (in->src0 >= 0) non_f32[in->src0] = true;
@@ -432,7 +436,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             case P0_STORE_IDX:
                 if (in->src0 >= 0) non_f32[in->src0] = true;
                 if (in->src1 >= 0) non_f32[in->src1] = true;
-                if (in->aux != 4 && in->src2 >= 0) non_f32[in->src2] = true;
+                if ((in->aux & 0xFF) != 4 && in->src2 >= 0) non_f32[in->src2] = true;
                 break;
             default:
                 if (in->dst >= 0) non_f32[in->dst] = true;
@@ -1159,11 +1163,35 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
     bool used_avx2 = false;
     int rax_vreg = -1;
     int last_cmp_s0 = -1, last_cmp_s1 = -1;
+    int32_t last_zf_vreg = -1;
+
+    /* Mark loop-header labels (targets of backward branches) for 16-byte alignment */
+    bool *is_loop_hdr = nl > 0 ? (bool *)calloc((size_t)nl, sizeof(bool)) : NULL;
+    if (is_loop_hdr) {
+        int *lpos = (int *)malloc((size_t)nl * sizeof(int));
+        for (int l = 0; l < nl; l++) lpos[l] = -1;
+        for (int i = 0; i < fn->inst_count; i++) {
+            if (!fn->insts[i].dead && fn->insts[i].op == P0_LABEL && fn->insts[i].aux >= 0 && fn->insts[i].aux < nl)
+                lpos[fn->insts[i].aux] = i;
+        }
+        for (int i = 0; i < fn->inst_count; i++) {
+            const P0Inst *bi = &fn->insts[i];
+            if (bi->dead) continue;
+            int32_t bl = -1;
+            if ((bi->op == P0_BR && bi->imm == 0) || bi->op == P0_CBR_ZERO || bi->op == P0_CBR_NONZERO) bl = bi->aux;
+            else if (bi->op == P0_CBR_CMP || bi->op == P0_CBR_CMP_IMM || bi->op == P0_CBR_F32) bl = p0_cbr_label(bi->aux);
+            if (bl >= 0 && bl < nl && lpos[bl] >= 0 && lpos[bl] < i) is_loop_hdr[bl] = true;
+        }
+        free(lpos);
+    }
 
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead || in->op == P0_NOP || in->op == P0_PARAM) continue;
         last_was_ret = false;
+        if (in->op != P0_CBR_CMP && in->op != P0_CBR_CMP_IMM && in->op != P0_CBR_ZERO && in->op != P0_CBR_NONZERO) {
+            last_zf_vreg = -1;
+        }
         if (in->op != P0_CBR_CMP) { last_cmp_s0 = -1; last_cmp_s1 = -1; }
         /* Labels emit no bytes; the instruction after them carries the row */
         if (in->op != P0_LABEL) note_src_pos(t, &last_pos, in->src_line, in->src_file);
@@ -1183,6 +1211,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
         switch (in->op) {
             case P0_LABEL:
                 rax_vreg = -1;
+                last_zf_vreg = -1;
                 if (in->aux >= 0 && in->aux < nl) lbl_off[in->aux] = *t->text_len;
                 break;
 
@@ -1499,6 +1528,20 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 break;
             }
 
+            case P0_ANDN: {
+                /* BMI1 andn dst, src0, src1: dst = (~src0) & src1 (VEX.LZ.0F38.W1 F2 /r) */
+                int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                if (d == G_RAX) rax_vreg = -1;
+                evex3(t, d >> 3, 0, s1 >> 3, 2, 1, s0, 0, 0);
+                eb(t, 0xF2);
+                eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s1 & 7)));
+                store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
+                if (fn->vreg_reg[in->dst] >= 0) last_zf_vreg = in->dst;
+                break;
+            }
+
             case P0_AND:
             case P0_OR:
             case P0_XOR: {
@@ -1615,6 +1658,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 erex(t, 1, 0, 0, d >> 3);
                 eb(t, 0xC1); eb(t, (uint8_t)(0xC0 | (sub << 3) | (d & 7))); eb(t, (uint8_t)(in->imm & 63));
                 store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
+                if (fn->vreg_reg[in->dst] >= 0) last_zf_vreg = in->dst;
                 break;
             }
 
@@ -2427,16 +2471,18 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_LOAD_IDX: {
                 int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                if (in->aux == 4 && vreg_is_xmm(fn, in->dst)) {
+                bool byte_scale = (in->aux >= 256);
+                int raw_aux = byte_scale ? (in->aux & 0xFF) : in->aux;
+                bool is_signed = (raw_aux < 0);
+                int esz = is_signed ? -raw_aux : raw_aux;
+                int sc = byte_scale ? 0 : ((esz == 1) ? 0 : (esz == 2) ? 1 : (esz == 4) ? 2 : 3);
+                if (esz == 4 && !is_signed && vreg_is_xmm(fn, in->dst)) {
                     int xd = vreg_xmm(fn, in->dst);
                     evex3(t, xd >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 0, 2); eb(t, 0x10);
-                    emodrm_sib_disp(t, xd, s0, s1, 2, (int32_t)in->imm);
+                    emodrm_sib_disp(t, xd, s0, s1, sc, (int32_t)in->imm);
                     break;
                 }
                 int d = dst_reg(fn, in->dst, G_RAX);
-                bool is_signed = (in->aux < 0);
-                int esz = is_signed ? -in->aux : in->aux;
-                int sc = (esz == 1) ? 0 : (esz == 2) ? 1 : (esz == 4) ? 2 : 3;
                 if (esz == 1) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x0F); eb(t, is_signed ? 0xBE : 0xB6); }
                 else if (esz == 2) { erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x0F); eb(t, is_signed ? 0xBF : 0xB7); }
                 else if (esz == 4) {
@@ -2481,12 +2527,16 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             }
 
             case P0_STORE_IDX: {
-                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                if (in->aux == 4 && vreg_is_xmm(fn, in->src2)) {
+                if (s0 == G_RAX) rax_vreg = -1;
+                bool byte_scale = (in->aux >= 256);
+                int esz = byte_scale ? (in->aux & 0xFF) : in->aux;
+                int sc = byte_scale ? 0 : ((esz == 1) ? 0 : (esz == 2) ? 1 : (esz == 4) ? 2 : 3);
+                if (esz == 4 && vreg_is_xmm(fn, in->src2)) {
                     int xs = vreg_xmm(fn, in->src2);
                     evex3(t, xs >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 0, 2); eb(t, 0x11);
-                    emodrm_sib_disp(t, xs, s0, s1, 2, (int32_t)in->imm);
+                    emodrm_sib_disp(t, xs, s0, s1, sc, (int32_t)in->imm);
                     break;
                 }
                 int s2_scratch = (s0 != G_RAX && s1 != G_RAX) ? G_RAX :
@@ -2494,15 +2544,14 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 bool saved_rdx = (s2_scratch == G_RDX && fn->vreg_reg[in->src2] < 0);
                 if (saved_rdx) eb(t, 0x52); /* push rdx */
                 int s2 = load_vreg(t, fn, callee_cnt, in->src2, s2_scratch);
-                int sc = (in->aux == 1) ? 0 : (in->aux == 2) ? 1 : (in->aux == 4) ? 2 : 3;
-                if (in->aux == 1) {
+                if (esz == 1) {
                     if (s2 >= 4 || s1 >= 8 || s0 >= 8) erex_force(t, 0, s2 >> 3, s1 >> 3, s0 >> 3);
                     eb(t, 0x88);
-                } else if (in->aux == 2) {
+                } else if (esz == 2) {
                     eb(t, 0x66);
                     erex(t, 0, s2 >> 3, s1 >> 3, s0 >> 3);
                     eb(t, 0x89);
-                } else if (in->aux == 4) {
+                } else if (esz == 4) {
                     erex(t, 0, s2 >> 3, s1 >> 3, s0 >> 3);
                     eb(t, 0x89);
                 } else {
@@ -2617,12 +2666,34 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                         last_cmp_s0 = in->src0; last_cmp_s1 = in->src1;
                     }
                 } else {
-                    int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
-                    emit_alu_imm(t, 7, s0, (int32_t)in->imm);
+                    P0CmpOp cc = p0_cbr_cc(in->aux);
+                    bool zf_ready = (in->imm == 0 && (cc == P0_CC_EQ || cc == P0_CC_NE) &&
+                                     in->src0 >= 0 && in->src0 == last_zf_vreg);
+                    if (!zf_ready) {
+                        int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
+                        if (in->imm == 0 && (cc == P0_CC_EQ || cc == P0_CC_NE || cc == P0_CC_LT ||
+                                             cc == P0_CC_LE || cc == P0_CC_GT || cc == P0_CC_GE)) {
+                            erex(t, 1, s0 >> 3, 0, s0 >> 3); eb(t, 0x85);
+                            eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (s0 & 7)));
+                        } else {
+                            emit_alu_imm(t, 7, s0, (int32_t)in->imm);
+                        }
+                    }
+                    last_zf_vreg = -1;
                 }
-                eb(t, 0x0F); eb(t, cc_to_jcc(p0_cbr_cc(in->aux)));
+                int32_t bl = p0_cbr_label(in->aux);
+                uint8_t jcc = cc_to_jcc(p0_cbr_cc(in->aux));
+                if (bl >= 0 && bl < nl && lbl_off[bl] != SIZE_MAX) {
+                    int64_t rel = (int64_t)lbl_off[bl] - (int64_t)(*t->text_len + 2);
+                    if (rel >= -128 && rel <= 127) {
+                        eb(t, (uint8_t)(jcc - 0x10));
+                        eb(t, (uint8_t)(int8_t)rel);
+                        break;
+                    }
+                }
+                eb(t, 0x0F); eb(t, jcc);
                 patches[patch_cnt].patch_off = *t->text_len;
-                patches[patch_cnt].label = p0_cbr_label(in->aux);
+                patches[patch_cnt].label = bl;
                 patch_cnt++;
                 e32(t, 0);
                 break;
@@ -2641,11 +2712,63 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     eb(t, 0x2E);
                     eb(t, (uint8_t)(0xC0 | ((x0 & 7) << 3) | (x1 & 7)));
                 }
-                eb(t, 0x0F); eb(t, cc_to_jcc(p0_cbr_cc(in->aux)));
+                int32_t bl = p0_cbr_label(in->aux);
+                uint8_t jcc = cc_to_jcc(p0_cbr_cc(in->aux));
+                if (bl >= 0 && bl < nl && lbl_off[bl] != SIZE_MAX) {
+                    int64_t rel = (int64_t)lbl_off[bl] - (int64_t)(*t->text_len + 2);
+                    if (rel >= -128 && rel <= 127) {
+                        eb(t, (uint8_t)(jcc - 0x10));
+                        eb(t, (uint8_t)(int8_t)rel);
+                        break;
+                    }
+                }
+                eb(t, 0x0F); eb(t, jcc);
                 patches[patch_cnt].patch_off = *t->text_len;
-                patches[patch_cnt].label = p0_cbr_label(in->aux);
+                patches[patch_cnt].label = bl;
                 patch_cnt++;
                 e32(t, 0);
+                break;
+            }
+
+            case P0_CBR_BITMASK: {
+                /* aux >= 0: jump to aux if in mask; aux < 0: jump to -(aux+1) if NOT in mask */
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RCX);
+                bool invert = (in->aux < 0);
+                int32_t target = invert ? -(in->aux + 1) : in->aux;
+                emit_alu_imm(t, 7, s0, 63);
+                if (invert) {
+                    /* ja target (unsigned >= 64 -> not in mask -> jump to target) */
+                    eb(t, 0x0F); eb(t, 0x87);
+                    patches[patch_cnt].patch_off = *t->text_len;
+                    patches[patch_cnt].label = target;
+                    patch_cnt++;
+                    e32(t, 0);
+                    int mr = (in->src1 >= 0 && fn->vreg_reg[in->src1] >= 0) ? fn->vreg_reg[in->src1] : G_RAX;
+                    if (mr == G_RAX) emov_ri64(t, G_RAX, (uint64_t)in->imm);
+                    erex(t, 1, s0 >> 3, 0, mr >> 3); eb(t, 0x0F); eb(t, 0xA3);
+                    eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (mr & 7)));
+                    eb(t, 0x0F); eb(t, 0x83); /* jae/jnc rel32 (bit == 0 -> jump to target) */
+                    patches[patch_cnt].patch_off = *t->text_len;
+                    patches[patch_cnt].label = target;
+                    patch_cnt++;
+                    e32(t, 0);
+                    if (mr == G_RAX) rax_vreg = -1;
+                } else {
+                    eb(t, 0x77); /* ja rel8 (skip if >= 64 unsigned) */
+                    size_t skip_patch = *t->text_len;
+                    eb(t, 0);
+                    int mr = (in->src1 >= 0 && fn->vreg_reg[in->src1] >= 0) ? fn->vreg_reg[in->src1] : G_RAX;
+                    if (mr == G_RAX) emov_ri64(t, G_RAX, (uint64_t)in->imm);
+                    erex(t, 1, s0 >> 3, 0, mr >> 3); eb(t, 0x0F); eb(t, 0xA3);
+                    eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (mr & 7)));
+                    eb(t, 0x0F); eb(t, 0x82); /* jc/jb rel32 */
+                    patches[patch_cnt].patch_off = *t->text_len;
+                    patches[patch_cnt].label = target;
+                    patch_cnt++;
+                    e32(t, 0);
+                    (*t->text)[skip_patch] = (uint8_t)(*t->text_len - (skip_patch + 1));
+                    if (mr == G_RAX) rax_vreg = -1;
+                }
                 break;
             }
 
@@ -2697,6 +2820,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
         p32(t, patches[p].patch_off, rel);
     }
 
+    free(is_loop_hdr);
     free(lbl_off);
     free(patches);
 

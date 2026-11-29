@@ -4671,6 +4671,133 @@ static int32_t p0b_expr(P0Build *b) {
     return lhs;
 }
 
+/* Check if a leading '(' in a boolean condition wraps the entire sub-condition
+ * (i.e., the matching ')' is followed by a condition terminator: '{', '&&', '||', or ')'). */
+static bool p0b_can_unwrap_cond_paren(UComp *c, bool stop_at_rparen) {
+    if (c->cur.kind != UTOK_LPAREN) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    bool prev_err = c->err, prev_lerr = c->lex_err;
+    int depth = 0;
+    bool can = false;
+    while (c->cur.kind != UTOK_EOF) {
+        if (c->cur.kind == UTOK_LPAREN) depth++;
+        else if (c->cur.kind == UTOK_RPAREN) {
+            depth--;
+            if (depth == 0) {
+                next_tok(c);
+                UTokKind nk = c->cur.kind;
+                can = (nk == UTOK_LBRACE || nk == UTOK_AMPAMP || nk == UTOK_PIPEPIPE ||
+                       (stop_at_rparen && nk == UTOK_RPAREN));
+                break;
+            }
+        }
+        next_tok(c);
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    c->err = prev_err; c->lex_err = prev_lerr;
+    return can;
+}
+
+/* Scan ahead at paren depth 0 to check whether `op` (UTOK_PIPEPIPE or UTOK_AMPAMP)
+ * appears before the condition ends ('{' or, if stop_at_rparen, ')'). */
+static bool p0b_has_top_logop(UComp *c, UTokKind op, bool stop_at_rparen) {
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    bool prev_err = c->err, prev_lerr = c->lex_err;
+    int depth = 0;
+    bool found = false;
+    while (c->cur.kind != UTOK_EOF) {
+        if (c->cur.kind == UTOK_LPAREN) depth++;
+        else if (c->cur.kind == UTOK_RPAREN) {
+            if (depth == 0) {
+                if (stop_at_rparen) break;
+                break;
+            }
+            depth--;
+        } else if (depth == 0) {
+            if (c->cur.kind == UTOK_LBRACE) break;
+            if (c->cur.kind == op) { found = true; break; }
+            if (op == UTOK_AMPAMP && c->cur.kind == UTOK_PIPEPIPE) break;
+        }
+        next_tok(c);
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    c->err = prev_err; c->lex_err = prev_lerr;
+    return found;
+}
+
+static void p0b_cond_or(P0Build *b, int32_t l_true, int32_t l_false, bool fall_true, bool stop_at_rparen);
+
+static void p0b_cond_atom(P0Build *b, int32_t l_true, int32_t l_false, bool fall_true, bool stop_at_rparen) {
+    UComp *c = b->c;
+    if (b->abort || ++b->depth > 128) { b->abort = true; return; }
+    if (p0b_can_unwrap_cond_paren(c, stop_at_rparen)) {
+        next_tok(c); /* '(' */
+        p0b_cond_or(b, l_true, l_false, fall_true, true);
+        if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
+        next_tok(c); /* ')' */
+        b->depth--;
+        return;
+    }
+    if (c->cur.kind == UTOK_BANG) {
+        next_tok(c);
+        p0b_cond_atom(b, l_false, l_true, !fall_true, stop_at_rparen);
+        b->depth--;
+        return;
+    }
+    int32_t cond = p0b_cmp(b);
+    if (!b->abort) {
+        if (fall_true) p0_emit(b->fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_false));
+        else           p0_emit(b->fn, p0_mk(P0_CBR_NONZERO, -1, cond, -1, 0, l_true));
+    }
+    b->depth--;
+}
+
+static void p0b_cond_and(P0Build *b, int32_t l_true, int32_t l_false, bool fall_true, bool stop_at_rparen) {
+    UComp *c = b->c;
+    if (b->abort) return;
+    if (!p0b_has_top_logop(c, UTOK_AMPAMP, stop_at_rparen)) {
+        p0b_cond_atom(b, l_true, l_false, fall_true, stop_at_rparen);
+        return;
+    }
+    for (;;) {
+        int32_t l_next = p0_new_label(b->fn);
+        p0b_cond_atom(b, l_next, l_false, true, stop_at_rparen);
+        if (b->abort) return;
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_next));
+        if (c->cur.kind != UTOK_AMPAMP) break;
+        next_tok(c);
+        if (!p0b_has_top_logop(c, UTOK_AMPAMP, stop_at_rparen)) {
+            p0b_cond_atom(b, l_true, l_false, fall_true, stop_at_rparen);
+            break;
+        }
+    }
+}
+
+static void p0b_cond_or(P0Build *b, int32_t l_true, int32_t l_false, bool fall_true, bool stop_at_rparen) {
+    UComp *c = b->c;
+    if (b->abort) return;
+    if (!p0b_has_top_logop(c, UTOK_PIPEPIPE, stop_at_rparen)) {
+        p0b_cond_and(b, l_true, l_false, fall_true, stop_at_rparen);
+        return;
+    }
+    for (;;) {
+        int32_t l_next = p0_new_label(b->fn);
+        p0b_cond_and(b, l_true, l_next, false, stop_at_rparen);
+        if (b->abort) return;
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_next));
+        if (c->cur.kind != UTOK_PIPEPIPE) break;
+        next_tok(c);
+        if (!p0b_has_top_logop(c, UTOK_PIPEPIPE, stop_at_rparen)) {
+            p0b_cond_and(b, l_true, l_false, fall_true, stop_at_rparen);
+            break;
+        }
+    }
+}
+
+static void p0b_cond_branch(P0Build *b, int32_t l_true, int32_t l_false, bool fall_true, bool stop_at_rparen) {
+    p0b_cond_or(b, l_true, l_false, fall_true, stop_at_rparen);
+}
+
 static void p0b_block(P0Build *b);
 
 static void p0b_stmt(P0Build *b);
@@ -4764,16 +4891,17 @@ static void p0b_stmt_inner(P0Build *b) {
     }
 
     if (accept_kw(c, "if")) {
-        int32_t cond = p0b_expr(b);
+        int32_t l_true = p0_new_label(b->fn);
         int32_t l_else = p0_new_label(b->fn);
-        p0_emit(b->fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_else));
+        p0b_cond_branch(b, l_true, l_else, true, false);
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_true));
         p0b_block(b);
         if (accept_kw(c, "else")) {
             int32_t l_end = p0_new_label(b->fn);
             p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
             p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_else));
-            if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "if") == 0) p0b_stmt(b);
-            else p0b_block(b);
+            if (c->cur.kind == UTOK_LBRACE) p0b_block(b);
+            else p0b_stmt(b);
             p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
         } else {
             p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_else));
@@ -4785,13 +4913,14 @@ static void p0b_stmt_inner(P0Build *b) {
     if (accept_kw(c, "while")) {
         if (b->loop_depth >= 32) { b->abort = true; b->depth--; return; }
         int32_t l_top = p0_new_label(b->fn);
+        int32_t l_body = p0_new_label(b->fn);
         int32_t l_exit = p0_new_label(b->fn);
         b->loop_cont[b->loop_depth] = l_top;
         b->loop_brk[b->loop_depth] = l_exit;
         b->loop_depth++;
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
-        int32_t cond = p0b_expr(b);
-        p0_emit(b->fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_exit));
+        p0b_cond_branch(b, l_body, l_exit, true, false);
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_body));
         p0b_block(b);
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
@@ -4881,7 +5010,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "match") == 0) {
+    if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "match") == 0 && p0b_find_loc(b, "match") < 0) {
         b->abort = true; b->depth--; return;
     }
 

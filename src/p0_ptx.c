@@ -56,13 +56,17 @@ static const char *ptx_f32_cmp(P0CmpOp cc) {
 }
 
 /* Emit loading a 32-bit word from ptr_v + byte_off into reg_name (e.g. "%rt0" or "%mc0"),
- * using ld.local when ptr_v is a known static offset into __lat_loc. */
+ * promoting static __lat_loc offsets to .reg .b32 %locK when loc_in_regs is enabled. */
 static void emit_load_u32_or_f32(FILE *f, const int64_t *loc_off, int32_t ptr_v,
-                                 int64_t byte_off, bool has_local, const char *type,
-                                 const char *reg_name) {
+                                 int64_t byte_off, bool has_local, bool loc_in_regs,
+                                 const char *type, const char *reg_name) {
     if (ptr_v >= 0 && loc_off[ptr_v] >= 0) {
         int64_t off = loc_off[ptr_v] + byte_off;
-        fprintf(f, "    ld.local.%s %s, [__lat_loc + %" PRId64 "];\n", type, reg_name, off);
+        if (loc_in_regs) {
+            fprintf(f, "    mov.b32 %s, %%loc%" PRId64 ";\n", reg_name, off >> 2);
+        } else {
+            fprintf(f, "    ld.local.%s %s, [__lat_loc + %" PRId64 "];\n", type, reg_name, off);
+        }
     } else if (byte_off == 0) {
         fprintf(f, "    ld%s.%s %s, [%%v%d];\n", has_local ? "" : ".global", type, reg_name, ptr_v);
     } else {
@@ -72,11 +76,15 @@ static void emit_load_u32_or_f32(FILE *f, const int64_t *loc_off, int32_t ptr_v,
 }
 
 static void emit_store_u32_or_f32(FILE *f, const int64_t *loc_off, int32_t ptr_v,
-                                  int64_t byte_off, bool has_local, const char *type,
-                                  const char *reg_name) {
+                                  int64_t byte_off, bool has_local, bool loc_in_regs,
+                                  const char *type, const char *reg_name) {
     if (ptr_v >= 0 && loc_off[ptr_v] >= 0) {
         int64_t off = loc_off[ptr_v] + byte_off;
-        fprintf(f, "    st.local.%s [__lat_loc + %" PRId64 "], %s;\n", type, off, reg_name);
+        if (loc_in_regs) {
+            fprintf(f, "    mov.b32 %%loc%" PRId64 ", %s;\n", off >> 2, reg_name);
+        } else {
+            fprintf(f, "    st.local.%s [__lat_loc + %" PRId64 "], %s;\n", type, off, reg_name);
+        }
     } else if (byte_off == 0) {
         fprintf(f, "    st%s.%s [%%v%d], %s;\n", has_local ? "" : ".global", type, ptr_v, reg_name);
     } else {
@@ -146,6 +154,56 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
         }
     }
 
+    /* Check if all __lat_loc accesses are static 4-byte-aligned 32-bit ops -> promote to .reg .b32 %loc<N>! */
+    bool loc_in_regs = has_local && ((loc_bytes & 3) == 0);
+    if (loc_in_regs) {
+        for (int i = 0; i < fn->inst_count && loc_in_regs; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead) continue;
+            bool s0l = (in->src0 >= 0 && in->src0 < nv && loc_off[in->src0] >= 0);
+            bool s1l = (in->src1 >= 0 && in->src1 < nv && loc_off[in->src1] >= 0);
+            bool s2l = (in->src2 >= 0 && in->src2 < nv && loc_off[in->src2] >= 0);
+            if (in->op == P0_LEA_FRAME) {
+                if (in->dst < 0 || in->dst >= nv || loc_off[in->dst] < 0) loc_in_regs = false;
+                continue;
+            }
+            if (in->op == P0_GPU_MMA) {
+                for (int a = 0; a < 4; a++) {
+                    int32_t av = in->call_args[a];
+                    int64_t need = (a == 2) ? 8 : 16;
+                    if (av >= 0 && av < nv && loc_off[av] >= 0) {
+                        if ((loc_off[av] & 3) != 0 || loc_off[av] + need > loc_bytes) loc_in_regs = false;
+                    }
+                }
+                continue;
+            }
+            if (in->op == P0_CALL) {
+                for (int a = 0; a < (int)in->imm && a < 8; a++) {
+                    int32_t av = in->call_args[a];
+                    if (av >= 0 && av < nv && loc_off[av] >= 0) loc_in_regs = false;
+                }
+                continue;
+            }
+            if (!s0l && !s1l && !s2l) continue;
+            if (in->op == P0_MOV || in->op == P0_ADD_IMM || in->op == P0_SUB_IMM) {
+                if (!s0l || s1l || s2l || in->dst < 0 || in->dst >= nv || loc_off[in->dst] < 0)
+                    loc_in_regs = false;
+            } else if (in->op == P0_LOAD32 || in->op == P0_STORE32) {
+                int64_t off = loc_off[in->src0] + in->imm;
+                if (!s0l || s1l || s2l || (off & 3) != 0 || off < 0 || off + 4 > loc_bytes)
+                    loc_in_regs = false;
+            } else if (in->op == P0_GPU_LDMATRIX || in->op == P0_GPU_V4_LD || in->op == P0_GPU_V4_ST) {
+                int64_t need = (in->op == P0_GPU_LDMATRIX && in->aux >= 2) ? 8 : 16;
+                if (s0l && ((loc_off[in->src0] & 3) != 0 || loc_off[in->src0] + need > loc_bytes)) loc_in_regs = false;
+                if (s1l && ((loc_off[in->src1] & 3) != 0 || loc_off[in->src1] + need > loc_bytes)) loc_in_regs = false;
+                if (s2l) loc_in_regs = false;
+            } else {
+                loc_in_regs = false;
+            }
+        }
+    }
+    if (loc_in_regs) has_local = false;
+
     FILE *f = open_memstream(out_buf, out_len);
     if (!f) {
         free(def_cnt); free(loc_off);
@@ -168,7 +226,9 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
     }
     fprintf(f, ")\n{\n");
 
-    if (has_local) {
+    if (loc_in_regs) {
+        fprintf(f, "    .reg .b32 %%loc<%" PRId64 ">;\n", loc_bytes >> 2);
+    } else if (has_local) {
         fprintf(f, "    .local .align 16 .b8 __lat_loc[%" PRId64 "];\n", loc_bytes);
     }
     fprintf(f, "    .reg .b64 %%v<%d>;\n", nv);
@@ -236,6 +296,9 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 break;
             case P0_AND:
                 fprintf(f, "    and.b64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
+                break;
+            case P0_ANDN:
+                fprintf(f, "    not.b64 %%rdt0, %%v%d; and.b64 %%v%d, %%rdt0, %%v%d;\n", in->src0, in->dst, in->src1);
                 break;
             case P0_OR:
                 fprintf(f, "    or.b64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
@@ -403,6 +466,7 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
 
             /* Local / global memory loads & stores */
             case P0_LEA_FRAME: {
+                if (loc_in_regs) break;
                 int64_t off = loc_bytes - in->imm;
                 fprintf(f, "    cvta.local.u64 %%v%d, __lat_loc;\n", in->dst);
                 if (off != 0) {
@@ -425,7 +489,8 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                     else if (off == 0) fprintf(f, "    ld%s.u64 %%v%d, [%%v%d];\n", sp, in->dst, in->src0);
                     else fprintf(f, "    ld%s.u64 %%v%d, [%%v%d + %" PRId64 "];\n", sp, in->dst, in->src0, off);
                 } else {
-                    if (is_loc) fprintf(f, "    ld.local.%s %%rt0, [__lat_loc + %" PRId64 "]; cvt.u64.u32 %%v%d, %%rt0;\n", ty, off, in->dst);
+                    if (is_loc && loc_in_regs) fprintf(f, "    cvt.u64.u32 %%v%d, %%loc%" PRId64 ";\n", in->dst, off >> 2);
+                    else if (is_loc) fprintf(f, "    ld.local.%s %%rt0, [__lat_loc + %" PRId64 "]; cvt.u64.u32 %%v%d, %%rt0;\n", ty, off, in->dst);
                     else if (off == 0) fprintf(f, "    ld%s.%s %%rt0, [%%v%d]; cvt.u64.u32 %%v%d, %%rt0;\n", sp, ty, in->src0, in->dst);
                     else fprintf(f, "    ld%s.%s %%rt0, [%%v%d + %" PRId64 "]; cvt.u64.u32 %%v%d, %%rt0;\n", sp, ty, in->src0, off, in->dst);
                 }
@@ -445,6 +510,8 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                     if (is_loc) fprintf(f, "    st.local.u64 [__lat_loc + %" PRId64 "], %%v%d;\n", off, in->src1);
                     else if (off == 0) fprintf(f, "    st%s.u64 [%%v%d], %%v%d;\n", sp, in->src0, in->src1);
                     else fprintf(f, "    st%s.u64 [%%v%d + %" PRId64 "], %%v%d;\n", sp, in->src0, off, in->src1);
+                } else if (is_loc && loc_in_regs) {
+                    fprintf(f, "    cvt.u32.u64 %%loc%" PRId64 ", %%v%d;\n", off >> 2, in->src1);
                 } else {
                     fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d;\n", in->src1);
                     if (is_loc) fprintf(f, "    st.local.%s [__lat_loc + %" PRId64 "], %%rt0;\n", ty, off);
@@ -606,18 +673,18 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
             case P0_GPU_V4_LD: {
                 const char *sp = (in->aux == 1) ? ".shared" : ".global";
                 fprintf(f, "    ld%s.v4.u32 {%%rt0, %%rt1, %%rt2, %%rt3}, [%%v%d];\n", sp, in->src1);
-                emit_store_u32_or_f32(f, loc_off, in->src0, 0,  has_local, "u32", "%rt0");
-                emit_store_u32_or_f32(f, loc_off, in->src0, 4,  has_local, "u32", "%rt1");
-                emit_store_u32_or_f32(f, loc_off, in->src0, 8,  has_local, "u32", "%rt2");
-                emit_store_u32_or_f32(f, loc_off, in->src0, 12, has_local, "u32", "%rt3");
+                emit_store_u32_or_f32(f, loc_off, in->src0, 0,  has_local, loc_in_regs, "u32", "%rt0");
+                emit_store_u32_or_f32(f, loc_off, in->src0, 4,  has_local, loc_in_regs, "u32", "%rt1");
+                emit_store_u32_or_f32(f, loc_off, in->src0, 8,  has_local, loc_in_regs, "u32", "%rt2");
+                emit_store_u32_or_f32(f, loc_off, in->src0, 12, has_local, loc_in_regs, "u32", "%rt3");
                 break;
             }
             case P0_GPU_V4_ST: {
                 const char *sp = (in->aux == 1) ? ".shared" : ".global";
-                emit_load_u32_or_f32(f, loc_off, in->src1, 0,  has_local, "u32", "%rt0");
-                emit_load_u32_or_f32(f, loc_off, in->src1, 4,  has_local, "u32", "%rt1");
-                emit_load_u32_or_f32(f, loc_off, in->src1, 8,  has_local, "u32", "%rt2");
-                emit_load_u32_or_f32(f, loc_off, in->src1, 12, has_local, "u32", "%rt3");
+                emit_load_u32_or_f32(f, loc_off, in->src1, 0,  has_local, loc_in_regs, "u32", "%rt0");
+                emit_load_u32_or_f32(f, loc_off, in->src1, 4,  has_local, loc_in_regs, "u32", "%rt1");
+                emit_load_u32_or_f32(f, loc_off, in->src1, 8,  has_local, loc_in_regs, "u32", "%rt2");
+                emit_load_u32_or_f32(f, loc_off, in->src1, 12, has_local, loc_in_regs, "u32", "%rt3");
                 fprintf(f, "    st%s.v4.u32 [%%v%d], {%%rt0, %%rt1, %%rt2, %%rt3};\n", sp, in->src0);
                 break;
             }
@@ -767,15 +834,15 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 if (nregs == 4) {
                     fprintf(f, "    ldmatrix.sync.aligned.m8n8.%s.shared.b16 {%%rt0, %%rt1, %%rt2, %%rt3}, [%%v%d];\n",
                             mod, in->src1);
-                    emit_store_u32_or_f32(f, loc_off, in->src0, 0,  has_local, "u32", "%rt0");
-                    emit_store_u32_or_f32(f, loc_off, in->src0, 4,  has_local, "u32", "%rt1");
-                    emit_store_u32_or_f32(f, loc_off, in->src0, 8,  has_local, "u32", "%rt2");
-                    emit_store_u32_or_f32(f, loc_off, in->src0, 12, has_local, "u32", "%rt3");
+                    emit_store_u32_or_f32(f, loc_off, in->src0, 0,  has_local, loc_in_regs, "u32", "%rt0");
+                    emit_store_u32_or_f32(f, loc_off, in->src0, 4,  has_local, loc_in_regs, "u32", "%rt1");
+                    emit_store_u32_or_f32(f, loc_off, in->src0, 8,  has_local, loc_in_regs, "u32", "%rt2");
+                    emit_store_u32_or_f32(f, loc_off, in->src0, 12, has_local, loc_in_regs, "u32", "%rt3");
                 } else {
                     fprintf(f, "    ldmatrix.sync.aligned.m8n8.%s.shared.b16 {%%rt0, %%rt1}, [%%v%d];\n",
                             mod, in->src1);
-                    emit_store_u32_or_f32(f, loc_off, in->src0, 0, has_local, "u32", "%rt0");
-                    emit_store_u32_or_f32(f, loc_off, in->src0, 4, has_local, "u32", "%rt1");
+                    emit_store_u32_or_f32(f, loc_off, in->src0, 0, has_local, loc_in_regs, "u32", "%rt0");
+                    emit_store_u32_or_f32(f, loc_off, in->src0, 4, has_local, loc_in_regs, "u32", "%rt1");
                 }
                 break;
             }
@@ -790,24 +857,24 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                     : (in->aux == 1)
                     ? "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
                     : "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32";
-                emit_load_u32_or_f32(f, loc_off, a_ptr, 0,  has_local, "u32", "%rt0");
-                emit_load_u32_or_f32(f, loc_off, a_ptr, 4,  has_local, "u32", "%rt1");
-                emit_load_u32_or_f32(f, loc_off, a_ptr, 8,  has_local, "u32", "%rt2");
-                emit_load_u32_or_f32(f, loc_off, a_ptr, 12, has_local, "u32", "%rt3");
-                emit_load_u32_or_f32(f, loc_off, b_ptr, 0,  has_local, "u32", "%rt4");
-                emit_load_u32_or_f32(f, loc_off, b_ptr, 4,  has_local, "u32", "%rt5");
-                emit_load_u32_or_f32(f, loc_off, c_ptr, 0,  has_local, "f32", "%mc0");
-                emit_load_u32_or_f32(f, loc_off, c_ptr, 4,  has_local, "f32", "%mc1");
-                emit_load_u32_or_f32(f, loc_off, c_ptr, 8,  has_local, "f32", "%mc2");
-                emit_load_u32_or_f32(f, loc_off, c_ptr, 12, has_local, "f32", "%mc3");
+                emit_load_u32_or_f32(f, loc_off, a_ptr, 0,  has_local, loc_in_regs, "u32", "%rt0");
+                emit_load_u32_or_f32(f, loc_off, a_ptr, 4,  has_local, loc_in_regs, "u32", "%rt1");
+                emit_load_u32_or_f32(f, loc_off, a_ptr, 8,  has_local, loc_in_regs, "u32", "%rt2");
+                emit_load_u32_or_f32(f, loc_off, a_ptr, 12, has_local, loc_in_regs, "u32", "%rt3");
+                emit_load_u32_or_f32(f, loc_off, b_ptr, 0,  has_local, loc_in_regs, "u32", "%rt4");
+                emit_load_u32_or_f32(f, loc_off, b_ptr, 4,  has_local, loc_in_regs, "u32", "%rt5");
+                emit_load_u32_or_f32(f, loc_off, c_ptr, 0,  has_local, loc_in_regs, "f32", "%mc0");
+                emit_load_u32_or_f32(f, loc_off, c_ptr, 4,  has_local, loc_in_regs, "f32", "%mc1");
+                emit_load_u32_or_f32(f, loc_off, c_ptr, 8,  has_local, loc_in_regs, "f32", "%mc2");
+                emit_load_u32_or_f32(f, loc_off, c_ptr, 12, has_local, loc_in_regs, "f32", "%mc3");
                 fprintf(f,
                         "    %s {%%md0, %%md1, %%md2, %%md3}, {%%rt0, %%rt1, %%rt2, %%rt3}, "
                         "{%%rt4, %%rt5}, {%%mc0, %%mc1, %%mc2, %%mc3};\n",
                         mma_op);
-                emit_store_u32_or_f32(f, loc_off, d_ptr, 0,  has_local, "f32", "%md0");
-                emit_store_u32_or_f32(f, loc_off, d_ptr, 4,  has_local, "f32", "%md1");
-                emit_store_u32_or_f32(f, loc_off, d_ptr, 8,  has_local, "f32", "%md2");
-                emit_store_u32_or_f32(f, loc_off, d_ptr, 12, has_local, "f32", "%md3");
+                emit_store_u32_or_f32(f, loc_off, d_ptr, 0,  has_local, loc_in_regs, "f32", "%md0");
+                emit_store_u32_or_f32(f, loc_off, d_ptr, 4,  has_local, loc_in_regs, "f32", "%md1");
+                emit_store_u32_or_f32(f, loc_off, d_ptr, 8,  has_local, loc_in_regs, "f32", "%md2");
+                emit_store_u32_or_f32(f, loc_off, d_ptr, 12, has_local, loc_in_regs, "f32", "%md3");
                 break;
             }
 

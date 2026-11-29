@@ -35,6 +35,7 @@ typedef enum {
     P0_SDIV_IMM,    /* dst = src0 / imm (imm >= 2) */
     P0_SREM_IMM,    /* dst = src0 % imm (imm >= 2) */
     P0_AND,         /* dst = src0 & src1 */
+    P0_ANDN,        /* dst = (~src0) & src1 (BMI1 andn) */
     P0_OR,          /* dst = src0 | src1 */
     P0_XOR,         /* dst = src0 ^ src1 */
     P0_SHL,         /* dst = src0 << src1 */
@@ -156,6 +157,7 @@ typedef enum {
     P0_CBR_F32,     /* if (ucomiss(src0, src1) <cc>) goto label_true; aux = p0_cbr_aux(cc, label) */
     P0_CBR_ZERO,    /* if (src0 == 0) goto label aux */
     P0_CBR_NONZERO, /* if (src0 != 0) goto label aux */
+    P0_CBR_BITMASK, /* if ((uint64_t)src0 < 64 && (((uint64_t)imm >> src0) & 1)) goto label aux */
     P0_RET,         /* return src0 (or 0 if src0 < 0) */
     /* GPU / PTX kernel primitives (valid in @gpu fn, lowered by p0_ptx.c) */
     P0_GPU_SREG,    /* dst = special reg (aux = P0GpuSreg) */

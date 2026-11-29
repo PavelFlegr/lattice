@@ -81,7 +81,7 @@ static bool p0_op_is_pure(P0Op op) {
     switch (op) {
         case P0_CONST: case P0_MOV:
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
-        case P0_AND: case P0_OR: case P0_XOR:
+        case P0_AND: case P0_ANDN: case P0_OR: case P0_XOR:
         case P0_SHL: case P0_ASHR: case P0_LSHR:
         case P0_ADD_IMM: case P0_ADD3_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SDIV_IMM: case P0_SREM_IMM:
         case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM:
@@ -155,6 +155,7 @@ int32_t p0_cbr_aux(P0CmpOp cc, int32_t label) {
 static int32_t p0_branch_label(const P0Inst *in) {
     switch (in->op) {
         case P0_BR: case P0_CBR_ZERO: case P0_CBR_NONZERO: return in->aux;
+        case P0_CBR_BITMASK: return (in->aux < 0) ? -(in->aux + 1) : in->aux;
         case P0_CBR_CMP: case P0_CBR_CMP_IMM: case P0_CBR_F32: return p0_cbr_label(in->aux);
         default:                                           return -1;
     }
@@ -164,6 +165,9 @@ static void p0_set_branch_label(P0Inst *in, int32_t lbl) {
     switch (in->op) {
         case P0_BR: case P0_CBR_ZERO: case P0_CBR_NONZERO:
             in->aux = lbl;
+            break;
+        case P0_CBR_BITMASK:
+            in->aux = (in->aux < 0) ? -(lbl + 1) : lbl;
             break;
         case P0_CBR_CMP: case P0_CBR_CMP_IMM: case P0_CBR_F32:
             in->aux = p0_cbr_aux(p0_cbr_cc(in->aux), lbl);
@@ -277,6 +281,8 @@ static void remap_inst_vregs(P0Inst *in, int32_t vbase, int32_t lbase) {
     } else if (in->op == P0_LABEL || in->op == P0_BR ||
                in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) {
         in->aux += lbase;
+    } else if (in->op == P0_CBR_BITMASK) {
+        in->aux = (in->aux < 0) ? -(-(in->aux + 1) + lbase + 1) : (in->aux + lbase);
     } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32) {
         in->aux = p0_cbr_aux(p0_cbr_cc(in->aux), p0_cbr_label(in->aux) + lbase);
     }
@@ -340,8 +346,11 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                 int sites = cal ? p0_count_call_sites(mod, cal->fidx) : 0;
                 bool cal_loop = cal ? p0_func_has_loop(cal) : false;
                 /* Avoid bloating cold loop helpers called at many sites (e.g. varint slow paths),
-                 * while allowing larger single/dual-site callees to inline cleanly. */
-                int max_live = (cal_loop && sites >= 3) ? 30 : (sites <= 2 ? 750 : 160);
+                 * and never inline large loop-containing kernels into callers with calls (e.g. main),
+                 * which destroys register allocation by mixing hot loop vregs with call-crossing vregs. */
+                int max_live = (cal_loop && sites >= 3) ? 30 :
+                               (cal_loop && fn->has_calls && cal_live > 50) ? 50 :
+                               (sites <= 2 ? 750 : 160);
                 if (cal && !cal->is_gpu && cal != fn && cal_live <= max_live &&
                     fn->stack_buf_bytes + cal->stack_buf_bytes <= 2048 &&
                     (int)in.imm == cal->param_count && in.imm <= 8 &&
@@ -791,18 +800,24 @@ static bool p0_pass_constfold(P0Func *fn) {
 
         /* Fold constant-index P0_LOAD_IDX / P0_STORE_IDX into base+disp P0_LOAD/P0_STORE */
         if (in->op == P0_LOAD_IDX && k1) {
-            int esz = in->aux < 0 ? -in->aux : in->aux;
-            int64_t disp = in->imm + v1 * (int64_t)esz;
+            bool bsc = (in->aux >= 256);
+            int raw = bsc ? (in->aux & 0xFF) : in->aux;
+            int esz = raw < 0 ? -raw : raw;
+            int stride = bsc ? 1 : esz;
+            int64_t disp = in->imm + v1 * (int64_t)stride;
             if (fits_i32(disp)) {
                 in->op = (esz == 1) ? P0_LOAD8 : (esz == 2) ? P0_LOAD16 : (esz == 4) ? P0_LOAD32 : P0_LOAD64;
                 in->src1 = -1;
                 in->imm = disp;
-                in->aux = (in->aux < 0) ? 1 : 0;
+                in->aux = (raw < 0) ? 1 : 0;
                 changed = true;
             }
         } else if (in->op == P0_STORE_IDX && k1) {
-            int esz = in->aux < 0 ? -in->aux : in->aux;
-            int64_t disp = in->imm + v1 * (int64_t)esz;
+            bool bsc = (in->aux >= 256);
+            int raw = bsc ? (in->aux & 0xFF) : in->aux;
+            int esz = raw < 0 ? -raw : raw;
+            int stride = bsc ? 1 : esz;
+            int64_t disp = in->imm + v1 * (int64_t)stride;
             if (fits_i32(disp)) {
                 in->op = (esz == 1) ? P0_STORE8 : (esz == 2) ? P0_STORE16 : (esz == 4) ? P0_STORE32 : P0_STORE64;
                 in->src1 = in->src2;
@@ -840,9 +855,9 @@ static bool p0_pass_constfold(P0Func *fn) {
             if ((di->op == P0_ADD_IMM || di->op == P0_SUB_IMM) &&
                 di->src0 >= 0 && di->src0 != in->src1 &&
                 def_idx[di->src0] < dpos) {
-                int esz = in->aux < 0 ? -in->aux : in->aux;
+                int stride = (in->aux >= 256) ? 1 : (in->aux < 0 ? -in->aux : in->aux);
                 int64_t delta = (di->op == P0_ADD_IMM) ? di->imm : -di->imm;
-                int64_t ndisp = in->imm + delta * (int64_t)esz;
+                int64_t ndisp = in->imm + delta * (int64_t)stride;
                 if (fits_i32(ndisp)) {
                     in->src1 = di->src0;
                     in->imm = ndisp;
@@ -2058,7 +2073,8 @@ static void p0_pass_licm(P0Func *fn) {
             if (in->dead || hoist_to[k] >= 0) continue;
             if (in->dst < 0 || in->dst >= nv || fn->vreg_is_local[in->dst] || def_cnt[in->dst] != 1)
                 continue;
-            bool base_hoist = (in->op == P0_LEA_SYM || (in->op == P0_CONST && !fits_i32(in->imm)));
+            bool base_hoist = (in->op == P0_LEA_SYM ||
+                               (in->op == P0_CONST && !fits_i32(in->imm) && (uint64_t)in->imm > 0xFFFFFFFFULL));
             bool inv_addr = (in->op == P0_ADD_IMM && in->src0 >= 0 && in->src0 < nv &&
                              !written_in_loop[in->src0]);
             bool inv_f32 = (((in->op == P0_F32_ADD || in->op == P0_F32_SUB ||
@@ -4051,7 +4067,7 @@ static bool p0_cse_is_load(P0Op op) {
 static bool p0_cse_eligible(P0Op op) {
     switch (op) {
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
-        case P0_AND: case P0_OR: case P0_XOR: case P0_SHL: case P0_LSHR: case P0_ASHR:
+        case P0_AND: case P0_ANDN: case P0_OR: case P0_XOR: case P0_SHL: case P0_LSHR: case P0_ASHR:
         case P0_ADD_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SHL_IMM: case P0_LSHR_IMM: case P0_ASHR_IMM:
         case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM: case P0_LEA_FRAME:
         case P0_VI64_LSHR_IMM:
@@ -4631,8 +4647,12 @@ static bool p0_pass_if_convert(P0Func *fn) {
                 if (ok && lbl_idx > i && (nb == 1 || (nb == 2 && fn->insts[body[1]].op == P0_MOV))) {
                     P0Inst op_inst = fn->insts[body[0]];
                     int32_t target = (nb == 1) ? op_inst.dst : fn->insts[body[1]].dst;
+                    /* Avoid if-converting rare equality-guarded induction increments (e.g. `if (c == '\\') p++`),
+                     * which turns a 1-cycle loop-carried IV into a 3-cycle cmov dependency chain. */
+                    bool rare_iv_bump = (in->op == P0_CBR_CMP_IMM && p0_cbr_cc(in->aux) == P0_CC_NE &&
+                                         op_inst.op == P0_ADD_IMM && op_inst.src0 == target);
                     /* Ensure op_inst doesn't clobber anything else and target is a valid vreg */
-                    if (target >= 0 && target < fn->vreg_count) {
+                    if (!rare_iv_bump && target >= 0 && target < fn->vreg_count) {
                         if (oc + 4 >= cap) {
                             cap *= 2;
                             out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst));
@@ -5697,6 +5717,556 @@ static void p0_pass_iv_sr(P0Func *fn) {
 }
 
 /* ============================================================================
+ * Branch Simplification (branch-over-BR inversion, range-test folding, bitmask)
+ * & Indexed Load/Store Addressing Folding
+ * ============================================================================ */
+
+static void p0_pass_branch_simplify(P0Func *fn) {
+    /* 1. Invert branch-over-BR: CBR(cc, L_next); BR(L_tgt); LABEL(L_next) -> CBR(!cc, L_tgt) */
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        int j = p0_next_live(fn, i);
+        if (j < 0 || fn->insts[j].op != P0_BR) continue;
+        int k = p0_next_live(fn, j);
+        if (k < 0 || fn->insts[k].op != P0_LABEL) continue;
+        int32_t l_skip = fn->insts[k].aux;
+        int32_t l_tgt = fn->insts[j].aux;
+        if ((in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) && p0_cbr_label(in->aux) == l_skip) {
+            if (p0_cbr_label_fits(l_tgt)) {
+                in->aux = p0_cbr_aux(p0_invert_cc(p0_cbr_cc(in->aux)), l_tgt);
+                fn->insts[j].dead = true;
+            }
+        } else if ((in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO) && in->aux == l_skip) {
+            in->op = (in->op == P0_CBR_ZERO) ? P0_CBR_NONZERO : P0_CBR_ZERO;
+            in->aux = l_tgt;
+            fn->insts[j].dead = true;
+        }
+    }
+
+    /* 2. Range-test folding: CBR_CMP_IMM(x < lo, L_f); CBR_CMP_IMM(x > hi, L_f)
+     *    -> tmp = ADD_IMM(x, -lo); CBR_CMP_IMM(tmp UGT (hi - lo), L_f) */
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *a = &fn->insts[i];
+        if (a->dead || a->op != P0_CBR_CMP_IMM) continue;
+        int j = p0_next_live(fn, i);
+        if (j < 0 || fn->insts[j].op != P0_CBR_CMP_IMM) continue;
+        P0Inst *b = &fn->insts[j];
+        if (a->src0 != b->src0 || p0_cbr_label(a->aux) != p0_cbr_label(b->aux)) continue;
+        P0CmpOp cca = p0_cbr_cc(a->aux), ccb = p0_cbr_cc(b->aux);
+        bool a_lo = (cca == P0_CC_LT || cca == P0_CC_LE);
+        bool b_hi = (ccb == P0_CC_GT || ccb == P0_CC_GE);
+        if (!a_lo || !b_hi) continue;
+        int64_t lo = (cca == P0_CC_LT) ? a->imm : (a->imm + 1);
+        int64_t hi = (ccb == P0_CC_GT) ? b->imm : (b->imm - 1);
+        if (lo <= hi && lo >= -1000000 && hi <= 1000000 && (hi - lo) <= 0x7FFFFFFF) {
+            int32_t tmp = p0_new_vreg(fn, false);
+            int32_t lf = p0_cbr_label(a->aux);
+            int32_t x = a->src0;
+            fn->insts[i] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, tmp, x, -1, -lo, 0), &fn->insts[i]);
+            fn->insts[j] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, tmp, -1, hi - lo,
+                                                     p0_cbr_aux(P0_CC_UGT, lf)), &fn->insts[j]);
+        }
+    }
+
+    /* 3. Small-set bitmask folding: 3+ CBR_CMP_IMM(x == c_k, L_t) with 0 <= c_k < 64
+     *    -> single P0_CBR_BITMASK(x, mask, L_t) */
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *first = &fn->insts[i];
+        if (first->dead || first->op != P0_CBR_CMP_IMM) continue;
+        if (p0_cbr_cc(first->aux) != P0_CC_EQ || first->imm < 0 || first->imm >= 64) continue;
+        int32_t x = first->src0;
+        int32_t lt = p0_cbr_label(first->aux);
+        uint64_t mask = 1ULL << (unsigned)first->imm;
+        int run[64];
+        int rcnt = 0;
+        run[rcnt++] = i;
+        int cur = i;
+        while (rcnt < 64) {
+            int nxt = p0_next_live(fn, cur);
+            if (nxt < 0) break;
+            P0Inst *ni = &fn->insts[nxt];
+            if (ni->op == P0_CBR_CMP_IMM && ni->src0 == x &&
+                p0_cbr_cc(ni->aux) == P0_CC_EQ && p0_cbr_label(ni->aux) == lt &&
+                ni->imm >= 0 && ni->imm < 64) {
+                mask |= (1ULL << (unsigned)ni->imm);
+                run[rcnt++] = nxt;
+                cur = nxt;
+            } else {
+                break;
+            }
+        }
+        /* Check if followed by CBR_CMP_IMM(x != c_last, L_f); LABEL(L_t) */
+        int tail = p0_next_live(fn, cur);
+        bool absorbed_tail = false;
+        int32_t inv_lf = -1;
+        if (rcnt >= 2 && tail >= 0 && fn->insts[tail].op == P0_CBR_CMP_IMM &&
+            fn->insts[tail].src0 == x && p0_cbr_cc(fn->insts[tail].aux) == P0_CC_NE &&
+            fn->insts[tail].imm >= 0 && fn->insts[tail].imm < 64) {
+            int after = p0_next_live(fn, tail);
+            if (after >= 0 && fn->insts[after].op == P0_LABEL && fn->insts[after].aux == lt) {
+                mask |= (1ULL << (unsigned)fn->insts[tail].imm);
+                inv_lf = p0_cbr_label(fn->insts[tail].aux);
+                fn->insts[tail].dead = true;
+                absorbed_tail = true;
+            }
+        }
+        if (rcnt >= 3 || absorbed_tail) {
+            int32_t baux = absorbed_tail ? -(inv_lf + 1) : lt;
+            int32_t mask_v = p0_new_vreg(fn, false);
+            fn->insts[i] = p0_at_src_of(p0_make_inst(P0_CBR_BITMASK, -1, x, mask_v, (int64_t)mask, baux), first);
+            for (int r = 1; r < rcnt; r++) fn->insts[run[r]].dead = true;
+            /* Hoist the 64-bit bitmask constant before the first label so it stays in a register across loops */
+            int ins = 0;
+            while (ins < i && (fn->insts[ins].dead || fn->insts[ins].op == P0_PARAM)) ins++;
+            if (fn->inst_count + 1 >= fn->inst_cap) {
+                fn->inst_cap = fn->inst_cap ? fn->inst_cap * 2 : 128;
+                fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+            }
+            memmove(&fn->insts[ins + 1], &fn->insts[ins], (size_t)(fn->inst_count - ins) * sizeof(P0Inst));
+            fn->inst_count++;
+            fn->insts[ins] = p0_at_src_of(p0_make_inst(P0_CONST, mask_v, -1, -1, (int64_t)mask, 0), &fn->insts[ins + 1]);
+            i = cur + 1;
+        }
+    }
+    /* Fuse `t = P0_NOT(x); d = P0_AND(t, y)` (or P0_AND(y, t)) into `d = P0_ANDN(x, y)` */
+    int nv = fn->vreg_count;
+    if (nv > 0) {
+        int *not_def = (int *)malloc((size_t)nv * sizeof(int));
+        int *uses = (int *)calloc((size_t)nv, sizeof(int));
+        for (int v = 0; v < nv; v++) not_def[v] = -1;
+        for (int i = 0; i < fn->inst_count; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead) continue;
+            if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
+            if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
+            if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
+            if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
+                for (int a = 0; a < (int)in->imm && a < 8; a++)
+                    if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
+            }
+            if (in->op == P0_NOT && in->dst >= 0 && in->dst < nv) not_def[in->dst] = i;
+        }
+        for (int i = 0; i < fn->inst_count; i++) {
+            P0Inst *in = &fn->insts[i];
+            if (in->dead || in->op != P0_AND || in->src0 < 0 || in->src1 < 0) continue;
+            if (not_def[in->src0] >= 0 && uses[in->src0] == 1 && not_def[in->src0] == i - 1) {
+                int32_t x = fn->insts[not_def[in->src0]].src0;
+                fn->insts[not_def[in->src0]].dead = true;
+                in->op = P0_ANDN;
+                in->src0 = x;
+            } else if (not_def[in->src1] >= 0 && uses[in->src1] == 1 && not_def[in->src1] == i - 1) {
+                int32_t x = fn->insts[not_def[in->src1]].src0;
+                int32_t y = in->src0;
+                fn->insts[not_def[in->src1]].dead = true;
+                in->op = P0_ANDN;
+                in->src0 = x;
+                in->src1 = y;
+            }
+        }
+        free(not_def);
+        free(uses);
+    }
+}
+
+/* Outline cold forward-skipped blocks inside rotated loops (e.g. `if (rare) { ... }` inside
+ * a hot loop where the fast path skips over the cold block with a taken forward branch).
+ * Moving the cold block past the end of the function inverts the hot-path branch to NOT-TAKEN
+ * and keeps the hot loop compact and straight-line. */
+static void p0_pass_cold_outline(P0Func *fn) {
+    if (fn->label_count <= 0 || fn->inst_count < 8 || fn->inst_count > 180) return;
+    /* Only outline past the end if the function already terminates with an explicit P0_RET,
+     * so control can never fall off the end of the function into an outlined cold block. */
+    int last_live = fn->inst_count - 1;
+    while (last_live >= 0 && fn->insts[last_live].dead) last_live--;
+    if (last_live < 0 || fn->insts[last_live].op != P0_RET) return;
+    for (int round = 0; round < 6; round++) {
+        int nl = fn->label_count;
+        int *lbl_pos = p0_label_positions(fn);
+        int *lbl_refs = (int *)calloc((size_t)nl, sizeof(int));
+        for (int i = 0; i < fn->inst_count; i++) {
+            if (fn->insts[i].dead) continue;
+            int32_t bl = p0_branch_label(&fn->insts[i]);
+            if (bl >= 0 && bl < nl) lbl_refs[bl]++;
+        }
+        bool changed = false;
+        /* Find a rotated loop (L_top ... back-branch to L_top) containing a forward skip
+         * `CBR(cond, L_join); <cold_body>; LABEL(L_join)` where cold_body is unlikely
+         * (either equality check `NE` or `EQ 0` skip over a multi-inst block). */
+        for (int back = 0; back < fn->inst_count && !changed; back++) {
+            const P0Inst *bi = &fn->insts[back];
+            if (bi->dead) continue;
+            int32_t top_lbl = p0_branch_label(bi);
+            if (top_lbl < 0 || top_lbl >= nl) continue;
+            int hdr = lbl_pos[top_lbl];
+            if (hdr < 0 || hdr >= back) continue;
+
+            for (int i = hdr + 1; i < back && !changed; i++) {
+                P0Inst *br = &fn->insts[i];
+                if (br->dead) continue;
+                int32_t join_lbl = -1;
+                bool can_invert = false;
+                if (br->op == P0_CBR_CMP_IMM) {
+                    P0CmpOp cc = p0_cbr_cc(br->aux);
+                    if (cc == P0_CC_EQ || cc == P0_CC_NE) {
+                        join_lbl = p0_cbr_label(br->aux);
+                        can_invert = true;
+                    }
+                } else if (br->op == P0_CBR_ZERO) {
+                    join_lbl = br->aux;
+                    can_invert = true;
+                }
+                if (!can_invert || join_lbl < 0 || join_lbl >= nl) continue;
+                int join_pos = lbl_pos[join_lbl];
+                if (join_pos <= i + 1 || join_pos >= back) continue;
+                /* Only outline cold guards that rejoin right at the loop tail (step + backedge),
+                 * avoiding mid-loop hot branches in state machines like QOI / LZ4. */
+                int tail_live = 0;
+                for (int t = join_pos + 1; t <= back; t++) {
+                    if (!fn->insts[t].dead) tail_live++;
+                }
+                if (tail_live > 4) continue;
+
+                /* Check cold block [i+1 .. join_pos-1]: must be self-contained (no external labels
+                 * jumped to from outside, no RET), and live_cnt >= 1 && <= 40. */
+                int cold_live = 0;
+                bool ok = true;
+                for (int k = i + 1; k < join_pos; k++) {
+                    const P0Inst *ci = &fn->insts[k];
+                    if (ci->dead) continue;
+                    cold_live++;
+                    if (ci->op == P0_RET) { ok = false; break; }
+                    if (ci->op == P0_LABEL) {
+                        /* Internal label is only safe if ALL branches to it are inside [i+1 .. join_pos-1] */
+                        int32_t il = ci->aux;
+                        for (int q = 0; q < fn->inst_count; q++) {
+                            if (q > i && q < join_pos) continue;
+                            if (!fn->insts[q].dead && p0_branch_label(&fn->insts[q]) == il) { ok = false; break; }
+                        }
+                        if (!ok) break;
+                    }
+                }
+                /* Check no inner loop exists between hdr and i (only outline innermost-loop guards) */
+                bool has_inner_loop = false;
+                for (int q = hdr + 1; q < i; q++) {
+                    if (fn->insts[q].dead) continue;
+                    int32_t ql = p0_branch_label(&fn->insts[q]);
+                    if (ql >= 0 && ql < nl && lbl_pos[ql] >= 0 && lbl_pos[ql] < q) {
+                        has_inner_loop = true;
+                        break;
+                    }
+                }
+                if (has_inner_loop) continue;
+                if (!ok || cold_live < 1 || cold_live > 22) continue;
+                /* Must be followed by a fallthrough or step to back-branch */
+                if (!p0_cbr_label_fits(fn->label_count)) continue;
+
+                /* Outline [i+1 .. join_pos-1] to the end of fn->insts! */
+                int32_t cold_lbl = p0_new_label(fn);
+                if (br->op == P0_CBR_CMP_IMM) {
+                    br->aux = p0_cbr_aux(p0_invert_cc(p0_cbr_cc(br->aux)), cold_lbl);
+                } else {
+                    br->op = P0_CBR_NONZERO;
+                    br->aux = cold_lbl;
+                }
+                int need = cold_live + 2;
+                if (fn->inst_count + need >= fn->inst_cap) {
+                    fn->inst_cap = (fn->inst_count + need) * 2;
+                    fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+                }
+                fn->insts[fn->inst_count++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, cold_lbl);
+                for (int k = i + 1; k < join_pos; k++) {
+                    if (fn->insts[k].dead) continue;
+                    fn->insts[fn->inst_count++] = fn->insts[k];
+                    fn->insts[k].dead = true;
+                }
+                fn->insts[fn->inst_count++] = p0_make_inst(P0_BR, -1, -1, -1, 1, join_lbl); /* imm=1: cold return, not loop backedge */
+                changed = true;
+            }
+        }
+        free(lbl_pos);
+        free(lbl_refs);
+        if (!changed) break;
+    }
+
+    /* 2x-unroll compact outlined fast-path search loops:
+     *   L_top: <body <= 10 live insts, 1 cold CBR(..., L_cold)>; L_join: iv += stride; CBR_CMP(iv <=/< end, L_top)
+     * Both halves share the exact same L_cold block (which returns to L_join). */
+    {
+        int nl = fn->label_count;
+        int *lbl_pos = p0_label_positions(fn);
+        for (int back = 0; back < fn->inst_count; back++) {
+            const P0Inst *bi = &fn->insts[back];
+            if (bi->dead || bi->op != P0_CBR_CMP) continue;
+            P0CmpOp bcc = p0_cbr_cc(bi->aux);
+            if (bcc != P0_CC_LE && bcc != P0_CC_LT) continue;
+            int32_t top_lbl = p0_cbr_label(bi->aux);
+            if (top_lbl < 0 || top_lbl >= nl) continue;
+            int hdr = lbl_pos[top_lbl];
+            if (hdr < 0 || hdr >= back) continue;
+
+            /* Find step right before back: iv = ADD_IMM(iv, stride) */
+            int step = back - 1;
+            while (step > hdr && fn->insts[step].dead) step--;
+            if (step <= hdr) continue;
+            const P0Inst *si = &fn->insts[step];
+            if (si->op != P0_ADD_IMM || si->dst != bi->src0 || si->src0 != bi->src0 || si->imm < 4) continue;
+            int32_t iv = si->dst, end_v = bi->src1;
+            int64_t stride = si->imm;
+
+            /* Find L_join right before step */
+            int jpos = step - 1;
+            while (jpos > hdr && fn->insts[jpos].dead) jpos--;
+            if (jpos <= hdr || fn->insts[jpos].op != P0_LABEL) continue;
+            int32_t join_lbl_chk = fn->insts[jpos].aux;
+
+            /* Collect body [hdr+1 .. jpos-1]: must be <= 10 live insts, no internal labels,
+             * no calls, no stores, and exactly 1 cold branch pointing to an outlined cold block
+             * (which ends with P0_BR(join_lbl, imm=1)). */
+            int body[12], nb = 0;
+            bool ok = true;
+            int cold_brs = 0;
+            for (int k = hdr + 1; k < jpos; k++) {
+                const P0Inst *ki = &fn->insts[k];
+                if (ki->dead) continue;
+                if (nb >= 10 || ki->op == P0_LABEL || ki->op == P0_CALL || ki->op == P0_RET ||
+                    ki->op == P0_STORE8 || ki->op == P0_STORE16 || ki->op == P0_STORE32 ||
+                    ki->op == P0_STORE64 || ki->op == P0_STORE_IDX) { ok = false; break; }
+                int32_t kl = p0_branch_label(ki);
+                if (kl >= 0) {
+                    if (kl < nl && lbl_pos[kl] > back) {
+                        /* Verify kl is an outlined cold block returning to join_lbl_chk */
+                        bool returns_to_join = false;
+                        for (int q = lbl_pos[kl] + 1; q < fn->inst_count; q++) {
+                            if (fn->insts[q].dead) continue;
+                            if (fn->insts[q].op == P0_BR && fn->insts[q].imm == 1 && fn->insts[q].aux == join_lbl_chk) {
+                                returns_to_join = true;
+                                break;
+                            }
+                            if (fn->insts[q].op == P0_BR && fn->insts[q].imm == 1) break;
+                        }
+                        if (returns_to_join) cold_brs++;
+                        else { ok = false; break; }
+                    } else { ok = false; break; }
+                }
+                if (ki->dst == iv || ki->dst == end_v) { ok = false; break; }
+                body[nb++] = k;
+            }
+            if (!ok || nb < 3 || cold_brs != 1) continue;
+            if (!p0_cbr_label_fits(fn->label_count + 3)) continue;
+
+            /* Emit 2x unrolled loop right before hdr:
+             *   end2 = SUB_IMM(end_v, stride)
+             *   CBR_CMP(iv > end2, L_tail)
+             *   L_top2: <body1>; iv += stride; <body2>; L_join2: iv += stride; CBR_CMP(iv <= end2, L_top2)
+             *   L_tail: CBR_CMP(iv > end_v, L_done); L_top: ...
+             * Wait: L_cold returns to jpos (L_join)! So redirect L_cold's return?
+             * Even simpler: keep L_join INSIDE the 2x loop (at L_join2) and put the 1x tail AFTER L_join2
+             * with its own exit, so L_cold ALWAYS returns to L_join2 -> `iv += stride; if (iv <= end2) goto L_top2;
+             * if (iv <= end_v) goto L_top_1x;`! */
+            int32_t end2 = p0_new_vreg(fn, false);
+            int32_t l_top2 = p0_new_label(fn);
+            int32_t l_tail_chk = p0_new_label(fn);
+            int32_t l_done = p0_new_label(fn);
+            int32_t join_lbl = fn->insts[jpos].aux;
+            P0CmpOp inv_bcc = p0_invert_cc(bcc);
+
+            /* Build replacement sequence for [hdr .. back] */
+            P0Inst rep[64];
+            int nr = 0;
+            rep[nr++] = p0_make_inst(P0_SUB_IMM, end2, end_v, -1, stride, 0);
+            rep[nr++] = p0_make_inst(P0_CBR_CMP, -1, iv, end2, 0, p0_cbr_aux(inv_bcc, l_tail_chk));
+            rep[nr++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, l_top2);
+            for (int m = 0; m < nb; m++) rep[nr++] = fn->insts[body[m]];
+            rep[nr++] = p0_make_inst(P0_ADD_IMM, iv, iv, -1, stride, 0);
+            for (int m = 0; m < nb; m++) rep[nr++] = fn->insts[body[m]];
+            rep[nr++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, join_lbl);
+            rep[nr++] = p0_make_inst(P0_ADD_IMM, iv, iv, -1, stride, 0);
+            rep[nr++] = p0_make_inst(P0_CBR_CMP, -1, iv, end2, 0, p0_cbr_aux(bcc, l_top2));
+            rep[nr++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, l_tail_chk);
+            rep[nr++] = p0_make_inst(P0_CBR_CMP, -1, iv, end_v, 0, p0_cbr_aux(inv_bcc, l_done));
+            rep[nr++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, top_lbl);
+            for (int m = 0; m < nb; m++) rep[nr++] = fn->insts[body[m]];
+            rep[nr++] = p0_make_inst(P0_ADD_IMM, iv, iv, -1, stride, 0);
+            rep[nr++] = p0_make_inst(P0_CBR_CMP, -1, iv, end_v, 0, p0_cbr_aux(bcc, top_lbl));
+            rep[nr++] = p0_make_inst(P0_LABEL, -1, -1, -1, 0, l_done);
+
+            /* Splice rep[0..nr-1] in place of [hdr..back] */
+            int old_len = back - hdr + 1;
+            int delta = nr - old_len;
+            if (fn->inst_count + delta >= fn->inst_cap) {
+                fn->inst_cap = (fn->inst_count + delta) * 2;
+                fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+            }
+            memmove(&fn->insts[hdr + nr], &fn->insts[back + 1], (size_t)(fn->inst_count - back - 1) * sizeof(P0Inst));
+            memcpy(&fn->insts[hdr], rep, (size_t)nr * sizeof(P0Inst));
+            fn->inst_count += delta;
+            break; /* one 2x unroll per function */
+        }
+        free(lbl_pos);
+    }
+}
+
+/* Split live ranges of vregs defined before an entry-block call (e.g. memset/init before
+ * a hot call-free loop) so the hot loop can allocate all 12 GPRs instead of only 5 callee-saved regs. */
+static void p0_pass_split_after_cold_calls(P0Func *fn) {
+    if (!fn->has_calls || fn->inst_count < 8) return;
+    int last_entry_call = -1;
+    int total_calls = 0;
+    bool left_entry = false;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->op == P0_CALL) {
+            total_calls++;
+            if (!left_entry) last_entry_call = i;
+        }
+        if (in->op == P0_LABEL || p0_branch_label(in) >= 0 || in->op == P0_RET) {
+            left_entry = true;
+        }
+    }
+    /* Only split when ALL calls in the function are in the entry block before the first branch/label */
+    if (last_entry_call < 0 || total_calls == 0) return;
+    for (int i = last_entry_call + 1; i < fn->inst_count; i++) {
+        if (!fn->insts[i].dead && fn->insts[i].op == P0_CALL) return;
+    }
+
+    int nv = fn->vreg_count;
+    if (nv <= 0) return;
+    bool *def_before = (bool *)calloc((size_t)nv, sizeof(bool));
+    bool *used_after = (bool *)calloc((size_t)nv, sizeof(bool));
+    for (int i = 0; i <= last_entry_call; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (!in->dead && in->dst >= 0 && in->dst < nv) def_before[in->dst] = true;
+    }
+    for (int i = last_entry_call + 1; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->src0 >= 0 && in->src0 < nv) used_after[in->src0] = true;
+        if (in->src1 >= 0 && in->src1 < nv) used_after[in->src1] = true;
+        if (in->src2 >= 0 && in->src2 < nv) used_after[in->src2] = true;
+    }
+
+    int32_t *remap = (int32_t *)malloc((size_t)nv * sizeof(int32_t));
+    int nsplit = 0;
+    for (int v = 0; v < nv; v++) {
+        if (def_before[v] && used_after[v]) {
+            remap[v] = p0_new_vreg(fn, fn->vreg_is_local[v]);
+            nsplit++;
+        } else {
+            remap[v] = -1;
+        }
+    }
+    if (nsplit > 0) {
+        /* Rewrite all uses & defs after last_entry_call to the split vregs */
+        for (int i = last_entry_call + 1; i < fn->inst_count; i++) {
+            P0Inst *in = &fn->insts[i];
+            if (in->dead) continue;
+            if (in->dst >= 0 && in->dst < nv && remap[in->dst] >= 0) in->dst = remap[in->dst];
+            if (in->src0 >= 0 && in->src0 < nv && remap[in->src0] >= 0) in->src0 = remap[in->src0];
+            if (in->src1 >= 0 && in->src1 < nv && remap[in->src1] >= 0) in->src1 = remap[in->src1];
+            if (in->src2 >= 0 && in->src2 < nv && remap[in->src2] >= 0) in->src2 = remap[in->src2];
+        }
+        /* Insert P0_MOV(remap[v], v) right after last_entry_call */
+        if (fn->inst_count + nsplit >= fn->inst_cap) {
+            fn->inst_cap = (fn->inst_count + nsplit) * 2;
+            fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+        }
+        int ins = last_entry_call + 1;
+        memmove(&fn->insts[ins + nsplit], &fn->insts[ins], (size_t)(fn->inst_count - ins) * sizeof(P0Inst));
+        fn->inst_count += nsplit;
+        int k = 0;
+        for (int v = 0; v < nv; v++) {
+            if (remap[v] >= 0) {
+                fn->insts[ins + k++] = p0_at_src_of(p0_make_inst(P0_MOV, remap[v], v, -1, 0, 0), &fn->insts[last_entry_call]);
+            }
+        }
+    }
+    free(def_before); free(used_after); free(remap);
+}
+
+static void p0_pass_addr_fold(P0Func *fn) {
+    int nv = fn->vreg_count;
+    if (nv <= 0) return;
+    int *add_pos = (int *)malloc((size_t)nv * sizeof(int));
+    int *shl_pos = (int *)malloc((size_t)nv * sizeof(int));
+    int *ver = (int *)calloc((size_t)nv, sizeof(int));
+    int *add_v0 = (int *)malloc((size_t)nv * sizeof(int));
+    int *add_v1 = (int *)malloc((size_t)nv * sizeof(int));
+    int *shl_v0 = (int *)malloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) { add_pos[v] = -1; shl_pos[v] = -1; }
+
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->op == P0_LABEL) {
+            for (int v = 0; v < nv; v++) { add_pos[v] = -1; shl_pos[v] = -1; }
+            continue;
+        }
+        if (in->op == P0_LOAD8 || in->op == P0_LOAD16 || in->op == P0_LOAD32 || in->op == P0_LOAD64 ||
+            in->op == P0_STORE8 || in->op == P0_STORE16 || in->op == P0_STORE32 || in->op == P0_STORE64) {
+            bool is_ld = (in->op == P0_LOAD8 || in->op == P0_LOAD16 || in->op == P0_LOAD32 || in->op == P0_LOAD64);
+            int32_t addr = in->src0;
+            if (!(is_ld && in->aux != 0) && addr >= 0 && addr < nv && add_pos[addr] >= 0) {
+                const P0Inst *ai = &fn->insts[add_pos[addr]];
+                if (ai->src0 >= 0 && ai->src1 >= 0 &&
+                    ver[ai->src0] == add_v0[addr] && ver[ai->src1] == add_v1[addr]) {
+                    int esz = (in->op == P0_LOAD8 || in->op == P0_STORE8) ? 1 :
+                              (in->op == P0_LOAD16 || in->op == P0_STORE16) ? 2 :
+                              (in->op == P0_LOAD32 || in->op == P0_STORE32) ? 4 : 8;
+                    int32_t base = ai->src0, idx = ai->src1;
+                    int aux = (esz == 1) ? 1 : (esz | 0x100);
+                    int want_shl = (esz == 2) ? 1 : (esz == 4) ? 2 : (esz == 8) ? 3 : 0;
+                    if (want_shl > 0) {
+                        if (shl_pos[idx] >= 0 && fn->insts[shl_pos[idx]].imm == want_shl &&
+                            ver[fn->insts[shl_pos[idx]].src0] == shl_v0[idx]) {
+                            idx = fn->insts[shl_pos[idx]].src0;
+                            aux = esz;
+                        } else if (shl_pos[base] >= 0 && fn->insts[shl_pos[base]].imm == want_shl &&
+                                   ver[fn->insts[shl_pos[base]].src0] == shl_v0[base]) {
+                            int32_t nb = idx;
+                            idx = fn->insts[shl_pos[base]].src0;
+                            base = nb;
+                            aux = esz;
+                        }
+                    }
+                    if (is_ld) {
+                        in->op = P0_LOAD_IDX;
+                        in->src0 = base;
+                        in->src1 = idx;
+                        in->aux = aux;
+                    } else {
+                        int32_t val = in->src1;
+                        in->op = P0_STORE_IDX;
+                        in->src0 = base;
+                        in->src1 = idx;
+                        in->src2 = val;
+                        in->aux = aux;
+                    }
+                }
+            }
+        }
+        if (in->dst >= 0 && in->dst < nv) {
+            ver[in->dst]++;
+            add_pos[in->dst] = -1;
+            shl_pos[in->dst] = -1;
+            if (in->op == P0_ADD && in->src0 >= 0 && in->src1 >= 0 &&
+                in->src0 != in->dst && in->src1 != in->dst) {
+                add_pos[in->dst] = i;
+                add_v0[in->dst] = ver[in->src0];
+                add_v1[in->dst] = ver[in->src1];
+            } else if (in->op == P0_SHL_IMM && in->src0 >= 0 && in->src0 != in->dst &&
+                       in->imm >= 1 && in->imm <= 3) {
+                shl_pos[in->dst] = i;
+                shl_v0[in->dst] = ver[in->src0];
+            }
+        }
+    }
+    free(add_pos); free(shl_pos); free(ver);
+    free(add_v0); free(add_v1); free(shl_v0);
+}
+
+/* ============================================================================
  * Full Plane-0 Optimization Pipeline
  * ============================================================================ */
 
@@ -5771,4 +6341,10 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_dce(fn);
     p0_pass_thread_jumps(fn);
     p0_pass_rotate_loops(fn);
+    p0_pass_branch_simplify(fn);
+    p0_pass_addr_fold(fn);
+    p0_pass_dce(fn);
+    p0_pass_cold_outline(fn);
+    p0_pass_split_after_cold_calls(fn);
+    p0_pass_dce(fn);
 }
