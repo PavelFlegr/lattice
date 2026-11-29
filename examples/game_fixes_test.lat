@@ -2,6 +2,7 @@
 
 extern fn printf(fmt: ptr, ...) -> i64
 extern fn snprintf(buf: ptr, sz: i64, fmt: ptr, a: f64, ...) -> i64
+extern fn strcmp(a: ptr, b: ptr) -> i32
 
 struct Vec2 {
     x: i32
@@ -37,7 +38,9 @@ fn main() {
     # 5. Variadic call with float arg + >6 GPR args (7th+ GPR on stack!)
     let d = f64_from_f32(1.5)
     let n = snprintf(OUT_BUF, 256, "%.1f %ld %ld %ld %ld %ld", d, 10, 20, 30, 40, 50)
-    assert(n > 0)
+    # The f64 must arrive in xmm0 and all five ints (two of them on the stack) in order
+    assert(n == 18)
+    assert(strcmp(OUT_BUF, "1.5 10 20 30 40 50") == 0)
     printf("[Game-Port 5 Fixes] PASS! fmt='%s'\n", OUT_BUF)
     return 0
 }
