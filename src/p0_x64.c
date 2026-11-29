@@ -588,6 +588,9 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             in->op == P0_SUB || in->op == P0_SUB32 || in->op == P0_CRC32Q || in->op == P0_CALL) {
             can_alloc_rcx = false;
         }
+        /* Variable-count rotates take their count in CL, so they clobber RCX like variable shifts. */
+        bool is_rotate = (in->op == P0_ROL32 || in->op == P0_ROR32 || in->op == P0_ROL64 || in->op == P0_ROR64);
+        if (is_rotate && in->src1 >= 0) can_alloc_rcx = false;
     }
 
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -2223,13 +2226,14 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
                 uint64_t lo = (in->imm == 16) ? 0x0100070605040302ULL : 0x0201000706050403ULL;
                 uint64_t hi = lo + 0x0808080808080808ULL;
+                /* Only RAX is used as scratch: RCX may hold an allocated vreg.
+                 * mov rax, lo; vmovq xd, rax; mov rax, hi; vpinsrq xd, xd, rax, 1; vinserti128 yd, yd, xd, 1 */
                 emov_ri64(t, G_RAX, lo);
-                emov_ri64(t, G_RCX, hi);
-                /* vmovq xd, rax; vpinsrq xd, xd, rcx, 1; vinserti128 yd, yd, xd, 1 */
                 evex3(t, yd >> 3, 0, 0, 1, 1, 0, 0, 1);
                 eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | G_RAX));
+                emov_ri64(t, G_RAX, hi);
                 evex3(t, yd >> 3, 0, 0, 3, 1, yd, 0, 1);
-                eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | G_RCX)); eb(t, 1);
+                eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | G_RAX)); eb(t, 1);
                 evex3(t, yd >> 3, 0, yd >> 3, 3, 0, yd, 1, 1);
                 eb(t, 0x38); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (yd & 7))); eb(t, 1);
                 break;
@@ -2373,12 +2377,13 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
                 uint64_t lo = (in->imm == 16) ? 0x0504070601000302ULL : 0x0605040702010003ULL;
                 uint64_t hi = lo + 0x0808080808080808ULL;
+                /* Only RAX is used as scratch: RCX may hold an allocated vreg. */
                 emov_ri64(t, G_RAX, lo);
-                emov_ri64(t, G_RCX, hi);
                 evex3(t, xd >> 3, 0, 0, 1, 1, 0, 0, 1);
                 eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | G_RAX));
+                emov_ri64(t, G_RAX, hi);
                 evex3(t, xd >> 3, 0, 0, 3, 1, xd, 0, 1);
-                eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | G_RCX)); eb(t, 1);
+                eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | G_RAX)); eb(t, 1);
                 break;
             }
 

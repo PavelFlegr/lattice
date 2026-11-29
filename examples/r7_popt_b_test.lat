@@ -2,6 +2,7 @@
 #   A6  LE32 store idiom must not look through a MOV whose source was reassigned since
 #   A7  2-lane f32 SLP must not merge two stores across a possibly-aliasing store
 #   A8  2-lane f32 SLP must not read lane 0's scalar operands after they were reassigned
+#   E5  x64: a variable-count rotate loads its count into RCX, so RCX must not be allocated to a vreg
 # Run: ./lattice compile examples/r7_popt_b_test.lat -o /tmp/r7b && /tmp/r7b   (traps on failure)
 
 extern fn printf(fmt, a, b)
@@ -83,6 +84,26 @@ fn slp2_init(buf) {
     return 0
 }
 
+# E5: a leaf with no spills could get RCX allocated; `mov rcx, m` then clobbered a live value.
+# The 2400-byte local keeps it out of line so its own register allocation is used.
+fn ror_var_leaf(p, m) {
+    let pad: [300]i64
+    pad[m] = 0
+    let v0 = load64(p + 0)
+    let v1 = load64(p + 8)
+    let v2 = load64(p + 16)
+    let v3 = load64(p + 24)
+    let v4 = load64(p + 32)
+    let v5 = load64(p + 40)
+    let r0 = ror64(v0 ^ v1, m)
+    let r1 = ror64(v1 ^ v2, m)
+    let r2 = ror64(v2 ^ v3, m)
+    let r3 = ror64(v3 ^ v4, m)
+    let r4 = ror64(v4 ^ v5, m)
+    let r5 = ror64(v5 ^ v0, m)
+    return (r0 ^ v0) + (r1 ^ v1) + (r2 ^ v2) + (r3 ^ v3) + (r4 ^ v4) + (r5 ^ v5)
+}
+
 fn main() {
     assert(le32_store_stale_copy(0x12345678) == 0x369d0378)
     assert(le32_store_shift_before_reassign(0x12345678) == 0x12345668)
@@ -91,6 +112,14 @@ fn main() {
     assert(slp2_store_alias(fbuf, fbuf + 16) == 0x40000000)
     slp2_init(fbuf)
     assert(slp2_operand_reassigned(fbuf, 0x3f800000, 1) == 16169)
+    let words: [16]i64
+    let w = 0
+    while w < 16 {
+        store64(words + w * 8, w * 0x0123456789 + 0x1111)
+        w = w + 1
+    }
+    let ror_sum = ror_var_leaf(words, 13) + ror_var_leaf(words, 13) + ror_var_leaf(words, 13) + ror_var_leaf(words, 13)
+    assert(ror_sum == 0x74c0004445b4e0fc)
     printf("r7_popt_b_test: ok\n", 0, 0)
     return 0
 }
