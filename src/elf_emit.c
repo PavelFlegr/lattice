@@ -948,6 +948,11 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
  * Resolves all internal function & .rodata/.bss relocations in-memory and writes
  * a standalone executable Linux binary with a 16-byte `_start` stub that calls
  * `entry_name` and exits via Linux `sys_exit` (syscall 60).
+ *
+ * Segments (each starts on its own page, file offset == vaddr - base):
+ *   R+X  ELF/program headers, _start stub, .text
+ *   R    .rodata
+ *   RW   .bss (zero-fill only; omitted when empty)
  */
 bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
                          const char *entry_name) {
@@ -964,15 +969,19 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     }
 
     const uint64_t BASE_VADDR = 0x400000ULL;
-    const size_t HDR_SIZE = sizeof(Elf64_Ehdr) + 2 * sizeof(Elf64_Phdr);
+    const size_t PAGE = 0x1000;
+    const bool has_bss = obj->bss_size > 0;
+    const int phnum = has_bss ? 4 : 3;
+    const size_t HDR_SIZE = sizeof(Elf64_Ehdr) + (size_t)phnum * sizeof(Elf64_Phdr);
     const size_t STUB_OFF = align_up(HDR_SIZE, 16);
     const size_t STUB_LEN = 32;
     const size_t TEXT_OFF = STUB_OFF + STUB_LEN;
-    const size_t RODATA_OFF = align_up(TEXT_OFF + obj->text_size, 16);
-    const size_t FILESZ = RODATA_OFF + (obj->rodata_size > 0 ? obj->rodata_size : 1);
-    const size_t bss_align = obj->bss_align > 16 ? obj->bss_align : 16;
-    const size_t BSS_OFF = align_up(FILESZ, bss_align);
-    const size_t MEMSZ = BSS_OFF + obj->bss_size;
+    const size_t TEXT_END = TEXT_OFF + obj->text_size;
+    const size_t RODATA_OFF = align_up(TEXT_END, PAGE);
+    const size_t RODATA_SZ = obj->rodata_size > 0 ? obj->rodata_size : 1;
+    const size_t FILESZ = RODATA_OFF + RODATA_SZ;
+    const size_t bss_align = obj->bss_align > PAGE ? obj->bss_align : PAGE;
+    const size_t BSS_OFF = align_up(FILESZ, bss_align); /* vaddr - base; not in the file */
 
     uint8_t *buf = (uint8_t *)calloc(1, FILESZ);
     if (!buf) return false;
@@ -1020,7 +1029,17 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
             target_vaddr = BASE_VADDR + TEXT_OFF + obj->funcs[r->sym_index].offset;
         }
         uint64_t patch_vaddr = BASE_VADDR + TEXT_OFF + r->text_offset;
-        int32_t disp = (int32_t)((int64_t)target_vaddr + r->addend - (int64_t)patch_vaddr);
+        int64_t disp64 = (int64_t)target_vaddr + r->addend - (int64_t)patch_vaddr;
+        if (disp64 < INT32_MIN || disp64 > INT32_MAX) {
+            fprintf(stderr, "direct-elf error: relocation at .text+0x%zx is out of 32-bit range\n", r->text_offset);
+            free(buf);
+            return false;
+        }
+        int32_t disp = (int32_t)disp64;
+        uint8_t *opcode = buf + TEXT_OFF + r->text_offset - 2;
+        if (r->r_type == R_X86_64_REX_GOTPCRELX && r->text_offset >= 2 && *opcode == 0x8B) {
+            *opcode = 0x8D; /* no GOT in a static image: mov reg, [sym] -> lea reg, [sym] */
+        }
         memcpy(buf + TEXT_OFF + r->text_offset, &disp, 4);
     }
 
@@ -1038,26 +1057,46 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     ehdr.e_phoff     = sizeof(Elf64_Ehdr);
     ehdr.e_ehsize    = sizeof(Elf64_Ehdr);
     ehdr.e_phentsize = sizeof(Elf64_Phdr);
-    ehdr.e_phnum     = 2;
+    ehdr.e_phnum     = (Elf64_Half)phnum;
 
-    /* Program Header 0: PT_LOAD (RWX for simplicity in tiny standalone binary) */
-    Elf64_Phdr phdrs[2];
+    Elf64_Phdr phdrs[4];
     memset(phdrs, 0, sizeof(phdrs));
-    phdrs[0].p_type   = PT_LOAD;
-    phdrs[0].p_flags  = PF_R | PF_W | PF_X;
-    phdrs[0].p_offset = 0;
-    phdrs[0].p_vaddr  = BASE_VADDR;
-    phdrs[0].p_paddr  = BASE_VADDR;
-    phdrs[0].p_filesz = FILESZ;
-    phdrs[0].p_memsz  = MEMSZ;
-    phdrs[0].p_align  = 0x1000;
-
-    /* Program Header 1: PT_GNU_STACK (non-executable stack) */
-    phdrs[1].p_type   = PT_GNU_STACK;
-    phdrs[1].p_flags  = PF_R | PF_W;
+    int ph = 0;
+    phdrs[ph].p_type   = PT_LOAD;                     /* headers + stub + .text */
+    phdrs[ph].p_flags  = PF_R | PF_X;
+    phdrs[ph].p_offset = 0;
+    phdrs[ph].p_vaddr  = BASE_VADDR;
+    phdrs[ph].p_paddr  = BASE_VADDR;
+    phdrs[ph].p_filesz = TEXT_END;
+    phdrs[ph].p_memsz  = TEXT_END;
+    phdrs[ph].p_align  = PAGE;
+    ph++;
+    phdrs[ph].p_type   = PT_LOAD;                     /* .rodata */
+    phdrs[ph].p_flags  = PF_R;
+    phdrs[ph].p_offset = RODATA_OFF;
+    phdrs[ph].p_vaddr  = BASE_VADDR + RODATA_OFF;
+    phdrs[ph].p_paddr  = BASE_VADDR + RODATA_OFF;
+    phdrs[ph].p_filesz = RODATA_SZ;
+    phdrs[ph].p_memsz  = RODATA_SZ;
+    phdrs[ph].p_align  = PAGE;
+    ph++;
+    if (has_bss) {
+        phdrs[ph].p_type   = PT_LOAD;                 /* .bss: zero-filled, no file bytes */
+        phdrs[ph].p_flags  = PF_R | PF_W;
+        phdrs[ph].p_offset = RODATA_OFF;              /* any page-aligned offset: filesz is 0 */
+        phdrs[ph].p_vaddr  = BASE_VADDR + BSS_OFF;
+        phdrs[ph].p_paddr  = BASE_VADDR + BSS_OFF;
+        phdrs[ph].p_filesz = 0;
+        phdrs[ph].p_memsz  = obj->bss_size;
+        phdrs[ph].p_align  = PAGE;
+        ph++;
+    }
+    phdrs[ph].p_type   = PT_GNU_STACK;                /* non-executable stack */
+    phdrs[ph].p_flags  = PF_R | PF_W;
+    ph++;
 
     memcpy(buf, &ehdr, sizeof(ehdr));
-    memcpy(buf + sizeof(ehdr), phdrs, sizeof(phdrs));
+    memcpy(buf + sizeof(ehdr), phdrs, (size_t)ph * sizeof(Elf64_Phdr));
 
     bool ok = lat_write_output_file(out_path, buf, FILESZ);
     if (ok) chmod(out_path, 0755);
