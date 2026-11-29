@@ -163,6 +163,111 @@ fn test_align32_large_stack_and_vec() {
     return acc
 }
 
+# Suite 13: Magic-multiplier signed div/rem (positive & negative dividends, pow2 & non-pow2)
+fn test_magic_sdiv_srem(x) {
+    let q100 = x / 100
+    let r100 = x % 100
+    let q13 = x / 13
+    let r13 = x % 13
+    let q4 = x / 4
+    let r4 = x % 4
+    let q1000 = x / 1000
+    let r1000 = x % 1000
+    assert(q100 * 100 + r100 == x)
+    assert(q13 * 13 + r13 == x)
+    assert(q4 * 4 + r4 == x)
+    assert(q1000 * 1000 + r1000 == x)
+    return q100 + r100 + q13 + r13 + q4 + r4 + q1000 + r1000
+}
+
+# Suite 14: autovec_i64 must NOT splat loop.iv when storing out[i] = i
+fn test_autovec_store_iv(n) {
+    let out: [32]i64
+    let i = 0
+    while i < n {
+        out[i] = i
+        i = i + 1
+    }
+    let s = 0
+    i = 0
+    while i < n {
+        s = s + out[i]
+        i = i + 1
+    }
+    return s
+}
+
+# Suite 15: Short-circuit && / || jump threading + (v >>> k) == 0 unsigned folding
+fn test_short_circuit_and_or(a, b, v) {
+    let r = 0
+    if a > 0 && b > 0 { r = r + 1 }
+    if a < 0 || b > 10 { r = r + 2 }
+    if (v >>> 7) == 0 { r = r + 4 }
+    else if (v >>> 14) == 0 { r = r + 8 }
+    else { r = r + 16 }
+    return r
+}
+
+# Suite 16: f32_min/max/sqrt/cbr_f32 + 2-lane f32 SLP on adjacent floats
+fn helper_f32_min(a, b) {
+    if f32_lt(a, b) { return a }
+    return b
+}
+fn helper_f32_max(a, b) {
+    if f32_gt(a, b) { return a }
+    return b
+}
+fn test_f32_min_max_sqrt_and_slp2() {
+    let buf: [8]u32
+    store32(buf + 0, 0x40400000)   # 3.0
+    store32(buf + 4, 0x40800000)   # 4.0
+    store32(buf + 8, 0x00000000)   # 0.0
+    store32(buf + 12, 0x00000000)  # 0.0
+    let px = load32(buf + 0)
+    let py = load32(buf + 4)
+    let vx = load32(buf + 8)
+    let vy = load32(buf + 12)
+    let dx = f32_sub(px, vx)
+    let dy = f32_sub(py, vy)
+    let d2 = f32_add(f32_mul(dx, dx), f32_mul(dy, dy))
+    let dist = f32_sqrt(d2)
+    let c1 = helper_f32_max(dist, 0x3f800000) # max(5.0, 1.0) = 5.0
+    let c2 = helper_f32_min(c1, 0x41200000)   # min(5.0, 10.0) = 5.0
+    let nx = f32_add(px, dx)
+    let ny = f32_add(py, dy)
+    store32(buf + 8, nx)
+    store32(buf + 12, ny)
+    return f32_to_int(c2) * 100 + f32_to_int(load32(buf + 8)) * 10 + f32_to_int(load32(buf + 12))
+}
+
+# Suite 17: IPRA across leaf calls + IV pointer strength reduction (base + i * 24)
+fn leaf_mix(a, b) {
+    return (a * 3 + b) ^ 7
+}
+fn test_ipra_and_iv_sr() {
+    let arr: [24]i64
+    let i = 0
+    while i < 8 {
+        let p = arr + i * 24
+        store64(p + 0, i + 1)
+        store64(p + 8, i * 2)
+        store64(p + 16, i * 3)
+        i = i + 1
+    }
+    let acc = 0
+    let k1 = 11
+    let k2 = 22
+    let k3 = 33
+    i = 0
+    while i < 8 {
+        let p = arr + i * 24
+        let v = load64(p + 0) + load64(p + 8) + load64(p + 16)
+        acc = acc + leaf_mix(v, k1) + k2 + k3
+        i = i + 1
+    }
+    return acc
+}
+
 fn main() {
     assert(test_frame_dse_load8() == 42)
     assert(test_frame_dse_load16() == 12345)
@@ -183,6 +288,19 @@ fn main() {
     assert(test_peel_and_carry_identities() == 107345)
     assert(test_align32_large_stack_and_vec() == 99200)
 
-    printf("[p0_opt regression tests: all 12 suites] PASS!\n", 0, 0)
+    assert(test_magic_sdiv_srem(101) == 1 + 1 + 7 + 10 + 25 + 1 + 0 + 101)
+    assert(test_magic_sdiv_srem(-101) == -1 + (-1) + (-7) + (-10) + (-25) + (-1) + 0 + (-101))
+    assert(test_magic_sdiv_srem(-100) == -1 + 0 + (-7) + (-9) + (-25) + 0 + 0 + (-100))
+    assert(test_magic_sdiv_srem(-99) == 0 + (-99) + (-7) + (-8) + (-24) + (-3) + 0 + (-99))
+    assert(test_magic_sdiv_srem(-8) == 0 + (-8) + 0 + (-8) + (-2) + 0 + 0 + (-8))
+    assert(test_autovec_store_iv(20) == 190)
+    assert(test_short_circuit_and_or(1, 2, 127) == 5)
+    assert(test_short_circuit_and_or(-1, 2, 128) == 10)
+    assert(test_short_circuit_and_or(1, 12, 16384) == 19)
+    assert(test_short_circuit_and_or(0, 5, -1) == 16)
+    assert(test_f32_min_max_sqrt_and_slp2() == 568)
+    assert(test_ipra_and_iv_sr() == 1064)
+
+    printf("[p0_opt regression tests: all 17 suites] PASS!\n", 0, 0)
     return 0
 }

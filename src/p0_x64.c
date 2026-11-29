@@ -206,6 +206,13 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             }
         }
     }
+    /* P0_LEA_FRAME / P0_LEA_SYM are cheap to reload; don't let cold call-arg frame pointers hog callee-saved regs */
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (!in->dead && (in->op == P0_LEA_FRAME || in->op == P0_LEA_SYM) && in->dst >= 0 && in->dst < nv) {
+            if (vweight[in->dst] > 4) vweight[in->dst] = (vweight[in->dst] + 3) / 4;
+        }
+    }
     free(loop_depth);
     free(lbl_pos);
 

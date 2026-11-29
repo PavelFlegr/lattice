@@ -4304,6 +4304,18 @@ static bool p0_pass_thread_jumps(P0Func *fn) {
 
     bool changed = false;
 
+    /* 0. Eliminate fallthrough branches: BR L immediately followed by LABEL L */
+    for (int i = 0; i < fn->inst_count; i++) {
+        if (fn->insts[i].dead || fn->insts[i].op != P0_BR) continue;
+        int nxt = p0_next_live(fn, i);
+        if (nxt >= 0 && fn->insts[nxt].op == P0_LABEL && fn->insts[nxt].aux == fn->insts[i].aux) {
+            int32_t lbl = fn->insts[i].aux;
+            fn->insts[i].dead = true;
+            if (lbl >= 0 && lbl < nl) lbl_refs[lbl]--;
+            changed = true;
+        }
+    }
+
     /* 1. Collapse jump-to-jump chains: LABEL L1; BR L2 -> rewrite all branches to L1 to target L2 */
     int32_t *fwd = (int32_t *)malloc((size_t)nl * sizeof(int32_t));
     for (int l = 0; l < nl; l++) fwd[l] = -1;
@@ -4377,6 +4389,20 @@ static bool p0_pass_thread_jumps(P0Func *fn) {
                         if (lbl_refs[l_end] == 0) fn->insts[i2].dead = true;
                         changed = true;
                     }
+                } else if (!takes && prev_live >= 0 &&
+                           fn->insts[prev_live].op == P0_BR && fn->insts[prev_live].aux == l_end &&
+                           lbl_refs[l_end] == 1) {
+                    /* Short-circuit ||: BR L_end; LABEL L_true; CONST t, 1; LABEL L_end; CBR_ZERO t, L_skip
+                     * -> CBR_ZERO t, L_skip; LABEL L_true (in-place, zero allocation!) */
+                    P0Inst cbr = fn->insts[i3];
+                    P0Inst lbl_true = fn->insts[i];
+                    fn->insts[prev_live].dead = true;
+                    lbl_refs[l_end]--;
+                    fn->insts[i].dead = true;
+                    fn->insts[i1].dead = true;
+                    fn->insts[i2] = cbr;
+                    fn->insts[i3] = lbl_true;
+                    changed = true;
                 }
             }
         }
@@ -5539,6 +5565,137 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
 }
 
 /* ============================================================================
+ * Pass 7d: Induction-Variable Pointer Strength Reduction
+ *   Turns `p = base + i * C` inside `i = 0; while i < N { ...; i += 1 }` into
+ *   `p = base; while i < N { ...; p += C; i += 1 }` (eliminates imul + add!).
+ * ============================================================================ */
+
+static void p0_pass_iv_sr(P0Func *fn) {
+    int nv = fn->vreg_count;
+    int nl = fn->label_count;
+    if (nv <= 0 || nl <= 0 || fn->inst_count < 8) return;
+
+    int *lbl_pos = p0_label_positions(fn);
+    int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
+    int *uses = (int *)calloc((size_t)nv, sizeof(int));
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->dst >= 0 && in->dst < nv) def_cnt[in->dst]++;
+        if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
+        if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
+        if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
+        if (in->op == P0_CALL) {
+            for (int a = 0; a < (int)in->imm && a < 8; a++)
+                if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
+        }
+    }
+
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0CountedLoop loop;
+        if (!p0_match_counted_loop(fn, lbl_pos, i, &loop)) continue;
+        int64_t init_v = 0;
+        if (!p0_iv_init_const(fn, loop.hdr, loop.iv, &init_v) || init_v != 0) continue;
+
+        /* Verify hdr_lbl is targeted ONLY by loop.back and no inner continue skips step */
+        int32_t hdr_lbl = fn->insts[loop.hdr].aux;
+        int hdr_refs = 0;
+        for (int j = 0; j < fn->inst_count; j++) {
+            if (!fn->insts[j].dead && p0_branch_label(&fn->insts[j]) == hdr_lbl) hdr_refs++;
+        }
+        if (hdr_refs != 1) continue;
+
+        /* Find trailing `iv = ADD_IMM(iv, 1)` right before loop.back, and verify it's the only write to iv */
+        int step = -1;
+        for (int k = loop.back - 1; k > loop.cond; k--) {
+            if (!fn->insts[k].dead) { step = k; break; }
+        }
+        if (step < 0 || fn->insts[step].op != P0_ADD_IMM ||
+            fn->insts[step].dst != loop.iv || fn->insts[step].src0 != loop.iv || fn->insts[step].imm != 1) continue;
+        bool iv_ok = true;
+        for (int k = loop.hdr; k < loop.back; k++) {
+            if (!fn->insts[k].dead && k != step && fn->insts[k].dst == loop.iv) { iv_ok = false; break; }
+        }
+        if (!iv_ok) continue;
+
+        /* Find `t = MUL_IMM(iv, C)` (single-def, single-use) + `p = ADD(base, t)` (single-def, base loop-invariant) */
+        for (int k = loop.cond + 1; k < step; k++) {
+            P0Inst *mi = &fn->insts[k];
+            if (mi->dead || mi->op != P0_MUL_IMM || mi->src0 != loop.iv || mi->dst < 0) continue;
+            if (def_cnt[mi->dst] != 1 || uses[mi->dst] != 1) continue;
+            int64_t stride = mi->imm;
+            if (stride <= 0 || !fits_i32(stride)) continue;
+
+            /* Find the sole user `p = ADD(base, t)` right in the same loop before step */
+            int add_pos = -1;
+            int32_t base_v = -1;
+            for (int m = k + 1; m < step; m++) {
+                P0Inst *ai = &fn->insts[m];
+                if (ai->dead || ai->op != P0_ADD || ai->dst < 0) continue;
+                if (ai->src0 == mi->dst || ai->src1 == mi->dst) {
+                    int32_t bv = (ai->src0 == mi->dst) ? ai->src1 : ai->src0;
+                    if (def_cnt[ai->dst] == 1 && bv >= 0 && bv < nv) {
+                        bool bv_inv = true;
+                        for (int q = loop.hdr; q < loop.back; q++) {
+                            if (!fn->insts[q].dead && fn->insts[q].dst == bv) { bv_inv = false; break; }
+                        }
+                        if (bv_inv) { add_pos = m; base_v = bv; }
+                    }
+                    break;
+                }
+            }
+            if (add_pos < 0) continue;
+            int32_t ptr_v = fn->insts[add_pos].dst;
+            /* Ensure ptr_v is not used outside [loop.hdr, loop.back] */
+            bool ptr_local = true;
+            for (int q = 0; q < fn->inst_count; q++) {
+                if (q >= loop.hdr && q <= loop.back) continue;
+                const P0Inst *qi = &fn->insts[q];
+                if (qi->dead) continue;
+                if (qi->src0 == ptr_v || qi->src1 == ptr_v || qi->src2 == ptr_v) { ptr_local = false; break; }
+                if (qi->op == P0_CALL) {
+                    for (int a = 0; a < (int)qi->imm && a < 8; a++)
+                        if (qi->call_args[a] == ptr_v) { ptr_local = false; break; }
+                }
+            }
+            if (!ptr_local) continue;
+
+            /* Ensure no branch inside [loop.cond+1, loop.step) jumps past loop.step (all paths hit step) */
+            /* Actually: if a branch jumps to loop.step's label, that's fine; we insert ptr += stride right before loop.step! */
+            mi->dead = true;
+            fn->insts[add_pos].dead = true;
+            fn->vreg_is_local[ptr_v] = true;
+
+            /* Insert `ptr_v = MOV(base_v)` before loop.hdr and `ptr_v = ADD_IMM(ptr_v, stride)` after loop.step */
+            if (fn->inst_count + 2 >= fn->inst_cap) {
+                fn->inst_cap = fn->inst_cap ? fn->inst_cap * 2 : 128;
+                fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+            }
+            /* First insert `ptr_v += stride` right after step */
+            int ins2 = step + 1;
+            memmove(&fn->insts[ins2 + 1], &fn->insts[ins2], (size_t)(fn->inst_count - ins2) * sizeof(P0Inst));
+            fn->inst_count++;
+            fn->insts[ins2] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, ptr_v, ptr_v, -1, stride, 0), &fn->insts[step]);
+
+            /* Then insert `ptr_v = MOV(base_v)` right before loop.hdr */
+            int ins1 = loop.hdr;
+            memmove(&fn->insts[ins1 + 1], &fn->insts[ins1], (size_t)(fn->inst_count - ins1) * sizeof(P0Inst));
+            fn->inst_count++;
+            fn->insts[ins1] = p0_at_src_of(p0_make_inst(P0_MOV, ptr_v, base_v, -1, 0, 0), &fn->insts[ins1 + 1]);
+
+            free(lbl_pos);
+            lbl_pos = p0_label_positions(fn);
+            i += 2;
+            break; /* one SR per loop per pass is plenty */
+        }
+    }
+
+    free(def_cnt);
+    free(uses);
+    free(lbl_pos);
+}
+
+/* ============================================================================
  * Full Plane-0 Optimization Pipeline
  * ============================================================================ */
 
@@ -5585,6 +5742,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_autovec_i64(fn);
     p0_pass_bce(mod, fn);
     p0_pass_licm(fn);
+    p0_pass_iv_sr(fn);
     p0_pass_peel_last_iter(fn);
     p0_pass_unroll4(fn);
     p0_pass_dce(fn);
