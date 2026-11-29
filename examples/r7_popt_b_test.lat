@@ -3,6 +3,7 @@
 #   A7  2-lane f32 SLP must not merge two stores across a possibly-aliasing store
 #   A8  2-lane f32 SLP must not read lane 0's scalar operands after they were reassigned
 #   A9  4x4 i64 SLP: reassigned external input hoisted, variable rotate, duplicate store slot
+#   A11 no implicit FMA contraction: the vector body must round like the scalar tail
 #   E5  x64: a variable-count rotate loads its count into RCX, so RCX must not be allocated to a vreg
 # Run: ./lattice compile examples/r7_popt_b_test.lat -o /tmp/r7b && /tmp/r7b   (traps on failure)
 
@@ -476,6 +477,49 @@ fn arx_state_hash(which, m) {
     return h
 }
 
+# A11: the autovectorized body used to fuse mul+add into vfmadd while the scalar tail did not.
+fn fma_kernel(src, out, n) {
+    let a: [1024]u32
+    let j = 0
+    while j < 768 {
+        a[j] = load32(src + j * 4)
+        j = j + 1
+    }
+    let i = 0
+    while i < n {
+        let x = a[i]
+        let y = a[i + 256]
+        let z = a[i + 512]
+        a[i + 768] = f32_add(x, f32_mul(y, f32_add(z, y)))
+        i = i + 1
+    }
+    j = 0
+    while j < n {
+        store32(out + j * 4, a[j + 768])
+        j = j + 1
+    }
+    return 0
+}
+
+fn fma_body_matches_tail() {
+    let src: [768]u32
+    let out: [256]u32
+    let x = 0x3e99999a  # f32 bits of 0.3
+    let y = 0x3d408313  # f32 bits of 0.047; x + y*2y rounds differently when fused
+    let k = 0
+    while k < 256 {
+        src[k] = x
+        src[k + 256] = y
+        src[k + 512] = y
+        k = k + 1
+    }
+    fma_kernel(src, out, 40)
+    let unfused = f32_add(x, f32_mul(y, f32_add(y, y)))
+    assert(out[0] == out[39])
+    assert(out[0] == unfused)
+    return 0
+}
+
 fn main() {
     assert(le32_store_stale_copy(0x12345678) == 0x369d0378)
     assert(le32_store_shift_before_reassign(0x12345678) == 0x12345668)
@@ -495,6 +539,7 @@ fn main() {
     assert(arx_state_hash(1, 12345) == 0x18bf30894921c420)
     assert(arx_state_hash(2, 32) == 0xc65542349907677e)
     assert(arx_state_hash(3, 12345) == 0xd966b194fccba64f)
+    fma_body_matches_tail()
     printf("r7_popt_b_test: ok\n", 0, 0)
     return 0
 }

@@ -1102,35 +1102,8 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
-        /* Fuse single-use VF32_MUL + VF32_ADD -> VF32_FMADD (vfmadd231ps) */
-        if (in->op == P0_VF32_ADD && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
-            int32_t cands[2] = { in->src0, in->src1 };
-            bool fused = false;
-            for (int s = 0; s < 2; s++) {
-                int32_t cv = cands[s];
-                if (uses[cv] != 1 || def_cnt[cv] != 1) continue;
-                int dp = def_at[cv];
-                if (dp < 0 || dp >= i || fn->insts[dp].dead || fn->insts[dp].op != P0_VF32_MUL) continue;
-                int32_t m0 = fn->insts[dp].src0, m1 = fn->insts[dp].src1;
-                bool safe = true;
-                for (int q = dp + 1; q < i; q++) {
-                    const P0Inst *qi = &fn->insts[q];
-                    if (qi->dead) continue;
-                    if (qi->op == P0_LABEL || qi->dst == m0 || qi->dst == m1) { safe = false; break; }
-                }
-                if (safe) {
-                    in->op = P0_VF32_FMADD;
-                    in->src0 = cands[1 - s]; /* accumulator in src0 for 2-addr hint! */
-                    in->src1 = m0;
-                    in->src2 = m1;
-                    fn->insts[dp].dead = true;
-                    changed = true;
-                    fused = true;
-                    break;
-                }
-            }
-            if (fused) continue;
-        }
+        /* No VF32_MUL + VF32_ADD -> VF32_FMADD contraction: Lattice has no fast-math mode, and a
+         * fused body would round differently from the scalar tail and the unvectorized path. */
         /* Fuse single-use VF32_LOAD_IDX + VF32_ADD/MUL -> VF32_ADD_MEM/MUL_MEM */
         if ((in->op == P0_VF32_ADD || in->op == P0_VF32_MUL) && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
             int32_t cands[2] = { in->src0, in->src1 };
