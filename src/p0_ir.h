@@ -39,6 +39,7 @@ typedef enum {
     P0_ASHR,        /* dst = src0 >> src1 (signed) */
     P0_LSHR,        /* dst = src0 >>> src1 (unsigned) */
     P0_ADD_IMM,     /* dst = src0 + imm32 */
+    P0_ADD3_IMM,    /* dst = src0 + src1 + imm32 (x86-64 lea) */
     P0_SUB_IMM,     /* dst = src0 - imm32 */
     P0_MUL_IMM,     /* dst = src0 * imm32 */
     P0_AND_IMM,     /* dst = src0 & imm32 */
@@ -84,13 +85,18 @@ typedef enum {
     P0_VI64_LOAD_IDX,  /* dst(ymm) = vmovdqu [src0 + src1*8 + disp] */
     P0_VI64_STORE_IDX, /* vmovdqu [src0 + src1*8 + disp] = src2(ymm) */
     P0_VI64_SPLAT,     /* dst(ymm) = vpbroadcastq(src0) */
+    P0_VI64_BROADCAST_IDX, /* dst(ymm) = vpbroadcastq [src0 + src1*8 + disp] */
     P0_VI64_ADD,       /* dst(ymm) = vpaddq(src0, src1) */
+    P0_VI64_ADD_MEM,   /* dst(ymm) = vpaddq(src2(ymm), [src0 + src1*8 + disp]) */
     P0_VI64_SUB,       /* dst(ymm) = vpsubq(src0, src1) */
     P0_VI64_MUL,       /* dst(ymm) = i64x4 mul(src0, src1) via vpmuludq */
     P0_VI64_AND,       /* dst(ymm) = vpand(src0, src1) */
     P0_VI64_OR,        /* dst(ymm) = vpor(src0, src1) */
     P0_VI64_XOR,       /* dst(ymm) = vpxor(src0, src1) */
     P0_VI64_ASHR_IMM,  /* dst(ymm) = i64x4 ashr(src0, imm) */
+    P0_VI64_LSHR_IMM,  /* dst(ymm) = vpsrlq(src0, imm) */
+    P0_VI64_SHL_IMM,   /* dst(ymm) = vpsllq(src0, imm) */
+    P0_VI64_PMULUDQ,   /* dst(ymm) = vpmuludq(src0, src1) */
     P0_VI64_CMPGT,     /* dst(ymm) = vpcmpgtq(src0, src1) */
     P0_VI64_BLENDV,    /* dst(ymm) = vpblendvb(src2, src1, mask=src0) */
     P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */

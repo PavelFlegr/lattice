@@ -4373,7 +4373,10 @@ static void p0b_switch_arm(P0Build *b);
 
 /* Grow the IR frame; oversized frames go to the direct path, which reports them */
 static bool p0b_reserve_stack(P0Build *b, int64_t bytes) {
-    int64_t rounded = (bytes + 7) & ~7LL;
+    int64_t rounded = (bytes >= 16) ? ((bytes + 15) & ~15LL) : ((bytes + 7) & ~7LL);
+    if (bytes >= 16 && (b->fn->stack_buf_bytes & 15)) {
+        rounded += 16 - (b->fn->stack_buf_bytes & 15);
+    }
     if (rounded > U_MAX_FRAME_BYTES - b->fn->stack_buf_bytes) { b->abort = true; return false; }
     b->fn->stack_buf_bytes += (int32_t)rounded;
     return true;
