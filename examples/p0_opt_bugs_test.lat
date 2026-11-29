@@ -125,6 +125,44 @@ fn test_exact_mul4_and_nested_bce() {
     return acc
 }
 
+fn test_peel_and_carry_identities() {
+    let o: [16]i64
+    let i = 0
+    while i < 16 {
+        o[i] = (i - 7) * 70000 + 12345
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        o[i] = o[i] + 65536
+        let c = o[i] >> 16
+        if i < 15 {
+            o[i + 1] = o[i + 1] + (c - 1)
+        } else {
+            o[0] = o[0] + 38 * (c - 1)
+        }
+        o[i] = o[i] - (c << 16)
+        i = i + 1
+    }
+    return o[0] + o[7] + o[15]
+}
+
+fn test_align32_large_stack_and_vec() {
+    let buf: [256]i64
+    let i = 0
+    while i < 256 {
+        buf[i] = i * 3 + 5
+        i = i + 1
+    }
+    let acc = 0
+    i = 0
+    while i < 256 {
+        acc = acc + buf[i]
+        i = i + 1
+    }
+    return acc
+}
+
 fn main() {
     assert(test_frame_dse_load8() == 42)
     assert(test_frame_dse_load16() == 12345)
@@ -142,7 +180,9 @@ fn main() {
     assert(test_le32_load_store_idiom() == (0x12345678 + 0x23456789 + 0x3456789A + 0x456789AB))
     assert(test_load_cse_store_invalidation() == 101099)
     assert(test_exact_mul4_and_nested_bce() == 4680)
+    assert(test_peel_and_carry_identities() == 107345)
+    assert(test_align32_large_stack_and_vec() == 99200)
 
-    printf("[p0_opt regression tests: all 10 suites] PASS!\n", 0, 0)
+    printf("[p0_opt regression tests: all 12 suites] PASS!\n", 0, 0)
     return 0
 }

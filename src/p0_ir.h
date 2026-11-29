@@ -79,8 +79,11 @@ typedef enum {
     P0_VF32_STORE_IDX, /* vmovups [src0 + src1*4 + disp] = src2(ymm) */
     P0_VF32_SPLAT,     /* dst(ymm) = vbroadcastss(src0) */
     P0_VF32_ADD,       /* dst(ymm) = vaddps(src0, src1) */
+    P0_VF32_ADD_MEM,   /* dst(ymm) = vaddps(src2(ymm), [src0 + src1*4 + disp]) */
     P0_VF32_SUB,       /* dst(ymm) = vsubps(src0, src1) */
     P0_VF32_MUL,       /* dst(ymm) = vmulps(src0, src1) */
+    P0_VF32_MUL_MEM,   /* dst(ymm) = vmulps(src2(ymm), [src0 + src1*4 + disp]) */
+    P0_VF32_FMADD,     /* dst(ymm) = src0 + src1 * src2 (vfmadd231ps) */
     P0_VF32_DIV,       /* dst(ymm) = vdivps(src0, src1) */
     P0_VI64_LOAD_IDX,  /* dst(ymm) = vmovdqu [src0 + src1*8 + disp] */
     P0_VI64_STORE_IDX, /* vmovdqu [src0 + src1*8 + disp] = src2(ymm) */
@@ -106,6 +109,17 @@ typedef enum {
     P0_VI64_PMULUDQ,   /* dst(ymm) = vpmuludq(src0, src1) */
     P0_VI64_CMPGT,     /* dst(ymm) = vpcmpgtq(src0, src1) */
     P0_VI64_BLENDV,    /* dst(ymm) = vpblendvb(src2, src1, mask=src0) */
+    P0_VU32_LOAD,      /* dst(xmm) = vmovdqu [src0 + disp] */
+    P0_VU32_STORE,     /* vmovdqu [src0 + disp] = src2(xmm) */
+    P0_VU32_ADD,       /* dst(xmm) = vpaddd(src0, src1) */
+    P0_VU32_SUB,       /* dst(xmm) = vpsubd(src0, src1) */
+    P0_VU32_XOR,       /* dst(xmm) = vpxor(src0, src1) */
+    P0_VU32_AND,       /* dst(xmm) = vpand(src0, src1) */
+    P0_VU32_OR,        /* dst(xmm) = vpor(src0, src1) */
+    P0_VU32_ROL_IMM,   /* dst(xmm) = u32x4 rol(src0, imm) */
+    P0_VU32_SHUFD,     /* dst(xmm) = vpshufd(src0, imm8) */
+    P0_VU32_PSHUFB,    /* dst(xmm) = vpshufb(src0, src1) */
+    P0_VU32_ROL_MASK,  /* dst(xmm) = 128-bit byte-rotate-left mask for imm (8 or 16) */
     P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */
     P0_LOAD16,      /* dst = *(uint16_t*)(src0 + imm) */
     P0_LOAD32,      /* dst = *(uint32_t*)(src0 + imm) */

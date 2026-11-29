@@ -93,13 +93,15 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_F32_ADD: case P0_F32_SUB: case P0_F32_MUL: case P0_F32_DIV:
         case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG:
         case P0_F32_FROM_INT: case P0_F32_TO_INT:
-        case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_DIV:
+        case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_FMADD: case P0_VF32_DIV:
         case P0_VI64_SPLAT: case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
         case P0_VI64_AND: case P0_VI64_OR: case P0_VI64_XOR:
         case P0_VI64_ASHR_IMM: case P0_VI64_LSHR_IMM: case P0_VI64_SHL_IMM:
         case P0_VI64_ROR_IMM: case P0_VI64_PERMQ: case P0_VI64_PSHUFB: case P0_VI64_ROR_MASK:
         case P0_VI64_PACK2: case P0_VI64_COMBINE2:
         case P0_VI64_PMULUDQ: case P0_VI64_CMPGT: case P0_VI64_BLENDV:
+        case P0_VU32_ADD: case P0_VU32_SUB: case P0_VU32_XOR: case P0_VU32_AND: case P0_VU32_OR:
+        case P0_VU32_ROL_IMM: case P0_VU32_SHUFD: case P0_VU32_PSHUFB: case P0_VU32_ROL_MASK:
         case P0_LEA_SYM: case P0_LEA_FRAME:
             return true;
         default:
@@ -823,6 +825,75 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
+        /* Fuse single-use VF32_MUL + VF32_ADD -> VF32_FMADD (vfmadd231ps) */
+        if (in->op == P0_VF32_ADD && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
+            int32_t cands[2] = { in->src0, in->src1 };
+            bool fused = false;
+            for (int s = 0; s < 2; s++) {
+                int32_t cv = cands[s];
+                if (uses[cv] != 1 || def_cnt[cv] != 1) continue;
+                int dp = def_at[cv];
+                if (dp < 0 || dp >= i || fn->insts[dp].dead || fn->insts[dp].op != P0_VF32_MUL) continue;
+                int32_t m0 = fn->insts[dp].src0, m1 = fn->insts[dp].src1;
+                bool safe = true;
+                for (int q = dp + 1; q < i; q++) {
+                    const P0Inst *qi = &fn->insts[q];
+                    if (qi->dead) continue;
+                    if (qi->op == P0_LABEL || qi->dst == m0 || qi->dst == m1) { safe = false; break; }
+                }
+                if (safe) {
+                    in->op = P0_VF32_FMADD;
+                    in->src0 = cands[1 - s]; /* accumulator in src0 for 2-addr hint! */
+                    in->src1 = m0;
+                    in->src2 = m1;
+                    fn->insts[dp].dead = true;
+                    changed = true;
+                    fused = true;
+                    break;
+                }
+            }
+            if (fused) continue;
+        }
+        /* Fuse single-use VF32_LOAD_IDX + VF32_ADD/MUL -> VF32_ADD_MEM/MUL_MEM */
+        if ((in->op == P0_VF32_ADD || in->op == P0_VF32_MUL) && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
+            int32_t cands[2] = { in->src0, in->src1 };
+            bool fused = false;
+            for (int s = 0; s < 2; s++) {
+                int32_t cv = cands[s];
+                if (uses[cv] != 1 || def_cnt[cv] != 1) continue;
+                int dp = def_at[cv];
+                if (dp < 0 || dp >= i || fn->insts[dp].dead || fn->insts[dp].op != P0_VF32_LOAD_IDX) continue;
+                int32_t b = fn->insts[dp].src0, ix = fn->insts[dp].src1;
+                bool safe = true;
+                for (int q = dp + 1; q < i; q++) {
+                    const P0Inst *qi = &fn->insts[q];
+                    if (qi->dead) continue;
+                    if (!p0_op_is_pure(qi->op) && qi->op != P0_BOUNDS_CHK &&
+                        qi->op != P0_LOAD8 && qi->op != P0_LOAD16 && qi->op != P0_LOAD32 &&
+                        qi->op != P0_LOAD64 && qi->op != P0_LOAD_IDX && qi->op != P0_VF32_LOAD_IDX &&
+                        qi->op != P0_VF32_ADD_MEM && qi->op != P0_VF32_MUL_MEM) {
+                        safe = false; break;
+                    }
+                    if (qi->dst >= 0 && (qi->dst == b || (ix >= 0 && qi->dst == ix))) {
+                        safe = false; break;
+                    }
+                }
+                if (safe) {
+                    P0Inst *ld = &fn->insts[dp];
+                    in->op = (in->op == P0_VF32_ADD) ? P0_VF32_ADD_MEM : P0_VF32_MUL_MEM;
+                    in->src0 = ld->src0;
+                    in->src1 = ld->src1;
+                    in->src2 = cands[1 - s];
+                    in->imm = ld->imm;
+                    in->aux = 0;
+                    ld->dead = true;
+                    changed = true;
+                    fused = true;
+                    break;
+                }
+            }
+            if (fused) continue;
+        }
         /* Fuse single-use VI64_LOAD_IDX + VI64_ADD -> VI64_ADD_MEM (vpaddq ymm, ymm, m256) */
         if (in->op == P0_VI64_ADD && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
             int32_t cands[2] = { in->src0, in->src1 };
@@ -1661,7 +1732,13 @@ static void p0_pass_licm(P0Func *fn) {
                                 vi64_hoisted < 10);
             bool inv_vi64_sh = (in->op == P0_VI64_LSHR_IMM && in->src0 >= 0 && in->src0 < nv &&
                                 !written_in_loop[in->src0] && vi64_hoisted < 10);
-            if (base_hoist || inv_vi64_ld || inv_vi64_sh || ((inv_addr || inv_f32) && extra_hoisted < 4)) {
+            bool inv_vi64_sp = (in->op == P0_VI64_SPLAT && in->src0 >= 0 && in->src0 < nv &&
+                                !written_in_loop[in->src0] && vi64_hoisted < 10);
+            bool inv_vi64_ck = (in->op == P0_CONST && k + 1 < i && !fn->insts[k + 1].dead &&
+                                fn->insts[k + 1].op == P0_VI64_SPLAT && fn->insts[k + 1].src0 == in->dst &&
+                                vi64_hoisted < 10);
+            if (base_hoist || inv_vi64_ld || inv_vi64_sh || inv_vi64_sp || inv_vi64_ck ||
+                ((inv_addr || inv_f32) && extra_hoisted < 4)) {
                 /* Deduplicate identical hoisted instructions within the same loop */
                 int32_t dup_dst = -1;
                 for (int h = 0; h < nhoisted; h++) {
@@ -1693,7 +1770,7 @@ static void p0_pass_licm(P0Func *fn) {
                 written_in_loop[in->dst] = false;
                 any = true;
                 if (nhoisted < 32) hoisted_idx[nhoisted++] = k;
-                if (inv_vi64_ld || inv_vi64_sh) vi64_hoisted++;
+                if (inv_vi64_ld || inv_vi64_sh || inv_vi64_sp || inv_vi64_ck) vi64_hoisted++;
                 else if (!base_hoist) extra_hoisted++;
             }
         }
@@ -2092,23 +2169,38 @@ static void p0_pass_autovec_f32(P0Func *fn) {
             int32_t *vmap = (int32_t *)malloc((size_t)old_nv * sizeof(int32_t));
             for (int v = 0; v < old_nv; v++) { splat_v[v] = -1; vmap[v] = v; }
 
-            P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 128) * sizeof(P0Inst));
+            P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 400) * sizeof(P0Inst));
             int oc = 0;
             for (int j = 0; j < loop.hdr; j++) out[oc++] = fn->insts[j];
+
+            /* Unroll 8-wide f32 vector loop 4x (32 floats/iter) or 2x (16 floats/iter) when alias separation allows */
+            int64_t min_sep = (1LL << 60);
+            for (int a = 0; a < nmem; a++) {
+                if (!mem_is_store[a]) continue;
+                for (int b = 0; b < nmem; b++) {
+                    if (a == b) continue;
+                    int64_t diff = mem_off[a] - mem_off[b];
+                    if (diff < 0) diff = -diff;
+                    if (diff != 0 && diff < min_sep) min_sep = diff;
+                }
+            }
+            int n_u = (min_sep >= 128) ? 4 : (min_sep >= 64) ? 2 : 1;
+            int vec_step = n_u * 8;
+            int vec_guard = vec_step - 1;
 
             /* Vector loop entry guards (exact bounds-check & limit preservation) */
             if (cond.op == P0_CBR_CMP_IMM) {
                 int64_t eff = cond.imm;
                 if (min_bchk < eff) eff = min_bchk;
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, lim_m7, -1, -1, eff - 7, 0), &cond);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, lim_m7, -1, -1, eff - vec_guard, 0), &cond);
             } else {
                 if (min_bchk < (1LL << 60)) {
                     out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, min_bchk,
                                                           p0_cbr_aux(P0_CC_GT, tail_lbl)), &cond);
                 }
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, 7,
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, vec_guard,
                                                       p0_cbr_aux(P0_CC_LT, tail_lbl)), &cond);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_SUB_IMM, lim_m7, cond.src1, -1, 7, 0), &cond);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_SUB_IMM, lim_m7, cond.src1, -1, vec_guard, 0), &cond);
             }
 
             /* Emit splats & hoisted invariant ADD_IMM before the vector loop */
@@ -2133,42 +2225,62 @@ static void p0_pass_autovec_f32(P0Func *fn) {
                 }
             }
 
-            /* Emit 8-wide AVX2 main loop */
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, vec_lbl), &cond);
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m7, 0,
-                                                  p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
-
-            for (int k = loop.cond + 1; k < loop.back; k++) {
-                P0Inst bi = fn->insts[k];
-                if (bi.dead || k == last_live || bi.op == P0_BOUNDS_CHK || bi.op == P0_ADD_IMM) continue;
-                int32_t orig_dst = bi.dst;
-                int32_t s0 = (bi.src0 >= 0 && bi.src0 < old_nv) ? (splat_v[bi.src0] >= 0 ? splat_v[bi.src0] : vmap[bi.src0]) : -1;
-                int32_t s1 = (bi.src1 >= 0 && bi.src1 < old_nv) ? (splat_v[bi.src1] >= 0 ? splat_v[bi.src1] : vmap[bi.src1]) : -1;
-                int32_t s2 = (bi.src2 >= 0 && bi.src2 < old_nv) ? (splat_v[bi.src2] >= 0 ? splat_v[bi.src2] : vmap[bi.src2]) : -1;
-                int32_t dst = orig_dst;
-                if (orig_dst >= 0 && orig_dst < old_nv) {
-                    dst = p0_new_vreg(fn, false);
-                    vmap[orig_dst] = dst;
-                }
-                if (bi.op == P0_LOAD_IDX) {
-                    bi.op = P0_VF32_LOAD_IDX; bi.dst = dst; bi.src0 = s0; bi.src1 = loop.iv;
-                } else if (bi.op == P0_STORE_IDX) {
-                    bi.op = P0_VF32_STORE_IDX; bi.src0 = s0; bi.src1 = loop.iv; bi.src2 = s2;
-                } else if (bi.op == P0_F32_ADD) {
-                    bi.op = P0_VF32_ADD; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
-                } else if (bi.op == P0_F32_SUB) {
-                    bi.op = P0_VF32_SUB; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
-                } else if (bi.op == P0_F32_MUL) {
-                    bi.op = P0_VF32_MUL; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
-                } else if (bi.op == P0_F32_DIV) {
-                    bi.op = P0_VF32_DIV; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
-                } else if (bi.op == P0_MOV) {
-                    bi.dst = dst; bi.src0 = s0;
-                }
-                out[oc++] = bi;
+            /* Emit rotated 8-wide AVX2 main loop (1 branch per iteration) */
+            bool rot_vec = p0_cbr_label_fits(vec_lbl);
+            if (rot_vec) {
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m7, 0,
+                                                      p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, vec_lbl), &cond);
+            } else {
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, vec_lbl), &cond);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m7, 0,
+                                                      p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
             }
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, 8, 0), &fn->insts[last_live]);
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, vec_lbl), &fn->insts[loop.back]);
+
+            int32_t *vmap_base = (int32_t *)malloc((size_t)old_nv * sizeof(int32_t));
+            memcpy(vmap_base, vmap, (size_t)old_nv * sizeof(int32_t));
+            for (int u = 0; u < n_u; u++) {
+                memcpy(vmap, vmap_base, (size_t)old_nv * sizeof(int32_t));
+                for (int k = loop.cond + 1; k < loop.back; k++) {
+                    P0Inst bi = fn->insts[k];
+                    if (bi.dead || k == last_live || bi.op == P0_BOUNDS_CHK || bi.op == P0_ADD_IMM) continue;
+                    int32_t orig_dst = bi.dst;
+                    int32_t s0 = (bi.src0 >= 0 && bi.src0 < old_nv) ? (splat_v[bi.src0] >= 0 ? splat_v[bi.src0] : vmap[bi.src0]) : -1;
+                    int32_t s1 = (bi.src1 >= 0 && bi.src1 < old_nv) ? (splat_v[bi.src1] >= 0 ? splat_v[bi.src1] : vmap[bi.src1]) : -1;
+                    int32_t s2 = (bi.src2 >= 0 && bi.src2 < old_nv) ? (splat_v[bi.src2] >= 0 ? splat_v[bi.src2] : vmap[bi.src2]) : -1;
+                    int32_t dst = orig_dst;
+                    if (orig_dst >= 0 && orig_dst < old_nv) {
+                        dst = p0_new_vreg(fn, false);
+                        vmap[orig_dst] = dst;
+                    }
+                    if (bi.op == P0_LOAD_IDX) {
+                        bi.op = P0_VF32_LOAD_IDX; bi.dst = dst; bi.src0 = s0; bi.src1 = loop.iv;
+                        bi.imm += (int64_t)u * 32;
+                    } else if (bi.op == P0_STORE_IDX) {
+                        bi.op = P0_VF32_STORE_IDX; bi.src0 = s0; bi.src1 = loop.iv; bi.src2 = s2;
+                        bi.imm += (int64_t)u * 32;
+                    } else if (bi.op == P0_F32_ADD) {
+                        bi.op = P0_VF32_ADD; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
+                    } else if (bi.op == P0_F32_SUB) {
+                        bi.op = P0_VF32_SUB; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
+                    } else if (bi.op == P0_F32_MUL) {
+                        bi.op = P0_VF32_MUL; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
+                    } else if (bi.op == P0_F32_DIV) {
+                        bi.op = P0_VF32_DIV; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
+                    } else if (bi.op == P0_MOV) {
+                        bi.dst = dst; bi.src0 = s0;
+                    }
+                    out[oc++] = bi;
+                }
+            }
+            free(vmap_base);
+            out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, vec_step, 0), &fn->insts[last_live]);
+            if (rot_vec) {
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m7, 0,
+                                                      p0_cbr_aux(P0_CC_LT, vec_lbl)), &fn->insts[loop.back]);
+            } else {
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, vec_lbl), &fn->insts[loop.back]);
+            }
 
             int new_after_tail = oc + (loop.back - loop.hdr) + 1;
             for (int j = loop.hdr; j < fn->inst_count; j++) out[oc++] = fn->insts[j];
@@ -2408,6 +2520,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
             bool full_unroll4 = false;
             int full_vec_iters = 0;
             int full_rem_iters = 0;
+            int loop_unroll = 1;
             int body_live = 0;
             for (int k = loop.cond + 1; k < loop.back; k++) {
                 if (!fn->insts[k].dead && k != last_live && fn->insts[k].op != P0_BOUNDS_CHK) body_live++;
@@ -2429,6 +2542,19 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                         exact_mul4 = true;
                         full_vec_iters = (int)(trip / 4);
                         full_rem_iters = (int)(trip % 4);
+                    } else if (exact_mul4 && !full_unroll4 && nalias == 0) {
+                        int64_t min_sep = (1LL << 60);
+                        for (int a = 0; a < nmem; a++) {
+                            if (!mem_is_store[a]) continue;
+                            for (int b = 0; b < nmem; b++) {
+                                if (a == b || mem_root[a] != mem_root[b]) continue;
+                                int64_t d = mem_off[a] - mem_off[b];
+                                if (d < 0) d = -d;
+                                if (d != 0 && d < min_sep) min_sep = d;
+                            }
+                        }
+                        if ((trip % 16 == 0) && body_live <= 6 && min_sep >= 128) loop_unroll = 4;
+                        else if ((trip % 8 == 0) && body_live <= 14 && min_sep >= 64) loop_unroll = 2;
                     }
                 }
             }
@@ -2579,10 +2705,10 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                 }
             }
 
-            int n_unroll = full_unroll4 ? full_vec_iters : 1;
+            int n_unroll = full_unroll4 ? full_vec_iters : loop_unroll;
             for (int u = 0; u < n_unroll; u++) {
                 for (int v = 0; v < old_nv; v++) vmap[v] = v;
-                int64_t disp_add = full_unroll4 ? (init_v + (int64_t)u * 4) * 8 : 0;
+                int64_t disp_add = full_unroll4 ? (init_v + (int64_t)u * 4) * 8 : (int64_t)u * 32;
                 for (int k = loop.cond + 1; k < loop.back; k++) {
                     P0Inst bi = fn->insts[k];
                     if (bi.dead || k == last_live || bi.op == P0_BOUNDS_CHK) continue;
@@ -2624,6 +2750,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                             bi.imm += disp_add;
                         } else {
                             bi.src1 = vmap[bi.src1];
+                            bi.imm += disp_add;
                         }
                     } else if (bi.op == P0_STORE_IDX) {
                         bi.op = P0_VI64_STORE_IDX; bi.src0 = bi.src0; bi.src2 = s2;
@@ -2632,6 +2759,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                             bi.imm += disp_add;
                         } else {
                             bi.src1 = vmap[bi.src1];
+                            bi.imm += disp_add;
                         }
                     } else if (bi.op == P0_ADD) {
                         bi.op = P0_VI64_ADD; bi.dst = dst; bi.src0 = s0; bi.src1 = s1;
@@ -2738,7 +2866,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                     for (int j = loop.back + 1; j < fn->inst_count; j++) out[oc++] = fn->insts[j];
                 }
             } else {
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, 4, 0), &fn->insts[last_live]);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, 4 * loop_unroll, 0), &fn->insts[last_live]);
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, vec_lbl), &fn->insts[loop.back]);
                 new_after_tail = exact_mul4 ? oc : oc + (loop.back - loop.hdr) + 1;
                 int resume_from = exact_mul4 ? (loop.back + 1) : loop.hdr;
@@ -2782,9 +2910,13 @@ typedef struct {
     int n_ops;
 } P0SlpBlock;
 
-static bool p0_slp_op_supported(P0Op op) {
-    return op == P0_ADD || op == P0_SUB || op == P0_XOR || op == P0_AND || op == P0_OR ||
-           op == P0_ROR64 || op == P0_ROL64 || op == P0_MOV;
+static bool p0_slp_op_supported(P0Op op, int elem_sz) {
+    if (elem_sz == 8) {
+        return op == P0_ADD || op == P0_SUB || op == P0_XOR || op == P0_AND || op == P0_OR ||
+               op == P0_ROR64 || op == P0_ROL64 || op == P0_MOV;
+    }
+    return op == P0_ADD32 || op == P0_SUB32 || op == P0_XOR || op == P0_AND || op == P0_OR ||
+           op == P0_ROL32 || op == P0_ROR32 || op == P0_MOV;
 }
 
 static void p0_pass_slp_4x4_i64(P0Func *fn) {
@@ -2816,29 +2948,39 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
         }
         if (!straight) continue;
 
-        /* Find a P0_LEA_FRAME base_v accessed ONLY via LOAD64/STORE64 at offsets 0..120 (step 8) */
+        /* Find a P0_LEA_FRAME base_v accessed ONLY via LOAD64/STORE64 (elem_sz=8, 0..120)
+         * or LOAD32/STORE32 (elem_sz=4, 0..60) */
         int32_t base_v = -1;
+        int elem_sz = 0;
         int store_cnt = 0;
         for (int k = loop.cond + 1; k < loop.back; k++) {
             const P0Inst *in = &fn->insts[k];
             if (in->dead) continue;
-            if (in->op == P0_STORE64 && in->src0 >= 0 && in->imm >= 0 && in->imm <= 120 && (in->imm & 7) == 0 &&
+            if ((in->op == P0_STORE64 || in->op == P0_STORE32) && in->src0 >= 0 &&
                 p0_vreg_is_op_before(fn, loop.hdr, in->src0, P0_LEA_FRAME)) {
-                if (base_v < 0) base_v = in->src0;
-                if (in->src0 == base_v) store_cnt++;
+                int esz = (in->op == P0_STORE64) ? 8 : 4;
+                if (in->imm >= 0 && in->imm <= 15 * esz && (in->imm & (esz - 1)) == 0) {
+                    if (base_v < 0) { base_v = in->src0; elem_sz = esz; }
+                    if (in->src0 == base_v && esz == elem_sz) store_cnt++;
+                }
             }
         }
         if (base_v < 0 || store_cnt < 16 || (store_cnt % 16) != 0) continue;
 
-        /* Verify base_v is unmodified in the loop and ONLY used as src0 of LOAD64/STORE64 in 0..120 */
+        P0Op ld_op = (elem_sz == 8) ? P0_LOAD64 : P0_LOAD32;
+        P0Op st_op = (elem_sz == 8) ? P0_STORE64 : P0_STORE32;
+        int max_off = 15 * elem_sz;
+
+        /* Verify base_v is unmodified in the loop and ONLY used as src0 of ld_op/st_op in 0..max_off */
         bool base_ok = true;
         for (int k = loop.cond + 1; k < loop.back; k++) {
             const P0Inst *in = &fn->insts[k];
             if (in->dead) continue;
             if (in->dst == base_v || in->src1 == base_v || in->src2 == base_v) { base_ok = false; break; }
             if (in->src0 == base_v) {
-                if ((in->op != P0_LOAD64 && in->op != P0_STORE64) ||
-                    in->imm < 0 || in->imm > 120 || (in->imm & 7) != 0) {
+                if ((in->op != ld_op && in->op != st_op) ||
+                    in->imm < 0 || in->imm > max_off || (in->imm & (elem_sz - 1)) != 0 ||
+                    (in->op == P0_LOAD32 && in->aux != 0)) {
                     base_ok = false; break;
                 }
             }
@@ -2859,11 +3001,11 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             memset(&blks[b], 0, sizeof(P0SlpBlock));
             for (int v = 0; v < nv; v++) vreg_node[v] = -9999;
 
-            /* Find the 4th STORE64(base_v) starting from cur */
+            /* Find the 4th st_op(base_v) starting from cur */
             int st_seen = 0, st_end = -1;
             for (int k = cur; k < loop.back; k++) {
                 const P0Inst *in = &fn->insts[k];
-                if (!in->dead && in->op == P0_STORE64 && in->src0 == base_v) {
+                if (!in->dead && in->op == st_op && in->src0 == base_v) {
                     if (++st_seen == 4) { st_end = k; break; }
                 }
             }
@@ -2877,20 +3019,20 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             for (int k = cur; k <= st_end && parse_ok; k++) {
                 const P0Inst *in = &fn->insts[k];
                 if (in->dead) continue;
-                if (in->op == P0_LOAD64 && in->src0 == base_v) {
+                if (in->op == ld_op && in->src0 == base_v) {
                     if (ld_cnt >= 4 || in->dst < 0) { parse_ok = false; break; }
-                    int sl = (int)(in->imm / 8);
+                    int sl = (int)(in->imm / elem_sz);
                     for (int p = 0; p < ld_cnt; p++) if (blks[b].slot[p] == sl) { parse_ok = false; break; }
                     if (!parse_ok) break;
                     blks[b].slot[ld_cnt] = sl;
                     vreg_node[in->dst] = ld_cnt;
                     in_slp[k] = true;
                     ld_cnt++;
-                } else if (in->op == P0_STORE64 && in->src0 == base_v) {
+                } else if (in->op == st_op && in->src0 == base_v) {
                     if (ld_cnt != 4 || st_cnt >= 4 || in->src1 < 0 || vreg_node[in->src1] < 0) {
                         parse_ok = false; break;
                     }
-                    int sl = (int)(in->imm / 8);
+                    int sl = (int)(in->imm / elem_sz);
                     int match = -1;
                     for (int p = 0; p < 4; p++) if (blks[b].slot[p] == sl) { match = p; break; }
                     if (match < 0) { parse_ok = false; break; }
@@ -2902,7 +3044,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                                      (in->src1 >= 0 && vreg_node[in->src1] >= 0) ||
                                      (in->src2 >= 0 && vreg_node[in->src2] >= 0);
                     if (uses_cone) {
-                        if (!p0_slp_op_supported(in->op) || in->dst < 0 || blks[b].n_ops >= 32) {
+                        if (!p0_slp_op_supported(in->op, elem_sz) || in->dst < 0 || blks[b].n_ops >= 32) {
                             parse_ok = false; break;
                         }
                         if (in->op == P0_MOV) {
@@ -2912,13 +3054,15 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                         }
                         int ref[2] = { -9999, -9999 };
                         int32_t srcs[2] = { in->src0, in->src1 };
-                        int nsrc = (in->op == P0_ROR64 || in->op == P0_ROL64) ? 1 : 2;
+                        int nsrc = (in->op == P0_ROR64 || in->op == P0_ROL64 ||
+                                    in->op == P0_ROR32 || in->op == P0_ROL32) ? 1 : 2;
                         for (int s = 0; s < nsrc; s++) {
                             int32_t sv = srcs[s];
                             if (sv < 0) { parse_ok = false; break; }
                             if (vreg_node[sv] >= 0) {
                                 ref[s] = vreg_node[sv];
                             } else {
+                                if (elem_sz != 8) { parse_ok = false; break; }
                                 int eidx = -1;
                                 for (int e = 0; e < blks[b].n_ext; e++)
                                     if (blks[b].ext_vreg[e] == sv) { eidx = e; break; }
@@ -3014,28 +3158,43 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
 
         /* 1. Before loop.hdr: load 4 rows of base_v into r[0..3] + hoist byte-rotate shuffle masks */
         for (int j = 0; j < loop.hdr; j++) out[oc++] = fn->insts[j];
+        int64_t row_bytes = (elem_sz == 8) ? 32 : 16;
+        P0Op vld_op   = (elem_sz == 8) ? P0_VI64_LOAD_IDX : P0_VU32_LOAD;
+        P0Op vst_op   = (elem_sz == 8) ? P0_VI64_STORE_IDX : P0_VU32_STORE;
+        P0Op vperm_op = (elem_sz == 8) ? P0_VI64_PERMQ : P0_VU32_SHUFD;
+        P0Op vpshufb  = (elem_sz == 8) ? P0_VI64_PSHUFB : P0_VU32_PSHUFB;
         for (int row = 0; row < 4; row++) {
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_LOAD_IDX, r[row], base_v, -1, (int64_t)row * 32, 0), ref_in);
+            out[oc++] = p0_at_src_of(p0_make_inst(vld_op, r[row], base_v, -1, (int64_t)row * row_bytes, 0), ref_in);
         }
-        bool need_m16 = false, need_m24 = false;
+        bool need_m1 = false, need_m2 = false;
         for (int g = 0; g < n_groups; g++) {
             const P0SlpBlock *bg = &blks[g * 4];
             for (int o = 0; o < bg->n_ops; o++) {
-                int sh = -1;
-                if (bg->ops[o].op == P0_ROR64) sh = (int)(bg->ops[o].imm & 63);
-                else if (bg->ops[o].op == P0_ROL64) sh = (int)((64 - (bg->ops[o].imm & 63)) & 63);
-                if (sh == 16) need_m16 = true;
-                if (sh == 24) need_m24 = true;
+                if (elem_sz == 8) {
+                    int sh = -1;
+                    if (bg->ops[o].op == P0_ROR64) sh = (int)(bg->ops[o].imm & 63);
+                    else if (bg->ops[o].op == P0_ROL64) sh = (int)((64 - (bg->ops[o].imm & 63)) & 63);
+                    if (sh == 16) need_m1 = true;
+                    if (sh == 24) need_m2 = true;
+                } else {
+                    int sh = -1;
+                    if (bg->ops[o].op == P0_ROL32) sh = (int)(bg->ops[o].imm & 31);
+                    else if (bg->ops[o].op == P0_ROR32) sh = (int)((32 - (bg->ops[o].imm & 31)) & 31);
+                    if (sh == 16) need_m1 = true;
+                    if (sh == 8)  need_m2 = true;
+                }
             }
         }
-        int32_t m16_v = -1, m24_v = -1;
-        if (need_m16) {
-            m16_v = p0_new_vreg(fn, false);
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_ROR_MASK, m16_v, -1, -1, 16, 0), ref_in);
+        int32_t m1_v = -1, m2_v = -1;
+        if (need_m1) {
+            m1_v = p0_new_vreg(fn, false);
+            out[oc++] = p0_at_src_of(p0_make_inst(elem_sz == 8 ? P0_VI64_ROR_MASK : P0_VU32_ROL_MASK,
+                                                  m1_v, -1, -1, 16, 0), ref_in);
         }
-        if (need_m24) {
-            m24_v = p0_new_vreg(fn, false);
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_ROR_MASK, m24_v, -1, -1, 24, 0), ref_in);
+        if (need_m2) {
+            m2_v = p0_new_vreg(fn, false);
+            out[oc++] = p0_at_src_of(p0_make_inst(elem_sz == 8 ? P0_VI64_ROR_MASK : P0_VU32_ROL_MASK,
+                                                  m2_v, -1, -1, elem_sz == 8 ? 24 : 8, 0), ref_in);
         }
         for (int j = loop.hdr; j <= loop.cond; j++) out[oc++] = fn->insts[j];
 
@@ -3103,9 +3262,9 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                 vnode[1] = p0_new_vreg(fn, false);
                 vnode[2] = p0_new_vreg(fn, false);
                 vnode[3] = p0_new_vreg(fn, false);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PERMQ, vnode[1], r[1], -1, 0x39, 0), ref_in);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PERMQ, vnode[2], r[2], -1, 0x4E, 0), ref_in);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PERMQ, vnode[3], r[3], -1, 0x93, 0), ref_in);
+                out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, vnode[1], r[1], -1, 0x39, 0), ref_in);
+                out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, vnode[2], r[2], -1, 0x4E, 0), ref_in);
+                out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, vnode[3], r[3], -1, 0x93, 0), ref_in);
             } else {
                 vnode[1] = r[1]; vnode[2] = r[2]; vnode[3] = r[3];
             }
@@ -3113,7 +3272,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             for (int o = 0; o < b0->n_ops; o++) {
                 const P0SlpOp *op = &b0->ops[o];
                 /* Reassociate (older + newer) + ext -> (older + ext) + newer to shorten critical latency path */
-                if (op->op == P0_ADD && op->s0 >= 0 && op->s1 >= 0 && o + 1 < b0->n_ops) {
+                if (elem_sz == 8 && op->op == P0_ADD && op->s0 >= 0 && op->s1 >= 0 && o + 1 < b0->n_ops) {
                     const P0SlpOp *nx = &b0->ops[o + 1];
                     int cur_id = 4 + o;
                     int ext_id = -9999;
@@ -3142,32 +3301,54 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                 int32_t s1 = (op->s1 >= 0) ? vnode[op->s1] : (op->s1 > -9999 ? ext_vec[-(op->s1 + 1)] : -1);
                 int32_t dst = p0_new_vreg(fn, false);
                 vnode[4 + o] = dst;
-                if (op->op == P0_ADD)
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_ADD, dst, s0, s1, 0, 0), ref_in);
-                else if (op->op == P0_SUB)
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_SUB, dst, s0, s1, 0, 0), ref_in);
-                else if (op->op == P0_XOR)
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_XOR, dst, s0, s1, 0, 0), ref_in);
-                else if (op->op == P0_AND)
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_AND, dst, s0, s1, 0, 0), ref_in);
-                else if (op->op == P0_OR)
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_OR, dst, s0, s1, 0, 0), ref_in);
-                else if (op->op == P0_ROR64 || op->op == P0_ROL64) {
-                    int sh = (op->op == P0_ROR64) ? (int)(op->imm & 63) : (int)((64 - (op->imm & 63)) & 63);
-                    if (sh == 16 && m16_v >= 0)
-                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PSHUFB, dst, s0, m16_v, 0, 0), ref_in);
-                    else if (sh == 24 && m24_v >= 0)
-                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PSHUFB, dst, s0, m24_v, 0, 0), ref_in);
-                    else
-                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_ROR_IMM, dst, s0, -1, sh, 0), ref_in);
+                if (elem_sz == 8) {
+                    if (op->op == P0_ADD)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_ADD, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_SUB)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_SUB, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_XOR)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_XOR, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_AND)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_AND, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_OR)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_OR, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_ROR64 || op->op == P0_ROL64) {
+                        int sh = (op->op == P0_ROR64) ? (int)(op->imm & 63) : (int)((64 - (op->imm & 63)) & 63);
+                        if (sh == 16 && m1_v >= 0)
+                            out[oc++] = p0_at_src_of(p0_make_inst(vpshufb, dst, s0, m1_v, 0, 0), ref_in);
+                        else if (sh == 24 && m2_v >= 0)
+                            out[oc++] = p0_at_src_of(p0_make_inst(vpshufb, dst, s0, m2_v, 0, 0), ref_in);
+                        else
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_ROR_IMM, dst, s0, -1, sh, 0), ref_in);
+                    }
+                } else {
+                    if (op->op == P0_ADD32)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VU32_ADD, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_SUB32)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VU32_SUB, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_XOR)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VU32_XOR, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_AND)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VU32_AND, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_OR)
+                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VU32_OR, dst, s0, s1, 0, 0), ref_in);
+                    else if (op->op == P0_ROL32 || op->op == P0_ROR32) {
+                        int sh = (op->op == P0_ROL32) ? (int)(op->imm & 31) : (int)((32 - (op->imm & 31)) & 31);
+                        if (sh == 16 && m1_v >= 0)
+                            out[oc++] = p0_at_src_of(p0_make_inst(vpshufb, dst, s0, m1_v, 0, 0), ref_in);
+                        else if (sh == 8 && m2_v >= 0)
+                            out[oc++] = p0_at_src_of(p0_make_inst(vpshufb, dst, s0, m2_v, 0, 0), ref_in);
+                        else
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_VU32_ROL_IMM, dst, s0, -1, sh, 0), ref_in);
+                    }
                 }
             }
 
             if (is_diag[g]) {
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_MOV, r[0], vnode[b0->out_node[0]], -1, 0, 0), ref_in);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PERMQ, r[1], vnode[b0->out_node[1]], -1, 0x93, 0), ref_in);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PERMQ, r[2], vnode[b0->out_node[2]], -1, 0x4E, 0), ref_in);
-                out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_PERMQ, r[3], vnode[b0->out_node[3]], -1, 0x39, 0), ref_in);
+                out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, r[1], vnode[b0->out_node[1]], -1, 0x93, 0), ref_in);
+                out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, r[2], vnode[b0->out_node[2]], -1, 0x4E, 0), ref_in);
+                out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, r[3], vnode[b0->out_node[3]], -1, 0x39, 0), ref_in);
             } else {
                 for (int row = 0; row < 4; row++) {
                     out[oc++] = p0_at_src_of(p0_make_inst(P0_MOV, r[row], vnode[b0->out_node[row]], -1, 0, 0), ref_in);
@@ -3178,7 +3359,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
 
         /* 3. After exit_lbl: store r[0..3] back to base_v */
         for (int row = 0; row < 4; row++) {
-            P0Inst st = p0_make_inst(P0_VI64_STORE_IDX, -1, base_v, -1, (int64_t)row * 32, 0);
+            P0Inst st = p0_make_inst(vst_op, -1, base_v, -1, (int64_t)row * row_bytes, 0);
             st.src2 = r[row];
             out[oc++] = p0_at_src_of(st, ref_in);
         }
