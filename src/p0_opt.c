@@ -3284,6 +3284,7 @@ typedef struct {
     int slot[4];            /* 0..15 state word indices */
     int out_node[4];        /* node index written back to slot[0..3] */
     int32_t ext_vreg[4];    /* external scalar vregs (up to 4) */
+    int ext_first_read[4];  /* instruction index of the first read of ext_vreg[e] */
     int n_ext;
     P0SlpOp ops[32];
     int n_ops;
@@ -3393,6 +3394,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             blks[b].start_pos = cur;
             blks[b].end_pos = st_end;
             int ld_cnt = 0, st_cnt = 0;
+            unsigned slot_stored = 0; /* bit p: slot[p] already stored in this block */
             int next_node = 4; /* 0..3 are the 4 loaded state words */
 
             for (int k = cur; k <= st_end && parse_ok; k++) {
@@ -3414,7 +3416,10 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                     int sl = (int)(in->imm / elem_sz);
                     int match = -1;
                     for (int p = 0; p < 4; p++) if (blks[b].slot[p] == sl) { match = p; break; }
-                    if (match < 0) { parse_ok = false; break; }
+                    /* Each loaded slot must be stored exactly once: a repeated slot would leave
+                     * another slot's out_node unset, writing back a wrong value. */
+                    if (match < 0 || (slot_stored & (1u << match))) { parse_ok = false; break; }
+                    slot_stored |= 1u << match;
                     blks[b].out_node[match] = vreg_node[in->src1];
                     in_slp[k] = true;
                     st_cnt++;
@@ -3433,8 +3438,11 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                         }
                         int ref[2] = { -9999, -9999 };
                         int32_t srcs[2] = { in->src0, in->src1 };
-                        int nsrc = (in->op == P0_ROR64 || in->op == P0_ROL64 ||
-                                    in->op == P0_ROR32 || in->op == P0_ROL32) ? 1 : 2;
+                        bool is_rotate = (in->op == P0_ROR64 || in->op == P0_ROL64 ||
+                                          in->op == P0_ROR32 || in->op == P0_ROL32);
+                        /* Only constant rotate amounts (imm) are vectorized; a variable amount is in src1. */
+                        if (is_rotate && in->src1 >= 0) { parse_ok = false; break; }
+                        int nsrc = is_rotate ? 1 : 2;
                         for (int s = 0; s < nsrc; s++) {
                             int32_t sv = srcs[s];
                             if (sv < 0) { parse_ok = false; break; }
@@ -3449,6 +3457,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                                     if (blks[b].n_ext >= 4) { parse_ok = false; break; }
                                     eidx = blks[b].n_ext++;
                                     blks[b].ext_vreg[eidx] = sv;
+                                    blks[b].ext_first_read[eidx] = k;
                                 }
                                 ref[s] = -(eidx + 1);
                             }
@@ -3508,17 +3517,17 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             }
             if (!col_ok && !diag_ok) { parse_ok = false; break; }
             is_diag[g] = diag_ok;
-            /* Verify no external input vreg of this group is overwritten by a later side inst in the same group */
-            int g_start = blks[g * 4].start_pos;
+            /* The group's side insts are all emitted before its lanes' external inputs are packed,
+             * so a side inst that reassigns lane L's external input after lane L first reads it
+             * would be hoisted ahead of that read. Defs before the read are fine. */
             int g_end   = blks[g * 4 + 3].end_pos;
             for (int L = 0; L < 4 && parse_ok; L++) {
-                for (int e = 0; e < blks[g * 4 + L].n_ext && parse_ok; e++) {
-                    int32_t ev = blks[g * 4 + L].ext_vreg[e];
-                    int def_p = -1;
-                    for (int k = g_start; k <= g_end; k++) {
+                const P0SlpBlock *bL = &blks[g * 4 + L];
+                for (int e = 0; e < bL->n_ext && parse_ok; e++) {
+                    int32_t ev = bL->ext_vreg[e];
+                    for (int k = bL->ext_first_read[e] + 1; k <= g_end; k++) {
                         if (!fn->insts[k].dead && !in_slp[k] && fn->insts[k].dst == ev) {
-                            if (def_p >= 0) { parse_ok = false; break; }
-                            def_p = k;
+                            parse_ok = false; break;
                         }
                     }
                 }
