@@ -1,0 +1,640 @@
+# Regression tests for Plane-0 optimizer / x64 fixes (review 7, r7-popt-b):
+#   A6  LE32 store idiom must not look through a MOV whose source was reassigned since
+#   A7  2-lane f32 SLP must not merge two stores across a possibly-aliasing store
+#   A8  2-lane f32 SLP must not read lane 0's scalar operands after they were reassigned
+#   A9  4x4 i64 SLP: reassigned external input hoisted, variable rotate, duplicate store slot,
+#       row write-back must act as a parallel copy
+#   A11 no implicit FMA contraction: the vector body must round like the scalar tail
+#   E5  x64: a variable-count rotate loads its count into RCX, so RCX must not be allocated to a vreg
+# Run: ./lattice compile examples/r7_popt_b_test.lat -o /tmp/r7b && /tmp/r7b   (traps on failure)
+
+extern fn printf(fmt, a, b)
+
+# A6: y is a copy of the old x; x is reassigned before its bytes are stored.
+fn le32_store_stale_copy(x) {
+    let buf: [8]u8
+    let y = x
+    x = x * 3
+    buf[0] = y & 255
+    buf[1] = (x >> 8) & 255
+    buf[2] = (x >> 16) & 255
+    buf[3] = (x >> 24) & 255
+    return load32(buf)
+}
+
+# A6: the shifts read x before it is reassigned; byte 0 stores the new x.
+fn le32_store_shift_before_reassign(x) {
+    let buf: [8]u8
+    let t1 = x >> 8
+    let t2 = x >> 16
+    let t3 = x >> 24
+    x = x * 3
+    buf[0] = x & 255
+    buf[1] = t1 & 255
+    buf[2] = t2 & 255
+    buf[3] = t3 & 255
+    return load32(buf)
+}
+
+# A7: q aliases buf + 16; the store through q must land between the two lane stores.
+fn slp2_store_alias(buf, q) {
+    let px = load32(buf + 0)
+    let py = load32(buf + 4)
+    let vx = load32(buf + 8)
+    let vy = load32(buf + 12)
+    let ax = f32_add(px, vx)
+    let ay = f32_add(py, vy)
+    let bx = f32_mul(ax, ax)
+    let by = f32_mul(ay, ay)
+    let cx = f32_sub(bx, vx)
+    let cy = f32_sub(by, vy)
+    store32(buf + 16, cx)
+    store32(q, 0x40000000)
+    store32(buf + 20, cy)
+    return load32(buf + 16)
+}
+
+# A8: k is reassigned between lane 0 and lane 1 of the multiply.
+fn slp2_operand_reassigned(buf, k, n) {
+    let i = 0
+    let acc = 0
+    while i < n {
+        let px = load32(buf + 0)
+        let py = load32(buf + 4)
+        let vx = load32(buf + 8)
+        let vy = load32(buf + 12)
+        let ax = f32_mul(px, k)
+        k = load32(buf + 24)
+        let ay = f32_mul(py, k)
+        let bx = f32_add(ax, vx)
+        let by = f32_add(ay, vy)
+        let cx = f32_mul(bx, bx)
+        let cy = f32_mul(by, by)
+        store32(buf + 16, cx)
+        store32(buf + 20, cy)
+        acc = acc + f32_to_int(load32(buf + 16)) * 1000 + f32_to_int(load32(buf + 20))
+        i = i + 1
+    }
+    return acc
+}
+
+fn slp2_init(buf) {
+    store32(buf + 0, 0x40400000)
+    store32(buf + 4, 0x40800000)
+    store32(buf + 8, 0x3f800000)
+    store32(buf + 12, 0x3f800000)
+    store32(buf + 24, 0x40400000)
+    return 0
+}
+
+# E5: a leaf with no spills could get RCX allocated; `mov rcx, m` then clobbered a live value.
+# The 2400-byte local keeps it out of line so its own register allocation is used.
+fn ror_var_leaf(p, m) {
+    let pad: [300]i64
+    pad[m] = 0
+    let v0 = load64(p + 0)
+    let v1 = load64(p + 8)
+    let v2 = load64(p + 16)
+    let v3 = load64(p + 24)
+    let v4 = load64(p + 32)
+    let v5 = load64(p + 40)
+    let r0 = ror64(v0 ^ v1, m)
+    let r1 = ror64(v1 ^ v2, m)
+    let r2 = ror64(v2 ^ v3, m)
+    let r3 = ror64(v3 ^ v4, m)
+    let r4 = ror64(v4 ^ v5, m)
+    let r5 = ror64(v5 ^ v0, m)
+    return (r0 ^ v0) + (r1 ^ v1) + (r2 ^ v2) + (r3 ^ v3) + (r4 ^ v4) + (r5 ^ v5)
+}
+
+# A9: BLAKE2-style 4x4 i64 ARX rounds over a 16-word frame state (the 4-lane SLP pass).
+# Variant 1: m is reassigned after lane 0 of the first group used it.
+fn arx_ext_reassigned(sp, msg, m) {
+    let s: [16]i64
+    let k = 0
+    while k < 16 {
+        store64(s + k * 8, load64(sp + k * 8))
+        k = k + 1
+    }
+    let r = 0
+    while r < 3 {
+        let a0_12 = load64(s + 0)
+        let b0_12 = load64(s + 32)
+        let c0_12 = load64(s + 64)
+        let d0_12 = load64(s + 96)
+        let na0_12 = a0_12 + b0_12 + m
+        let nd0_12 = ror64(d0_12 ^ na0_12, 32)
+        let nc0_12 = c0_12 + nd0_12
+        let nb0_12 = ror64(b0_12 ^ nc0_12, 24)
+        store64(s + 0, na0_12)
+        store64(s + 32, nb0_12)
+        store64(s + 64, nc0_12)
+        store64(s + 96, nd0_12)
+        m = load64(msg + r * 8)
+        let a1_13 = load64(s + 8)
+        let b1_13 = load64(s + 40)
+        let c1_13 = load64(s + 72)
+        let d1_13 = load64(s + 104)
+        let na1_13 = a1_13 + b1_13 + m
+        let nd1_13 = ror64(d1_13 ^ na1_13, 32)
+        let nc1_13 = c1_13 + nd1_13
+        let nb1_13 = ror64(b1_13 ^ nc1_13, 24)
+        store64(s + 8, na1_13)
+        store64(s + 40, nb1_13)
+        store64(s + 72, nc1_13)
+        store64(s + 104, nd1_13)
+        let a2_14 = load64(s + 16)
+        let b2_14 = load64(s + 48)
+        let c2_14 = load64(s + 80)
+        let d2_14 = load64(s + 112)
+        let na2_14 = a2_14 + b2_14 + m
+        let nd2_14 = ror64(d2_14 ^ na2_14, 32)
+        let nc2_14 = c2_14 + nd2_14
+        let nb2_14 = ror64(b2_14 ^ nc2_14, 24)
+        store64(s + 16, na2_14)
+        store64(s + 48, nb2_14)
+        store64(s + 80, nc2_14)
+        store64(s + 112, nd2_14)
+        let a3_15 = load64(s + 24)
+        let b3_15 = load64(s + 56)
+        let c3_15 = load64(s + 88)
+        let d3_15 = load64(s + 120)
+        let na3_15 = a3_15 + b3_15 + m
+        let nd3_15 = ror64(d3_15 ^ na3_15, 32)
+        let nc3_15 = c3_15 + nd3_15
+        let nb3_15 = ror64(b3_15 ^ nc3_15, 24)
+        store64(s + 24, na3_15)
+        store64(s + 56, nb3_15)
+        store64(s + 88, nc3_15)
+        store64(s + 120, nd3_15)
+        let a0_15 = load64(s + 0)
+        let b0_15 = load64(s + 40)
+        let c0_15 = load64(s + 80)
+        let d0_15 = load64(s + 120)
+        let na0_15 = a0_15 + b0_15 + m
+        let nd0_15 = ror64(d0_15 ^ na0_15, 32)
+        let nc0_15 = c0_15 + nd0_15
+        let nb0_15 = ror64(b0_15 ^ nc0_15, 24)
+        store64(s + 0, na0_15)
+        store64(s + 40, nb0_15)
+        store64(s + 80, nc0_15)
+        store64(s + 120, nd0_15)
+        let a1_12 = load64(s + 8)
+        let b1_12 = load64(s + 48)
+        let c1_12 = load64(s + 88)
+        let d1_12 = load64(s + 96)
+        let na1_12 = a1_12 + b1_12 + m
+        let nd1_12 = ror64(d1_12 ^ na1_12, 32)
+        let nc1_12 = c1_12 + nd1_12
+        let nb1_12 = ror64(b1_12 ^ nc1_12, 24)
+        store64(s + 8, na1_12)
+        store64(s + 48, nb1_12)
+        store64(s + 88, nc1_12)
+        store64(s + 96, nd1_12)
+        let a2_13 = load64(s + 16)
+        let b2_13 = load64(s + 56)
+        let c2_13 = load64(s + 64)
+        let d2_13 = load64(s + 104)
+        let na2_13 = a2_13 + b2_13 + m
+        let nd2_13 = ror64(d2_13 ^ na2_13, 32)
+        let nc2_13 = c2_13 + nd2_13
+        let nb2_13 = ror64(b2_13 ^ nc2_13, 24)
+        store64(s + 16, na2_13)
+        store64(s + 56, nb2_13)
+        store64(s + 64, nc2_13)
+        store64(s + 104, nd2_13)
+        let a3_14 = load64(s + 24)
+        let b3_14 = load64(s + 32)
+        let c3_14 = load64(s + 72)
+        let d3_14 = load64(s + 112)
+        let na3_14 = a3_14 + b3_14 + m
+        let nd3_14 = ror64(d3_14 ^ na3_14, 32)
+        let nc3_14 = c3_14 + nd3_14
+        let nb3_14 = ror64(b3_14 ^ nc3_14, 24)
+        store64(s + 24, na3_14)
+        store64(s + 32, nb3_14)
+        store64(s + 72, nc3_14)
+        store64(s + 112, nd3_14)
+        r = r + 1
+    }
+    k = 0
+    while k < 16 {
+        store64(sp + k * 8, load64(s + k * 8))
+        k = k + 1
+    }
+    return 0
+}
+
+# A9 variant 2: rotate by a variable amount (must not become a rotate by 0).
+fn arx_var_rotate(sp, msg, m) {
+    let s: [16]i64
+    let k = 0
+    while k < 16 {
+        store64(s + k * 8, load64(sp + k * 8))
+        k = k + 1
+    }
+    let r = 0
+    while r < 3 {
+        let a0_12 = load64(s + 0)
+        let b0_12 = load64(s + 32)
+        let c0_12 = load64(s + 64)
+        let d0_12 = load64(s + 96)
+        let na0_12 = a0_12 + b0_12 + load64(msg + 0)
+        let nd0_12 = ror64(d0_12 ^ na0_12, m)
+        let nc0_12 = c0_12 + nd0_12
+        let nb0_12 = ror64(b0_12 ^ nc0_12, 24)
+        store64(s + 0, na0_12)
+        store64(s + 32, nb0_12)
+        store64(s + 64, nc0_12)
+        store64(s + 96, nd0_12)
+        let a1_13 = load64(s + 8)
+        let b1_13 = load64(s + 40)
+        let c1_13 = load64(s + 72)
+        let d1_13 = load64(s + 104)
+        let na1_13 = a1_13 + b1_13 + load64(msg + 8)
+        let nd1_13 = ror64(d1_13 ^ na1_13, m)
+        let nc1_13 = c1_13 + nd1_13
+        let nb1_13 = ror64(b1_13 ^ nc1_13, 24)
+        store64(s + 8, na1_13)
+        store64(s + 40, nb1_13)
+        store64(s + 72, nc1_13)
+        store64(s + 104, nd1_13)
+        let a2_14 = load64(s + 16)
+        let b2_14 = load64(s + 48)
+        let c2_14 = load64(s + 80)
+        let d2_14 = load64(s + 112)
+        let na2_14 = a2_14 + b2_14 + load64(msg + 16)
+        let nd2_14 = ror64(d2_14 ^ na2_14, m)
+        let nc2_14 = c2_14 + nd2_14
+        let nb2_14 = ror64(b2_14 ^ nc2_14, 24)
+        store64(s + 16, na2_14)
+        store64(s + 48, nb2_14)
+        store64(s + 80, nc2_14)
+        store64(s + 112, nd2_14)
+        let a3_15 = load64(s + 24)
+        let b3_15 = load64(s + 56)
+        let c3_15 = load64(s + 88)
+        let d3_15 = load64(s + 120)
+        let na3_15 = a3_15 + b3_15 + load64(msg + 24)
+        let nd3_15 = ror64(d3_15 ^ na3_15, m)
+        let nc3_15 = c3_15 + nd3_15
+        let nb3_15 = ror64(b3_15 ^ nc3_15, 24)
+        store64(s + 24, na3_15)
+        store64(s + 56, nb3_15)
+        store64(s + 88, nc3_15)
+        store64(s + 120, nd3_15)
+        let a0_15 = load64(s + 0)
+        let b0_15 = load64(s + 40)
+        let c0_15 = load64(s + 80)
+        let d0_15 = load64(s + 120)
+        let na0_15 = a0_15 + b0_15 + load64(msg + 32)
+        let nd0_15 = ror64(d0_15 ^ na0_15, m)
+        let nc0_15 = c0_15 + nd0_15
+        let nb0_15 = ror64(b0_15 ^ nc0_15, 24)
+        store64(s + 0, na0_15)
+        store64(s + 40, nb0_15)
+        store64(s + 80, nc0_15)
+        store64(s + 120, nd0_15)
+        let a1_12 = load64(s + 8)
+        let b1_12 = load64(s + 48)
+        let c1_12 = load64(s + 88)
+        let d1_12 = load64(s + 96)
+        let na1_12 = a1_12 + b1_12 + load64(msg + 40)
+        let nd1_12 = ror64(d1_12 ^ na1_12, m)
+        let nc1_12 = c1_12 + nd1_12
+        let nb1_12 = ror64(b1_12 ^ nc1_12, 24)
+        store64(s + 8, na1_12)
+        store64(s + 48, nb1_12)
+        store64(s + 88, nc1_12)
+        store64(s + 96, nd1_12)
+        let a2_13 = load64(s + 16)
+        let b2_13 = load64(s + 56)
+        let c2_13 = load64(s + 64)
+        let d2_13 = load64(s + 104)
+        let na2_13 = a2_13 + b2_13 + load64(msg + 48)
+        let nd2_13 = ror64(d2_13 ^ na2_13, m)
+        let nc2_13 = c2_13 + nd2_13
+        let nb2_13 = ror64(b2_13 ^ nc2_13, 24)
+        store64(s + 16, na2_13)
+        store64(s + 56, nb2_13)
+        store64(s + 64, nc2_13)
+        store64(s + 104, nd2_13)
+        let a3_14 = load64(s + 24)
+        let b3_14 = load64(s + 32)
+        let c3_14 = load64(s + 72)
+        let d3_14 = load64(s + 112)
+        let na3_14 = a3_14 + b3_14 + load64(msg + 56)
+        let nd3_14 = ror64(d3_14 ^ na3_14, m)
+        let nc3_14 = c3_14 + nd3_14
+        let nb3_14 = ror64(b3_14 ^ nc3_14, 24)
+        store64(s + 24, na3_14)
+        store64(s + 32, nb3_14)
+        store64(s + 72, nc3_14)
+        store64(s + 112, nd3_14)
+        r = r + 1
+    }
+    k = 0
+    while k < 16 {
+        store64(sp + k * 8, load64(s + k * 8))
+        k = k + 1
+    }
+    return 0
+}
+
+# A9 variant 3: each block stores slot 0 twice and never stores slot 12..15 (those stay unchanged).
+fn arx_dup_store_slot(sp, msg, m) {
+    let s: [16]i64
+    let k = 0
+    while k < 16 {
+        store64(s + k * 8, load64(sp + k * 8))
+        k = k + 1
+    }
+    let r = 0
+    while r < 3 {
+        let a0_12 = load64(s + 0)
+        let b0_12 = load64(s + 32)
+        let c0_12 = load64(s + 64)
+        let d0_12 = load64(s + 96)
+        let na0_12 = a0_12 + b0_12 + load64(msg + 0)
+        let nd0_12 = ror64(d0_12 ^ na0_12, 32)
+        let nc0_12 = c0_12 + nd0_12
+        let nb0_12 = ror64(b0_12 ^ nc0_12, 24)
+        store64(s + 0, na0_12)
+        store64(s + 32, nb0_12)
+        store64(s + 64, nc0_12)
+        store64(s + 0, na0_12)
+        let a1_13 = load64(s + 8)
+        let b1_13 = load64(s + 40)
+        let c1_13 = load64(s + 72)
+        let d1_13 = load64(s + 104)
+        let na1_13 = a1_13 + b1_13 + load64(msg + 8)
+        let nd1_13 = ror64(d1_13 ^ na1_13, 32)
+        let nc1_13 = c1_13 + nd1_13
+        let nb1_13 = ror64(b1_13 ^ nc1_13, 24)
+        store64(s + 8, na1_13)
+        store64(s + 40, nb1_13)
+        store64(s + 72, nc1_13)
+        store64(s + 8, na1_13)
+        let a2_14 = load64(s + 16)
+        let b2_14 = load64(s + 48)
+        let c2_14 = load64(s + 80)
+        let d2_14 = load64(s + 112)
+        let na2_14 = a2_14 + b2_14 + load64(msg + 16)
+        let nd2_14 = ror64(d2_14 ^ na2_14, 32)
+        let nc2_14 = c2_14 + nd2_14
+        let nb2_14 = ror64(b2_14 ^ nc2_14, 24)
+        store64(s + 16, na2_14)
+        store64(s + 48, nb2_14)
+        store64(s + 80, nc2_14)
+        store64(s + 16, na2_14)
+        let a3_15 = load64(s + 24)
+        let b3_15 = load64(s + 56)
+        let c3_15 = load64(s + 88)
+        let d3_15 = load64(s + 120)
+        let na3_15 = a3_15 + b3_15 + load64(msg + 24)
+        let nd3_15 = ror64(d3_15 ^ na3_15, 32)
+        let nc3_15 = c3_15 + nd3_15
+        let nb3_15 = ror64(b3_15 ^ nc3_15, 24)
+        store64(s + 24, na3_15)
+        store64(s + 56, nb3_15)
+        store64(s + 88, nc3_15)
+        store64(s + 24, na3_15)
+        let a0_15 = load64(s + 0)
+        let b0_15 = load64(s + 40)
+        let c0_15 = load64(s + 80)
+        let d0_15 = load64(s + 120)
+        let na0_15 = a0_15 + b0_15 + load64(msg + 32)
+        let nd0_15 = ror64(d0_15 ^ na0_15, 32)
+        let nc0_15 = c0_15 + nd0_15
+        let nb0_15 = ror64(b0_15 ^ nc0_15, 24)
+        store64(s + 0, na0_15)
+        store64(s + 40, nb0_15)
+        store64(s + 80, nc0_15)
+        store64(s + 0, na0_15)
+        let a1_12 = load64(s + 8)
+        let b1_12 = load64(s + 48)
+        let c1_12 = load64(s + 88)
+        let d1_12 = load64(s + 96)
+        let na1_12 = a1_12 + b1_12 + load64(msg + 40)
+        let nd1_12 = ror64(d1_12 ^ na1_12, 32)
+        let nc1_12 = c1_12 + nd1_12
+        let nb1_12 = ror64(b1_12 ^ nc1_12, 24)
+        store64(s + 8, na1_12)
+        store64(s + 48, nb1_12)
+        store64(s + 88, nc1_12)
+        store64(s + 8, na1_12)
+        let a2_13 = load64(s + 16)
+        let b2_13 = load64(s + 56)
+        let c2_13 = load64(s + 64)
+        let d2_13 = load64(s + 104)
+        let na2_13 = a2_13 + b2_13 + load64(msg + 48)
+        let nd2_13 = ror64(d2_13 ^ na2_13, 32)
+        let nc2_13 = c2_13 + nd2_13
+        let nb2_13 = ror64(b2_13 ^ nc2_13, 24)
+        store64(s + 16, na2_13)
+        store64(s + 56, nb2_13)
+        store64(s + 64, nc2_13)
+        store64(s + 16, na2_13)
+        let a3_14 = load64(s + 24)
+        let b3_14 = load64(s + 32)
+        let c3_14 = load64(s + 72)
+        let d3_14 = load64(s + 112)
+        let na3_14 = a3_14 + b3_14 + load64(msg + 56)
+        let nd3_14 = ror64(d3_14 ^ na3_14, 32)
+        let nc3_14 = c3_14 + nd3_14
+        let nb3_14 = ror64(b3_14 ^ nc3_14, 24)
+        store64(s + 24, na3_14)
+        store64(s + 32, nb3_14)
+        store64(s + 72, nc3_14)
+        store64(s + 24, na3_14)
+        r = r + 1
+    }
+    k = 0
+    while k < 16 {
+        store64(sp + k * 8, load64(s + k * 8))
+        k = k + 1
+    }
+    return 0
+}
+
+# A9 variant 4: slots 0 and 4 swap their loaded words; the row write-back is a parallel copy.
+fn arx_row_swap(sp, msg, m) {
+    let s: [16]i64
+    let k = 0
+    while k < 16 {
+        store64(s + k * 8, load64(sp + k * 8))
+        k = k + 1
+    }
+    let r = 0
+    while r < 2 {
+        let g1_a = load64(s + 0)
+        let g1_b = load64(s + 32)
+        let g1_c = load64(s + 64)
+        let g1_d = load64(s + 96)
+        let g1_t0 = g1_a + g1_b
+        store64(s + 0, g1_b)
+        store64(s + 32, g1_a)
+        store64(s + 64, g1_c)
+        store64(s + 96, g1_t0)
+        let g2_a = load64(s + 8)
+        let g2_b = load64(s + 40)
+        let g2_c = load64(s + 72)
+        let g2_d = load64(s + 104)
+        let g2_t0 = g2_a + g2_b
+        store64(s + 8, g2_b)
+        store64(s + 40, g2_a)
+        store64(s + 72, g2_c)
+        store64(s + 104, g2_t0)
+        let g3_a = load64(s + 16)
+        let g3_b = load64(s + 48)
+        let g3_c = load64(s + 80)
+        let g3_d = load64(s + 112)
+        let g3_t0 = g3_a + g3_b
+        store64(s + 16, g3_b)
+        store64(s + 48, g3_a)
+        store64(s + 80, g3_c)
+        store64(s + 112, g3_t0)
+        let g4_a = load64(s + 24)
+        let g4_b = load64(s + 56)
+        let g4_c = load64(s + 88)
+        let g4_d = load64(s + 120)
+        let g4_t0 = g4_a + g4_b
+        store64(s + 24, g4_b)
+        store64(s + 56, g4_a)
+        store64(s + 88, g4_c)
+        store64(s + 120, g4_t0)
+        let g5_a = load64(s + 0)
+        let g5_b = load64(s + 40)
+        let g5_c = load64(s + 80)
+        let g5_d = load64(s + 120)
+        let g5_t0 = g5_a + g5_b
+        store64(s + 0, g5_b)
+        store64(s + 40, g5_a)
+        store64(s + 80, g5_c)
+        store64(s + 120, g5_t0)
+        let g6_a = load64(s + 8)
+        let g6_b = load64(s + 48)
+        let g6_c = load64(s + 88)
+        let g6_d = load64(s + 96)
+        let g6_t0 = g6_a + g6_b
+        store64(s + 8, g6_b)
+        store64(s + 48, g6_a)
+        store64(s + 88, g6_c)
+        store64(s + 96, g6_t0)
+        let g7_a = load64(s + 16)
+        let g7_b = load64(s + 56)
+        let g7_c = load64(s + 64)
+        let g7_d = load64(s + 104)
+        let g7_t0 = g7_a + g7_b
+        store64(s + 16, g7_b)
+        store64(s + 56, g7_a)
+        store64(s + 64, g7_c)
+        store64(s + 104, g7_t0)
+        let g8_a = load64(s + 24)
+        let g8_b = load64(s + 32)
+        let g8_c = load64(s + 72)
+        let g8_d = load64(s + 112)
+        let g8_t0 = g8_a + g8_b
+        store64(s + 24, g8_b)
+        store64(s + 32, g8_a)
+        store64(s + 72, g8_c)
+        store64(s + 112, g8_t0)
+        r = r + 1
+    }
+    k = 0
+    while k < 16 {
+        store64(sp + k * 8, load64(s + k * 8))
+        k = k + 1
+    }
+    return 0
+}
+
+fn arx_state_hash(which, m) {
+    let s: [16]i64
+    let msg: [16]i64
+    let i = 0
+    while i < 16 {
+        store64(s + i * 8, i * 0x0101010101 + 7)
+        store64(msg + i * 8, i * 977 + 3)
+        i = i + 1
+    }
+    if which == 1 { arx_ext_reassigned(s, msg, m) }
+    if which == 2 { arx_var_rotate(s, msg, m) }
+    if which == 3 { arx_dup_store_slot(s, msg, m) }
+    if which == 4 { arx_row_swap(s, msg, m) }
+    let h = 0
+    i = 0
+    while i < 16 {
+        h = h * 31 + load64(s + i * 8)
+        i = i + 1
+    }
+    return h
+}
+
+# A11: the autovectorized body used to fuse mul+add into vfmadd while the scalar tail did not.
+fn fma_kernel(src, out, n) {
+    let a: [1024]u32
+    let j = 0
+    while j < 768 {
+        a[j] = load32(src + j * 4)
+        j = j + 1
+    }
+    let i = 0
+    while i < n {
+        let x = a[i]
+        let y = a[i + 256]
+        let z = a[i + 512]
+        a[i + 768] = f32_add(x, f32_mul(y, f32_add(z, y)))
+        i = i + 1
+    }
+    j = 0
+    while j < n {
+        store32(out + j * 4, a[j + 768])
+        j = j + 1
+    }
+    return 0
+}
+
+fn fma_body_matches_tail() {
+    let src: [768]u32
+    let out: [256]u32
+    let x = 0x3e99999a  # f32 bits of 0.3
+    let y = 0x3d408313  # f32 bits of 0.047; x + y*2y rounds differently when fused
+    let k = 0
+    while k < 256 {
+        src[k] = x
+        src[k + 256] = y
+        src[k + 512] = y
+        k = k + 1
+    }
+    fma_kernel(src, out, 40)
+    let unfused = f32_add(x, f32_mul(y, f32_add(y, y)))
+    assert(out[0] == out[39])
+    assert(out[0] == unfused)
+    return 0
+}
+
+fn main() {
+    assert(le32_store_stale_copy(0x12345678) == 0x369d0378)
+    assert(le32_store_shift_before_reassign(0x12345678) == 0x12345668)
+    let fbuf: [8]u32
+    slp2_init(fbuf)
+    assert(slp2_store_alias(fbuf, fbuf + 16) == 0x40000000)
+    slp2_init(fbuf)
+    assert(slp2_operand_reassigned(fbuf, 0x3f800000, 1) == 16169)
+    let words: [16]i64
+    let w = 0
+    while w < 16 {
+        store64(words + w * 8, w * 0x0123456789 + 0x1111)
+        w = w + 1
+    }
+    let ror_sum = ror_var_leaf(words, 13) + ror_var_leaf(words, 13) + ror_var_leaf(words, 13) + ror_var_leaf(words, 13)
+    assert(ror_sum == 0x74c0004445b4e0fc)
+    assert(arx_state_hash(1, 12345) == 0x18bf30894921c420)
+    assert(arx_state_hash(2, 32) == 0xc65542349907677e)
+    assert(arx_state_hash(3, 12345) == 0xd966b194fccba64f)
+    assert(arx_state_hash(4, 0) == 0x262aecb4b0906206)
+    fma_body_matches_tail()
+    printf("r7_popt_b_test: ok\n", 0, 0)
+    return 0
+}

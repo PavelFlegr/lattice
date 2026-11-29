@@ -1144,35 +1144,8 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
     for (int i = 0; i < fn->inst_count; i++) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
-        /* Fuse single-use VF32_MUL + VF32_ADD -> VF32_FMADD (vfmadd231ps) */
-        if (in->op == P0_VF32_ADD && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
-            int32_t cands[2] = { in->src0, in->src1 };
-            bool fused = false;
-            for (int s = 0; s < 2; s++) {
-                int32_t cv = cands[s];
-                if (uses[cv] != 1 || def_cnt[cv] != 1) continue;
-                int dp = def_at[cv];
-                if (dp < 0 || dp >= i || fn->insts[dp].dead || fn->insts[dp].op != P0_VF32_MUL) continue;
-                int32_t m0 = fn->insts[dp].src0, m1 = fn->insts[dp].src1;
-                bool safe = true;
-                for (int q = dp + 1; q < i; q++) {
-                    const P0Inst *qi = &fn->insts[q];
-                    if (qi->dead) continue;
-                    if (qi->op == P0_LABEL || qi->dst == m0 || qi->dst == m1) { safe = false; break; }
-                }
-                if (safe) {
-                    in->op = P0_VF32_FMADD;
-                    in->src0 = cands[1 - s]; /* accumulator in src0 for 2-addr hint! */
-                    in->src1 = m0;
-                    in->src2 = m1;
-                    fn->insts[dp].dead = true;
-                    changed = true;
-                    fused = true;
-                    break;
-                }
-            }
-            if (fused) continue;
-        }
+        /* No VF32_MUL + VF32_ADD -> VF32_FMADD contraction: Lattice has no fast-math mode, and a
+         * fused body would round differently from the scalar tail and the unvectorized path. */
         /* Fuse single-use VF32_LOAD_IDX + VF32_ADD/MUL -> VF32_ADD_MEM/MUL_MEM */
         if ((in->op == P0_VF32_ADD || in->op == P0_VF32_MUL) && in->src0 >= 0 && in->src1 >= 0 && in->dst >= 0) {
             int32_t cands[2] = { in->src0, in->src1 };
@@ -3361,6 +3334,7 @@ typedef struct {
     int slot[4];            /* 0..15 state word indices */
     int out_node[4];        /* node index written back to slot[0..3] */
     int32_t ext_vreg[4];    /* external scalar vregs (up to 4) */
+    int ext_first_read[4];  /* instruction index of the first read of ext_vreg[e] */
     int n_ext;
     P0SlpOp ops[32];
     int n_ops;
@@ -3470,6 +3444,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             blks[b].start_pos = cur;
             blks[b].end_pos = st_end;
             int ld_cnt = 0, st_cnt = 0;
+            unsigned slot_stored = 0; /* bit p: slot[p] already stored in this block */
             int next_node = 4; /* 0..3 are the 4 loaded state words */
 
             for (int k = cur; k <= st_end && parse_ok; k++) {
@@ -3491,7 +3466,10 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                     int sl = (int)(in->imm / elem_sz);
                     int match = -1;
                     for (int p = 0; p < 4; p++) if (blks[b].slot[p] == sl) { match = p; break; }
-                    if (match < 0) { parse_ok = false; break; }
+                    /* Each loaded slot must be stored exactly once: a repeated slot would leave
+                     * another slot's out_node unset, writing back a wrong value. */
+                    if (match < 0 || (slot_stored & (1u << match))) { parse_ok = false; break; }
+                    slot_stored |= 1u << match;
                     blks[b].out_node[match] = vreg_node[in->src1];
                     in_slp[k] = true;
                     st_cnt++;
@@ -3510,8 +3488,11 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                         }
                         int ref[2] = { -9999, -9999 };
                         int32_t srcs[2] = { in->src0, in->src1 };
-                        int nsrc = (in->op == P0_ROR64 || in->op == P0_ROL64 ||
-                                    in->op == P0_ROR32 || in->op == P0_ROL32) ? 1 : 2;
+                        bool is_rotate = (in->op == P0_ROR64 || in->op == P0_ROL64 ||
+                                          in->op == P0_ROR32 || in->op == P0_ROL32);
+                        /* Only constant rotate amounts (imm) are vectorized; a variable amount is in src1. */
+                        if (is_rotate && in->src1 >= 0) { parse_ok = false; break; }
+                        int nsrc = is_rotate ? 1 : 2;
                         for (int s = 0; s < nsrc; s++) {
                             int32_t sv = srcs[s];
                             if (sv < 0) { parse_ok = false; break; }
@@ -3526,6 +3507,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                                     if (blks[b].n_ext >= 4) { parse_ok = false; break; }
                                     eidx = blks[b].n_ext++;
                                     blks[b].ext_vreg[eidx] = sv;
+                                    blks[b].ext_first_read[eidx] = k;
                                 }
                                 ref[s] = -(eidx + 1);
                             }
@@ -3585,17 +3567,17 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
             }
             if (!col_ok && !diag_ok) { parse_ok = false; break; }
             is_diag[g] = diag_ok;
-            /* Verify no external input vreg of this group is overwritten by a later side inst in the same group */
-            int g_start = blks[g * 4].start_pos;
+            /* The group's side insts are all emitted before its lanes' external inputs are packed,
+             * so a side inst that reassigns lane L's external input after lane L first reads it
+             * would be hoisted ahead of that read. Defs before the read are fine. */
             int g_end   = blks[g * 4 + 3].end_pos;
             for (int L = 0; L < 4 && parse_ok; L++) {
-                for (int e = 0; e < blks[g * 4 + L].n_ext && parse_ok; e++) {
-                    int32_t ev = blks[g * 4 + L].ext_vreg[e];
-                    int def_p = -1;
-                    for (int k = g_start; k <= g_end; k++) {
+                const P0SlpBlock *bL = &blks[g * 4 + L];
+                for (int e = 0; e < bL->n_ext && parse_ok; e++) {
+                    int32_t ev = bL->ext_vreg[e];
+                    for (int k = bL->ext_first_read[e] + 1; k <= g_end; k++) {
                         if (!fn->insts[k].dead && !in_slp[k] && fn->insts[k].dst == ev) {
-                            if (def_p >= 0) { parse_ok = false; break; }
-                            def_p = k;
+                            parse_ok = false; break;
                         }
                     }
                 }
@@ -3800,6 +3782,18 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                 }
             }
 
+            /* The row write-back is a parallel copy: a row that another row's write-back still
+             * reads as a loaded node (e.g. slot 0 <- old b, slot 4 <- old a) must be copied first. */
+            for (int j = 0; j < 4; j++) {
+                if (vnode[j] != r[j]) continue;
+                bool read_by_other_row = false;
+                for (int row = 0; row < 4; row++)
+                    if (row != j && b0->out_node[row] == j) read_by_other_row = true;
+                if (!read_by_other_row) continue;
+                int32_t snapshot = p0_new_vreg(fn, false);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_MOV, snapshot, r[j], -1, 0, 0), ref_in);
+                vnode[j] = snapshot;
+            }
             if (is_diag[g]) {
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_MOV, r[0], vnode[b0->out_node[0]], -1, 0, 0), ref_in);
                 out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, r[1], vnode[b0->out_node[1]], -1, 0x93, 0), ref_in);
@@ -4789,23 +4783,43 @@ static bool p0_pass_if_convert(P0Func *fn) {
  * Pass 4d: Little-Endian 32-bit / 64-bit Load & Store Idiom Recognition
  * ============================================================================ */
 
-static int p0_strip_mask(const P0Func *fn, const int *def_idx, int32_t v, int64_t mask) {
-    for (int step = 0; step < 3 && v >= 0 && def_idx[v] >= 0; step++) {
-        const P0Inst *di = &fn->insts[def_idx[v]];
-        if (di->op == P0_MOV && di->src0 >= 0) { v = di->src0; continue; }
-        if (di->op == P0_AND_IMM && di->imm == mask && di->src0 >= 0) { v = di->src0; continue; }
-        break;
+/* def_idx[] holds each vreg's latest definition in the current block, so it only
+ * describes the value a use at use_pos read if that definition precedes use_pos.
+ * Returns the defining instruction index, -1 if v is defined outside the block,
+ * or -2 if v was redefined at/after use_pos (its value there is unknown). */
+static int p0_le_def_at(const int *def_idx, int32_t v, int use_pos) {
+    if (v < 0) return -2;
+    int d = def_idx[v];
+    if (d >= use_pos) return -2;
+    return d;
+}
+
+/* Look through MOV / AND_IMM(mask) copies of the value v read at use_pos.
+ * Returns the underlying vreg, or -1 if a source was reassigned after it was copied. */
+static int p0_strip_mask(const P0Func *fn, const int *def_idx, int32_t v, int64_t mask, int use_pos) {
+    for (int step = 0; step < 3; step++) {
+        int d = p0_le_def_at(def_idx, v, use_pos);
+        if (d == -2) return -1;
+        if (d < 0) break;
+        const P0Inst *di = &fn->insts[d];
+        bool is_copy = (di->op == P0_MOV) || (di->op == P0_AND_IMM && di->imm == mask);
+        if (!is_copy || di->src0 < 0) break;
+        v = di->src0;
+        use_pos = d;
     }
+    if (p0_le_def_at(def_idx, v, use_pos) == -2) return -1;
     return v;
 }
 
-static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, int want_sh, int32_t *out_ld_idx) {
-    if (v < 0 || def_idx[v] < 0) return false;
-    int pos = def_idx[v];
+static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, int use_pos,
+                               int want_sh, int32_t *out_ld_idx) {
+    int pos = p0_le_def_at(def_idx, v, use_pos);
+    if (pos < 0) return false;
     if (want_sh > 0) {
         const P0Inst *sh = &fn->insts[pos];
-        if (sh->op != P0_SHL_IMM || sh->imm != want_sh || sh->src0 < 0 || def_idx[sh->src0] < 0) return false;
-        pos = def_idx[sh->src0];
+        if (sh->op != P0_SHL_IMM || sh->imm != want_sh) return false;
+        pos = p0_le_def_at(def_idx, sh->src0, pos);
+        if (pos < 0) return false;
     }
     const P0Inst *ld = &fn->insts[pos];
     if ((ld->op == P0_LOAD8 && ld->aux == 0) || (ld->op == P0_LOAD_IDX && ld->aux == 1)) {
@@ -4815,31 +4829,34 @@ static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, 
     return false;
 }
 
-static bool p0_match_le32_or(const P0Func *fn, const int *def_idx, int32_t v,
+static bool p0_match_le32_or(const P0Func *fn, const int *def_idx, int32_t v, int use_pos,
                              int32_t *out_ld0, int32_t *out_ld1, int32_t *out_ld2, int32_t *out_ld3) {
-    if (v < 0 || def_idx[v] < 0) return false;
-    const P0Inst *o3 = &fn->insts[def_idx[v]];
+    int p3 = p0_le_def_at(def_idx, v, use_pos);
+    if (p3 < 0) return false;
+    const P0Inst *o3 = &fn->insts[p3];
     if (o3->op != P0_OR || o3->src0 < 0 || o3->src1 < 0) return false;
     int32_t ld3 = -1, rem2 = -1;
-    if (p0_match_le32_byte(fn, def_idx, o3->src1, 24, &ld3)) rem2 = o3->src0;
-    else if (p0_match_le32_byte(fn, def_idx, o3->src0, 24, &ld3)) rem2 = o3->src1;
+    if (p0_match_le32_byte(fn, def_idx, o3->src1, p3, 24, &ld3)) rem2 = o3->src0;
+    else if (p0_match_le32_byte(fn, def_idx, o3->src0, p3, 24, &ld3)) rem2 = o3->src1;
     else return false;
 
-    if (rem2 < 0 || def_idx[rem2] < 0) return false;
-    const P0Inst *o2 = &fn->insts[def_idx[rem2]];
+    int p2 = p0_le_def_at(def_idx, rem2, p3);
+    if (p2 < 0) return false;
+    const P0Inst *o2 = &fn->insts[p2];
     if (o2->op != P0_OR || o2->src0 < 0 || o2->src1 < 0) return false;
     int32_t ld2 = -1, rem1 = -1;
-    if (p0_match_le32_byte(fn, def_idx, o2->src1, 16, &ld2)) rem1 = o2->src0;
-    else if (p0_match_le32_byte(fn, def_idx, o2->src0, 16, &ld2)) rem1 = o2->src1;
+    if (p0_match_le32_byte(fn, def_idx, o2->src1, p2, 16, &ld2)) rem1 = o2->src0;
+    else if (p0_match_le32_byte(fn, def_idx, o2->src0, p2, 16, &ld2)) rem1 = o2->src1;
     else return false;
 
-    if (rem1 < 0 || def_idx[rem1] < 0) return false;
-    const P0Inst *o1 = &fn->insts[def_idx[rem1]];
+    int p1 = p0_le_def_at(def_idx, rem1, p2);
+    if (p1 < 0) return false;
+    const P0Inst *o1 = &fn->insts[p1];
     if (o1->op != P0_OR || o1->src0 < 0 || o1->src1 < 0) return false;
     int32_t ld1 = -1, ld0 = -1;
-    if (p0_match_le32_byte(fn, def_idx, o1->src1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src0, 0, &ld0)) {
+    if (p0_match_le32_byte(fn, def_idx, o1->src1, p1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src0, p1, 0, &ld0)) {
         /* matched */
-    } else if (p0_match_le32_byte(fn, def_idx, o1->src0, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src1, 0, &ld0)) {
+    } else if (p0_match_le32_byte(fn, def_idx, o1->src0, p1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src1, p1, 0, &ld0)) {
         /* matched */
     } else return false;
 
@@ -4887,20 +4904,27 @@ static bool p0_pass_le_idioms(P0Func *fn) {
         /* 1. LE64 load: OR(SHL_IMM(hi_le32 [& 0xffffffff], 32), lo_le32 [& 0xffffffff]) */
         if (in->op == P0_OR && in->dst >= 0 && in->src0 >= 0 && in->src1 >= 0) {
             int32_t hi_sh = -1, lo_v = -1;
+            int hi_sh_pos = -1; /* position of the SHL_IMM 32, where hi_sh is read */
             if (def_idx[in->src0] >= 0 && fn->insts[def_idx[in->src0]].op == P0_SHL_IMM &&
                 fn->insts[def_idx[in->src0]].imm == 32) {
-                hi_sh = fn->insts[def_idx[in->src0]].src0; lo_v = in->src1;
+                hi_sh_pos = def_idx[in->src0];
+                hi_sh = fn->insts[hi_sh_pos].src0; lo_v = in->src1;
             } else if (def_idx[in->src1] >= 0 && fn->insts[def_idx[in->src1]].op == P0_SHL_IMM &&
                        fn->insts[def_idx[in->src1]].imm == 32) {
-                hi_sh = fn->insts[def_idx[in->src1]].src0; lo_v = in->src0;
+                hi_sh_pos = def_idx[in->src1];
+                hi_sh = fn->insts[hi_sh_pos].src0; lo_v = in->src0;
             }
             if (hi_sh >= 0 && lo_v >= 0) {
-                int32_t hi_base = p0_strip_mask(fn, def_idx, hi_sh, 0xFFFFFFFFLL);
-                int32_t lo_base = p0_strip_mask(fn, def_idx, lo_v, 0xFFFFFFFFLL);
+                int32_t hi_base = p0_strip_mask(fn, def_idx, hi_sh, 0xFFFFFFFFLL, hi_sh_pos);
+                int32_t lo_base = p0_strip_mask(fn, def_idx, lo_v, 0xFFFFFFFFLL, i);
                 int32_t a0, a1, a2, a3, b0, b1, b2, b3;
-                if (p0_match_le32_or(fn, def_idx, lo_base, &a0, &a1, &a2, &a3) &&
-                    p0_match_le32_or(fn, def_idx, hi_base, &b0, &b1, &b2, &b3)) {
-                    int earliest = a0 < b0 ? a0 : b0;
+                if (hi_base >= 0 && lo_base >= 0 &&
+                    p0_match_le32_or(fn, def_idx, lo_base, i, &a0, &a1, &a2, &a3) &&
+                    p0_match_le32_or(fn, def_idx, hi_base, i, &b0, &b1, &b2, &b3)) {
+                    int all_loads[8] = { a0, a1, a2, a3, b0, b1, b2, b3 };
+                    int earliest = a0;
+                    for (int k = 1; k < 8; k++)
+                        if (all_loads[k] < earliest) earliest = all_loads[k];
                     const P0Inst *la = &fn->insts[a0], *lb = &fn->insts[b0];
                     if (earliest > last_mem_mod && la->op == lb->op && la->src0 == lb->src0 &&
                         lb->imm == la->imm + 4 && (la->op == P0_LOAD8 || la->src1 == lb->src1)) {
@@ -4932,7 +4956,7 @@ static bool p0_pass_le_idioms(P0Func *fn) {
             int32_t ld0, ld1, ld2, ld3;
             int prev_d = def_idx[in->dst];
             def_idx[in->dst] = i;
-            if (p0_match_le32_or(fn, def_idx, in->dst, &ld0, &ld1, &ld2, &ld3)) {
+            if (p0_match_le32_or(fn, def_idx, in->dst, i + 1, &ld0, &ld1, &ld2, &ld3)) {
                 int earliest = ld0;
                 if (ld1 < earliest) earliest = ld1;
                 if (ld2 < earliest) earliest = ld2;
@@ -4972,12 +4996,14 @@ static bool p0_pass_le_idioms(P0Func *fn) {
                     s0->src0 == s1->src0 && s0->src0 == s2->src0 && s0->src0 == s3->src0 &&
                     (s0->op == P0_STORE8 || (s0->src1 == s1->src1 && s0->src1 == s2->src1 && s0->src1 == s3->src1)) &&
                     s1->imm == s0->imm + 1 && s2->imm == s0->imm + 2 && s3->imm == s0->imm + 3) {
-                    int32_t v0 = p0_strip_mask(fn, def_idx, (s0->op == P0_STORE8) ? s0->src1 : s0->src2, 255);
-                    int32_t v1 = p0_strip_mask(fn, def_idx, (s1->op == P0_STORE8) ? s1->src1 : s1->src2, 255);
-                    int32_t v2 = p0_strip_mask(fn, def_idx, (s2->op == P0_STORE8) ? s2->src1 : s2->src2, 255);
-                    int32_t v3 = p0_strip_mask(fn, def_idx, (s3->op == P0_STORE8) ? s3->src1 : s3->src2, 255);
+                    int32_t v0 = p0_strip_mask(fn, def_idx, (s0->op == P0_STORE8) ? s0->src1 : s0->src2, 255, st_pos[0]);
+                    int32_t v1 = p0_strip_mask(fn, def_idx, (s1->op == P0_STORE8) ? s1->src1 : s1->src2, 255, st_pos[1]);
+                    int32_t v2 = p0_strip_mask(fn, def_idx, (s2->op == P0_STORE8) ? s2->src1 : s2->src2, 255, st_pos[2]);
+                    int32_t v3 = p0_strip_mask(fn, def_idx, (s3->op == P0_STORE8) ? s3->src1 : s3->src2, 255, st_pos[3]);
+                    /* The shifts must read the same v0 that byte 0 stores: v0 not reassigned after them. */
                     bool v_ok = (v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0 &&
-                                 def_idx[v1] >= 0 && def_idx[v2] >= 0 && def_idx[v3] >= 0);
+                                 def_idx[v1] >= 0 && def_idx[v2] >= 0 && def_idx[v3] >= 0 &&
+                                 def_idx[v0] < def_idx[v1] && def_idx[v0] < def_idx[v2] && def_idx[v0] < def_idx[v3]);
                     if (v_ok) {
                         const P0Inst *d1 = &fn->insts[def_idx[v1]];
                         const P0Inst *d2 = &fn->insts[def_idx[v2]];
@@ -5227,6 +5253,45 @@ static void p0_pass_rotate_loops(P0Func *fn) {
  * Pass 7c: 2-Lane f32 SLP Vectorization (vmovsd / vaddps / vsubps / vmulps / vmovlps)
  * ============================================================================ */
 
+/* True if a live instruction strictly between positions from and to writes v. */
+static bool p0_redefined_between(const P0Func *fn, int32_t v, int from, int to) {
+    for (int k = from + 1; k < to; k++) {
+        const P0Inst *in = &fn->insts[k];
+        if (!in->dead && in->dst == v) return true;
+    }
+    return false;
+}
+
+static int p0_scalar_store_width(P0Op op) {
+    switch (op) {
+        case P0_STORE8:  return 1;
+        case P0_STORE16: return 2;
+        case P0_STORE32: return 4;
+        case P0_STORE64: return 8;
+        default:         return 0;
+    }
+}
+
+/* Can the STORE32 `first` (at index i) be delayed to index j, where it is merged with its
+ * lane-1 partner into one 8-byte store?  Every memory access in between must provably not
+ * touch the 4 bytes `first` writes: loads block it, as do stores through a different base.
+ * An intervening store may itself be merged with a neighbour, so its range is widened by
+ * 4 bytes each way. */
+static bool p0_slp_store_can_sink(const P0Func *fn, int i, int j) {
+    const P0Inst *first = &fn->insts[i];
+    for (int k = i + 1; k < j; k++) {
+        const P0Inst *x = &fn->insts[k];
+        if (x->dead) continue;
+        if (x->dst == first->src0) return false;
+        if (p0_op_is_pure(x->op)) continue;
+        int width = p0_scalar_store_width(x->op);
+        if (width == 0 || x->src0 != first->src0) return false;
+        int64_t x_lo = x->imm - 4, x_hi = x->imm + width + 4;
+        if (x_lo < first->imm + 4 && first->imm < x_hi) return false;
+    }
+    return true;
+}
+
 static void p0_pass_slp_2xf32(P0Func *fn) {
     int nv = fn->vreg_count;
     if (nv <= 0 || fn->inst_count < 10) return;
@@ -5372,6 +5437,7 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                     if (b->dead) continue;
                     if (b->op == P0_STORE8 || b->op == P0_STORE16 || b->op == P0_STORE32 ||
                         b->op == P0_STORE64 || b->op == P0_STORE_IDX || b->op == P0_VF32X2_STORE) break;
+                    if (b->dst == a->src0) break; /* base reassigned: lane 1 reads a different address */
                     if (inst_paired[j - bb_start]) continue;
                     if (b->op == P0_LOAD32 && b->aux == 0 && b->dst >= 0 && b->src0 == a->src0 &&
                         b->imm == a->imm + 4 && def_cnt[b->dst] == 1 && b->dst != a->dst) {
@@ -5442,6 +5508,10 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                             }
                         }
                         if (p0 == -3) continue;
+                        /* The vector op is emitted at lane 1 (j), so lane 0's splat/packed scalar
+                         * operands are read there too; they must still hold lane 0's values. */
+                        if ((p0 < 0 && p0_redefined_between(fn, a0, i, j)) ||
+                            (p1 < 0 && p0_redefined_between(fn, a1, i, j))) continue;
                         /* Ensure no paired operand is itself a single-lane scalar from another pair */
                         bool conflict = false;
                         if (p0 == -2) {
@@ -5518,7 +5588,8 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                         if (b->op == P0_LOAD8 || b->op == P0_LOAD16 || b->op == P0_LOAD32 ||
                             b->op == P0_LOAD64 || b->op == P0_LOAD_IDX || b->op == P0_VF32X2_LOAD) break;
                         if (st_used[j - bb_start]) continue;
-                        if (b->op == P0_STORE32 && b->src0 == a->src0 && b->imm == a->imm + 4) {
+                        if (b->op == P0_STORE32 && b->src0 == a->src0 && b->imm == a->imm + 4 &&
+                            p0_slp_store_can_sink(fn, i, j)) {
                             for (int q = 0; q < np; q++) {
                                 if (a->src1 == pairs[q].v0 && b->src1 == pairs[q].v1) {
                                     stores[nst].st0 = i; stores[nst].st1 = j;
@@ -5554,6 +5625,15 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                     for (int i = bb_start; i < bb_end; i++) {
                         const P0Inst *in = &fn->insts[i];
                         if (in->dead) continue;
+
+                        /* A cached splat of a vreg is stale once that vreg is reassigned. */
+                        for (int s = 0; s < nsplat; s++) {
+                            if (in->dst >= 0 && splat_src[s] == in->dst) {
+                                splat_src[s] = splat_src[--nsplat];
+                                splat_vec[s] = splat_vec[nsplat];
+                                break;
+                            }
+                        }
 
                         /* Check if `i` is a paired instruction */
                         int pidx = -1;
