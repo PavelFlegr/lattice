@@ -6293,7 +6293,8 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
         if (!c1 && !c2 && !c3 && !c4) break;
     }
     p0_pass_dce(fn);
-    p0_pass_slp_4x4_i64(fn);
+    bool simd_allowed = !(mod && mod->no_simd);
+    if (simd_allowed) p0_pass_slp_4x4_i64(fn);
     for (int p = 0; p < 4; p++) {
         bool c1 = p0_pass_constfold(fn);
         bool c2 = p0_pass_rotates(fn);
@@ -6316,13 +6317,15 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_if_convert(fn);
     p0_pass_le_idioms(fn);
     p0_pass_dce(fn);
-    p0_pass_slp_2xf32(fn);
+    if (simd_allowed) p0_pass_slp_2xf32(fn);
     p0_pass_licm(fn);
     for (int p = 0; p < 3; p++) {
         if (!p0_pass_loop_sroa(fn)) break;
     }
-    p0_pass_autovec_f32(fn);
-    p0_pass_autovec_i64(fn);
+    if (simd_allowed) {
+        p0_pass_autovec_f32(fn);
+        p0_pass_autovec_i64(fn);
+    }
     p0_pass_bce(mod, fn);
     p0_pass_licm(fn);
     p0_pass_iv_sr(fn);

@@ -209,6 +209,21 @@ typedef struct {
     int break_cap;
 } ULoop;
 
+/* Instruction-set extensions beyond baseline x86-64 that the emitted code uses. Hosted
+ * executables check them at startup (see write_cpu_check_runtime) so that a CPU without
+ * them gets an error message instead of SIGILL, or wrong results from lzcnt/tzcnt, which
+ * older CPUs decode as bsr/bsf. */
+enum {
+    CPU_FEAT_SSE42  = 1u << 0,
+    CPU_FEAT_POPCNT = 1u << 1,
+    CPU_FEAT_LZCNT  = 1u << 2,
+    CPU_FEAT_BMI1   = 1u << 3,
+    CPU_FEAT_BMI2   = 1u << 4,
+    CPU_FEAT_AVX    = 1u << 5,
+    CPU_FEAT_AVX2   = 1u << 6,
+    CPU_FEAT_FMA    = 1u << 7,
+};
+
 typedef struct {
     const char *src;
     size_t pos;
@@ -262,6 +277,7 @@ typedef struct {
     bool fn_is_safe;
     bool fn_is_gpu;
     bool fn_is_main;
+    unsigned cpu_features; /* CPU_FEAT_* bits of the instructions emitted so far */
 
     /* DWARF .debug_line table, sorted by text_offset. Direct-path functions append rows
      * while they are parsed; Plane-0 IR functions append theirs when emitted after
@@ -2461,6 +2477,7 @@ static void parse_primary(UComp *c) {
             if (strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 || strcmp(name, "popcnt64") == 0) {
                 parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 uint8_t op2 = (name[1] == 'l') ? 0xBD : (name[1] == 't') ? 0xBC : 0xB8;
+                c->cpu_features |= (name[1] == 'l') ? CPU_FEAT_LZCNT : (name[1] == 't') ? CPU_FEAT_BMI1 : CPU_FEAT_POPCNT;
                 emit_b(c, 0xF3); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, op2); emit_b(c, 0xC0);
                 return;
             }
@@ -2469,6 +2486,7 @@ static void parse_primary(UComp *c) {
                 expect_tok(c, UTOK_COMMA, "expected ','");
                 parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* mask/idx in rax */
                 emit_pop_reg(c, GPR_RCX); /* src in rcx */
+                c->cpu_features |= CPU_FEAT_BMI2;
                 if (name[0] == 'p') {
                     /* pext rax, rcx, rax (BMI2: VEX.LZ.F3.0F38.W1 F5 /r) */
                     emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0xF2); emit_b(c, 0xF5); emit_b(c, 0xC0);
@@ -2640,6 +2658,7 @@ static void parse_primary(UComp *c) {
                 parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* val in rax */
                 emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC1); /* mov rcx, rax (val) */
                 emit_pop_reg(c, GPR_RAX);                          /* acc in rax */
+                c->cpu_features |= CPU_FEAT_SSE42;
                 emit_b(c, 0xF2); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x38); emit_b(c, 0xF1); emit_b(c, 0xC1); /* crc32 rax, rcx */
                 return;
             }
@@ -5201,6 +5220,25 @@ static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx, int decl
     return fn;
 }
 
+/* CPU_FEAT_* bits of the instructions p0_emit_x64 will use for this (optimized) function.
+ * Every scalar f32 op is VEX-encoded there, so it needs AVX. */
+static unsigned p0_func_cpu_features(const P0Func *fn) {
+    unsigned feats = 0;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        P0Op op = in->op;
+        if (op == P0_ANDN || op == P0_CTZ64) feats |= CPU_FEAT_BMI1;
+        else if (op == P0_CLZ64) feats |= CPU_FEAT_LZCNT;
+        else if (op == P0_POPCNT64) feats |= CPU_FEAT_POPCNT;
+        else if (op == P0_CRC32Q) feats |= CPU_FEAT_SSE42;
+        else if (op == P0_VF32_FMADD) feats |= CPU_FEAT_AVX | CPU_FEAT_FMA;
+        else if (op >= P0_VI64_LOAD_IDX && op <= P0_VI64_BLENDV) feats |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        else if ((op >= P0_F32_ADD && op <= P0_VU32_ROL_MASK) || op == P0_CBR_F32) feats |= CPU_FEAT_AVX;
+    }
+    return feats;
+}
+
 static void p0_reloc_cb(void *ctx, size_t text_off, int sym_idx, uint32_t rtype, int64_t addend) {
     add_reloc((UComp *)ctx, text_off, sym_idx, rtype, addend);
 }
@@ -6408,6 +6446,49 @@ static bool emit_gpu_llm_wrappers(const UComp *c, FILE *rf) {
     return true;
 }
 
+/* A constructor for the generated runtime that exits with a message naming the missing
+ * extensions when the CPU (or, for AVX, the OS) lacks one the program's code uses. */
+static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
+    fprintf(rf, "static const unsigned lat_cpu_needed = 0x%xu;\n", needed);
+    static const char k_cpu_check_rt[] =
+        "#include <cpuid.h>\n"
+        "#include <stdio.h>\n"
+        "#include <unistd.h>\n"
+        "/* Same bit order as CPU_FEAT_* in unified_compiler.c */\n"
+        "static const char *const lat_cpu_feat_names[] = { \"SSE4.2\", \"POPCNT\", \"LZCNT\", \"BMI1\", \"BMI2\", \"AVX\", \"AVX2\", \"FMA\" };\n"
+        "__attribute__((constructor)) static void lat_check_cpu(void) {\n"
+        "    unsigned a, b, c, d, have = 0;\n"
+        "    if (__get_cpuid(1, &a, &b, &c, &d)) {\n"
+        "        if (c & (1u << 20)) have |= 1u << 0;            /* SSE4.2 */\n"
+        "        if (c & (1u << 23)) have |= 1u << 1;            /* POPCNT */\n"
+        "        /* AVX state must also be enabled by the OS (OSXSAVE + XCR0 bits 1-2) */\n"
+        "        int os_avx = 0;\n"
+        "        if ((c & (1u << 27)) && (c & (1u << 28))) {\n"
+        "            unsigned xlo, xhi;\n"
+        "            __asm__ volatile(\"xgetbv\" : \"=a\"(xlo), \"=d\"(xhi) : \"c\"(0));\n"
+        "            os_avx = (xlo & 6u) == 6u;\n"
+        "        }\n"
+        "        if (os_avx) have |= 1u << 5;                    /* AVX */\n"
+        "        if (os_avx && (c & (1u << 12))) have |= 1u << 7; /* FMA */\n"
+        "        if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {\n"
+        "            if (b & (1u << 3)) have |= 1u << 3;          /* BMI1 */\n"
+        "            if (b & (1u << 8)) have |= 1u << 4;          /* BMI2 */\n"
+        "            if (os_avx && (b & (1u << 5))) have |= 1u << 6; /* AVX2 */\n"
+        "        }\n"
+        "    }\n"
+        "    if (__get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 5))) have |= 1u << 2; /* LZCNT (ABM) */\n"
+        "    unsigned missing = lat_cpu_needed & ~have;\n"
+        "    if (!missing) return;\n"
+        "    fputs(\"error: this program was compiled for a CPU with\", stderr);\n"
+        "    for (unsigned i = 0; i < sizeof(lat_cpu_feat_names) / sizeof(lat_cpu_feat_names[0]); i++) {\n"
+        "        if (missing & (1u << i)) fprintf(stderr, \" %s\", lat_cpu_feat_names[i]);\n"
+        "    }\n"
+        "    fputs(\", which this CPU does not support\\n\", stderr);\n"
+        "    _exit(1);\n"
+        "}\n";
+    fwrite(k_cpu_check_rt, 1, sizeof(k_cpu_check_rt) - 1, rf);
+}
+
 /* Link the emitted object (plus the optional generated runtime source) into a
  * hosted executable with gcc. `ldflags` is the space-separated list collected from
  * -l/-L/-Wl,/--ldflags options; each whitespace-separated word becomes one argv entry. */
@@ -6488,6 +6569,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         tgt.return_thunk = c->return_thunk;
         c->p0_mod.rodata = c->rodata;
         c->p0_mod.rodata_len = c->rodata_len;
+        c->p0_mod.no_simd = c->no_sse;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);
@@ -6530,6 +6612,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 has_cuda_plans = true;
                 continue;
             }
+            c->cpu_features |= p0_func_cpu_features(fn);
             p0_regalloc(&c->p0_mod, fn);
             size_t foff = 0, fsz = 0;
             p0_emit_x64(fn, &tgt, &foff, &fsz);
@@ -6679,6 +6762,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
             }
+            c->cpu_features |= (pl->vec_mode == LAT_VEC_AVX2) ? CPU_FEAT_AVX | CPU_FEAT_AVX2 : CPU_FEAT_AVX;
+            if (pl->fma) c->cpu_features |= CPU_FEAT_FMA;
             /* Align .text to 16 bytes for AVX2 kernel entry */
             while (c->text_len & 15) emit_b(c, 0x90);
             if (!use_parallel) {
@@ -6818,10 +6903,11 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
 
     if (ok && link_hosted) {
         char rt_path[PATH_MAX] = "";
-        if (has_cuda_plans || has_par_plans) {
+        if (has_cuda_plans || has_par_plans || c->cpu_features) {
             FILE *rf = open_private_temp_file(rt_path, sizeof(rt_path), "lat_rt_", ".c");
             if (!rf) ok = false;
             if (rf) {
+                if (c->cpu_features) write_cpu_check_runtime(rf, c->cpu_features);
                 if (has_par_plans) {
                     static const char k_par_rt[] =
                         "#define _GNU_SOURCE\n"

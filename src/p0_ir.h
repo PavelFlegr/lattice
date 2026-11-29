@@ -280,6 +280,8 @@ typedef struct {
     int      func_cap;
     const uint8_t *rodata;
     size_t         rodata_len;
+    /* --no-sse: skip the passes that turn scalar code into SSE/AVX vector code */
+    bool           no_simd;
 } P0Module;
 
 /* Reloc callback for emitter so p0_x64.c stays decoupled from UComp internals */
