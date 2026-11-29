@@ -332,6 +332,21 @@ bool lat_verify_and_hash(LatModule *mod);
 bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLowered *out);
 const char *lat_op_name(LatOp op);
 const char *lat_reduce_name(LatReduceOp op);
+/* Byte layout of ubo / push_constant blocks. Every scalar is aligned to its own size (u8: 1,
+ * u16/i16: 2, f32/i32: 4), which is the std140 and std430 rule for scalars and also what a C
+ * compiler does, so a C struct with the same fields in the same order matches it.
+ * lat_block_field_offsets lays out tbl's fields from byte `start` (offsets may be NULL) and returns
+ * the end offset. lat_push_constant_layout lays out the whole SPIR-V/GLSL push-constant block --
+ * [u32 count (compute only)] [f32 scalar params] [each push_constant param, 4-byte aligned] --
+ * and returns its size in bytes. */
+#define LAT_VK_MIN_PUSH_CONSTANT_BYTES 128 /* maxPushConstantsSize every Vulkan device supports */
+uint32_t lat_block_field_offsets(const LatTable *tbl, uint32_t start, uint32_t *offsets);
+uint32_t lat_push_constant_layout(const LatModule *mod, const LatKernel *k, bool with_count,
+                                  uint32_t field_offsets[LAT_MAX_PARAMS][LAT_MAX_FIELDS]);
+/* Index of the first live instruction only the SPIR-V backend implements (ubo / push_constant
+ * loads, texture samples, discard, sin/cos/floor/fract/exp/pow), or -1. The other backends
+ * refuse such kernels rather than emit nothing for those ops. */
+int lat_find_spirv_only_inst(const LatLowered *low);
 /* f32 range a saturating store + reload of the field type can produce (i32: [-2^31, 2^31]) */
 void lat_field_type_range(LatScalarType t, float *lo, float *hi);
 int lat_find_table(const LatModule *mod, const char *name);

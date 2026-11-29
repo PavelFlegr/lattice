@@ -408,6 +408,13 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
 
     const LatKernel *k = &low->mod->kernels[low->kernel_idx];
     const LatPlan *pl = &low->mod->plans[low->plan_idx];
+    int gpu_only = lat_find_spirv_only_inst(low);
+    if (gpu_only >= 0) {
+        /* emit_arm_inst has no code for these; sema rejects them for CPU plans */
+        fprintf(stderr, "arm64 backend error: kernel '%s' uses '%s', which only SPIR-V targets support\n",
+                k->name, lat_op_name(low->insts[gpu_only].op));
+        return false;
+    }
     if (k->is_2d) {
         fprintf(stderr, "arm64 backend error: 2D stencil kernels are not yet supported on arm64\n");
         return false;

@@ -84,6 +84,55 @@ const char *lat_reduce_name(LatReduceOp op) {
     return "unknown";
 }
 
+static uint32_t block_member_bytes(LatScalarType t) {
+    if (t == LAT_TYPE_U8) return 1;
+    if (t == LAT_TYPE_U16 || t == LAT_TYPE_I16) return 2;
+    return 4;
+}
+
+static uint32_t align_up(uint32_t v, uint32_t align) { return (v + align - 1) / align * align; }
+
+uint32_t lat_block_field_offsets(const LatTable *tbl, uint32_t start, uint32_t *offsets) {
+    uint32_t end = start;
+    for (int f = 0; f < tbl->field_count; f++) {
+        uint32_t size = block_member_bytes(tbl->fields[f].type);
+        end = align_up(end, size);
+        if (offsets) offsets[f] = end;
+        end += size;
+    }
+    return end;
+}
+
+uint32_t lat_push_constant_layout(const LatModule *mod, const LatKernel *k, bool with_count,
+                                  uint32_t field_offsets[LAT_MAX_PARAMS][LAT_MAX_FIELDS]) {
+    uint32_t end = (with_count ? 4u : 0u) + 4u * (uint32_t)k->scalar_param_count;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind != LAT_PARAM_PUSH_CONST) continue;
+        end = lat_block_field_offsets(&mod->tables[k->params[p].table_idx], align_up(end, 4),
+                                      field_offsets ? field_offsets[p] : NULL);
+    }
+    return end;
+}
+
+static bool op_is_spirv_only(LatOp op) {
+    switch (op) {
+        case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST:
+        case LAT_OP_SAMPLE2D_CH: case LAT_OP_SAMPLE2D_SHAD: case LAT_OP_DISCARD:
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT:
+        case LAT_OP_EXP: case LAT_OP_POW:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int lat_find_spirv_only_inst(const LatLowered *low) {
+    for (int i = 0; i < low->inst_count; i++) {
+        if (!low->insts[i].dead && op_is_spirv_only(low->insts[i].op)) return i;
+    }
+    return -1;
+}
+
 static bool target_is_cpu(LatTarget t) {
     return t == LAT_TARGET_CPU_X64 || t == LAT_TARGET_CPU_ARM64 ||
            t == LAT_TARGET_MACOS_ARM64 || t == LAT_TARGET_MACOS_X64;
@@ -92,6 +141,27 @@ static bool target_is_cpu(LatTarget t) {
 static bool target_is_spirv(LatTarget t) {
     return t == LAT_TARGET_SPIRV_COMP || t == LAT_TARGET_SPIRV_VERT ||
            t == LAT_TARGET_SPIRV_FRAG;
+}
+
+/* GLSL output declares its count and scalars as a `layout(push_constant)` block */
+static bool target_uses_glsl_push_constants(LatTarget t) {
+    return t == LAT_TARGET_GLSL_COMP || t == LAT_TARGET_GLSL_VERT || t == LAT_TARGET_GLSL_FRAG;
+}
+
+/* Each explicit @binding(set, n) must name its own descriptor slot. (Auto-assigned slots --
+ * compute SSBOs, then ubo/sampler params without @binding -- skip every explicit set-0 slot.) */
+static void check_explicit_bindings(LatModule *mod, const LatKernel *k) {
+    for (int p = 0; p < k->param_count; p++) {
+        const LatParam *pm = &k->params[p];
+        if (pm->binding < 0) continue;
+        for (int q = 0; q < p; q++) {
+            const LatParam *other = &k->params[q];
+            if (other->binding == pm->binding && other->desc_set == pm->desc_set) {
+                lat_add_diag(mod, k->line, 1, "kernel '%s': parameters '%s' and '%s' both use @binding(%d, %d)",
+                             k->name, other->name, pm->name, pm->desc_set, pm->binding);
+            }
+        }
+    }
 }
 
 /* GPU emitters bind one buffer per field (SoA). */
@@ -111,6 +181,16 @@ static void verify_target_support(LatModule *mod, const LatPlan *pl, const LatKe
         lat_add_diag(mod, pl->line, 1,
                      "plan '%s': 'discard' is only supported on spirv_fragment targets",
                      pl->name);
+    }
+    if (target_is_spirv(pl->target) || target_uses_glsl_push_constants(pl->target)) {
+        bool with_count = (pl->target == LAT_TARGET_SPIRV_COMP || pl->target == LAT_TARGET_GLSL_COMP);
+        uint32_t bytes = lat_push_constant_layout(mod, k, with_count, NULL);
+        if (bytes > LAT_VK_MIN_PUSH_CONSTANT_BYTES) {
+            lat_add_diag(mod, pl->line, 1,
+                         "plan '%s': the push-constant block (element count, f32 scalars, push_constant params) "
+                         "is %u bytes, but Vulkan only guarantees %d; move fields into a ubo",
+                         pl->name, bytes, LAT_VK_MIN_PUSH_CONSTANT_BYTES);
+        }
     }
     if (target_is_cpu(pl->target)) return;
     for (int p = 0; p < k->param_count; p++) {
@@ -212,6 +292,7 @@ bool lat_verify_and_hash(LatModule *mod) {
         if (k->table_param_count == 0) {
             lat_add_diag(mod, k->line, 1, "kernel '%s' must take at least one table parameter", k->name);
         }
+        check_explicit_bindings(mod, k);
         for (int r = 0; r < k->require_count; r++) {
             LatRequire *req = &k->requires[r];
             if (req->param_a < 0) {
@@ -226,13 +307,7 @@ bool lat_verify_and_hash(LatModule *mod) {
         for (int p = 0; p < k->param_count; p++) {
             h = fnv_u32(h, (uint32_t)k->params[p].kind);
             if (k->params[p].kind == LAT_PARAM_TABLE) {
-                const LatTable *tbl = &mod->tables[k->params[p].table_idx];
-                if (tbl->field_count > LAT_MAX_TABLE_FIELDS) {
-                    lat_add_diag(mod, k->line, 1,
-                                 "kernel '%s': table param '%s' has %d fields (max %d for table; use ubo for larger structs)",
-                                 k->name, k->params[p].name, tbl->field_count, LAT_MAX_TABLE_FIELDS);
-                }
-                h = fnv_bytes(h, &tbl->content_hash, 8);
+                h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
             } else if (k->params[p].kind == LAT_PARAM_UBO) {
                 h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
                 h = fnv_u32(h, (uint32_t)k->params[p].desc_set);
