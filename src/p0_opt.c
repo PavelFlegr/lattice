@@ -2221,6 +2221,18 @@ static P0Inst p0_make_inst(P0Op op, int32_t dst, int32_t src0, int32_t src1, int
 }
 
 /*
+ * A pass that replaces a counted loop by straight-line code drops the exit test, so control
+ * falls through past loop.back. The exit label is often elsewhere (jump threading points it at
+ * an outer header or an if/else join), so append `BR exit` unless the exit label comes next.
+ */
+static void p0_emit_branch_to_loop_exit(const P0Func *fn, const P0CountedLoop *loop, P0Inst *out, int *oc) {
+    int32_t exit_lbl = p0_cbr_label(fn->insts[loop->cond].aux);
+    int next = p0_next_live(fn, loop->back);
+    if (next >= 0 && fn->insts[next].op == P0_LABEL && fn->insts[next].aux == exit_lbl) return;
+    out[(*oc)++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, exit_lbl), &fn->insts[loop->back]);
+}
+
+/*
  * Unroll the first simple counted loop 4x. The original loop is kept as the
  * scalar tail; in front of it we emit
  *       if (limit < 3) goto tail          ; keeps limit - 3 from wrapping
@@ -2939,7 +2951,6 @@ static void p0_pass_autovec_i64(P0Func *fn) {
             }
 
             int32_t vec_lbl = exact_mul4 ? tail_lbl : p0_new_label(fn);
-            int32_t done_lbl = (full_unroll4 && !exact_mul4) ? p0_new_label(fn) : -1;
             int old_nv = fn->vreg_count;
             int32_t *splat_v = (int32_t *)malloc((size_t)old_nv * sizeof(int32_t));
             int32_t *vmap = (int32_t *)malloc((size_t)old_nv * sizeof(int32_t));
@@ -3234,16 +3245,18 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                         out[oc++] = bi;
                     }
                 }
+                /* The straight-line copy leaves iv where the loop would have: at the limit. */
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, loop.iv, -1, -1, cond.imm, 0), &fn->insts[last_live]);
                 if (exact_mul4) {
-                    new_after_tail = oc;
-                    for (int j = loop.back + 1; j < fn->inst_count; j++) out[oc++] = fn->insts[j];
+                    p0_emit_branch_to_loop_exit(fn, &loop, out, &oc);
                 } else {
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, done_lbl), &fn->insts[loop.back]);
+                    /* The original loop stays behind for the alias guard; it exits on its own. */
+                    out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, p0_cbr_label(cond.aux)),
+                                             &fn->insts[loop.back]);
                     for (int j = loop.hdr; j <= loop.back; j++) out[oc++] = fn->insts[j];
-                    out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, done_lbl), &fn->insts[loop.back]);
-                    new_after_tail = oc;
-                    for (int j = loop.back + 1; j < fn->inst_count; j++) out[oc++] = fn->insts[j];
                 }
+                new_after_tail = oc;
+                for (int j = loop.back + 1; j < fn->inst_count; j++) out[oc++] = fn->insts[j];
             } else {
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, 4 * loop_unroll, 0), &fn->insts[last_live]);
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, vec_lbl), &fn->insts[loop.back]);
@@ -4026,6 +4039,7 @@ static void p0_pass_unroll4(P0Func *fn) {
         }
         if (full_unroll) {
             out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, loop.iv, -1, -1, cond.imm, 0), &fn->insts[last_live]);
+            p0_emit_branch_to_loop_exit(fn, &loop, out, &oc);
         } else if (offset_unroll) {
             out[oc++] = p0_at_src_of(p0_make_inst(P0_ADD_IMM, loop.iv, loop.iv, -1, 4, 0), &fn->insts[last_live]);
         }
