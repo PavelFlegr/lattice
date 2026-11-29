@@ -44,6 +44,7 @@ typedef enum {
     TOK_SLASH,
     TOK_AMPAMP,
     TOK_PIPEPIPE,
+    TOK_AT,
 } TokKind;
 
 typedef struct {
@@ -159,6 +160,7 @@ static void next_token(Parser *p) {
         case '-': t->kind = TOK_MINUS;  strcpy(t->text, "-"); return;
         case '*': t->kind = TOK_STAR;   strcpy(t->text, "*"); return;
         case '/': t->kind = TOK_SLASH;  strcpy(t->text, "/"); return;
+        case '@': t->kind = TOK_AT;     strcpy(t->text, "@"); return;
         case '=':
             if (p->src[p->pos] == '=') {
                 p->pos++; p->col++;
@@ -340,21 +342,45 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
         if (p->cur.kind == TOK_LPAREN) {
             p->depth++;
             next_token(p);
-            if (strcmp(name, "sqrt") == 0 || strcmp(name, "abs") == 0) {
+            if (strcmp(name, "sqrt") == 0 || strcmp(name, "abs") == 0 ||
+                strcmp(name, "sin") == 0 || strcmp(name, "cos") == 0 ||
+                strcmp(name, "floor") == 0 || strcmp(name, "fract") == 0 ||
+                strcmp(name, "exp") == 0) {
                 int32_t a = parse_expr(p, k, scope);
                 p->depth--;
                 if (a < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
-                return emit_inst(p, k, strcmp(name, "sqrt") == 0 ? LAT_OP_SQRT : LAT_OP_ABS,
-                                 a, 0, 0, 0.0f, line);
+                LatOp mop = LAT_OP_SQRT;
+                if (strcmp(name, "abs") == 0) mop = LAT_OP_ABS;
+                else if (strcmp(name, "sin") == 0) { mop = LAT_OP_SIN; k->has_spirv_math = true; }
+                else if (strcmp(name, "cos") == 0) { mop = LAT_OP_COS; k->has_spirv_math = true; }
+                else if (strcmp(name, "floor") == 0) { mop = LAT_OP_FLOOR; k->has_spirv_math = true; }
+                else if (strcmp(name, "fract") == 0) { mop = LAT_OP_FRACT; k->has_spirv_math = true; }
+                else if (strcmp(name, "exp") == 0) { mop = LAT_OP_EXP; k->has_spirv_math = true; }
+                return emit_inst(p, k, mop, a, 0, 0, 0.0f, line);
             }
-            if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0) {
+            if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0 ||
+                strcmp(name, "pow") == 0) {
                 int32_t a = parse_expr(p, k, scope);
                 if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
                 int32_t b = parse_expr(p, k, scope);
                 p->depth--;
                 if (b < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
-                return emit_inst(p, k, strcmp(name, "min") == 0 ? LAT_OP_MIN : LAT_OP_MAX,
-                                 a, b, 0, 0.0f, line);
+                LatOp mop = LAT_OP_MIN;
+                if (strcmp(name, "max") == 0) mop = LAT_OP_MAX;
+                else if (strcmp(name, "pow") == 0) { mop = LAT_OP_POW; k->has_spirv_math = true; }
+                return emit_inst(p, k, mop, a, b, 0, 0.0f, line);
+            }
+            if (strcmp(name, "clamp") == 0) {
+                int32_t x = parse_expr(p, k, scope);
+                if (x < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t lo = parse_expr(p, k, scope);
+                if (lo < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t hi = parse_expr(p, k, scope);
+                p->depth--;
+                if (hi < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                int32_t t = emit_inst(p, k, LAT_OP_MAX, x, lo, 0, 0.0f, line);
+                if (t < 0) return -1;
+                return emit_inst(p, k, LAT_OP_MIN, t, hi, 0, 0.0f, line);
             }
             if (strcmp(name, "fma") == 0) {
                 int32_t a = parse_expr(p, k, scope);
@@ -366,6 +392,66 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
                 if (c < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
                 return emit_inst(p, k, LAT_OP_FMA, a, b, c, 0.0f, line);
             }
+            if (strcmp(name, "sample_r") == 0 || strcmp(name, "sample_g") == 0 ||
+                strcmp(name, "sample_b") == 0 || strcmp(name, "sample_a") == 0 ||
+                strcmp(name, "sample") == 0) {
+                char sname[LAT_MAX_NAME];
+                if (!expect_ident(p, sname, "sampler2D parameter")) { p->depth--; return -1; }
+                int pidx = find_param(k, sname);
+                if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_SAMPLER2D) {
+                    p->depth--;
+                    lat_add_diag(p->mod, line, 1, "'%s' is not a sampler2D parameter", sname);
+                    return -1;
+                }
+                if (!expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t u = parse_expr(p, k, scope);
+                if (u < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t v = parse_expr(p, k, scope);
+                p->depth--;
+                if (v < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                int ch = -1;
+                if (strcmp(name, "sample_r") == 0) ch = 0;
+                else if (strcmp(name, "sample_g") == 0) ch = 1;
+                else if (strcmp(name, "sample_b") == 0) ch = 2;
+                else if (strcmp(name, "sample_a") == 0) ch = 3;
+                else {
+                    if (!expect_tok(p, TOK_DOT, "'.r', '.g', '.b', or '.a' after sample(...)")) return -1;
+                    char swiz[LAT_MAX_NAME];
+                    if (!expect_ident(p, swiz, "channel name (r|g|b|a)")) return -1;
+                    if (strcmp(swiz, "r") == 0 || strcmp(swiz, "x") == 0) ch = 0;
+                    else if (strcmp(swiz, "g") == 0 || strcmp(swiz, "y") == 0) ch = 1;
+                    else if (strcmp(swiz, "b") == 0 || strcmp(swiz, "z") == 0) ch = 2;
+                    else if (strcmp(swiz, "a") == 0 || strcmp(swiz, "w") == 0) ch = 3;
+                    else {
+                        lat_add_diag(p->mod, line, 1, "unknown sample channel '.%s' (expected r, g, b, or a)", swiz);
+                        return -1;
+                    }
+                }
+                int32_t idx = emit_inst(p, k, LAT_OP_SAMPLE2D_CH, u, v, ch, 0.0f, line);
+                if (idx >= 0) k->insts[idx].off_x = (int16_t)pidx;
+                return idx;
+            }
+            if (strcmp(name, "sample_shadow") == 0) {
+                char sname[LAT_MAX_NAME];
+                if (!expect_ident(p, sname, "sampler2DShadow parameter")) { p->depth--; return -1; }
+                int pidx = find_param(k, sname);
+                if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_SAMPLER2D_SHADOW) {
+                    p->depth--;
+                    lat_add_diag(p->mod, line, 1, "'%s' is not a sampler2DShadow parameter", sname);
+                    return -1;
+                }
+                if (!expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t u = parse_expr(p, k, scope);
+                if (u < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t v = parse_expr(p, k, scope);
+                if (v < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t dref = parse_expr(p, k, scope);
+                p->depth--;
+                if (dref < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                int32_t idx = emit_inst(p, k, LAT_OP_SAMPLE2D_SHAD, u, v, dref, 0.0f, line);
+                if (idx >= 0) k->insts[idx].off_x = (int16_t)pidx;
+                return idx;
+            }
             p->depth--;
             lat_add_diag(p->mod, line, 1, "unknown intrinsic '%s'", name);
             return -1;
@@ -376,8 +462,10 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
             char field_name[LAT_MAX_NAME];
             if (!expect_ident(p, field_name, "field name")) return -1;
             int pidx = find_param(k, name);
-            if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_TABLE) {
-                lat_add_diag(p->mod, line, 1, "'%s' is not a table parameter", name);
+            if (pidx < 0 || (k->params[pidx].kind != LAT_PARAM_TABLE &&
+                             k->params[pidx].kind != LAT_PARAM_UBO &&
+                             k->params[pidx].kind != LAT_PARAM_PUSH_CONST)) {
+                lat_add_diag(p->mod, line, 1, "'%s' is not a table, ubo, or push_constant parameter", name);
                 return -1;
             }
             const LatTable *tbl = &p->mod->tables[k->params[pidx].table_idx];
@@ -386,7 +474,13 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
                 lat_add_diag(p->mod, line, 1, "table '%s' has no field '%s'", tbl->name, field_name);
                 return -1;
             }
-            k->reads_mask[pidx] |= (1u << fidx);
+            if (k->params[pidx].kind == LAT_PARAM_UBO) {
+                return emit_inst(p, k, LAT_OP_LOAD_UBO, pidx, fidx, 0, 0.0f, line);
+            }
+            if (k->params[pidx].kind == LAT_PARAM_PUSH_CONST) {
+                return emit_inst(p, k, LAT_OP_LOAD_PUSH_CONST, pidx, fidx, 0, 0.0f, line);
+            }
+            if (fidx < LAT_MAX_TABLE_FIELDS) k->reads_mask[pidx] |= (1u << fidx);
             int32_t ld = emit_inst(p, k, LAT_OP_LOAD_FIELD, pidx, fidx, 0, 0.0f, line);
             if (ld >= 0 && p->cur.kind == TOK_LBRACK) {
                 next_token(p);
@@ -576,6 +670,32 @@ static bool parse_require(Parser *p, LatKernel *k) {
 
 /* Parses `name: table T | reduce sum|min|max | f32, ...` up to (not including) ')'.
  * Shared by kernels and pipelines so both validate parameters identically. */
+static bool parse_optional_binding(Parser *p, LatParam *pm) {
+    if (p->cur.kind != TOK_AT) return true;
+    next_token(p);
+    if (!accept_kw(p, "binding")) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col, "expected 'binding' after '@'");
+        return false;
+    }
+    if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+    if (p->cur.kind != TOK_NUMBER || p->cur.num_val < 0 || p->cur.num_val > 65535 ||
+        p->cur.num_val != (double)(int)p->cur.num_val) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col, "expected non-negative integer descriptor set in @binding(set, binding)");
+        return false;
+    }
+    pm->desc_set = (int)p->cur.num_val;
+    next_token(p);
+    if (!expect_tok(p, TOK_COMMA, "','")) return false;
+    if (p->cur.kind != TOK_NUMBER || p->cur.num_val < 0 || p->cur.num_val > 65535 ||
+        p->cur.num_val != (double)(int)p->cur.num_val) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col, "expected non-negative integer binding in @binding(set, binding)");
+        return false;
+    }
+    pm->binding = (int)p->cur.num_val;
+    next_token(p);
+    return expect_tok(p, TOK_RPAREN, "')'");
+}
+
 static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
     while (p->cur.kind != TOK_RPAREN && p->cur.kind != TOK_EOF) {
         if (k->param_count >= LAT_MAX_PARAMS) {
@@ -585,6 +705,8 @@ static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
         int line = p->cur.line;
         LatParam *pm = &k->params[k->param_count];
         memset(pm, 0, sizeof(*pm));
+        pm->desc_set = 0;
+        pm->binding = -1;
         if (!expect_ident(p, pm->name, "param name")) return false;
         if (find_param(k, pm->name) >= 0) {
             lat_add_diag(p->mod, line, 1, "duplicate parameter name '%s' in %s '%s'",
@@ -604,6 +726,29 @@ static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
             pm->kind = LAT_PARAM_TABLE;
             pm->table_idx = tidx;
             k->table_param_count++;
+        } else if (accept_kw(p, "ubo")) {
+            char tname[LAT_MAX_NAME];
+            if (!expect_ident(p, tname, "ubo table type name")) return false;
+            int tidx = lat_find_table(p->mod, tname);
+            if (tidx < 0) {
+                lat_add_diag(p->mod, p->cur.line, 1, "unknown table '%s' for ubo", tname);
+                return false;
+            }
+            pm->kind = LAT_PARAM_UBO;
+            pm->table_idx = tidx;
+            k->ubo_param_count++;
+            if (!parse_optional_binding(p, pm)) return false;
+        } else if (accept_kw(p, "push_constant")) {
+            char tname[LAT_MAX_NAME];
+            if (!expect_ident(p, tname, "push_constant table type name")) return false;
+            int tidx = lat_find_table(p->mod, tname);
+            if (tidx < 0) {
+                lat_add_diag(p->mod, p->cur.line, 1, "unknown table '%s' for push_constant", tname);
+                return false;
+            }
+            pm->kind = LAT_PARAM_PUSH_CONST;
+            pm->table_idx = tidx;
+            k->push_const_param_count++;
         } else if (accept_kw(p, "reduce")) {
             char rop[LAT_MAX_NAME];
             if (!expect_ident(p, rop, "reduce op (sum|min|max)")) return false;
@@ -624,12 +769,21 @@ static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
         } else {
             char tname[LAT_MAX_NAME];
             if (!expect_ident(p, tname, "param type")) return false;
-            if (strcmp(tname, "f32") != 0) {
-                lat_add_diag(p->mod, p->cur.line, 1, "unsupported scalar param type '%s'", tname);
+            if (strcmp(tname, "sampler2D") == 0) {
+                pm->kind = LAT_PARAM_SAMPLER2D;
+                k->sampler_param_count++;
+                if (!parse_optional_binding(p, pm)) return false;
+            } else if (strcmp(tname, "sampler2DShadow") == 0) {
+                pm->kind = LAT_PARAM_SAMPLER2D_SHADOW;
+                k->sampler_param_count++;
+                if (!parse_optional_binding(p, pm)) return false;
+            } else if (strcmp(tname, "f32") == 0) {
+                pm->kind = LAT_PARAM_SCALAR;
+                pm->scalar_slot = k->scalar_param_count++;
+            } else {
+                lat_add_diag(p->mod, p->cur.line, 1, "unsupported param type '%s'", tname);
                 return false;
             }
-            pm->kind = LAT_PARAM_SCALAR;
-            pm->scalar_slot = k->scalar_param_count++;
         }
         if (p->cur.kind == TOK_COMMA) next_token(p);
     }
@@ -653,6 +807,52 @@ static bool check_no_inplace_stencil(Parser *p, const LatKernel *k, const char *
         return false;
     }
     return true;
+}
+
+static int32_t parse_bool_pred(Parser *p, LatKernel *k, LocalScope *scope, const char *ctx) {
+    int line = p->cur.line;
+    int32_t lhs = parse_expr(p, k, scope);
+    if (lhs < 0) return -1;
+    LatCmpOp cmp;
+    if (p->cur.kind == TOK_LT) cmp = LAT_CMP_LT;
+    else if (p->cur.kind == TOK_LE) cmp = LAT_CMP_LE;
+    else if (p->cur.kind == TOK_GT) cmp = LAT_CMP_GT;
+    else if (p->cur.kind == TOK_GE) cmp = LAT_CMP_GE;
+    else {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col,
+                     "expected comparison operator (<, <=, >, >=) in %s clause", ctx);
+        return -1;
+    }
+    next_token(p);
+    int32_t rhs = parse_expr(p, k, scope);
+    if (rhs < 0) return -1;
+    int32_t acc = emit_inst(p, k, LAT_OP_CMP, lhs, rhs, (int32_t)cmp, 0.0f, line);
+    if (acc < 0) return -1;
+
+    while (p->cur.kind == TOK_AMPAMP || p->cur.kind == TOK_PIPEPIPE) {
+        LatOp mop = (p->cur.kind == TOK_AMPAMP) ? LAT_OP_MASK_AND : LAT_OP_MASK_OR;
+        next_token(p);
+        int32_t l2 = parse_expr(p, k, scope);
+        if (l2 < 0) return -1;
+        LatCmpOp c2;
+        if (p->cur.kind == TOK_LT) c2 = LAT_CMP_LT;
+        else if (p->cur.kind == TOK_LE) c2 = LAT_CMP_LE;
+        else if (p->cur.kind == TOK_GT) c2 = LAT_CMP_GT;
+        else if (p->cur.kind == TOK_GE) c2 = LAT_CMP_GE;
+        else {
+            lat_add_diag(p->mod, p->cur.line, p->cur.col,
+                         "expected comparison operator in compound %s", ctx);
+            return -1;
+        }
+        next_token(p);
+        int32_t r2 = parse_expr(p, k, scope);
+        if (r2 < 0) return -1;
+        int32_t t2 = emit_inst(p, k, LAT_OP_CMP, l2, r2, (int32_t)c2, 0.0f, line);
+        if (t2 < 0) return -1;
+        acc = emit_inst(p, k, mop, acc, t2, 0, 0.0f, line);
+        if (acc < 0) return -1;
+    }
+    return acc;
 }
 
 static bool parse_kernel(Parser *p) {
@@ -683,48 +883,15 @@ static bool parse_kernel(Parser *p) {
                 lat_add_diag(p->mod, line, 1, "kernel '%s' already has a 'where' predicate", k->name);
                 return false;
             }
-            int32_t lhs = parse_expr(p, k, &scope);
-            if (lhs < 0) return false;
-            LatCmpOp cmp;
-            if (p->cur.kind == TOK_LT) cmp = LAT_CMP_LT;
-            else if (p->cur.kind == TOK_LE) cmp = LAT_CMP_LE;
-            else if (p->cur.kind == TOK_GT) cmp = LAT_CMP_GT;
-            else if (p->cur.kind == TOK_GE) cmp = LAT_CMP_GE;
-            else {
-                lat_add_diag(p->mod, p->cur.line, p->cur.col,
-                             "expected comparison operator (<, <=, >, >=) in where clause");
-                return false;
-            }
-            next_token(p);
-            int32_t rhs = parse_expr(p, k, &scope);
-            if (rhs < 0) return false;
-            int32_t acc = emit_inst(p, k, LAT_OP_CMP, lhs, rhs, (int32_t)cmp, 0.0f, line);
+            int32_t acc = parse_bool_pred(p, k, &scope, "where");
             if (acc < 0) return false;
-
-            while (p->cur.kind == TOK_AMPAMP || p->cur.kind == TOK_PIPEPIPE) {
-                LatOp mop = (p->cur.kind == TOK_AMPAMP) ? LAT_OP_MASK_AND : LAT_OP_MASK_OR;
-                next_token(p);
-                int32_t l2 = parse_expr(p, k, &scope);
-                if (l2 < 0) return false;
-                LatCmpOp c2;
-                if (p->cur.kind == TOK_LT) c2 = LAT_CMP_LT;
-                else if (p->cur.kind == TOK_LE) c2 = LAT_CMP_LE;
-                else if (p->cur.kind == TOK_GT) c2 = LAT_CMP_GT;
-                else if (p->cur.kind == TOK_GE) c2 = LAT_CMP_GE;
-                else {
-                    lat_add_diag(p->mod, p->cur.line, p->cur.col,
-                                 "expected comparison operator in compound where");
-                    return false;
-                }
-                next_token(p);
-                int32_t r2 = parse_expr(p, k, &scope);
-                if (r2 < 0) return false;
-                int32_t t2 = emit_inst(p, k, LAT_OP_CMP, l2, r2, (int32_t)c2, 0.0f, line);
-                if (t2 < 0) return false;
-                acc = emit_inst(p, k, mop, acc, t2, 0, 0.0f, line);
-                if (acc < 0) return false;
-            }
             k->where_inst = acc;
+        } else if (accept_kw(p, "discard")) {
+            int line = p->cur.line;
+            int32_t pred = parse_bool_pred(p, k, &scope, "discard");
+            if (pred < 0) return false;
+            if (emit_inst(p, k, LAT_OP_DISCARD, pred, 0, 0, 0.0f, line) < 0) return false;
+            k->has_discard = true;
         } else if (accept_kw(p, "let")) {
             char vname[LAT_MAX_NAME];
             int line = p->cur.line;
@@ -773,7 +940,13 @@ static bool parse_kernel(Parser *p) {
 
             int pidx = find_param(k, pname);
             if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_TABLE) {
-                lat_add_diag(p->mod, line, 1, "'%s' is not a table parameter", pname);
+                if (pidx >= 0 && k->params[pidx].kind == LAT_PARAM_UBO) {
+                    lat_add_diag(p->mod, line, 1, "'%s' is a read-only ubo parameter", pname);
+                } else if (pidx >= 0 && k->params[pidx].kind == LAT_PARAM_PUSH_CONST) {
+                    lat_add_diag(p->mod, line, 1, "'%s' is a read-only push_constant parameter", pname);
+                } else {
+                    lat_add_diag(p->mod, line, 1, "'%s' is not a table parameter", pname);
+                }
                 return false;
             }
             const LatTable *tbl = &p->mod->tables[k->params[pidx].table_idx];

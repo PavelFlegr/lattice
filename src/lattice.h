@@ -13,15 +13,16 @@
  */
 
 #define LAT_MAX_NAME       64
-#define LAT_MAX_FIELDS     32
-#define LAT_MAX_PARAMS     16
+#define LAT_MAX_FIELDS     128
+#define LAT_MAX_TABLE_FIELDS 32 /* max fields for table params (uint32_t reads/writes masks) */
+#define LAT_MAX_PARAMS     32
 #define LAT_MAX_REQUIRES   32
-#define LAT_MAX_INSTS      1024
+#define LAT_MAX_INSTS      4096
 #define LAT_MAX_TABLES     64
 #define LAT_MAX_KERNELS    64
 #define LAT_MAX_PLANS      128
 #define LAT_MAX_DIAGS      128
-#define LAT_MAX_LOCALS     256
+#define LAT_MAX_LOCALS     1024
 #define LAT_MAX_REDUCTIONS 8
 #define LAT_MAX_STAGES     16
 
@@ -34,9 +35,13 @@ typedef enum {
 } LatScalarType;
 
 typedef enum {
-    LAT_PARAM_TABLE  = 0,
-    LAT_PARAM_SCALAR = 1,
-    LAT_PARAM_REDUCE = 2,
+    LAT_PARAM_TABLE            = 0,
+    LAT_PARAM_SCALAR           = 1,
+    LAT_PARAM_REDUCE           = 2,
+    LAT_PARAM_UBO              = 3, /* Uniform Buffer Object (Block struct, DescriptorSet/Binding) */
+    LAT_PARAM_SAMPLER2D        = 4, /* Combined 2D image sampler (sampler2D) */
+    LAT_PARAM_SAMPLER2D_SHADOW = 5, /* Combined 2D shadow comparison sampler (sampler2DShadow) */
+    LAT_PARAM_PUSH_CONST       = 6, /* PushConstant struct block (packed into SPIR-V PushConstant) */
 } LatParamKind;
 
 typedef enum {
@@ -82,6 +87,17 @@ typedef enum {
                            * field type followed by a reload yields (round-to-nearest-even,
                            * saturate to the type's range, NaN -> 0). Emitted by pipeline
                            * store-to-load forwarding through non-f32 fields. */
+    LAT_OP_LOAD_UBO,      /* arg0 = ubo_param_idx, arg1 = field_idx */
+    LAT_OP_LOAD_PUSH_CONST, /* arg0 = push_const_param_idx, arg1 = field_idx */
+    LAT_OP_SAMPLE2D_CH,   /* arg0 = u_inst, arg1 = v_inst, arg2 = channel (0..3), off_x = sampler_param_idx */
+    LAT_OP_SAMPLE2D_SHAD, /* arg0 = u_inst, arg1 = v_inst, arg2 = dref_inst, off_x = sampler_param_idx */
+    LAT_OP_DISCARD,       /* arg0 = cond_bool_inst (fragment shader OpKill when true) */
+    LAT_OP_SIN,           /* arg0 = val (GLSL.std.450 Sin) */
+    LAT_OP_COS,           /* arg0 = val (GLSL.std.450 Cos) */
+    LAT_OP_FLOOR,         /* arg0 = val (GLSL.std.450 Floor) */
+    LAT_OP_FRACT,         /* arg0 = val (GLSL.std.450 Fract) */
+    LAT_OP_EXP,           /* arg0 = val (GLSL.std.450 Exp) */
+    LAT_OP_POW,           /* arg0 = base, arg1 = exp (GLSL.std.450 Pow) */
 } LatOp;
 
 typedef enum {
@@ -139,10 +155,12 @@ typedef struct {
 typedef struct {
     char name[LAT_MAX_NAME];
     LatParamKind kind;
-    int table_idx;        /* for LAT_PARAM_TABLE */
+    int table_idx;        /* for LAT_PARAM_TABLE and LAT_PARAM_UBO */
     int scalar_slot;      /* for LAT_PARAM_SCALAR */
     int reduce_slot;      /* for LAT_PARAM_REDUCE */
     LatReduceOp reduce_op;
+    int desc_set;         /* for UBO / sampler: DescriptorSet (default 0) */
+    int binding;          /* for UBO / sampler: explicit Binding >= 0, or -1 for auto */
 } LatParam;
 
 typedef struct {
@@ -178,6 +196,11 @@ typedef struct {
     int table_param_count;
     int scalar_param_count;
     int reduce_param_count;
+    int ubo_param_count;
+    int push_const_param_count;
+    int sampler_param_count;
+    bool has_discard;
+    bool has_spirv_math;
 
     LatRequire requires[LAT_MAX_REQUIRES];
     int require_count;
@@ -258,7 +281,7 @@ typedef struct {
     int total_streams;
 
     /* Hoisted stream pointers: stream_gpr[stream_slot] = GPR id (or -1 if loaded from r12) */
-    int stream_gpr[LAT_MAX_PARAMS * LAT_MAX_FIELDS];
+    int stream_gpr[LAT_MAX_PARAMS * LAT_MAX_TABLE_FIELDS];
     int hoisted_stream_count;
 
     /* Register allocation results (inst -> xmm/ymm reg or spill slot) */

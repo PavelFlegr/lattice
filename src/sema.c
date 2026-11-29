@@ -60,6 +60,17 @@ const char *lat_op_name(LatOp op) {
         case LAT_OP_MASK_AND:    return "mask.and";
         case LAT_OP_MASK_OR:     return "mask.or";
         case LAT_OP_ROUND_SAT:   return "round_sat.f32";
+        case LAT_OP_LOAD_UBO:    return "load.ubo";
+        case LAT_OP_LOAD_PUSH_CONST: return "load.push_constant";
+        case LAT_OP_SAMPLE2D_CH: return "sample2d.ch";
+        case LAT_OP_SAMPLE2D_SHAD: return "sample2d.shadow";
+        case LAT_OP_DISCARD:     return "discard";
+        case LAT_OP_SIN:         return "sin.f32";
+        case LAT_OP_COS:         return "cos.f32";
+        case LAT_OP_FLOOR:       return "floor.f32";
+        case LAT_OP_FRACT:       return "fract.f32";
+        case LAT_OP_EXP:         return "exp.f32";
+        case LAT_OP_POW:         return "pow.f32";
     }
     return "unknown";
 }
@@ -78,8 +89,29 @@ static bool target_is_cpu(LatTarget t) {
            t == LAT_TARGET_MACOS_ARM64 || t == LAT_TARGET_MACOS_X64;
 }
 
+static bool target_is_spirv(LatTarget t) {
+    return t == LAT_TARGET_SPIRV_COMP || t == LAT_TARGET_SPIRV_VERT ||
+           t == LAT_TARGET_SPIRV_FRAG;
+}
+
 /* GPU emitters bind one buffer per field (SoA). */
 static void verify_target_support(LatModule *mod, const LatPlan *pl, const LatKernel *k) {
+    if ((k->ubo_param_count > 0 || k->push_const_param_count > 0 || k->sampler_param_count > 0) &&
+        !target_is_spirv(pl->target)) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': ubo, push_constant, and sampler2D/sampler2DShadow parameters are only supported on SPIR-V targets",
+                     pl->name);
+    }
+    if (k->has_spirv_math && !target_is_spirv(pl->target)) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': sin/cos/floor/fract/exp/pow intrinsics are only supported on SPIR-V targets",
+                     pl->name);
+    }
+    if (k->has_discard && pl->target != LAT_TARGET_SPIRV_FRAG) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': 'discard' is only supported on spirv_fragment targets",
+                     pl->name);
+    }
     if (target_is_cpu(pl->target)) return;
     for (int p = 0; p < k->param_count; p++) {
         if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
@@ -194,7 +226,23 @@ bool lat_verify_and_hash(LatModule *mod) {
         for (int p = 0; p < k->param_count; p++) {
             h = fnv_u32(h, (uint32_t)k->params[p].kind);
             if (k->params[p].kind == LAT_PARAM_TABLE) {
+                const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+                if (tbl->field_count > LAT_MAX_TABLE_FIELDS) {
+                    lat_add_diag(mod, k->line, 1,
+                                 "kernel '%s': table param '%s' has %d fields (max %d for table; use ubo for larger structs)",
+                                 k->name, k->params[p].name, tbl->field_count, LAT_MAX_TABLE_FIELDS);
+                }
+                h = fnv_bytes(h, &tbl->content_hash, 8);
+            } else if (k->params[p].kind == LAT_PARAM_UBO) {
                 h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
+                h = fnv_u32(h, (uint32_t)k->params[p].desc_set);
+                h = fnv_u32(h, (uint32_t)k->params[p].binding);
+            } else if (k->params[p].kind == LAT_PARAM_PUSH_CONST) {
+                h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
+            } else if (k->params[p].kind == LAT_PARAM_SAMPLER2D ||
+                       k->params[p].kind == LAT_PARAM_SAMPLER2D_SHADOW) {
+                h = fnv_u32(h, (uint32_t)k->params[p].desc_set);
+                h = fnv_u32(h, (uint32_t)k->params[p].binding);
             } else if (k->params[p].kind == LAT_PARAM_REDUCE) {
                 h = fnv_u32(h, (uint32_t)k->params[p].reduce_op);
             }
@@ -301,7 +349,7 @@ bool lat_verify_and_hash(LatModule *mod) {
 }
 
 static bool inst_produces_value(LatOp op) {
-    return op != LAT_OP_STORE_FIELD && op != LAT_OP_EMIT_REDUCE;
+    return op != LAT_OP_STORE_FIELD && op != LAT_OP_EMIT_REDUCE && op != LAT_OP_DISCARD;
 }
 
 static void remap_inst_args(LatInst *in, const int32_t *remap) {
@@ -309,13 +357,17 @@ static void remap_inst_args(LatInst *in, const int32_t *remap) {
         case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
         case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_CMP:
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
+        case LAT_OP_SAMPLE2D_CH: case LAT_OP_POW:
             in->arg0 = remap[in->arg0];
             in->arg1 = remap[in->arg1];
             break;
         case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
+        case LAT_OP_DISCARD:
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
             in->arg0 = remap[in->arg0];
             break;
         case LAT_OP_FMA:
+        case LAT_OP_SAMPLE2D_SHAD:
             in->arg0 = remap[in->arg0];
             in->arg1 = remap[in->arg1];
             in->arg2 = remap[in->arg2];
@@ -337,13 +389,17 @@ static void mark_used(const LatInst *insts, int32_t idx, bool *used) {
         case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
         case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_CMP:
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
+        case LAT_OP_SAMPLE2D_CH: case LAT_OP_POW:
             mark_used(insts, in->arg0, used);
             mark_used(insts, in->arg1, used);
             break;
         case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
+        case LAT_OP_DISCARD:
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
             mark_used(insts, in->arg0, used);
             break;
         case LAT_OP_FMA:
+        case LAT_OP_SAMPLE2D_SHAD:
             mark_used(insts, in->arg0, used);
             mark_used(insts, in->arg1, used);
             mark_used(insts, in->arg2, used);
@@ -393,6 +449,15 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                     break;
                 }
             }
+        } else if (in->op == LAT_OP_LOAD_UBO || in->op == LAT_OP_LOAD_PUSH_CONST) {
+            for (int j = 0; j < i; j++) {
+                if (out->insts[j].op == in->op &&
+                    out->insts[j].arg0 == in->arg0 &&
+                    out->insts[j].arg1 == in->arg1) {
+                    remap[i] = j;
+                    break;
+                }
+            }
         } else if (in->op == LAT_OP_CONST_F32) {
             uint32_t bi, bj;
             memcpy(&bi, &in->imm_f32, 4);
@@ -424,14 +489,18 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         LatInst in = out->insts[i];
         if (in.dead) { rw_map[i] = -1; continue; }
         /* Remap args through CSE remap + topological rw_map */
-        if (in.op == LAT_OP_LOAD_FIELD || in.op == LAT_OP_CONST_F32 || in.op == LAT_OP_LOAD_SCALAR) {
+        if (in.op == LAT_OP_LOAD_FIELD || in.op == LAT_OP_LOAD_UBO ||
+            in.op == LAT_OP_LOAD_PUSH_CONST ||
+            in.op == LAT_OP_CONST_F32 || in.op == LAT_OP_LOAD_SCALAR) {
             /* no SSA value args */
         } else if (in.op == LAT_OP_STORE_FIELD || in.op == LAT_OP_EMIT_REDUCE) {
             in.arg2 = rw_map[remap[in.arg2]];
         } else if (in.op == LAT_OP_NEG || in.op == LAT_OP_ABS || in.op == LAT_OP_SQRT ||
-                   in.op == LAT_OP_ROUND_SAT) {
+                   in.op == LAT_OP_ROUND_SAT || in.op == LAT_OP_DISCARD ||
+                   in.op == LAT_OP_SIN || in.op == LAT_OP_COS || in.op == LAT_OP_FLOOR ||
+                   in.op == LAT_OP_FRACT || in.op == LAT_OP_EXP) {
             in.arg0 = rw_map[remap[in.arg0]];
-        } else if (in.op == LAT_OP_FMA) {
+        } else if (in.op == LAT_OP_FMA || in.op == LAT_OP_SAMPLE2D_SHAD) {
             in.arg0 = rw_map[remap[in.arg0]];
             in.arg1 = rw_map[remap[in.arg1]];
             in.arg2 = rw_map[remap[in.arg2]];
@@ -547,7 +616,8 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
     for (int i = 0; i < out->inst_count; i++) {
         if (out->insts[i].dead) continue;
         if (out->insts[i].op == LAT_OP_STORE_FIELD ||
-            out->insts[i].op == LAT_OP_EMIT_REDUCE) {
+            out->insts[i].op == LAT_OP_EMIT_REDUCE ||
+            out->insts[i].op == LAT_OP_DISCARD) {
             mark_used(out->insts, i, used);
         }
     }
@@ -589,7 +659,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
     }
     out->total_streams = stream_idx;
 
-    int stream_uses[LAT_MAX_PARAMS * LAT_MAX_FIELDS];
+    int stream_uses[LAT_MAX_PARAMS * LAT_MAX_TABLE_FIELDS];
     memset(stream_uses, 0, sizeof(stream_uses));
     for (int s = 0; s < out->total_streams; s++) out->stream_gpr[s] = -1;
 
@@ -650,13 +720,17 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
             case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
             case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_CMP:
             case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
+            case LAT_OP_SAMPLE2D_CH: case LAT_OP_POW:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 if (i > last_use[in->arg1]) last_use[in->arg1] = i;
                 break;
             case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
+            case LAT_OP_DISCARD:
+            case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 break;
             case LAT_OP_FMA:
+            case LAT_OP_SAMPLE2D_SHAD:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 if (i > last_use[in->arg1]) last_use[in->arg1] = i;
                 if (i > last_use[in->arg2]) last_use[in->arg2] = i;

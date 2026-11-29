@@ -1395,6 +1395,18 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
             store_result(cb, low, i, dst, lane, avx2);
             break;
         }
+        case LAT_OP_LOAD_UBO:
+        case LAT_OP_LOAD_PUSH_CONST:
+        case LAT_OP_SAMPLE2D_CH:
+        case LAT_OP_SAMPLE2D_SHAD:
+        case LAT_OP_DISCARD:
+        case LAT_OP_SIN:
+        case LAT_OP_COS:
+        case LAT_OP_FLOOR:
+        case LAT_OP_FRACT:
+        case LAT_OP_EXP:
+        case LAT_OP_POW:
+            break;
     }
 }
 

@@ -50,6 +50,8 @@ enum {
     SPV_OP_TYPE_INT          = 21,
     SPV_OP_TYPE_FLOAT        = 22,
     SPV_OP_TYPE_VECTOR       = 23,
+    SPV_OP_TYPE_IMAGE        = 25,
+    SPV_OP_TYPE_SAMPLED_IMAGE= 27,
     SPV_OP_TYPE_RUNTIME_ARR  = 29,
     SPV_OP_TYPE_STRUCT       = 30,
     SPV_OP_TYPE_POINTER      = 32,
@@ -65,6 +67,10 @@ enum {
     SPV_OP_MEMBER_DECORATE   = 72,
     SPV_OP_COMPOSITE_CONSTR  = 80,
     SPV_OP_COMPOSITE_EXTRACT = 81,
+    SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD      = 87,
+    SPV_OP_IMAGE_SAMPLE_EXPLICIT_LOD      = 88,
+    SPV_OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD = 89,
+    SPV_OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD = 90,
     SPV_OP_CONVERT_F_TO_U    = 109,
     SPV_OP_CONVERT_F_TO_S    = 110,
     SPV_OP_CONVERT_S_TO_F    = 111,
@@ -91,22 +97,30 @@ enum {
     SPV_OP_LABEL             = 248,
     SPV_OP_BRANCH            = 249,
     SPV_OP_BRANCH_COND       = 250,
+    SPV_OP_KILL              = 252,
     SPV_OP_RETURN            = 253,
 };
 
 /* GLSL.std.450 extended opcodes */
 enum {
     GLSL_ROUND_EVEN = 2,
-    GLSL_FABS = 4,
-    GLSL_SQRT = 31,
-    GLSL_FMIN = 37,
-    GLSL_FMAX = 40,
+    GLSL_FABS  = 4,
+    GLSL_FLOOR = 8,
+    GLSL_FRACT = 10,
+    GLSL_SIN   = 13,
+    GLSL_COS   = 14,
+    GLSL_POW   = 26,
+    GLSL_EXP   = 27,
+    GLSL_SQRT  = 31,
+    GLSL_FMIN  = 37,
+    GLSL_FMAX  = 40,
     GLSL_FCLAMP = 43,
-    GLSL_FMA  = 50,
+    GLSL_FMA   = 50,
 };
 
 /* Storage classes */
 enum {
+    SPV_SC_UNIFORM_CONST= 0,
     SPV_SC_INPUT        = 1,
     SPV_SC_UNIFORM      = 2,
     SPV_SC_OUTPUT       = 3,
@@ -195,11 +209,17 @@ typedef struct {
     SpvBuf body;
 
     uint32_t glsl_ext;
-    uint32_t t_void, t_bool, t_u32, t_f32, t_uvec3, t_vec4, t_fn;
+    uint32_t t_void, t_bool, t_u32, t_f32, t_vec2, t_uvec3, t_vec4, t_fn;
     uint32_t t_ptr_in_f32, t_ptr_out_f32, t_ptr_out_vec4, t_ptr_in_uvec3;
     uint32_t t_ptr_unif_f32, t_ptr_pc_f32, t_ptr_pc_u32;
+    uint32_t t_ptr_unif_int[2]; /* [0] = u32, [1] = s32 for UBO integer fields */
+    uint32_t t_ptr_pc_int[2];   /* [0] = u32, [1] = s32 for PushConstant integer fields */
     uint32_t c_u32_0, c_f32_0, c_f32_1;
     uint32_t t_s32;  /* declared on first use (ROUND_SAT) */
+
+    /* Sampler types (declared on first use) */
+    uint32_t t_img_2d, t_sampled_img_2d, t_ptr_sampler2d;
+    uint32_t t_img_2d_shadow, t_sampled_img_2d_shadow, t_ptr_sampler2d_shadow;
 
     /* Non-f32 table fields (declared on first use): 8/16-bit storage element types, and per
      * field type the SSBO pointer + element pointer types. needs_8bit / needs_16bit pull in
@@ -212,10 +232,18 @@ typedef struct {
     /* `fma = off`: decorate float arithmetic NoContraction so drivers can't fuse mul+add */
     bool no_contraction;
 
-    /* Cache for float constants */
-    float fconsts[256];
-    uint32_t fconst_ids[256];
+    /* Cache for float and u32 constants */
+    float fconsts[512];
+    uint32_t fconst_ids[512];
     int fconst_count;
+    uint32_t uconsts[512];
+    uint32_t uconst_ids[512];
+    int uconst_count;
+
+    /* Cache for sampler2D fetches so sample(tex, u, v).r/.g/.b/.a emits 1 OpImageSample* */
+    int sc_param[256];
+    uint32_t sc_u[256], sc_v[256], sc_vec4[256];
+    int sc_count;
 } SpvGen;
 
 static uint32_t spv_id(SpvGen *g) { return g->next_id++; }
@@ -233,7 +261,7 @@ static uint32_t spv_get_fconst(SpvGen *g, float v) {
     spv_push(&g->types, g->t_f32);
     spv_push(&g->types, id);
     spv_push(&g->types, bits);
-    if (g->fconst_count < 256) {
+    if (g->fconst_count < 512) {
         g->fconsts[g->fconst_count] = v;
         g->fconst_ids[g->fconst_count] = id;
         g->fconst_count++;
@@ -242,12 +270,62 @@ static uint32_t spv_get_fconst(SpvGen *g, float v) {
 }
 
 static uint32_t spv_get_uconst(SpvGen *g, uint32_t v) {
+    for (int i = 0; i < g->uconst_count; i++) {
+        if (g->uconsts[i] == v) return g->uconst_ids[i];
+    }
     uint32_t id = spv_id(g);
     spv_op(&g->types, SPV_OP_CONSTANT, 4);
     spv_push(&g->types, g->t_u32);
     spv_push(&g->types, id);
     spv_push(&g->types, v);
+    if (g->uconst_count < 512) {
+        g->uconsts[g->uconst_count] = v;
+        g->uconst_ids[g->uconst_count] = id;
+        g->uconst_count++;
+    }
     return id;
+}
+
+static uint32_t spv_vec2_type(SpvGen *g) {
+    if (!g->t_vec2) {
+        g->t_vec2 = spv_id(g);
+        spv_op(&g->types, SPV_OP_TYPE_VECTOR, 4);
+        spv_push(&g->types, g->t_vec2);
+        spv_push(&g->types, g->t_f32);
+        spv_push(&g->types, 2);
+    }
+    return g->t_vec2;
+}
+
+static uint32_t spv_sampler2d_ptr_type(SpvGen *g, bool shadow) {
+    uint32_t *img = shadow ? &g->t_img_2d_shadow : &g->t_img_2d;
+    uint32_t *si  = shadow ? &g->t_sampled_img_2d_shadow : &g->t_sampled_img_2d;
+    uint32_t *ptr = shadow ? &g->t_ptr_sampler2d_shadow : &g->t_ptr_sampler2d;
+    if (!*ptr) {
+        *img = spv_id(g);
+        /* OpTypeImage %id %f32 Dim2D(1) Depth(0|1) Arrayed(0) MS(0) Sampled(1) Unknown(0) */
+        spv_op(&g->types, SPV_OP_TYPE_IMAGE, 9);
+        spv_push(&g->types, *img);
+        spv_push(&g->types, g->t_f32);
+        spv_push(&g->types, 1 /* Dim2D */);
+        spv_push(&g->types, shadow ? 1u : 0u /* Depth */);
+        spv_push(&g->types, 0 /* Arrayed */);
+        spv_push(&g->types, 0 /* MS */);
+        spv_push(&g->types, 1 /* Sampled */);
+        spv_push(&g->types, 0 /* Unknown format */);
+
+        *si = spv_id(g);
+        spv_op(&g->types, SPV_OP_TYPE_SAMPLED_IMAGE, 3);
+        spv_push(&g->types, *si);
+        spv_push(&g->types, *img);
+
+        *ptr = spv_id(g);
+        spv_op(&g->types, SPV_OP_TYPE_POINTER, 4);
+        spv_push(&g->types, *ptr);
+        spv_push(&g->types, SPV_SC_UNIFORM_CONST);
+        spv_push(&g->types, *si);
+    }
+    return *ptr;
 }
 
 static uint32_t spv_emit_u32_binop(SpvGen *g, uint32_t op, uint32_t a, uint32_t b) {
@@ -443,6 +521,28 @@ static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *v
             spv_push(&g->body, g->glsl_ext); spv_push(&g->body, GLSL_SQRT);
             spv_push(&g->body, val_id[ins->arg0]);
             return res;
+        case LAT_OP_SIN:
+        case LAT_OP_COS:
+        case LAT_OP_FLOOR:
+        case LAT_OP_FRACT:
+        case LAT_OP_EXP: {
+            uint32_t gop = GLSL_SIN;
+            if (ins->op == LAT_OP_COS) gop = GLSL_COS;
+            else if (ins->op == LAT_OP_FLOOR) gop = GLSL_FLOOR;
+            else if (ins->op == LAT_OP_FRACT) gop = GLSL_FRACT;
+            else if (ins->op == LAT_OP_EXP) gop = GLSL_EXP;
+            spv_op(&g->body, SPV_OP_EXT_INST, 6);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
+            spv_push(&g->body, g->glsl_ext); spv_push(&g->body, gop);
+            spv_push(&g->body, val_id[ins->arg0]);
+            return res;
+        }
+        case LAT_OP_POW:
+            spv_op(&g->body, SPV_OP_EXT_INST, 7);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
+            spv_push(&g->body, g->glsl_ext); spv_push(&g->body, GLSL_POW);
+            spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
+            return res;
         case LAT_OP_MIN:
             spv_op(&g->body, SPV_OP_EXT_INST, 7);
             spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
@@ -625,17 +725,38 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     g.t_ptr_pc_u32 = spv_id(&g);
     spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, g.t_ptr_pc_u32); spv_push(&g.types, SPV_SC_PUSH_CONST); spv_push(&g.types, g.t_u32);
 
-    /* PushConstant block: [0]=count(u32) (for compute), followed by scalar f32 params */
+    /* PushConstant block: [0]=count(u32) (for compute), scalar f32 params, then push_constant struct params */
     bool is_compute = (pl->target == LAT_TARGET_SPIRV_COMP);
     bool is_vertex  = (pl->target == LAT_TARGET_SPIRV_VERT);
+    int pc_param_base[LAT_MAX_PARAMS];
+    memset(pc_param_base, 0, sizeof(pc_param_base));
     int pc_members = (is_compute ? 1 : 0) + k->scalar_param_count;
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_PUSH_CONST) {
+            pc_param_base[p] = pc_members;
+            pc_members += mod->tables[k->params[p].table_idx].field_count;
+        }
+    }
     uint32_t pc_var = 0;
     if (pc_members > 0) {
+        /* Pre-resolve member types so lazy OpTypeInt emissions don't interleave into OpTypeStruct */
+        uint32_t *pc_mtypes = (uint32_t *)malloc((size_t)pc_members * sizeof(uint32_t));
+        int mi = 0;
+        if (is_compute) pc_mtypes[mi++] = g.t_u32;
+        for (int s = 0; s < k->scalar_param_count; s++) pc_mtypes[mi++] = g.t_f32;
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind != LAT_PARAM_PUSH_CONST) continue;
+            const LatTable *tbl = &mod->tables[k->params[p].table_idx];
+            for (int f = 0; f < tbl->field_count; f++) {
+                LatScalarType ft = tbl->fields[f].type;
+                pc_mtypes[mi++] = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
+            }
+        }
         uint32_t t_pc_st = spv_id(&g);
         spv_op(&g.types, SPV_OP_TYPE_STRUCT, (uint32_t)(2 + pc_members));
         spv_push(&g.types, t_pc_st);
-        if (is_compute) spv_push(&g.types, g.t_u32);
-        for (int s = 0; s < k->scalar_param_count; s++) spv_push(&g.types, g.t_f32);
+        for (int m = 0; m < pc_members; m++) spv_push(&g.types, pc_mtypes[m]);
+        free(pc_mtypes);
         spv_decorate(&g.decos, t_pc_st, SPV_DEC_BLOCK, false, 0);
         for (int m = 0; m < pc_members; m++) {
             spv_member_decorate(&g.decos, t_pc_st, (uint32_t)m, SPV_DEC_OFFSET, (uint32_t)(m * 4));
@@ -648,10 +769,10 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
 
     uint32_t iface_vars[128];
     int iface_count = 0;
-    uint32_t field_vars[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
-    uint32_t field_out_vars[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
-    uint32_t field_elem_ptr[LAT_MAX_PARAMS][LAT_MAX_FIELDS]; /* compute: pointer-to-element type */
-    LatScalarType field_ty[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
+    uint32_t field_vars[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
+    uint32_t field_out_vars[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
+    uint32_t field_elem_ptr[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS]; /* compute: pointer-to-element type */
+    LatScalarType field_ty[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
     memset(field_vars, 0, sizeof(field_vars));
     memset(field_out_vars, 0, sizeof(field_out_vars));
     memset(field_elem_ptr, 0, sizeof(field_elem_ptr));
@@ -663,6 +784,11 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     }
     uint32_t gl_gid_var = 0, gl_nwg_var = 0;
     uint32_t out_vec4_var = 0; /* gl_Position for vertex, Location 0 fragColor for fragment */
+    uint32_t ubo_vars[LAT_MAX_PARAMS];
+    uint32_t sampler_vars[LAT_MAX_PARAMS];
+    memset(ubo_vars, 0, sizeof(ubo_vars));
+    memset(sampler_vars, 0, sizeof(sampler_vars));
+    uint32_t next_auto_binding = 0;
 
     if (is_compute) {
         /* gl_GlobalInvocationID */
@@ -713,6 +839,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                 field_vars[p][f] = v;
             }
         }
+        next_auto_binding = binding;
     } else {
         /* Vertex or Fragment shader: Input/Output Location variables + vec4 Position/Color */
         g.t_ptr_in_f32 = spv_id(&g);
@@ -731,7 +858,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         }
         iface_vars[iface_count++] = out_vec4_var;
 
-        uint32_t in_loc = 0, out_loc = is_vertex ? 0 : 1;
+        uint32_t in_base = 0, out_base = is_vertex ? 0 : 1;
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
             const LatTable *tbl = &mod->tables[k->params[p].table_idx];
@@ -747,7 +874,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                                             : g.t_ptr_in_f32;
                     uint32_t v = spv_id(&g);
                     spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, ptr_t); spv_push(&g.types, v); spv_push(&g.types, SPV_SC_INPUT);
-                    spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, in_loc++);
+                    spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, in_base + (uint32_t)f);
                     if (is_int && !is_vertex) spv_decorate(&g.decos, v, SPV_DEC_FLAT, false, 0);
                     field_vars[p][f] = v;
                     if (iface_count < 128) iface_vars[iface_count++] = v;
@@ -758,12 +885,85 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                                             : g.t_ptr_out_f32;
                     uint32_t v = spv_id(&g);
                     spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, ptr_t); spv_push(&g.types, v); spv_push(&g.types, SPV_SC_OUTPUT);
-                    spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, out_loc++);
+                    spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, out_base + (uint32_t)(f - 4));
                     if (is_int && is_vertex) spv_decorate(&g.decos, v, SPV_DEC_FLAT, false, 0);
                     field_out_vars[p][f] = v;
                     if (iface_count < 128) iface_vars[iface_count++] = v;
                 }
             }
+            if (k->reads_mask[p] != 0) in_base += (uint32_t)tbl->field_count;
+            if (k->writes_mask[p] != 0 && tbl->field_count > 4) out_base += (uint32_t)(tbl->field_count - 4);
+        }
+    }
+
+    /* Emit Uniform Buffer Objects (UBO) and combined image samplers (sampler2D / sampler2DShadow) */
+    for (int p = 0; p < k->param_count; p++) {
+        const LatParam *pm = &k->params[p];
+        if (pm->kind != LAT_PARAM_UBO && pm->kind != LAT_PARAM_SAMPLER2D &&
+            pm->kind != LAT_PARAM_SAMPLER2D_SHADOW) {
+            continue;
+        }
+        uint32_t dset = (uint32_t)pm->desc_set;
+        uint32_t bind;
+        if (pm->binding >= 0) {
+            bind = (uint32_t)pm->binding;
+        } else {
+            /* Auto-assign next free binding in set 0, skipping any explicitly claimed binding */
+            for (;;) {
+                bool used = false;
+                for (int q = 0; q < k->param_count; q++) {
+                    if (k->params[q].binding >= 0 && k->params[q].desc_set == 0 &&
+                        (uint32_t)k->params[q].binding == next_auto_binding) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (!used) break;
+                next_auto_binding++;
+            }
+            bind = next_auto_binding++;
+        }
+
+        if (pm->kind == LAT_PARAM_UBO) {
+            const LatTable *tbl = &mod->tables[pm->table_idx];
+            /* Pre-resolve member types so lazy OpTypeInt emissions don't interleave into OpTypeStruct */
+            uint32_t ubo_mtypes[LAT_MAX_FIELDS];
+            for (int f = 0; f < tbl->field_count; f++) {
+                LatScalarType ft = tbl->fields[f].type;
+                ubo_mtypes[f] = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
+            }
+            uint32_t t_ubo_st = spv_id(&g);
+            spv_op(&g.types, SPV_OP_TYPE_STRUCT, (uint32_t)(2 + tbl->field_count));
+            spv_push(&g.types, t_ubo_st);
+            for (int f = 0; f < tbl->field_count; f++) spv_push(&g.types, ubo_mtypes[f]);
+            spv_decorate(&g.decos, t_ubo_st, SPV_DEC_BLOCK, false, 0);
+            for (int f = 0; f < tbl->field_count; f++) {
+                spv_member_decorate(&g.decos, t_ubo_st, (uint32_t)f, SPV_DEC_OFFSET, (uint32_t)(f * 4));
+            }
+            uint32_t t_ptr_ubo = spv_id(&g);
+            spv_op(&g.types, SPV_OP_TYPE_POINTER, 4);
+            spv_push(&g.types, t_ptr_ubo);
+            spv_push(&g.types, SPV_SC_UNIFORM);
+            spv_push(&g.types, t_ubo_st);
+            uint32_t v = spv_id(&g);
+            spv_op(&g.types, SPV_OP_VARIABLE, 4);
+            spv_push(&g.types, t_ptr_ubo);
+            spv_push(&g.types, v);
+            spv_push(&g.types, SPV_SC_UNIFORM);
+            spv_decorate(&g.decos, v, SPV_DEC_DESCRIPTOR_SET, true, dset);
+            spv_decorate(&g.decos, v, SPV_DEC_BINDING, true, bind);
+            ubo_vars[p] = v;
+        } else {
+            bool is_shadow = (pm->kind == LAT_PARAM_SAMPLER2D_SHADOW);
+            uint32_t t_ptr_s = spv_sampler2d_ptr_type(&g, is_shadow);
+            uint32_t v = spv_id(&g);
+            spv_op(&g.types, SPV_OP_VARIABLE, 4);
+            spv_push(&g.types, t_ptr_s);
+            spv_push(&g.types, v);
+            spv_push(&g.types, SPV_SC_UNIFORM_CONST);
+            spv_decorate(&g.decos, v, SPV_DEC_DESCRIPTOR_SET, true, dset);
+            spv_decorate(&g.decos, v, SPV_DEC_BINDING, true, bind);
+            sampler_vars[p] = v;
         }
     }
 
@@ -794,6 +994,8 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
 
     uint32_t val_id[LAT_MAX_INSTS];
     memset(val_id, 0, sizeof(val_id));
+    uint32_t loaded_field_id[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
+    memset(loaded_field_id, 0, sizeof(loaded_field_id));
     uint32_t out_comps[4] = { g.c_f32_0, g.c_f32_0, g.c_f32_0, g.c_f32_1 };
     uint32_t lbl_where_end = 0;
     bool in_where = false;
@@ -809,6 +1011,10 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
             spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, g.t_f32); spv_push(&g.body, v); spv_push(&g.body, ptr);
             val_id[i] = v;
         } else if (ins->op == LAT_OP_LOAD_FIELD) {
+            if (ins->arg1 < LAT_MAX_TABLE_FIELDS && loaded_field_id[ins->arg0][ins->arg1]) {
+                val_id[i] = loaded_field_id[ins->arg0][ins->arg1];
+                continue;
+            }
             uint32_t var = field_vars[ins->arg0][ins->arg1];
             LatScalarType ft = field_ty[ins->arg0][ins->arg1];
             uint32_t load_t = (ft == LAT_TYPE_F32) ? g.t_f32 :
@@ -824,6 +1030,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                 spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, load_t); spv_push(&g.body, v); spv_push(&g.body, var);
             }
             if (ft != LAT_TYPE_F32) v = spv_emit_widen(&g, ft, v, !is_compute);
+            if (ins->arg1 < LAT_MAX_TABLE_FIELDS) loaded_field_id[ins->arg0][ins->arg1] = v;
             val_id[i] = v;
         } else if (ins->op == LAT_OP_STORE_FIELD) {
             if (low->where_inst >= 0 && !in_where) {
@@ -865,6 +1072,112 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                     spv_op(&g.body, SPV_OP_STORE, 3); spv_push(&g.body, var); spv_push(&g.body, sv);
                 }
             }
+        } else if (ins->op == LAT_OP_LOAD_PUSH_CONST) {
+            int pidx = ins->arg0, fidx = ins->arg1;
+            LatScalarType ft = mod->tables[k->params[pidx].table_idx].fields[fidx].type;
+            uint32_t load_t = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
+            uint32_t ptr_t = (ft == LAT_TYPE_F32)
+                ? g.t_ptr_pc_f32
+                : spv_ptr_type(&g, &g.t_ptr_pc_int[field_type_unsigned(ft) ? 0 : 1], SPV_SC_PUSH_CONST, load_t);
+            uint32_t mem_idx = spv_get_uconst(&g, (uint32_t)(pc_param_base[pidx] + fidx));
+            uint32_t ptr = spv_id(&g);
+            spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 5);
+            spv_push(&g.body, ptr_t); spv_push(&g.body, ptr); spv_push(&g.body, pc_var); spv_push(&g.body, mem_idx);
+            uint32_t v = spv_id(&g);
+            spv_op(&g.body, SPV_OP_LOAD, 4);
+            spv_push(&g.body, load_t); spv_push(&g.body, v); spv_push(&g.body, ptr);
+            if (ft != LAT_TYPE_F32) v = spv_emit_widen(&g, ft, v, true);
+            val_id[i] = v;
+        } else if (ins->op == LAT_OP_LOAD_UBO) {
+            int pidx = ins->arg0, fidx = ins->arg1;
+            LatScalarType ft = mod->tables[k->params[pidx].table_idx].fields[fidx].type;
+            uint32_t load_t = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
+            uint32_t ptr_t = (ft == LAT_TYPE_F32)
+                ? spv_ptr_type(&g, &g.t_ptr_unif_f32, SPV_SC_UNIFORM, g.t_f32)
+                : spv_ptr_type(&g, &g.t_ptr_unif_int[field_type_unsigned(ft) ? 0 : 1], SPV_SC_UNIFORM, load_t);
+            uint32_t mem_idx = spv_get_uconst(&g, (uint32_t)fidx);
+            uint32_t ptr = spv_id(&g);
+            spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 5);
+            spv_push(&g.body, ptr_t); spv_push(&g.body, ptr); spv_push(&g.body, ubo_vars[pidx]); spv_push(&g.body, mem_idx);
+            uint32_t v = spv_id(&g);
+            spv_op(&g.body, SPV_OP_LOAD, 4);
+            spv_push(&g.body, load_t); spv_push(&g.body, v); spv_push(&g.body, ptr);
+            if (ft != LAT_TYPE_F32) v = spv_emit_widen(&g, ft, v, true);
+            val_id[i] = v;
+        } else if (ins->op == LAT_OP_SAMPLE2D_CH) {
+            int pidx = ins->off_x;
+            uint32_t u_id = val_id[ins->arg0];
+            uint32_t v_id = val_id[ins->arg1];
+            uint32_t ch = (uint32_t)ins->arg2;
+            uint32_t rgba = 0;
+            for (int c = 0; c < g.sc_count; c++) {
+                if (g.sc_param[c] == pidx && g.sc_u[c] == u_id && g.sc_v[c] == v_id) {
+                    rgba = g.sc_vec4[c];
+                    break;
+                }
+            }
+            if (!rgba) {
+                uint32_t t_v2 = spv_vec2_type(&g);
+                uint32_t uv = spv_id(&g);
+                spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 5);
+                spv_push(&g.body, t_v2); spv_push(&g.body, uv); spv_push(&g.body, u_id); spv_push(&g.body, v_id);
+                uint32_t si = spv_id(&g);
+                spv_op(&g.body, SPV_OP_LOAD, 4);
+                spv_push(&g.body, g.t_sampled_img_2d); spv_push(&g.body, si); spv_push(&g.body, sampler_vars[pidx]);
+                rgba = spv_id(&g);
+                if (!is_compute && !is_vertex) {
+                    spv_op(&g.body, SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, 5);
+                    spv_push(&g.body, g.t_vec4); spv_push(&g.body, rgba); spv_push(&g.body, si); spv_push(&g.body, uv);
+                } else {
+                    spv_op(&g.body, SPV_OP_IMAGE_SAMPLE_EXPLICIT_LOD, 7);
+                    spv_push(&g.body, g.t_vec4); spv_push(&g.body, rgba); spv_push(&g.body, si); spv_push(&g.body, uv);
+                    spv_push(&g.body, 2 /* ImageOperands::Lod */); spv_push(&g.body, g.c_f32_0);
+                }
+                if (g.sc_count < 256) {
+                    g.sc_param[g.sc_count] = pidx;
+                    g.sc_u[g.sc_count] = u_id;
+                    g.sc_v[g.sc_count] = v_id;
+                    g.sc_vec4[g.sc_count] = rgba;
+                    g.sc_count++;
+                }
+            }
+            uint32_t comp = spv_id(&g);
+            spv_op(&g.body, SPV_OP_COMPOSITE_EXTRACT, 5);
+            spv_push(&g.body, g.t_f32); spv_push(&g.body, comp); spv_push(&g.body, rgba); spv_push(&g.body, ch);
+            val_id[i] = comp;
+        } else if (ins->op == LAT_OP_SAMPLE2D_SHAD) {
+            int pidx = ins->off_x;
+            uint32_t u_id = val_id[ins->arg0];
+            uint32_t v_id = val_id[ins->arg1];
+            uint32_t dref_id = val_id[ins->arg2];
+            uint32_t t_v2 = spv_vec2_type(&g);
+            uint32_t uv = spv_id(&g);
+            spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 5);
+            spv_push(&g.body, t_v2); spv_push(&g.body, uv); spv_push(&g.body, u_id); spv_push(&g.body, v_id);
+            uint32_t si = spv_id(&g);
+            spv_op(&g.body, SPV_OP_LOAD, 4);
+            spv_push(&g.body, g.t_sampled_img_2d_shadow); spv_push(&g.body, si); spv_push(&g.body, sampler_vars[pidx]);
+            uint32_t res = spv_id(&g);
+            if (!is_compute && !is_vertex) {
+                spv_op(&g.body, SPV_OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, 6);
+                spv_push(&g.body, g.t_f32); spv_push(&g.body, res);
+                spv_push(&g.body, si); spv_push(&g.body, uv); spv_push(&g.body, dref_id);
+            } else {
+                spv_op(&g.body, SPV_OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, 8);
+                spv_push(&g.body, g.t_f32); spv_push(&g.body, res);
+                spv_push(&g.body, si); spv_push(&g.body, uv); spv_push(&g.body, dref_id);
+                spv_push(&g.body, 2 /* ImageOperands::Lod */); spv_push(&g.body, g.c_f32_0);
+            }
+            val_id[i] = res;
+        } else if (ins->op == LAT_OP_DISCARD) {
+            uint32_t cond = val_id[ins->arg0];
+            uint32_t lbl_kill = spv_id(&g);
+            uint32_t lbl_keep = spv_id(&g);
+            spv_op(&g.body, SPV_OP_SELECTION_MERGE, 3); spv_push(&g.body, lbl_keep); spv_push(&g.body, 0);
+            spv_op(&g.body, SPV_OP_BRANCH_COND, 4); spv_push(&g.body, cond); spv_push(&g.body, lbl_kill); spv_push(&g.body, lbl_keep);
+            spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, lbl_kill);
+            spv_op(&g.body, SPV_OP_KILL, 1);
+            spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, lbl_keep);
         } else if (ins->op != LAT_OP_EMIT_REDUCE) {
             val_id[i] = spv_emit_ssa_op(&g, ins, val_id);
         }
@@ -2686,7 +2999,549 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "    setp.ge.u32 %%p0, %%r1, %%r0; @%%p0 bra L_END_Z;\n"
         "    mul.wide.u32 %%rd1, %%r1, 4; add.u64 %%rd2, %%rd0, %%rd1;\n"
         "    st.global.f32 [%%rd2], 0f00000000;\n"
-        "L_END_Z: ret;\n}\n"
+        "L_END_Z: ret;\n}\n\n"
+
+        /* 9. Token embedding forward: out[m, d] = W[toks[m], d] */
+        ".visible .entry lat_emb_fwd_f32(.param .u64 p_out, .param .u64 p_w, .param .u64 p_toks, .param .u32 p_m, .param .u32 p_d)\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b32  %%r<8>;\n"
+        "    .reg .b64  %%rd<7>;\n"
+        "    .reg .f32  %%f0;\n"
+        "    ld.param.u64 %%rd0, [p_out]; ld.param.u64 %%rd1, [p_w]; ld.param.u64 %%rd2, [p_toks];\n"
+        "    ld.param.u32 %%r0, [p_m]; ld.param.u32 %%r1, [p_d];\n"
+        "    mul.lo.u32 %%r2, %%r0, %%r1;\n"
+        "    mov.u32 %%r3, %%ctaid.x; mov.u32 %%r4, %%ntid.x; mov.u32 %%r5, %%tid.x;\n"
+        "    mad.lo.u32 %%r3, %%r3, %%r4, %%r5;\n"
+        "    setp.ge.u32 %%p0, %%r3, %%r2; @%%p0 bra L_EF_RET;\n"
+        "    div.u32 %%r6, %%r3, %%r1; rem.u32 %%r7, %%r3, %%r1;\n"
+        "    mul.wide.u32 %%rd3, %%r6, 4; add.u64 %%rd3, %%rd2, %%rd3; ld.global.nc.u32 %%r6, [%%rd3];\n"
+        "    mul.wide.u32 %%rd4, %%r6, %%r1; cvt.u64.u32 %%rd5, %%r7; add.u64 %%rd4, %%rd4, %%rd5;\n"
+        "    shl.b64 %%rd4, %%rd4, 2; add.u64 %%rd4, %%rd1, %%rd4; ld.global.nc.f32 %%f0, [%%rd4];\n"
+        "    mul.wide.u32 %%rd6, %%r3, 4; add.u64 %%rd6, %%rd0, %%rd6; st.global.f32 [%%rd6], %%f0;\n"
+        "L_EF_RET: ret;\n}\n\n"
+
+        /* 10. Token embedding backward: atomicAdd(dGW[toks[m], d], dY[m, d]) */
+        ".visible .entry lat_emb_bwd_f32(.param .u64 p_gw, .param .u64 p_dy, .param .u64 p_toks, .param .u32 p_m, .param .u32 p_d)\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b32  %%r<8>;\n"
+        "    .reg .b64  %%rd<7>;\n"
+        "    .reg .f32  %%f<2>;\n"
+        "    ld.param.u64 %%rd0, [p_gw]; ld.param.u64 %%rd1, [p_dy]; ld.param.u64 %%rd2, [p_toks];\n"
+        "    ld.param.u32 %%r0, [p_m]; ld.param.u32 %%r1, [p_d];\n"
+        "    mul.lo.u32 %%r2, %%r0, %%r1;\n"
+        "    mov.u32 %%r3, %%ctaid.x; mov.u32 %%r4, %%ntid.x; mov.u32 %%r5, %%tid.x;\n"
+        "    mad.lo.u32 %%r3, %%r3, %%r4, %%r5;\n"
+        "    setp.ge.u32 %%p0, %%r3, %%r2; @%%p0 bra L_EB_RET;\n"
+        "    div.u32 %%r6, %%r3, %%r1; rem.u32 %%r7, %%r3, %%r1;\n"
+        "    mul.wide.u32 %%rd3, %%r6, 4; add.u64 %%rd3, %%rd2, %%rd3; ld.global.nc.u32 %%r6, [%%rd3];\n"
+        "    mul.wide.u32 %%rd6, %%r3, 4; add.u64 %%rd6, %%rd1, %%rd6; ld.global.nc.f32 %%f0, [%%rd6];\n"
+        "    mul.wide.u32 %%rd4, %%r6, %%r1; cvt.u64.u32 %%rd5, %%r7; add.u64 %%rd4, %%rd4, %%rd5;\n"
+        "    shl.b64 %%rd4, %%rd4, 2; add.u64 %%rd4, %%rd0, %%rd4; atom.global.add.f32 %%f1, [%%rd4], %%f0;\n"
+        "L_EB_RET: ret;\n}\n\n"
+
+        /* 11. Linear combination: out[i] = a * A[i] + b * B[i] (U-Net skip & residual mixing) */
+        ".visible .entry lat_axpby_f32(.param .u64 p_out, .param .u64 p_a, .param .u64 p_b, .param .f32 p_sa, .param .f32 p_sb, .param .u32 p_n)\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b32  %%r<4>;\n"
+        "    .reg .b64  %%rd<7>;\n"
+        "    .reg .f32  %%f<5>;\n"
+        "    ld.param.u64 %%rd0, [p_out]; ld.param.u64 %%rd1, [p_a]; ld.param.u64 %%rd2, [p_b];\n"
+        "    ld.param.f32 %%f0, [p_sa]; ld.param.f32 %%f1, [p_sb]; ld.param.u32 %%r0, [p_n];\n"
+        "    mov.u32 %%r1, %%ctaid.x; mov.u32 %%r2, %%ntid.x; mov.u32 %%r3, %%tid.x;\n"
+        "    mad.lo.u32 %%r1, %%r1, %%r2, %%r3;\n"
+        "    setp.ge.u32 %%p0, %%r1, %%r0; @%%p0 bra L_AX_RET;\n"
+        "    mul.wide.u32 %%rd3, %%r1, 4; add.u64 %%rd4, %%rd1, %%rd3; add.u64 %%rd5, %%rd2, %%rd3; add.u64 %%rd6, %%rd0, %%rd3;\n"
+        "    ld.global.nc.f32 %%f2, [%%rd4]; ld.global.nc.f32 %%f3, [%%rd5];\n"
+        "    mul.f32 %%f4, %%f0, %%f2; fma.rn.f32 %%f4, %%f1, %%f3, %%f4;\n"
+        "    st.global.f32 [%%rd6], %%f4;\n"
+        "L_AX_RET: ret;\n}\n\n"
+
+        /* 12. In-place scale: x[i] *= s */
+        ".visible .entry lat_scale_f32(.param .u64 p_x, .param .f32 p_s, .param .u32 p_n)\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b32  %%r<4>;\n"
+        "    .reg .b64  %%rd<3>;\n"
+        "    .reg .f32  %%f<2>;\n"
+        "    ld.param.u64 %%rd0, [p_x]; ld.param.f32 %%f0, [p_s]; ld.param.u32 %%r0, [p_n];\n"
+        "    mov.u32 %%r1, %%ctaid.x; mov.u32 %%r2, %%ntid.x; mov.u32 %%r3, %%tid.x;\n"
+        "    mad.lo.u32 %%r1, %%r1, %%r2, %%r3;\n"
+        "    setp.ge.u32 %%p0, %%r1, %%r0; @%%p0 bra L_SC_RET;\n"
+        "    mul.wide.u32 %%rd1, %%r1, 4; add.u64 %%rd2, %%rd0, %%rd1;\n"
+        "    ld.global.f32 %%f1, [%%rd2]; mul.f32 %%f1, %%f1, %%f0; st.global.f32 [%%rd2], %%f1;\n"
+        "L_SC_RET: ret;\n}\n\n"
+
+        /* 13. Sum of squares reduction: atomicAdd(out[0], sum(x^2)) */
+        ".visible .entry lat_sumsq_f32(.param .u64 p_out, .param .u64 p_x, .param .u32 p_n)\n{\n"
+        "    .shared .align 4 .f32 smem[8];\n"
+        "    .reg .pred %%p<4>;\n"
+        "    .reg .b32  %%r<8>;\n"
+        "    .reg .b64  %%rd<5>;\n"
+        "    .reg .f32  %%f<4>;\n"
+        "    ld.param.u64 %%rd0, [p_out]; ld.param.u64 %%rd1, [p_x]; ld.param.u32 %%r0, [p_n];\n"
+        "    mov.u32 %%r1, %%ctaid.x; mov.u32 %%r2, %%ntid.x; mov.u32 %%r3, %%tid.x;\n"
+        "    mad.lo.u32 %%r4, %%r1, %%r2, %%r3;\n"
+        "    mov.f32 %%f0, 0f00000000;\n"
+        "    setp.lt.u32 %%p0, %%r4, %%r0; @!%%p0 bra L_SS_RED;\n"
+        "    mul.wide.u32 %%rd2, %%r4, 4; add.u64 %%rd2, %%rd1, %%rd2;\n"
+        "    ld.global.nc.f32 %%f1, [%%rd2]; mul.f32 %%f0, %%f1, %%f1;\n"
+        "L_SS_RED:\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 16, 31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 8,  31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 4,  31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 2,  31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 1,  31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    and.b32 %%r5, %%r3, 31; shr.u32 %%r6, %%r3, 5; mov.u64 %%rd3, smem;\n"
+        "    setp.eq.u32 %%p1, %%r5, 0; mul.wide.u32 %%rd4, %%r6, 4; add.u64 %%rd4, %%rd3, %%rd4;\n"
+        "    @%%p1 st.shared.f32 [%%rd4], %%f0;\n"
+        "    bar.sync 0;\n"
+        "    setp.eq.u32 %%p2, %%r6, 0; @!%%p2 bra L_SS_RET;\n"
+        "    setp.lt.u32 %%p3, %%r5, 8; mov.f32 %%f0, 0f00000000;\n"
+        "    mul.wide.u32 %%rd4, %%r5, 4; add.u64 %%rd4, %%rd3, %%rd4;\n"
+        "    @%%p3 ld.shared.f32 %%f0, [%%rd4];\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 4, 31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 2, 31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f2, %%f0, 1, 31, 0xffffffff; add.f32 %%f0, %%f0, %%f2;\n"
+        "    setp.eq.u32 %%p3, %%r3, 0; @%%p3 atom.global.add.f32 %%f3, [%%rd0], %%f0;\n"
+        "L_SS_RET: ret;\n}\n\n"
+
+        /* 14. Production Decoupled AdamW Update (beta1, beta2, bias correction, eps=1e-8) */
+        ".visible .entry lat_adamw_update_f32(\n"
+        "    .param .u64 p_w, .param .u64 p_g, .param .u64 p_m, .param .u64 p_v,\n"
+        "    .param .f32 p_lr, .param .f32 p_wd, .param .f32 p_b1, .param .f32 p_b2,\n"
+        "    .param .f32 p_ibc1, .param .f32 p_ibc2, .param .u32 p_n\n"
+        ")\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b32  %%r<4>;\n"
+        "    .reg .b64  %%rd<9>;\n"
+        "    .reg .f32  %%f<16>;\n"
+        "    ld.param.u64 %%rd0, [p_w]; ld.param.u64 %%rd1, [p_g];\n"
+        "    ld.param.u64 %%rd2, [p_m]; ld.param.u64 %%rd3, [p_v];\n"
+        "    ld.param.f32 %%f0, [p_lr]; ld.param.f32 %%f1, [p_wd];\n"
+        "    ld.param.f32 %%f2, [p_b1]; ld.param.f32 %%f3, [p_b2];\n"
+        "    ld.param.f32 %%f4, [p_ibc1]; ld.param.f32 %%f5, [p_ibc2];\n"
+        "    ld.param.u32 %%r0, [p_n];\n"
+        "    mov.u32 %%r1, %%ctaid.x; mov.u32 %%r2, %%ntid.x; mov.u32 %%r3, %%tid.x;\n"
+        "    mad.lo.u32 %%r1, %%r1, %%r2, %%r3;\n"
+        "    setp.ge.u32 %%p0, %%r1, %%r0; @%%p0 bra L_AW_RET;\n"
+        "    mul.wide.u32 %%rd4, %%r1, 4;\n"
+        "    add.u64 %%rd5, %%rd0, %%rd4; add.u64 %%rd6, %%rd1, %%rd4;\n"
+        "    add.u64 %%rd7, %%rd2, %%rd4; add.u64 %%rd8, %%rd3, %%rd4;\n"
+        "    ld.global.f32 %%f6, [%%rd5]; ld.global.nc.f32 %%f7, [%%rd6];\n"
+        "    ld.global.f32 %%f8, [%%rd7]; ld.global.f32 %%f9, [%%rd8];\n"
+        "    /* m = b1*m + (1-b1)*g */\n"
+        "    mov.f32 %%f10, 0f3F800000; sub.f32 %%f11, %%f10, %%f2;\n"
+        "    mul.f32 %%f8, %%f2, %%f8; fma.rn.f32 %%f8, %%f11, %%f7, %%f8;\n"
+        "    st.global.f32 [%%rd7], %%f8;\n"
+        "    /* v = b2*v + (1-b2)*g*g */\n"
+        "    sub.f32 %%f11, %%f10, %%f3; mul.f32 %%f12, %%f7, %%f7;\n"
+        "    mul.f32 %%f9, %%f3, %%f9; fma.rn.f32 %%f9, %%f11, %%f12, %%f9;\n"
+        "    st.global.f32 [%%rd8], %%f9;\n"
+        "    /* decoupled weight decay: w = w * (1 - lr*wd) */\n"
+        "    mul.f32 %%f13, %%f0, %%f1; sub.f32 %%f13, %%f10, %%f13; mul.f32 %%f6, %%f6, %%f13;\n"
+        "    /* w -= lr * (m * ibc1) / (sqrt(v * ibc2) + 1e-8) */\n"
+        "    mul.f32 %%f14, %%f8, %%f4; mul.f32 %%f15, %%f9, %%f5;\n"
+        "    sqrt.approx.f32 %%f15, %%f15; add.f32 %%f15, %%f15, 0f322BCC77;\n"
+        "    div.approx.f32 %%f14, %%f14, %%f15;\n"
+        "    neg.f32 %%f13, %%f0; fma.rn.f32 %%f6, %%f13, %%f14, %%f6;\n"
+        "    st.global.f32 [%%rd5], %%f6;\n"
+        "L_AW_RET: ret;\n}\n\n"
+
+        /* 15. Fused GQA Split + QK-RMSNorm + RoPE + [B,S,H,64]->[B*H,S,64] BF16 (hd=64, 1 warp/head) */
+        ".visible .entry lat_qkv_prep_bf16(\n"
+        "    .param .u64 p_q, .param .u64 p_k, .param .u64 p_v, .param .u64 p_qkv,\n"
+        "    .param .u64 p_qnw, .param .u64 p_knw, .param .u64 p_cs,\n"
+        "    .param .u32 p_s, .param .u32 p_nh, .param .u32 p_nkv\n"
+        ")\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b16  %%rs<4>;\n"
+        "    .reg .b32  %%r<20>;\n"
+        "    .reg .b64  %%rd<14>;\n"
+        "    .reg .f32  %%f<16>;\n"
+        "    ld.param.u64 %%rd0, [p_q]; ld.param.u64 %%rd1, [p_k]; ld.param.u64 %%rd2, [p_v];\n"
+        "    ld.param.u64 %%rd3, [p_qkv]; ld.param.u64 %%rd4, [p_qnw]; ld.param.u64 %%rd5, [p_knw];\n"
+        "    ld.param.u64 %%rd6, [p_cs];\n"
+        "    ld.param.u32 %%r0, [p_s]; ld.param.u32 %%r1, [p_nh]; ld.param.u32 %%r2, [p_nkv];\n"
+        "    mov.u32 %%r3, %%tid.x;\n"       /* lane 0..31 -> dims lane and lane+32 */
+        "    mov.u32 %%r4, %%ctaid.x;\n"     /* bs_idx = b * S + s */
+        "    mov.u32 %%r5, %%ctaid.y;\n"     /* h = 0..nh-1 */
+        "    div.u32 %%r6, %%r4, %%r0;\n"    /* b */
+        "    rem.u32 %%r7, %%r4, %%r0;\n"    /* s */
+        "    div.u32 %%r8, %%r1, %%r2;\n"    /* n_rep = nh / nkv */
+        "    div.u32 %%r9, %%r5, %%r8;\n"    /* kvh = h / n_rep */
+        "    shl.b32 %%r10, %%r2, 1; add.u32 %%r10, %%r10, %%r1; shl.b32 %%r10, %%r10, 6;\n" /* QKV = (nh+2*nkv)*64 */
+        "    /* Load cos, sin for (s, lane) from p_cs: cos[S,32] then sin[S,32] */\n"
+        "    shl.b32 %%r11, %%r7, 5; add.u32 %%r11, %%r11, %%r3;\n"
+        "    mul.wide.u32 %%rd7, %%r11, 4; add.u64 %%rd8, %%rd6, %%rd7; ld.global.nc.f32 %%f14, [%%rd8];\n" /* cos */
+        "    shl.b32 %%r12, %%r0, 5; add.u32 %%r11, %%r11, %%r12;\n"
+        "    mul.wide.u32 %%rd7, %%r11, 4; add.u64 %%rd8, %%rd6, %%rd7; ld.global.nc.f32 %%f15, [%%rd8];\n" /* sin */
+        "    /* Output base offset for [b*nh + h, s, :] in bf16 */\n"
+        "    mad.lo.u32 %%r13, %%r6, %%r1, %%r5; mad.lo.u32 %%r13, %%r13, %%r0, %%r7; shl.b32 %%r13, %%r13, 6;\n"
+        "    add.u32 %%r14, %%r13, %%r3; mul.wide.u32 %%rd9, %%r14, 2;\n" /* byte off for lane */
+        "    /* QKV row base: bs_idx * QKV */\n"
+        "    mul.wide.u32 %%rd10, %%r4, %%r10;\n"
+        "    /* --- Q: RMSNorm + RoPE -> dQ_b --- */\n"
+        "    shl.b32 %%r15, %%r5, 6; add.u32 %%r15, %%r15, %%r3;\n"
+        "    cvt.u64.u32 %%rd7, %%r15; add.u64 %%rd7, %%rd10, %%rd7; shl.b64 %%rd7, %%rd7, 2; add.u64 %%rd7, %%rd3, %%rd7;\n"
+        "    ld.global.nc.f32 %%f0, [%%rd7]; ld.global.nc.f32 %%f1, [%%rd7 + 128];\n"
+        "    mul.f32 %%f2, %%f0, %%f0; fma.rn.f32 %%f2, %%f1, %%f1, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 16, 31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 8,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 4,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 2,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 1,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    mul.f32 %%f2, %%f2, 0f3C800000; add.f32 %%f2, %%f2, 0f358637BD; rsqrt.approx.f32 %%f2, %%f2;\n"
+        "    mul.wide.u32 %%rd8, %%r3, 4; add.u64 %%rd11, %%rd4, %%rd8;\n"
+        "    ld.global.nc.f32 %%f4, [%%rd11]; ld.global.nc.f32 %%f5, [%%rd11 + 128];\n"
+        "    mul.f32 %%f0, %%f0, %%f2; mul.f32 %%f0, %%f0, %%f4;\n"
+        "    mul.f32 %%f1, %%f1, %%f2; mul.f32 %%f1, %%f1, %%f5;\n"
+        "    mul.f32 %%f6, %%f0, %%f14; neg.f32 %%f7, %%f15; fma.rn.f32 %%f6, %%f1, %%f7, %%f6;\n" /* q0*c - q1*s */
+        "    mul.f32 %%f8, %%f0, %%f15; fma.rn.f32 %%f8, %%f1, %%f14, %%f8;\n"                      /* q0*s + q1*c */
+        "    mov.b32 %%r16, %%f6; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16;\n"
+        "    mov.b32 %%r16, %%f8; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16;\n"
+        "    add.u64 %%rd12, %%rd0, %%rd9; st.global.u16 [%%rd12], %%rs0; st.global.u16 [%%rd12 + 64], %%rs1;\n"
+        "    /* --- K: RMSNorm + RoPE -> dK_b (replicated across n_rep!) --- */\n"
+        "    add.u32 %%r15, %%r1, %%r9; shl.b32 %%r15, %%r15, 6; add.u32 %%r15, %%r15, %%r3;\n"
+        "    cvt.u64.u32 %%rd7, %%r15; add.u64 %%rd7, %%rd10, %%rd7; shl.b64 %%rd7, %%rd7, 2; add.u64 %%rd7, %%rd3, %%rd7;\n"
+        "    ld.global.nc.f32 %%f0, [%%rd7]; ld.global.nc.f32 %%f1, [%%rd7 + 128];\n"
+        "    mul.f32 %%f2, %%f0, %%f0; fma.rn.f32 %%f2, %%f1, %%f1, %%f2;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 16, 31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 8,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 4,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 2,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    shfl.sync.bfly.b32 %%f3, %%f2, 1,  31, 0xffffffff; add.f32 %%f2, %%f2, %%f3;\n"
+        "    mul.f32 %%f2, %%f2, 0f3C800000; add.f32 %%f2, %%f2, 0f358637BD; rsqrt.approx.f32 %%f2, %%f2;\n"
+        "    add.u64 %%rd11, %%rd5, %%rd8;\n"
+        "    ld.global.nc.f32 %%f4, [%%rd11]; ld.global.nc.f32 %%f5, [%%rd11 + 128];\n"
+        "    mul.f32 %%f0, %%f0, %%f2; mul.f32 %%f0, %%f0, %%f4;\n"
+        "    mul.f32 %%f1, %%f1, %%f2; mul.f32 %%f1, %%f1, %%f5;\n"
+        "    mul.f32 %%f6, %%f0, %%f14; neg.f32 %%f7, %%f15; fma.rn.f32 %%f6, %%f1, %%f7, %%f6;\n"
+        "    mul.f32 %%f8, %%f0, %%f15; fma.rn.f32 %%f8, %%f1, %%f14, %%f8;\n"
+        "    mov.b32 %%r16, %%f6; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16;\n"
+        "    mov.b32 %%r16, %%f8; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16;\n"
+        "    add.u64 %%rd12, %%rd1, %%rd9; st.global.u16 [%%rd12], %%rs0; st.global.u16 [%%rd12 + 64], %%rs1;\n"
+        "    /* --- V: copy -> dV_b (replicated across n_rep!) --- */\n"
+        "    add.u32 %%r15, %%r1, %%r2; add.u32 %%r15, %%r15, %%r9; shl.b32 %%r15, %%r15, 6; add.u32 %%r15, %%r15, %%r3;\n"
+        "    cvt.u64.u32 %%rd7, %%r15; add.u64 %%rd7, %%rd10, %%rd7; shl.b64 %%rd7, %%rd7, 2; add.u64 %%rd7, %%rd3, %%rd7;\n"
+        "    ld.global.nc.u32 %%r16, [%%rd7]; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16;\n"
+        "    ld.global.nc.u32 %%r16, [%%rd7 + 128]; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16;\n"
+        "    add.u64 %%rd12, %%rd2, %%rd9; st.global.u16 [%%rd12], %%rs0; st.global.u16 [%%rd12 + 64], %%rs1;\n"
+        "    ret;\n}\n\n"
+
+        /* 16. Transpose attention output [B, H, S, 64] <-> [B, S, H, 64] FP32 (dir=0: fwd, dir=1: bwd) */
+        ".visible .entry lat_attn_tr_f32(.param .u64 p_out, .param .u64 p_in, .param .u32 p_b, .param .u32 p_s, .param .u32 p_h, .param .u32 p_dir)\n{\n"
+        "    .reg .pred %%p<2>;\n"
+        "    .reg .b32  %%r<14>;\n"
+        "    .reg .b64  %%rd<6>;\n"
+        "    .reg .f32  %%f0;\n"
+        "    ld.param.u64 %%rd0, [p_out]; ld.param.u64 %%rd1, [p_in];\n"
+        "    ld.param.u32 %%r0, [p_b]; ld.param.u32 %%r1, [p_s]; ld.param.u32 %%r2, [p_h]; ld.param.u32 %%r3, [p_dir];\n"
+        "    mul.lo.u32 %%r4, %%r0, %%r1; mul.lo.u32 %%r4, %%r4, %%r2; shl.b32 %%r4, %%r4, 6;\n"
+        "    mov.u32 %%r5, %%ctaid.x; mov.u32 %%r6, %%ntid.x; mov.u32 %%r7, %%tid.x;\n"
+        "    mad.lo.u32 %%r5, %%r5, %%r6, %%r7;\n"
+        "    setp.ge.u32 %%p0, %%r5, %%r4; @%%p0 bra L_AT_RET;\n"
+        "    and.b32 %%r8, %%r5, 63; shr.u32 %%r9, %%r5, 6;\n" /* d, idx = ((b*h+hi)*s + si) */
+        "    rem.u32 %%r10, %%r9, %%r1; div.u32 %%r9, %%r9, %%r1;\n" /* si */
+        "    rem.u32 %%r11, %%r9, %%r2; div.u32 %%r12, %%r9, %%r2;\n" /* hi, bi */
+        "    /* bshd = ((bi*S + si)*H + hi)*64 + d */\n"
+        "    mad.lo.u32 %%r13, %%r12, %%r1, %%r10; mad.lo.u32 %%r13, %%r13, %%r2, %%r11;\n"
+        "    shl.b32 %%r13, %%r13, 6; add.u32 %%r13, %%r13, %%r8;\n"
+        "    mul.wide.u32 %%rd2, %%r5, 4; mul.wide.u32 %%rd3, %%r13, 4;\n"
+        "    setp.eq.u32 %%p1, %%r3, 0;\n"
+        "    @!%%p1 bra L_AT_BWD;\n"
+        "    add.u64 %%rd4, %%rd1, %%rd2; add.u64 %%rd5, %%rd0, %%rd3;\n"
+        "    ld.global.nc.f32 %%f0, [%%rd4]; st.global.f32 [%%rd5], %%f0; ret;\n"
+        "L_AT_BWD:\n"
+        "    add.u64 %%rd4, %%rd1, %%rd3; add.u64 %%rd5, %%rd0, %%rd2;\n"
+        "    ld.global.nc.f32 %%f0, [%%rd4]; st.global.f32 [%%rd5], %%f0;\n"
+        "L_AT_RET: ret;\n}\n\n"
+
+        /* 17a. Exact Causal FlashAttention-2 Backward Part 1: dQ + save (m_i, inv_l_i, D_i) (ZERO atomics!) */
+        ".visible .entry lat_fab_dq_bf16(\n"
+        "    .param .u64 p_dq, .param .u64 p_lse,\n"
+        "    .param .u64 p_q,  .param .u64 p_k,  .param .u64 p_v,\n"
+        "    .param .u64 p_o,  .param .u64 p_do, .param .u32 p_s\n"
+        ")\n{\n"
+        "    .reg .pred %%p<2>;\n"
+        "    .reg .b16  %%rs<4>;\n"
+        "    .reg .b32  %%r<14>;\n"
+        "    .reg .b64  %%rd<16>;\n"
+        "    .reg .f32  %%f<24>;\n"
+        "    ld.param.u64 %%rd0, [p_dq]; ld.param.u64 %%rd1, [p_lse];\n"
+        "    ld.param.u64 %%rd3, [p_q];  ld.param.u64 %%rd4, [p_k];  ld.param.u64 %%rd5, [p_v];\n"
+        "    ld.param.u64 %%rd6, [p_o];  ld.param.u64 %%rd7, [p_do]; ld.param.u32 %%r0, [p_s];\n"
+        "    mov.u32 %%r1, %%tid.x; and.b32 %%r2, %%r1, 31; shr.u32 %%r3, %%r1, 5;\n"
+        "    mov.u32 %%r4, %%ctaid.x; shl.b32 %%r4, %%r4, 2; add.u32 %%r4, %%r4, %%r3;\n" /* q_i */
+        "    setp.ge.u32 %%p0, %%r4, %%r0; @%%p0 bra L_FDQ_RET;\n"
+        "    mov.u32 %%r5, %%ctaid.y;\n" /* bh */
+        "    mul.lo.u32 %%r6, %%r5, %%r0; shl.b32 %%r6, %%r6, 6;\n"
+        "    mul.wide.u32 %%rd8, %%r6, 2; mul.wide.u32 %%rd9, %%r6, 4;\n"
+        "    add.u64 %%rd3, %%rd3, %%rd8; add.u64 %%rd4, %%rd4, %%rd8; add.u64 %%rd5, %%rd5, %%rd8;\n"
+        "    add.u64 %%rd0, %%rd0, %%rd9; add.u64 %%rd6, %%rd6, %%rd9; add.u64 %%rd7, %%rd7, %%rd9;\n"
+        "    shl.b32 %%r7, %%r4, 6; add.u32 %%r7, %%r7, %%r2;\n"
+        "    mul.wide.u32 %%rd10, %%r7, 2; add.u64 %%rd11, %%rd3, %%rd10;\n"
+        "    ld.global.nc.u16 %%rs0, [%%rd11]; ld.global.nc.u16 %%rs1, [%%rd11 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs0; shl.b32 %%r8, %%r8, 16; mov.b32 %%f0, %%r8;\n"
+        "    cvt.u32.u16 %%r8, %%rs1; shl.b32 %%r8, %%r8, 16; mov.b32 %%f1, %%r8;\n"
+        "    mul.wide.u32 %%rd10, %%r7, 4;\n"
+        "    add.u64 %%rd11, %%rd6, %%rd10; ld.global.nc.f32 %%f2, [%%rd11]; ld.global.nc.f32 %%f3, [%%rd11 + 128];\n"
+        "    add.u64 %%rd11, %%rd7, %%rd10; ld.global.nc.f32 %%f4, [%%rd11]; ld.global.nc.f32 %%f5, [%%rd11 + 128];\n"
+        "    mul.f32 %%f6, %%f2, %%f4; fma.rn.f32 %%f6, %%f3, %%f5, %%f6;\n"
+        "    shfl.sync.bfly.b32 %%f7, %%f6, 16, 31, 0xffffffff; add.f32 %%f6, %%f6, %%f7;\n"
+        "    shfl.sync.bfly.b32 %%f7, %%f6, 8,  31, 0xffffffff; add.f32 %%f6, %%f6, %%f7;\n"
+        "    shfl.sync.bfly.b32 %%f7, %%f6, 4,  31, 0xffffffff; add.f32 %%f6, %%f6, %%f7;\n"
+        "    shfl.sync.bfly.b32 %%f7, %%f6, 2,  31, 0xffffffff; add.f32 %%f6, %%f6, %%f7;\n"
+        "    shfl.sync.bfly.b32 %%f7, %%f6, 1,  31, 0xffffffff; add.f32 %%f6, %%f6, %%f7;\n"
+        "    mov.f32 %%f8, 0fFF7FFFFF; mov.f32 %%f9, 0f00000000; mov.u32 %%r9, 0;\n"
+        "L_FDQ_P1:\n"
+        "    setp.gt.u32 %%p1, %%r9, %%r4; @%%p1 bra L_FDQ_P2_INIT;\n"
+        "    shl.b32 %%r10, %%r9, 6; add.u32 %%r10, %%r10, %%r2; mul.wide.u32 %%rd12, %%r10, 2; add.u64 %%rd12, %%rd4, %%rd12;\n"
+        "    ld.global.nc.u16 %%rs0, [%%rd12]; ld.global.nc.u16 %%rs1, [%%rd12 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs0; shl.b32 %%r8, %%r8, 16; mov.b32 %%f10, %%r8;\n"
+        "    cvt.u32.u16 %%r8, %%rs1; shl.b32 %%r8, %%r8, 16; mov.b32 %%f11, %%r8;\n"
+        "    mul.f32 %%f12, %%f0, %%f10; fma.rn.f32 %%f12, %%f1, %%f11, %%f12;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 16, 31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 8,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 4,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 2,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 1,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    mul.f32 %%f12, %%f12, 0f3E000000; max.f32 %%f14, %%f8, %%f12;\n"
+        "    sub.f32 %%f15, %%f8, %%f14; mul.f32 %%f15, %%f15, 0f3FB8AA3B; ex2.approx.f32 %%f15, %%f15;\n"
+        "    sub.f32 %%f16, %%f12, %%f14; mul.f32 %%f16, %%f16, 0f3FB8AA3B; ex2.approx.f32 %%f16, %%f16;\n"
+        "    fma.rn.f32 %%f9, %%f9, %%f15, %%f16; mov.f32 %%f8, %%f14;\n"
+        "    add.u32 %%r9, %%r9, 1; bra L_FDQ_P1;\n"
+        "L_FDQ_P2_INIT:\n"
+        "    rcp.approx.f32 %%f9, %%f9;\n"
+        "    /* Save (m_i, inv_l_i, D_i) to p_lse[(bh*S + q_i)*3 + 0..2] */\n"
+        "    setp.eq.u32 %%p1, %%r2, 0; @!%%p1 bra L_FDQ_P2_GO;\n"
+        "    mad.lo.u32 %%r11, %%r5, %%r0, %%r4; mul.lo.u32 %%r11, %%r11, 3;\n"
+        "    mul.wide.u32 %%rd14, %%r11, 4; add.u64 %%rd14, %%rd1, %%rd14;\n"
+        "    st.global.f32 [%%rd14], %%f8; st.global.f32 [%%rd14 + 4], %%f9; st.global.f32 [%%rd14 + 8], %%f6;\n"
+        "L_FDQ_P2_GO:\n"
+        "    mov.f32 %%f17, 0f00000000; mov.f32 %%f18, 0f00000000; mov.u32 %%r9, 0;\n"
+        "L_FDQ_P2:\n"
+        "    setp.gt.u32 %%p1, %%r9, %%r4; @%%p1 bra L_FDQ_STQ;\n"
+        "    shl.b32 %%r10, %%r9, 6; add.u32 %%r10, %%r10, %%r2; mul.wide.u32 %%rd12, %%r10, 2;\n"
+        "    add.u64 %%rd13, %%rd4, %%rd12; ld.global.nc.u16 %%rs0, [%%rd13]; ld.global.nc.u16 %%rs1, [%%rd13 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs0; shl.b32 %%r8, %%r8, 16; mov.b32 %%f10, %%r8;\n"
+        "    cvt.u32.u16 %%r8, %%rs1; shl.b32 %%r8, %%r8, 16; mov.b32 %%f11, %%r8;\n"
+        "    add.u64 %%rd13, %%rd5, %%rd12; ld.global.nc.u16 %%rs2, [%%rd13]; ld.global.nc.u16 %%rs3, [%%rd13 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs2; shl.b32 %%r8, %%r8, 16; mov.b32 %%f19, %%r8;\n"
+        "    cvt.u32.u16 %%r8, %%rs3; shl.b32 %%r8, %%r8, 16; mov.b32 %%f20, %%r8;\n"
+        "    mul.f32 %%f12, %%f0, %%f10; fma.rn.f32 %%f12, %%f1, %%f11, %%f12;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 16, 31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 8,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 4,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 2,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f12, 1,  31, 0xffffffff; add.f32 %%f12, %%f12, %%f13;\n"
+        "    mul.f32 %%f12, %%f12, 0f3E000000; sub.f32 %%f12, %%f12, %%f8;\n"
+        "    mul.f32 %%f12, %%f12, 0f3FB8AA3B; ex2.approx.f32 %%f12, %%f12; mul.f32 %%f12, %%f12, %%f9;\n"
+        "    mul.f32 %%f21, %%f4, %%f19; fma.rn.f32 %%f21, %%f5, %%f20, %%f21;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f21, 16, 31, 0xffffffff; add.f32 %%f21, %%f21, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f21, 8,  31, 0xffffffff; add.f32 %%f21, %%f21, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f21, 4,  31, 0xffffffff; add.f32 %%f21, %%f21, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f21, 2,  31, 0xffffffff; add.f32 %%f21, %%f21, %%f13;\n"
+        "    shfl.sync.bfly.b32 %%f13, %%f21, 1,  31, 0xffffffff; add.f32 %%f21, %%f21, %%f13;\n"
+        "    sub.f32 %%f22, %%f21, %%f6; mul.f32 %%f22, %%f22, %%f12; mul.f32 %%f22, %%f22, 0f3E000000;\n"
+        "    fma.rn.f32 %%f17, %%f22, %%f10, %%f17; fma.rn.f32 %%f18, %%f22, %%f11, %%f18;\n"
+        "    add.u32 %%r9, %%r9, 1; bra L_FDQ_P2;\n"
+        "L_FDQ_STQ:\n"
+        "    add.u64 %%rd11, %%rd0, %%rd10; st.global.f32 [%%rd11], %%f17; st.global.f32 [%%rd11 + 128], %%f18;\n"
+        "L_FDQ_RET: ret;\n}\n\n"
+
+        /* 17b. Exact Causal FlashAttention-2 Backward Part 2: dK, dV in registers (1 pass, ZERO atomics!) */
+        ".visible .entry lat_fab_dkv_bf16(\n"
+        "    .param .u64 p_dk, .param .u64 p_dv, .param .u64 p_lse,\n"
+        "    .param .u64 p_q,  .param .u64 p_k,  .param .u64 p_v,\n"
+        "    .param .u64 p_do, .param .u32 p_s\n"
+        ")\n{\n"
+        "    .reg .pred %%p<2>;\n"
+        "    .reg .b16  %%rs<4>;\n"
+        "    .reg .b32  %%r<14>;\n"
+        "    .reg .b64  %%rd<16>;\n"
+        "    .reg .f32  %%f<22>;\n"
+        "    ld.param.u64 %%rd0, [p_dk]; ld.param.u64 %%rd1, [p_dv]; ld.param.u64 %%rd2, [p_lse];\n"
+        "    ld.param.u64 %%rd3, [p_q];  ld.param.u64 %%rd4, [p_k];  ld.param.u64 %%rd5, [p_v];\n"
+        "    ld.param.u64 %%rd6, [p_do]; ld.param.u32 %%r0, [p_s];\n"
+        "    mov.u32 %%r1, %%tid.x; and.b32 %%r2, %%r1, 31; shr.u32 %%r3, %%r1, 5;\n"
+        "    mov.u32 %%r4, %%ctaid.x; shl.b32 %%r4, %%r4, 2; add.u32 %%r4, %%r4, %%r3;\n" /* k_j */
+        "    setp.ge.u32 %%p0, %%r4, %%r0; @%%p0 bra L_FDKV_RET;\n"
+        "    mov.u32 %%r5, %%ctaid.y;\n" /* bh */
+        "    mul.lo.u32 %%r6, %%r5, %%r0;\n" /* bh * S */
+        "    mul.lo.u32 %%r11, %%r6, 3; mul.wide.u32 %%rd7, %%r11, 4; add.u64 %%rd2, %%rd2, %%rd7;\n" /* lse[bh] */
+        "    shl.b32 %%r6, %%r6, 6;\n"
+        "    mul.wide.u32 %%rd8, %%r6, 2; mul.wide.u32 %%rd9, %%r6, 4;\n"
+        "    add.u64 %%rd3, %%rd3, %%rd8; add.u64 %%rd4, %%rd4, %%rd8; add.u64 %%rd5, %%rd5, %%rd8;\n"
+        "    add.u64 %%rd0, %%rd0, %%rd9; add.u64 %%rd1, %%rd1, %%rd9; add.u64 %%rd6, %%rd6, %%rd9;\n"
+        "    /* Load K[k_j] (f0, f1) and V[k_j] (f2, f3) into registers ONCE */\n"
+        "    shl.b32 %%r7, %%r4, 6; add.u32 %%r7, %%r7, %%r2; mul.wide.u32 %%rd10, %%r7, 2;\n"
+        "    add.u64 %%rd11, %%rd4, %%rd10; ld.global.nc.u16 %%rs0, [%%rd11]; ld.global.nc.u16 %%rs1, [%%rd11 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs0; shl.b32 %%r8, %%r8, 16; mov.b32 %%f0, %%r8;\n"
+        "    cvt.u32.u16 %%r8, %%rs1; shl.b32 %%r8, %%r8, 16; mov.b32 %%f1, %%r8;\n"
+        "    add.u64 %%rd11, %%rd5, %%rd10; ld.global.nc.u16 %%rs2, [%%rd11]; ld.global.nc.u16 %%rs3, [%%rd11 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs2; shl.b32 %%r8, %%r8, 16; mov.b32 %%f2, %%r8;\n"
+        "    cvt.u32.u16 %%r8, %%rs3; shl.b32 %%r8, %%r8, 16; mov.b32 %%f3, %%r8;\n"
+        "    mov.f32 %%f4, 0f00000000; mov.f32 %%f5, 0f00000000;\n" /* dk0, dk1 */
+        "    mov.f32 %%f6, 0f00000000; mov.f32 %%f7, 0f00000000;\n" /* dv0, dv1 */
+        "    mov.u32 %%r9, %%r4;\n" /* q_i = k_j .. S-1 */
+        "L_FDKV_LOOP:\n"
+        "    setp.ge.u32 %%p1, %%r9, %%r0; @%%p1 bra L_FDKV_ST;\n"
+        "    shl.b32 %%r10, %%r9, 6; add.u32 %%r10, %%r10, %%r2;\n"
+        "    mul.wide.u32 %%rd12, %%r10, 2; add.u64 %%rd13, %%rd3, %%rd12;\n"
+        "    ld.global.nc.u16 %%rs0, [%%rd13]; ld.global.nc.u16 %%rs1, [%%rd13 + 64];\n"
+        "    cvt.u32.u16 %%r8, %%rs0; shl.b32 %%r8, %%r8, 16; mov.b32 %%f8, %%r8;\n"  /* q0 */
+        "    cvt.u32.u16 %%r8, %%rs1; shl.b32 %%r8, %%r8, 16; mov.b32 %%f9, %%r8;\n"  /* q1 */
+        "    mul.wide.u32 %%rd12, %%r10, 4; add.u64 %%rd13, %%rd6, %%rd12;\n"
+        "    ld.global.nc.f32 %%f10, [%%rd13]; ld.global.nc.f32 %%f11, [%%rd13 + 128];\n" /* do0, do1 */
+        "    mul.lo.u32 %%r12, %%r9, 3; mul.wide.u32 %%rd14, %%r12, 4; add.u64 %%rd14, %%rd2, %%rd14;\n"
+        "    ld.global.nc.f32 %%f12, [%%rd14]; ld.global.nc.f32 %%f13, [%%rd14 + 4]; ld.global.nc.f32 %%f14, [%%rd14 + 8];\n" /* m, inv_l, D */
+        "    mul.f32 %%f15, %%f8, %%f0; fma.rn.f32 %%f15, %%f9, %%f1, %%f15;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f15, 16, 31, 0xffffffff; add.f32 %%f15, %%f15, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f15, 8,  31, 0xffffffff; add.f32 %%f15, %%f15, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f15, 4,  31, 0xffffffff; add.f32 %%f15, %%f15, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f15, 2,  31, 0xffffffff; add.f32 %%f15, %%f15, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f15, 1,  31, 0xffffffff; add.f32 %%f15, %%f15, %%f16;\n"
+        "    mul.f32 %%f15, %%f15, 0f3E000000; sub.f32 %%f15, %%f15, %%f12;\n"
+        "    mul.f32 %%f15, %%f15, 0f3FB8AA3B; ex2.approx.f32 %%f15, %%f15; mul.f32 %%f15, %%f15, %%f13;\n" /* p_ij */
+        "    mul.f32 %%f17, %%f10, %%f2; fma.rn.f32 %%f17, %%f11, %%f3, %%f17;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f17, 16, 31, 0xffffffff; add.f32 %%f17, %%f17, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f17, 8,  31, 0xffffffff; add.f32 %%f17, %%f17, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f17, 4,  31, 0xffffffff; add.f32 %%f17, %%f17, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f17, 2,  31, 0xffffffff; add.f32 %%f17, %%f17, %%f16;\n"
+        "    shfl.sync.bfly.b32 %%f16, %%f17, 1,  31, 0xffffffff; add.f32 %%f17, %%f17, %%f16;\n"
+        "    sub.f32 %%f18, %%f17, %%f14; mul.f32 %%f18, %%f18, %%f15; mul.f32 %%f18, %%f18, 0f3E000000;\n" /* ds_ij */
+        "    fma.rn.f32 %%f4, %%f18, %%f8, %%f4;  fma.rn.f32 %%f5, %%f18, %%f9, %%f5;\n"
+        "    fma.rn.f32 %%f6, %%f15, %%f10, %%f6; fma.rn.f32 %%f7, %%f15, %%f11, %%f7;\n"
+        "    add.u32 %%r9, %%r9, 1; bra L_FDKV_LOOP;\n"
+        "L_FDKV_ST:\n"
+        "    mul.wide.u32 %%rd10, %%r7, 4;\n"
+        "    add.u64 %%rd11, %%rd0, %%rd10; st.global.f32 [%%rd11], %%f4; st.global.f32 [%%rd11 + 128], %%f5;\n"
+        "    add.u64 %%rd11, %%rd1, %%rd10; st.global.f32 [%%rd11], %%f6; st.global.f32 [%%rd11 + 128], %%f7;\n"
+        "L_FDKV_RET: ret;\n}\n\n"
+
+        /* 18. Fused Q Backward (inverse RoPE + Q-RMSNorm bwd -> dDQKV_Q + dGQnW, hd=64, 1 warp/head) */
+        ".visible .entry lat_q_bwd_f32(\n"
+        "    .param .u64 p_dqkv, .param .u64 p_gqnw, .param .u64 p_dq,\n"
+        "    .param .u64 p_qkv,  .param .u64 p_qnw,  .param .u64 p_cs,\n"
+        "    .param .u32 p_s, .param .u32 p_nh, .param .u32 p_qkv_dim\n"
+        ")\n{\n"
+        "    .reg .b32  %%r<14>;\n"
+        "    .reg .b64  %%rd<12>;\n"
+        "    .reg .f32  %%f<20>;\n"
+        "    ld.param.u64 %%rd0, [p_dqkv]; ld.param.u64 %%rd1, [p_gqnw]; ld.param.u64 %%rd2, [p_dq];\n"
+        "    ld.param.u64 %%rd3, [p_qkv];  ld.param.u64 %%rd4, [p_qnw];  ld.param.u64 %%rd5, [p_cs];\n"
+        "    ld.param.u32 %%r0, [p_s]; ld.param.u32 %%r1, [p_nh]; ld.param.u32 %%r2, [p_qkv_dim];\n"
+        "    mov.u32 %%r3, %%tid.x; mov.u32 %%r4, %%ctaid.x; mov.u32 %%r5, %%ctaid.y;\n"
+        "    div.u32 %%r6, %%r4, %%r0; rem.u32 %%r7, %%r4, %%r0;\n" /* b, s */
+        "    shl.b32 %%r8, %%r7, 5; add.u32 %%r8, %%r8, %%r3;\n"
+        "    mul.wide.u32 %%rd6, %%r8, 4; add.u64 %%rd7, %%rd5, %%rd6; ld.global.nc.f32 %%f14, [%%rd7];\n" /* cos */
+        "    shl.b32 %%r9, %%r0, 5; add.u32 %%r8, %%r8, %%r9;\n"
+        "    mul.wide.u32 %%rd6, %%r8, 4; add.u64 %%rd7, %%rd5, %%rd6; ld.global.nc.f32 %%f15, [%%rd7];\n" /* sin */
+        "    /* Load dQ[b*nh+h, s, lane/lane+32] */\n"
+        "    mad.lo.u32 %%r10, %%r6, %%r1, %%r5; mad.lo.u32 %%r10, %%r10, %%r0, %%r7; shl.b32 %%r10, %%r10, 6; add.u32 %%r10, %%r10, %%r3;\n"
+        "    mul.wide.u32 %%rd6, %%r10, 4; add.u64 %%rd7, %%rd2, %%rd6;\n"
+        "    ld.global.nc.f32 %%f0, [%%rd7]; ld.global.nc.f32 %%f1, [%%rd7 + 128];\n"
+        "    /* Inverse RoPE: dy0 = dq0*c + dq1*s, dy1 = -dq0*s + dq1*c */\n"
+        "    mul.f32 %%f2, %%f0, %%f14; fma.rn.f32 %%f2, %%f1, %%f15, %%f2;\n"
+        "    mul.f32 %%f3, %%f1, %%f14; neg.f32 %%f16, %%f15; fma.rn.f32 %%f3, %%f0, %%f16, %%f3;\n"
+        "    /* Load pre-norm Q from p_qkv[bs, h*64 + lane/lane+32] */\n"
+        "    mul.wide.u32 %%rd8, %%r4, %%r2; shl.b32 %%r11, %%r5, 6; add.u32 %%r11, %%r11, %%r3;\n"
+        "    cvt.u64.u32 %%rd9, %%r11; add.u64 %%rd8, %%rd8, %%rd9; shl.b64 %%rd8, %%rd8, 2;\n"
+        "    add.u64 %%rd9, %%rd3, %%rd8; ld.global.nc.f32 %%f4, [%%rd9]; ld.global.nc.f32 %%f5, [%%rd9 + 128];\n"
+        "    mul.wide.u32 %%rd10, %%r3, 4; add.u64 %%rd11, %%rd4, %%rd10;\n"
+        "    ld.global.nc.f32 %%f6, [%%rd11]; ld.global.nc.f32 %%f7, [%%rd11 + 128];\n" /* w0, w1 */
+        "    /* RMSNorm backward */\n"
+        "    mul.f32 %%f8, %%f4, %%f4; fma.rn.f32 %%f8, %%f5, %%f5, %%f8;\n"
+        "    mul.f32 %%f9, %%f2, %%f6; mul.f32 %%f9, %%f9, %%f4;\n"
+        "    mul.f32 %%f10, %%f3, %%f7; fma.rn.f32 %%f9, %%f10, %%f5, %%f9;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 16, 31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 8,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 4,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 2,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 1,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 16, 31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 8,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 4,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 2,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 1,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    mul.f32 %%f8, %%f8, 0f3C800000; add.f32 %%f8, %%f8, 0f358637BD; rsqrt.approx.f32 %%f12, %%f8;\n" /* rstd */
+        "    mul.f32 %%f13, %%f12, %%f12; mul.f32 %%f13, %%f13, %%f12; mul.f32 %%f13, %%f13, %%f9; mul.f32 %%f13, %%f13, 0f3C800000;\n" /* c_dot */
+        "    mul.f32 %%f17, %%f2, %%f6; mul.f32 %%f17, %%f17, %%f12; neg.f32 %%f16, %%f13; fma.rn.f32 %%f17, %%f16, %%f4, %%f17;\n"
+        "    mul.f32 %%f18, %%f3, %%f7; mul.f32 %%f18, %%f18, %%f12; fma.rn.f32 %%f18, %%f16, %%f5, %%f18;\n"
+        "    add.u64 %%rd9, %%rd0, %%rd8; st.global.f32 [%%rd9], %%f17; st.global.f32 [%%rd9 + 128], %%f18;\n"
+        "    mul.f32 %%f17, %%f2, %%f4; mul.f32 %%f17, %%f17, %%f12; add.u64 %%rd11, %%rd1, %%rd10; atom.global.add.f32 %%f19, [%%rd11], %%f17;\n"
+        "    mul.f32 %%f18, %%f3, %%f5; mul.f32 %%f18, %%f18, %%f12; atom.global.add.f32 %%f19, [%%rd11 + 128], %%f18;\n"
+        "    ret;\n}\n\n"
+
+        /* 19. Fused GQA KV Backward (reduce n_rep heads + inverse RoPE + K-RMSNorm bwd -> dDQKV_KV + dGKnW) */
+        ".visible .entry lat_kv_bwd_f32(\n"
+        "    .param .u64 p_dqkv, .param .u64 p_gknw, .param .u64 p_dk, .param .u64 p_dv,\n"
+        "    .param .u64 p_qkv,  .param .u64 p_knw,  .param .u64 p_cs,\n"
+        "    .param .u32 p_s, .param .u32 p_nh, .param .u32 p_nkv\n"
+        ")\n{\n"
+        "    .reg .pred %%p0;\n"
+        "    .reg .b32  %%r<16>;\n"
+        "    .reg .b64  %%rd<14>;\n"
+        "    .reg .f32  %%f<22>;\n"
+        "    ld.param.u64 %%rd0, [p_dqkv]; ld.param.u64 %%rd1, [p_gknw]; ld.param.u64 %%rd2, [p_dk]; ld.param.u64 %%rd3, [p_dv];\n"
+        "    ld.param.u64 %%rd4, [p_qkv];  ld.param.u64 %%rd5, [p_knw];  ld.param.u64 %%rd6, [p_cs];\n"
+        "    ld.param.u32 %%r0, [p_s]; ld.param.u32 %%r1, [p_nh]; ld.param.u32 %%r2, [p_nkv];\n"
+        "    mov.u32 %%r3, %%tid.x; mov.u32 %%r4, %%ctaid.x; mov.u32 %%r5, %%ctaid.y;\n" /* lane, bs, kvh */
+        "    div.u32 %%r6, %%r4, %%r0; rem.u32 %%r7, %%r4, %%r0;\n" /* b, s */
+        "    div.u32 %%r8, %%r1, %%r2;\n" /* n_rep */
+        "    shl.b32 %%r9, %%r2, 1; add.u32 %%r9, %%r9, %%r1; shl.b32 %%r9, %%r9, 6;\n" /* QKV */
+        "    /* Sum dK and dV across n_rep heads [kvh*n_rep .. (kvh+1)*n_rep - 1] */\n"
+        "    mov.f32 %%f0, 0f00000000; mov.f32 %%f1, 0f00000000;\n" /* dk0, dk1 */
+        "    mov.f32 %%f20, 0f00000000; mov.f32 %%f21, 0f00000000;\n" /* dv0, dv1 */
+        "    mul.lo.u32 %%r10, %%r5, %%r8; mov.u32 %%r11, 0;\n"
+        "L_KVB_SUM:\n"
+        "    setp.ge.u32 %%p0, %%r11, %%r8; @%%p0 bra L_KVB_DONE;\n"
+        "    add.u32 %%r12, %%r10, %%r11;\n" /* h */
+        "    mad.lo.u32 %%r13, %%r6, %%r1, %%r12; mad.lo.u32 %%r13, %%r13, %%r0, %%r7; shl.b32 %%r13, %%r13, 6; add.u32 %%r13, %%r13, %%r3;\n"
+        "    mul.wide.u32 %%rd7, %%r13, 4;\n"
+        "    add.u64 %%rd8, %%rd2, %%rd7; ld.global.nc.f32 %%f2, [%%rd8]; ld.global.nc.f32 %%f3, [%%rd8 + 128];\n"
+        "    add.f32 %%f0, %%f0, %%f2; add.f32 %%f1, %%f1, %%f3;\n"
+        "    add.u64 %%rd8, %%rd3, %%rd7; ld.global.nc.f32 %%f2, [%%rd8]; ld.global.nc.f32 %%f3, [%%rd8 + 128];\n"
+        "    add.f32 %%f20, %%f20, %%f2; add.f32 %%f21, %%f21, %%f3;\n"
+        "    add.u32 %%r11, %%r11, 1; bra L_KVB_SUM;\n"
+        "L_KVB_DONE:\n"
+        "    /* Store dV directly to dDQKV[bs, (nh + nkv + kvh)*64 + lane/lane+32] */\n"
+        "    mul.wide.u32 %%rd9, %%r4, %%r9;\n"
+        "    add.u32 %%r14, %%r1, %%r2; add.u32 %%r14, %%r14, %%r5; shl.b32 %%r14, %%r14, 6; add.u32 %%r14, %%r14, %%r3;\n"
+        "    cvt.u64.u32 %%rd10, %%r14; add.u64 %%rd10, %%rd9, %%rd10; shl.b64 %%rd10, %%rd10, 2; add.u64 %%rd10, %%rd0, %%rd10;\n"
+        "    st.global.f32 [%%rd10], %%f20; st.global.f32 [%%rd10 + 128], %%f21;\n"
+        "    /* Inverse RoPE + K-RMSNorm backward */\n"
+        "    shl.b32 %%r14, %%r7, 5; add.u32 %%r14, %%r14, %%r3;\n"
+        "    mul.wide.u32 %%rd7, %%r14, 4; add.u64 %%rd8, %%rd6, %%rd7; ld.global.nc.f32 %%f14, [%%rd8];\n"
+        "    shl.b32 %%r15, %%r0, 5; add.u32 %%r14, %%r14, %%r15;\n"
+        "    mul.wide.u32 %%rd7, %%r14, 4; add.u64 %%rd8, %%rd6, %%rd7; ld.global.nc.f32 %%f15, [%%rd8];\n"
+        "    mul.f32 %%f2, %%f0, %%f14; fma.rn.f32 %%f2, %%f1, %%f15, %%f2;\n"
+        "    mul.f32 %%f3, %%f1, %%f14; neg.f32 %%f16, %%f15; fma.rn.f32 %%f3, %%f0, %%f16, %%f3;\n"
+        "    add.u32 %%r14, %%r1, %%r5; shl.b32 %%r14, %%r14, 6; add.u32 %%r14, %%r14, %%r3;\n"
+        "    cvt.u64.u32 %%rd10, %%r14; add.u64 %%rd10, %%rd9, %%rd10; shl.b64 %%rd10, %%rd10, 2;\n"
+        "    add.u64 %%rd11, %%rd4, %%rd10; ld.global.nc.f32 %%f4, [%%rd11]; ld.global.nc.f32 %%f5, [%%rd11 + 128];\n"
+        "    mul.wide.u32 %%rd12, %%r3, 4; add.u64 %%rd13, %%rd5, %%rd12;\n"
+        "    ld.global.nc.f32 %%f6, [%%rd13]; ld.global.nc.f32 %%f7, [%%rd13 + 128];\n"
+        "    mul.f32 %%f8, %%f4, %%f4; fma.rn.f32 %%f8, %%f5, %%f5, %%f8;\n"
+        "    mul.f32 %%f9, %%f2, %%f6; mul.f32 %%f9, %%f9, %%f4;\n"
+        "    mul.f32 %%f10, %%f3, %%f7; fma.rn.f32 %%f9, %%f10, %%f5, %%f9;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 16, 31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 8,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 4,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 2,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f8, 1,  31, 0xffffffff; add.f32 %%f8, %%f8, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 16, 31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 8,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 4,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 2,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    shfl.sync.bfly.b32 %%f11, %%f9, 1,  31, 0xffffffff; add.f32 %%f9, %%f9, %%f11;\n"
+        "    mul.f32 %%f8, %%f8, 0f3C800000; add.f32 %%f8, %%f8, 0f358637BD; rsqrt.approx.f32 %%f12, %%f8;\n"
+        "    mul.f32 %%f13, %%f12, %%f12; mul.f32 %%f13, %%f13, %%f12; mul.f32 %%f13, %%f13, %%f9; mul.f32 %%f13, %%f13, 0f3C800000;\n"
+        "    mul.f32 %%f17, %%f2, %%f6; mul.f32 %%f17, %%f17, %%f12; neg.f32 %%f16, %%f13; fma.rn.f32 %%f17, %%f16, %%f4, %%f17;\n"
+        "    mul.f32 %%f18, %%f3, %%f7; mul.f32 %%f18, %%f18, %%f12; fma.rn.f32 %%f18, %%f16, %%f5, %%f18;\n"
+        "    add.u64 %%rd11, %%rd0, %%rd10; st.global.f32 [%%rd11], %%f17; st.global.f32 [%%rd11 + 128], %%f18;\n"
+        "    mul.f32 %%f17, %%f2, %%f4; mul.f32 %%f17, %%f17, %%f12; add.u64 %%rd13, %%rd1, %%rd12; atom.global.add.f32 %%f19, [%%rd13], %%f17;\n"
+        "    mul.f32 %%f18, %%f3, %%f5; mul.f32 %%f18, %%f18, %%f12; atom.global.add.f32 %%f19, [%%rd13 + 128], %%f18;\n"
+        "    ret;\n}\n"
     );
     fclose(f);
     return true;
@@ -4474,6 +5329,8 @@ static const SpvOpInfo SPV_OP_TABLE[] = {
     { SPV_OP_TYPE_INT,          "OpTypeInt",              false, true,  "ll",   SPV_SEC_GLOBAL },
     { SPV_OP_TYPE_FLOAT,        "OpTypeFloat",            false, true,  "l",    SPV_SEC_GLOBAL },
     { SPV_OP_TYPE_VECTOR,       "OpTypeVector",           false, true,  "il",   SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_IMAGE,        "OpTypeImage",            false, true,  "illllll", SPV_SEC_GLOBAL },
+    { SPV_OP_TYPE_SAMPLED_IMAGE,"OpTypeSampledImage",     false, true,  "i",    SPV_SEC_GLOBAL },
     { SPV_OP_TYPE_RUNTIME_ARR,  "OpTypeRuntimeArray",     false, true,  "i",    SPV_SEC_GLOBAL },
     { SPV_OP_TYPE_STRUCT,       "OpTypeStruct",           false, true,  "i*",   SPV_SEC_GLOBAL },
     { SPV_OP_TYPE_POINTER,      "OpTypePointer",          false, true,  "li",   SPV_SEC_GLOBAL },
@@ -4488,6 +5345,10 @@ static const SpvOpInfo SPV_OP_TABLE[] = {
     { SPV_OP_ACCESS_CHAIN,      "OpAccessChain",          true,  true,  "ii*",  SPV_SEC_FUNCTION },
     { SPV_OP_COMPOSITE_CONSTR,  "OpCompositeConstruct",   true,  true,  "i*",   SPV_SEC_FUNCTION },
     { SPV_OP_COMPOSITE_EXTRACT, "OpCompositeExtract",     true,  true,  "il*",  SPV_SEC_FUNCTION },
+    { SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD,      "OpImageSampleImplicitLod",     true, true, "iil*",   SPV_SEC_FUNCTION },
+    { SPV_OP_IMAGE_SAMPLE_EXPLICIT_LOD,      "OpImageSampleExplicitLod",     true, true, "iili*",  SPV_SEC_FUNCTION },
+    { SPV_OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, "OpImageSampleDrefImplicitLod", true, true, "iiil*",  SPV_SEC_FUNCTION },
+    { SPV_OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, "OpImageSampleDrefExplicitLod", true, true, "iiili*", SPV_SEC_FUNCTION },
     { SPV_OP_EXT_INST,          "OpExtInst",              true,  true,  "ili*", SPV_SEC_FUNCTION },
     { SPV_OP_CONVERT_F_TO_U,    "OpConvertFToU",          true,  true,  "i",    SPV_SEC_FUNCTION },
     { SPV_OP_CONVERT_F_TO_S,    "OpConvertFToS",          true,  true,  "i",    SPV_SEC_FUNCTION },
@@ -4514,6 +5375,7 @@ static const SpvOpInfo SPV_OP_TABLE[] = {
     { SPV_OP_SELECTION_MERGE,   "OpSelectionMerge",       false, false, "il",   SPV_SEC_FUNCTION },
     { SPV_OP_BRANCH,            "OpBranch",               false, false, "i",    SPV_SEC_FUNCTION },
     { SPV_OP_BRANCH_COND,       "OpBranchConditional",    false, false, "iiil*", SPV_SEC_FUNCTION },
+    { SPV_OP_KILL,              "OpKill",                 false, false, "",     SPV_SEC_FUNCTION },
     { SPV_OP_RETURN,            "OpReturn",               false, false, "",     SPV_SEC_FUNCTION },
 };
 

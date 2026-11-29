@@ -698,6 +698,11 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
         emit_where_pred(o, n->items[1]);
         return;
     }
+    if (strcmp(op, "discard") == 0 && n->count == 2) {
+        fprintf(o->out, "discard ");
+        emit_where_pred(o, n->items[1]);
+        return;
+    }
     if (strcmp(op, "emit") == 0 && n->count == 3) {
         fprintf(o->out, "emit %s = ", lats_atom(o, n->items[1]));
         emit_expr(o, n->items[2]);
@@ -726,7 +731,19 @@ static void emit_params(LatsOut *o, const SxNode *plist) {
         if (i > 0) fprintf(o->out, ",");
         if (pm->line > o->line) lats_at(o, pm->line);
         else if (i > 0) fputc(' ', o->out);
-        if (pm->kind == SX_LIST && pm->count == 3) {
+        if (pm->kind == SX_LIST && pm->count == 4 &&
+            pm->items[3]->kind == SX_LIST && pm->items[3]->count == 3 &&
+            sx_is_atom(pm->items[3]->items[0], "binding")) {
+            fprintf(o->out, "%s: %s %s @binding(%s, %s)", lats_atom(o, pm->items[0]),
+                    lats_atom(o, pm->items[1]), lats_atom(o, pm->items[2]),
+                    lats_atom(o, pm->items[3]->items[1]), lats_atom(o, pm->items[3]->items[2]));
+        } else if (pm->kind == SX_LIST && pm->count == 3 &&
+                   pm->items[2]->kind == SX_LIST && pm->items[2]->count == 3 &&
+                   sx_is_atom(pm->items[2]->items[0], "binding")) {
+            fprintf(o->out, "%s: %s @binding(%s, %s)", lats_atom(o, pm->items[0]),
+                    lats_atom(o, pm->items[1]),
+                    lats_atom(o, pm->items[2]->items[1]), lats_atom(o, pm->items[2]->items[2]));
+        } else if (pm->kind == SX_LIST && pm->count == 3) {
             fprintf(o->out, "%s: %s %s", lats_atom(o, pm->items[0]), lats_atom(o, pm->items[1]),
                     lats_atom(o, pm->items[2]));
         } else if (pm->kind == SX_LIST && pm->count == 2) {

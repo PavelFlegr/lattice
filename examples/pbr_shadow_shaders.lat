@@ -1,0 +1,118 @@
+// Phase 4 Next-Gen PBR, PCF Shadow Map & Alpha-Cutout Sprite Shaders
+// Compiled natively to Vulkan SPIR-V 1.0 with zero glslc / shaderc.
+
+// 40 x f32 = 160 bytes (> 128 B push-constant limit) -> bound as UBO
+table FrameUBO {
+    // 4x4 MVP matrix (offsets 0..60)
+    m00: f32, m01: f32, m02: f32, m03: f32,
+    m10: f32, m11: f32, m12: f32, m13: f32,
+    m20: f32, m21: f32, m22: f32, m23: f32,
+    m30: f32, m31: f32, m32: f32, m33: f32,
+    // 4x4 Light View-Proj matrix (offsets 64..124)
+    l00: f32, l01: f32, l02: f32, l03: f32,
+    l10: f32, l11: f32, l12: f32, l13: f32,
+    l20: f32, l21: f32, l22: f32, l23: f32,
+    l30: f32, l31: f32, l32: f32, l33: f32,
+    // Light & material params (offsets 128..156)
+    ldir_x: f32, ldir_y: f32, ldir_z: f32, shadow_bias: f32,
+    sun_r: f32,  sun_g: f32,  sun_b: f32,  alpha_cutoff: f32
+}
+
+table VertexIn {
+    px: f32, py: f32, pz: f32,
+    nx: f32, ny: f32, nz: f32,
+    u: f32,  v: f32
+}
+
+table VertexOut {
+    cx: f32, cy: f32, cz: f32, cw: f32,
+    u: f32,  v: f32,
+    su: f32, sv: f32, sz: f32,
+    ndotl: f32
+}
+
+table FragIn {
+    u: f32,  v: f32,
+    su: f32, sv: f32, sz: f32,
+    ndotl: f32
+}
+
+table FragOut {
+    r: f32, g: f32, b: f32, a: f32
+}
+
+// 1. Vertex shader using 160-byte UBO (MVP + LightViewProj + light dir)
+kernel pbr_vert(
+    vi: table VertexIn,
+    vo: table VertexOut,
+    u: ubo FrameUBO @binding(0, 0)
+) {
+    let x = vi.px
+    let y = vi.py
+    let z = vi.pz
+    vo.cx = u.m00 * x + u.m01 * y + u.m02 * z + u.m03
+    vo.cy = u.m10 * x + u.m11 * y + u.m12 * z + u.m13
+    vo.cz = u.m20 * x + u.m21 * y + u.m22 * z + u.m23
+    vo.cw = u.m30 * x + u.m31 * y + u.m32 * z + u.m33
+
+    vo.u = vi.u
+    vo.v = vi.v
+
+    let lw = u.l30 * x + u.l31 * y + u.l32 * z + u.l33
+    let inv_lw = 1.0 / lw
+    vo.su = (u.l00 * x + u.l01 * y + u.l02 * z + u.l03) * inv_lw * 0.5 + 0.5
+    vo.sv = (u.l10 * x + u.l11 * y + u.l12 * z + u.l13) * inv_lw * 0.5 + 0.5
+    vo.sz = (u.l20 * x + u.l21 * y + u.l22 * z + u.l23) * inv_lw - u.shadow_bias
+
+    vo.ndotl = max(vi.nx * u.ldir_x + vi.ny * u.ldir_y + vi.nz * u.ldir_z, 0.0)
+}
+
+// 2. Fragment shader: UBO + sampler2D albedo + sampler2DShadow PCF + alpha-cutout discard
+kernel pbr_frag(
+    fi: table FragIn,
+    fo: table FragOut,
+    u: ubo FrameUBO @binding(0, 0),
+    albedo: sampler2D @binding(0, 1),
+    shadow_map: sampler2DShadow @binding(0, 2)
+) {
+    let ar = sample(albedo, fi.u, fi.v).r
+    let ag = sample(albedo, fi.u, fi.v).g
+    let ab = sample(albedo, fi.u, fi.v).b
+    let aa = sample(albedo, fi.u, fi.v).a
+
+    discard aa < u.alpha_cutoff
+
+    let vis = sample_shadow(shadow_map, fi.su, fi.sv, fi.sz)
+    let lit = 0.15 + 0.85 * fi.ndotl * vis
+    fo.r = ar * lit * u.sun_r
+    fo.g = ag * lit * u.sun_g
+    fo.b = ab * lit * u.sun_b
+    fo.a = aa
+}
+
+// 3. Alpha-cutout sprite shadow-pass fragment shader (omens_sprite_shadow.frag equivalent)
+kernel sprite_shadow_frag(
+    fi: table FragIn,
+    fo: table FragOut,
+    atlas: sampler2D,
+    cutoff: f32
+) {
+    let alpha = sample_a(atlas, fi.u, fi.v)
+    discard alpha < cutoff
+    fo.r = 1.0
+    fo.g = 1.0
+    fo.b = 1.0
+    fo.a = alpha
+}
+
+plan pbr_vert_spv for pbr_vert {
+    target = spirv_vertex
+}
+
+plan pbr_frag_spv for pbr_frag {
+    target = spirv_fragment
+}
+
+plan sprite_shadow_spv for sprite_shadow_frag {
+    target = spirv_fragment
+}

@@ -140,7 +140,18 @@ static void eval_reference_with_magnitude(const LatModule *mod, int kernel_idx,
                 case LAT_OP_FMA:         vals[i] = fmaf(vals[in->arg0], vals[in->arg1], vals[in->arg2]); break;
                 case LAT_OP_ROUND_SAT:   vals[i] = round_saturate_to_field_type(vals[in->arg0], (LatScalarType)in->arg1); break;
                 case LAT_OP_STORE_FIELD:
-                case LAT_OP_EMIT_REDUCE: break;
+                case LAT_OP_EMIT_REDUCE:
+                case LAT_OP_LOAD_UBO:
+                case LAT_OP_LOAD_PUSH_CONST:
+                case LAT_OP_SAMPLE2D_CH:
+                case LAT_OP_SAMPLE2D_SHAD:
+                case LAT_OP_DISCARD:
+                case LAT_OP_SIN:
+                case LAT_OP_COS:
+                case LAT_OP_FLOOR:
+                case LAT_OP_FRACT:
+                case LAT_OP_EXP:
+                case LAT_OP_POW: break;
             }
         }
         bool active = (k->where_inst >= 0) ? masks[k->where_inst] : true;
@@ -220,7 +231,7 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
     if (nthreads > 64) nthreads = 64;
     pthread_t tids[64];
     WorkerArgs wargs[64];
-    float *sliced_streams[64][LAT_MAX_PARAMS * LAT_MAX_FIELDS];
+    float *sliced_streams[64][LAT_MAX_PARAMS * LAT_MAX_TABLE_FIELDS];
 
     /* Align chunk boundaries to 8 elements so AVX2 slices stay aligned */
     int64_t chunk = ((count + nthreads - 1) / nthreads + 7) & ~(int64_t)7;
@@ -332,7 +343,7 @@ static void eval_pipeline_sequential(const LatModule *mod, int kernel_idx, float
     for (int st = 0; st < pk->stage_count; st++) {
         const LatPipelineStage *stage = &pk->stages[st];
         const LatKernel *sk = &mod->kernels[stage->kernel_idx];
-        float *stage_cols[LAT_MAX_PARAMS * LAT_MAX_FIELDS];
+        float *stage_cols[LAT_MAX_PARAMS * LAT_MAX_TABLE_FIELDS];
         float stage_scalars[LAT_MAX_PARAMS];
         float stage_red[LAT_MAX_REDUCTIONS];
         int nstage_cols = 0;
