@@ -166,6 +166,8 @@ typedef struct {
     URetWidth ret_width;
     bool declared;   /* an `extern fn` declaration has been seen */
     bool called;     /* a call was emitted (possibly before any declaration) */
+    int safe_call_line; /* > 0: first call from a @safe fn (checked if this turns out to be a plan) */
+    int safe_call_file; /* index into imported[] of that call */
     bool can_inline;
     size_t inline_off;
     size_t inline_len;
@@ -184,6 +186,9 @@ typedef struct {
     int param_count;
     bool is_gpu; /* declared `@gpu fn`: a kernel for gpu_launch, not callable from host code */
     UValKind param_kinds[16]; /* VK_F32 / VK_F64 for float-annotated params, else VK_RAW */
+    /* Type name of a struct-annotated param, else "". A name, not an index: functions are
+     * collected before any struct is parsed. @safe call sites check these arguments. */
+    char param_struct[16][64];
 } UUserFn;
 
 /* What the current function body says about one variable: a parameter or one `let`
@@ -503,6 +508,15 @@ static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
     return idx;
 }
 
+/* Remember the first call to funcs[fidx] from a @safe fn: plans are only known after every
+ * function is compiled, and @safe code may not call those that take buffers */
+static void note_call_from_safe_fn(UComp *c, int fidx) {
+    UFuncSig *sig = &c->func_sigs[fidx];
+    if (sig->safe_call_line > 0) return;
+    sig->safe_call_line = c->line;
+    sig->safe_call_file = c->cur_file_index;
+}
+
 /* Does the program define a function (not just call or declare one) named `name`? */
 static bool defines_function(const UComp *c, const char *name) {
     for (int i = 0; i < c->func_count; i++) {
@@ -782,6 +796,19 @@ static void require_safe_struct_value(UComp *c, int sidx, const char *var) {
     u_errf(c, "@safe fn cannot make '%s' a '%s' pointer from an arbitrary value "
               "(assign a '%s' variable or a large enough buffer, or mark the function @trusted)",
            var, c->structs[sidx].name, c->structs[sidx].name);
+}
+
+/* @safe: a struct-typed parameter is dereferenced by the callee, so its argument must be
+ * something `let p: S = ...` would accept (see require_safe_struct_value) */
+static void require_safe_struct_argument(UComp *c, const UUserFn *callee, int index) {
+    if (!c->fn_is_safe || index >= 16 || !callee->param_struct[index][0]) return;
+    const char *type_name = callee->param_struct[index];
+    /* A struct defined after this call cannot be the type of any variable here yet */
+    int sidx = find_struct(c, type_name);
+    if (sidx >= 0 && at_lone_struct_var(c, sidx)) return;
+    u_errf(c, "@safe fn cannot pass an arbitrary value as '%s' argument %d of '%s' "
+              "(pass a '%s' variable or a large enough buffer, or mark the function @trusted)",
+           type_name, index + 1, callee->name, type_name);
 }
 
 /* @safe: indexing needs a known length to bounds-check against */
@@ -2384,6 +2411,7 @@ static void parse_expr_as_kind(UComp *c, UValKind wanted) {
 static void parse_call_argument(UComp *c, const UFuncSig *sig, const UUserFn *user_fn, int index,
                                 uint32_t *double_mask) {
     if (user_fn) {
+        require_safe_struct_argument(c, user_fn, index);
         parse_expr_as_kind(c, index < 16 ? user_fn->param_kinds[index] : VK_RAW);
         return;
     }
@@ -3074,6 +3102,7 @@ static void parse_primary_operand(UComp *c) {
             /* Copy: argument expressions may add funcs and realloc func_sigs. The index is
              * taken first because adding this one can realloc it too. */
             int callee_idx = find_or_add_func(c, name, true);
+            if (c->fn_is_safe) note_call_from_safe_fn(c, callee_idx);
             const UFuncSig callee_sig = c->func_sigs[callee_idx];
             uint32_t double_mask = 0;
             while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !c->err) {
@@ -4304,6 +4333,21 @@ static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int6
     return idx;
 }
 
+/* IR subset of at_lone_struct_var: is the expression at cur just a local of struct type
+ * `struct_name` (not an array of them)? */
+static bool p0b_at_lone_struct_loc(P0Build *b, const char *struct_name) {
+    UComp *c = b->c;
+    int sidx = find_struct(c, struct_name);
+    if (sidx < 0 || c->cur.kind != UTOK_IDENT) return false;
+    int lidx = p0b_find_loc(b, c->cur.text);
+    if (lidx < 0 || b->locs[lidx].struct_idx != sidx || b->locs[lidx].arr_len > 0) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    next_tok(c);
+    bool lone = !token_continues_operand(c->cur.kind);
+    c->pos = sp; c->line = sl; c->cur = st;
+    return lone;
+}
+
 static P0Inst p0_mk(P0Op op, int32_t dst, int32_t s0, int32_t s1, int64_t imm, int32_t aux) {
     P0Inst in;
     memset(&in, 0, sizeof(in));
@@ -4869,6 +4913,7 @@ static int32_t p0b_primary(P0Build *b) {
                 /* Direct function call (up to 8 i64 args) */
                 int fidx = find_or_add_func(c, name, true);
                 c->func_sigs[fidx].called = true;
+                if (b->fn->is_safe) note_call_from_safe_fn(c, fidx);
                 /* Copy: argument expressions may add funcs and realloc func_sigs */
                 const UFuncSig sig_copy = c->func_sigs[fidx];
                 const UFuncSig *sig = &sig_copy;
@@ -4881,6 +4926,11 @@ static int32_t p0b_primary(P0Build *b) {
                     if (sig->is_variadic && na >= sig->param_count) {
                         UValKind kind = peek_expr_kind(c);
                         if (kind == VK_F32 || kind == VK_F64) { b->abort = true; b->depth--; return -1; }
+                    }
+                    /* @safe struct arguments: the direct path accepts more forms and reports errors */
+                    if (b->fn->is_safe && user_fn && na < 16 && user_fn->param_struct[na][0] &&
+                        !p0b_at_lone_struct_loc(b, user_fn->param_struct[na])) {
+                        b->abort = true; b->depth--; return -1;
                     }
                     UValKind wanted = (user_fn && na < 16) ? user_fn->param_kinds[na] : VK_RAW;
                     call.call_args[na++] = p0b_expr_as_kind(b, wanted);
@@ -6256,7 +6306,11 @@ static bool collect_user_fns(UComp *c, const char *path) {
                 UValKind kind = VK_RAW;
                 if (c->cur.kind == UTOK_COLON) {
                     next_tok(c);
-                    if (scalar_annotation_kind(c->cur.text, &kind) && !is_float_kind(kind)) kind = VK_RAW;
+                    if (scalar_annotation_kind(c->cur.text, &kind)) {
+                        if (!is_float_kind(kind)) kind = VK_RAW;
+                    } else if (fn->param_count < 16) {
+                        copy_str64(fn->param_struct[fn->param_count], c->cur.text);
+                    }
                     next_tok(c);
                 }
                 if (fn->param_count < 16) fn->param_kinds[fn->param_count] = kind;
@@ -6518,6 +6572,22 @@ static void emit_lea_rdi_func(UComp *c, int fidx) {
     emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D);
     add_reloc(c, c->text_len, fidx, R_X86_64_PC32, -4);
     emit_u32(c, 0);
+}
+
+/* A plan's table (and reduce) arguments are raw buffer pointers plus a count the compiler
+ * cannot check against them, so @safe fns may only call plans whose kernel takes scalars */
+static bool check_safe_plan_calls(const UComp *c, const LatPlan *pl, const LatKernel *k) {
+    int fidx = -1;
+    for (int i = 0; i < c->func_count && fidx < 0; i++) {
+        if (strcmp(c->funcs[i].name, pl->name) == 0) fidx = i;
+    }
+    if (fidx < 0 || c->func_sigs[fidx].safe_call_line <= 0) return true;
+    if (k->param_count == k->scalar_param_count) return true;
+    const UFuncSig *sig = &c->func_sigs[fidx];
+    fprintf(stderr, "%s:%d: error: @safe fn cannot call plan '%s': its buffer arguments are raw "
+            "pointers (call it from a @trusted fn)\n",
+            c->imported[sig->safe_call_file], sig->safe_call_line, pl->name);
+    return false;
 }
 
 /* Append a compiled CPU plan to .text, relocating its return-thunk jumps */
@@ -7293,6 +7363,10 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
             const LatKernel *k = &mod->kernels[pl->kernel_idx];
             if (defines_function(c, pl->name)) {
                 fprintf(stderr, "error: plan '%s' has the same name as a function\n", pl->name);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+                return false;
+            }
+            if (!check_safe_plan_calls(c, pl, k)) {
                 free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
             }

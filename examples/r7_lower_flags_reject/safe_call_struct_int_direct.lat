@@ -1,0 +1,6 @@
+# expect-error: @safe fn cannot pass an arbitrary value as 'P' argument 2 of 'f'
+# flags: --sanitize
+struct P { a: i64 }
+fn f(n, p: P) { p->a = n  return 0 }
+@safe fn g(addr) { return f(1, addr) }
+fn main() { return g(5) }
