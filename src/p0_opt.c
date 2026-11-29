@@ -279,6 +279,33 @@ static void remap_inst_vregs(P0Inst *in, int32_t vbase, int32_t lbase) {
     }
 }
 
+static bool p0_func_has_loop(const P0Func *fn) {
+    if (!fn || fn->label_count <= 0) return false;
+    int *lbl_pos = p0_label_positions(fn);
+    bool has_loop = false;
+    for (int i = 0; i < fn->inst_count; i++) {
+        if (fn->insts[i].dead) continue;
+        int32_t lbl = p0_branch_label(&fn->insts[i]);
+        if (lbl >= 0 && lbl < fn->label_count && lbl_pos[lbl] >= 0 && lbl_pos[lbl] < i) {
+            has_loop = true;
+            break;
+        }
+    }
+    free(lbl_pos);
+    return has_loop;
+}
+
+static int p0_count_call_sites(const P0Module *mod, int fidx) {
+    int cnt = 0;
+    for (int f = 0; f < mod->func_count; f++) {
+        const P0Func *fn = mod->funcs[f];
+        for (int i = 0; i < fn->inst_count; i++) {
+            if (!fn->insts[i].dead && fn->insts[i].op == P0_CALL && fn->insts[i].aux == fidx) cnt++;
+        }
+    }
+    return cnt;
+}
+
 void p0_inline_calls(P0Module *mod, P0Func *fn) {
     for (int round = 0; round < 3; round++) {
         bool changed = false;
@@ -307,9 +334,21 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                     for (int k = 0; k < cal->inst_count; k++)
                         if (!cal->insts[k].dead) cal_live++;
                 }
-                if (cal && cal != fn && cal_live <= 160 && cal->stack_buf_bytes == 0 &&
+                int sites = cal ? p0_count_call_sites(mod, cal->fidx) : 0;
+                bool cal_loop = cal ? p0_func_has_loop(cal) : false;
+                /* Avoid bloating cold loop helpers called at many sites (e.g. varint slow paths),
+                 * while allowing larger single/dual-site callees to inline cleanly. */
+                int max_live = (cal_loop && sites >= 3) ? 30 : (sites <= 2 ? 750 : 160);
+                if (cal && cal != fn && cal_live <= max_live &&
+                    fn->stack_buf_bytes + cal->stack_buf_bytes <= 2048 &&
                     (int)in.imm == cal->param_count && in.imm <= 8 &&
-                    out_cnt + cal_live < 4096 && labels_fit) {
+                    out_cnt + cal_live < 8192 && labels_fit) {
+                    int32_t frame_base = 0;
+                    if (cal->stack_buf_bytes > 0) {
+                        fn->stack_buf_bytes = (fn->stack_buf_bytes + 7) & ~7;
+                        frame_base = fn->stack_buf_bytes;
+                        fn->stack_buf_bytes += cal->stack_buf_bytes;
+                    }
                     int32_t vbase = fn->vreg_count;
                     for (int v = 0; v < cal->vreg_count; v++) {
                         p0_new_vreg(fn, cal->vreg_is_local[v]);
@@ -323,6 +362,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                         P0Inst ci = cal->insts[j];
                         if (ci.dead) continue;
                         remap_inst_vregs(&ci, vbase, lbase);
+                        if (ci.op == P0_LEA_FRAME && frame_base > 0) ci.imm += frame_base;
                         if (ci.op == P0_PARAM) {
                             int p = (int)ci.imm;
                             P0Inst mv = {0};
@@ -608,6 +648,50 @@ static bool p0_pass_constfold(P0Func *fn) {
                 in->op = P0_CONST; in->src0 = -1; in->src1 = -1; in->imm = res;
                 changed = true;
             }
+        }
+
+        /* Simplify (v >>> k) == 0 / != 0 (1 <= k <= 30) -> unsigned v <= (1<<k)-1 / > (1<<k)-1 */
+        if ((in->op == P0_CMP_IMM || in->op == P0_CBR_CMP_IMM) && in->imm == 0 &&
+            in->src0 >= 0 && def_idx[in->src0] >= 0) {
+            P0CmpOp cc = (in->op == P0_CMP_IMM) ? (P0CmpOp)in->aux : p0_cbr_cc(in->aux);
+            if (cc == P0_CC_EQ || cc == P0_CC_NE) {
+                int spos = def_idx[in->src0];
+                const P0Inst *si = &fn->insts[spos];
+                if (si->op == P0_LSHR_IMM && si->src0 >= 0 && si->imm >= 1 && si->imm <= 30 &&
+                    (!fn->vreg_is_local[si->src0] || def_idx[si->src0] < spos)) {
+                    P0CmpOp ncc = (cc == P0_CC_EQ) ? P0_CC_ULE : P0_CC_UGT;
+                    in->src0 = si->src0;
+                    in->imm = (1LL << si->imm) - 1;
+                    if (in->op == P0_CMP_IMM) in->aux = (int32_t)ncc;
+                    else in->aux = p0_cbr_aux(ncc, p0_cbr_label(in->aux));
+                    changed = true;
+                }
+            }
+        }
+
+        /* Fold constant conditional branches into unconditional P0_BR or dead */
+        if (k0 && (in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO)) {
+            bool taken = (in->op == P0_CBR_ZERO) ? (v0 == 0) : (v0 != 0);
+            if (taken) { in->op = P0_BR; in->src0 = -1; }
+            else       { in->dead = true; }
+            changed = true;
+            continue;
+        } else if (k0 && k1 && in->op == P0_CBR_CMP) {
+            if (eval_cmp(p0_cbr_cc(in->aux), v0, v1)) {
+                in->op = P0_BR; in->src0 = -1; in->src1 = -1; in->aux = p0_cbr_label(in->aux);
+            } else {
+                in->dead = true;
+            }
+            changed = true;
+            continue;
+        } else if (k0 && in->op == P0_CBR_CMP_IMM) {
+            if (eval_cmp(p0_cbr_cc(in->aux), v0, in->imm)) {
+                in->op = P0_BR; in->src0 = -1; in->imm = 0; in->aux = p0_cbr_label(in->aux);
+            } else {
+                in->dead = true;
+            }
+            changed = true;
+            continue;
         }
 
         /* Algebraic simplifications & immediate folding */
@@ -3977,13 +4061,16 @@ static bool p0_pass_bb_cse(P0Func *fn) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
 
-        /* Basic-block boundary resets tables */
-        if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO ||
-            in->op == P0_CBR_NONZERO || in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM ||
-            in->op == P0_CBR_F32 || in->op == P0_CALL || in->op == P0_RET) {
+        /* Control-flow merge/call resets tables; conditional branches preserve dominator CSE into fallthrough */
+        if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CALL || in->op == P0_RET) {
             ntbl = 0;
             nst = 0;
             nbchk = 0;
+            continue;
+        }
+        if (in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
+            in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32) {
+            for (int s = 0; s < nst; s++) st_tbl[s].can_dse = false;
             continue;
         }
 
@@ -4259,6 +4346,51 @@ static bool p0_pass_thread_jumps(P0Func *fn) {
                         fn->insts[i1].dead = true;
                         if (lbl_refs[l_end] == 0) fn->insts[i2].dead = true;
                         changed = true;
+                    }
+                }
+            }
+        }
+        /* Pattern 2: LABEL L_ret; CBR_ZERO/NONZERO ret, L_skip; BR L_fall (uses[ret] == 1)
+         * Tail-duplicate into predecessors ending with `ret = CMP/CMP_IMM/CONST; BR L_ret`! */
+        if (in->op == P0_LABEL && in->aux >= 0 && in->aux < nl) {
+            int32_t l_ret = in->aux;
+            int i1 = p0_next_live(fn, i);
+            int i2 = (i1 >= 0) ? p0_next_live(fn, i1) : -1;
+            if (i1 >= 0 && i2 >= 0 &&
+                (fn->insts[i1].op == P0_CBR_ZERO || fn->insts[i1].op == P0_CBR_NONZERO) &&
+                fn->insts[i1].src0 >= 0 && fn->insts[i1].src0 < nv && uses[fn->insts[i1].src0] == 1 &&
+                fn->insts[i2].op == P0_BR && fn->insts[i2].aux >= 0 && fn->insts[i2].aux < nl) {
+                int32_t ret_v = fn->insts[i1].src0;
+                int32_t l_skip = fn->insts[i1].aux;
+                int32_t l_fall = fn->insts[i2].aux;
+                bool is_z = (fn->insts[i1].op == P0_CBR_ZERO);
+                if (l_skip >= 0 && l_skip < nl && p0_cbr_label_fits(l_skip)) {
+                    int prev_k = -1;
+                    for (int k = 0; k < fn->inst_count; k++) {
+                        if (fn->insts[k].dead) continue;
+                        if (fn->insts[k].op == P0_BR && fn->insts[k].aux == l_ret && prev_k >= 0) {
+                            P0Inst *pk = &fn->insts[prev_k];
+                            if (pk->dst == ret_v && (pk->op == P0_CMP || pk->op == P0_CMP_IMM)) {
+                                P0CmpOp cc = (P0CmpOp)pk->aux;
+                                if (is_z) cc = p0_invert_cc(cc);
+                                pk->op = (pk->op == P0_CMP) ? P0_CBR_CMP : P0_CBR_CMP_IMM;
+                                pk->dst = -1;
+                                pk->aux = p0_cbr_aux(cc, l_skip);
+                                fn->insts[k].aux = l_fall;
+                                lbl_refs[l_ret]--;
+                                lbl_refs[l_skip]++;
+                                lbl_refs[l_fall]++;
+                                changed = true;
+                            } else if (pk->dst == ret_v && pk->op == P0_CONST) {
+                                bool takes = is_z ? (pk->imm == 0) : (pk->imm != 0);
+                                pk->dead = true;
+                                fn->insts[k].aux = takes ? l_skip : l_fall;
+                                lbl_refs[l_ret]--;
+                                lbl_refs[takes ? l_skip : l_fall]++;
+                                changed = true;
+                            }
+                        }
+                        if (!fn->insts[k].dead) prev_k = k;
                     }
                 }
             }
@@ -4771,6 +4903,39 @@ static bool p0_pass_le_idioms(P0Func *fn) {
  * ============================================================================ */
 
 static void p0_pass_dce(P0Func *fn) {
+    /* 0. Eliminate unreachable basic blocks (e.g. dead branches after constant branch folding) */
+    if (fn->inst_count > 0) {
+        int nl = fn->label_count;
+        int *lbl_pos = p0_label_positions(fn);
+        bool *reach = (bool *)calloc((size_t)fn->inst_count, sizeof(bool));
+        int *q = (int *)malloc((size_t)fn->inst_count * sizeof(int));
+        int qh = 0, qt = 0;
+        int first = 0;
+        while (first < fn->inst_count && fn->insts[first].dead) first++;
+        if (first < fn->inst_count) { reach[first] = true; q[qt++] = first; }
+        while (qh < qt) {
+            int pos = q[qh++];
+            for (int i = pos; i < fn->inst_count; i++) {
+                const P0Inst *in = &fn->insts[i];
+                if (in->dead) continue;
+                if (i != pos && reach[i]) break;
+                reach[i] = true;
+                int32_t bl = p0_branch_label(in);
+                if (bl >= 0 && bl < nl && lbl_pos[bl] >= 0 && !reach[lbl_pos[bl]]) {
+                    reach[lbl_pos[bl]] = true;
+                    q[qt++] = lbl_pos[bl];
+                }
+                if (in->op == P0_BR || in->op == P0_RET) break;
+            }
+        }
+        for (int i = 0; i < fn->inst_count; i++) {
+            if (!fn->insts[i].dead && !reach[i]) fn->insts[i].dead = true;
+        }
+        free(q);
+        free(reach);
+        free(lbl_pos);
+    }
+
     int nv = fn->vreg_count;
     if (nv <= 0) return;
     int *uses = (int *)calloc((size_t)nv, sizeof(int));
