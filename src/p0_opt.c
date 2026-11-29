@@ -315,8 +315,28 @@ static int p0_count_call_sites(const P0Module *mod, int fidx) {
     return cnt;
 }
 
+/* Explain why a call survived inlining in a @gpu fn; the PTX backend then rejects the fn. */
+static void p0_report_gpu_call_left(const P0Module *mod, const P0Func *fn, const P0Inst *call) {
+    const P0Func *cal = p0_mod_find(mod, call->aux);
+    const char *why;
+    if (!cal) why = "it is not a Lattice fn (extern calls are not available on the GPU)";
+    else if (cal->is_gpu) why = "it is itself a @gpu kernel; launch it with gpu_launch instead";
+    else if ((int)call->imm != cal->param_count) why = "the argument count does not match its parameters";
+    else if (call->imm > 8) why = "it takes more than 8 arguments";
+    else why = "it is recursive or nested too deeply (or too large) to inline";
+    fprintf(stderr, "error: @gpu fn '%s' calls '%s', which cannot be inlined: %s\n",
+            fn->name, cal ? cal->name : "?", why);
+}
+
+/* PTX has no calls, so @gpu fns inline helpers regardless of the CPU size heuristics. The
+ * round limit (each round inlines one more level of nesting) also stops on recursion. */
+#define P0_GPU_INLINE_ROUNDS 32
+#define P0_GPU_INLINE_MAX_INSTS 65536
+
 void p0_inline_calls(P0Module *mod, P0Func *fn) {
-    for (int round = 0; round < 3; round++) {
+    bool must_inline = fn->is_gpu;
+    int rounds = must_inline ? P0_GPU_INLINE_ROUNDS : 3;
+    for (int round = 0; round < rounds; round++) {
         bool changed = false;
         P0Inst *out = NULL;
         int out_cnt = 0, out_cap = fn->inst_count + 64;
@@ -351,10 +371,12 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                 int max_live = (cal_loop && sites >= 3) ? 30 :
                                (cal_loop && fn->has_calls && cal_live > 50) ? 50 :
                                (sites <= 2 ? 750 : 160);
-                if (cal && !cal->is_gpu && cal != fn && cal_live <= max_live &&
-                    fn->stack_buf_bytes + cal->stack_buf_bytes <= 2048 &&
-                    (int)in.imm == cal->param_count && in.imm <= 8 &&
-                    out_cnt + cal_live < 8192 && labels_fit) {
+                bool within_budget = cal && (must_inline
+                    ? out_cnt + cal_live < P0_GPU_INLINE_MAX_INSTS
+                    : (cal_live <= max_live && fn->stack_buf_bytes + cal->stack_buf_bytes <= 2048 &&
+                       out_cnt + cal_live < 8192));
+                if (cal && !cal->is_gpu && cal != fn && within_budget &&
+                    (int)in.imm == cal->param_count && in.imm <= 8 && labels_fit) {
                     int32_t frame_base = 0;
                     if (cal->stack_buf_bytes > 0) {
                         fn->stack_buf_bytes = (fn->stack_buf_bytes + 7) & ~7;
@@ -443,10 +465,10 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
     /* Recompute has_calls */
     fn->has_calls = false;
     for (int i = 0; i < fn->inst_count; i++) {
-        if (!fn->insts[i].dead && fn->insts[i].op == P0_CALL) {
-            fn->has_calls = true;
-            break;
-        }
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead || in->op != P0_CALL) continue;
+        fn->has_calls = true;
+        if (must_inline) p0_report_gpu_call_left(mod, fn, in);
     }
 }
 
