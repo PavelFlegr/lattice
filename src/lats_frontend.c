@@ -271,6 +271,15 @@ static void sx_collect_macro_locals(const SxNode *n, const SxMacro *m, int gensy
     for (int i = 0; i < n->count; i++) sx_collect_macro_locals(n->items[i], m, gensym, ren, ctx);
 }
 
+/* True if item i of list n names a struct member, which a local rename must not touch:
+ * (arrow p x), (dot p x), (field p x ...), (offsetof S x) */
+static bool sx_is_member_name_slot(const SxNode *n, int i) {
+    if (i != 2 || n->kind != SX_LIST || n->count < 3 || n->items[0]->kind != SX_ATOM) return false;
+    const char *hd = n->items[0]->text;
+    return strcmp(hd, "arrow") == 0 || strcmp(hd, "dot") == 0 || strcmp(hd, "field") == 0 ||
+           strcmp(hd, "offsetof") == 0;
+}
+
 /* Clones a macro body, substituting arguments for parameters and applying `ren`.
  * With m == NULL it is a plain deep copy (used for the argument trees themselves). */
 static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc,
@@ -298,7 +307,8 @@ static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, 
         memcpy(c->text, text, l + 1);
     }
     for (int i = 0; i < n->count; i++) {
-        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, ren, ctx);
+        const SxRenameSet *child_ren = sx_is_member_name_slot(n, i) ? NULL : ren;
+        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, child_ren, ctx);
         if (ctx->err) { sx_free(ch); sx_free(c); return NULL; }
         sx_push(c, ch);
     }
