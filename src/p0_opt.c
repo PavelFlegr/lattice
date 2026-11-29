@@ -3048,7 +3048,8 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                                 }
                             }
                             if (fuse_ld >= 0) {
-                                out[fuse_ld].dead = true;
+                                /* Keep the scalar load: the scalar tail or remainder copies of the body
+                                 * may still read sv. DCE drops it when nothing does. */
                                 out[oc++] = p0_at_src_of(p0_make_inst(P0_VI64_BROADCAST_IDX, sp,
                                                                       fn->insts[fuse_ld].src0,
                                                                       fn->insts[fuse_ld].src1,
