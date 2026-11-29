@@ -5,7 +5,9 @@
 ;   WHERE l_shipdate >= 19940101 AND l_shipdate < 19950101
 ;     AND l_discount >= 0.05 AND l_discount <= 0.07
 ;     AND l_quantity < 24.0
-;   Uses Lattice Plane 1/2 AVX2+FMA SoA predicated reduction (par=8)
+;   Uses a Lattice Plane 1/2 AVX2 SoA predicated reduction: 8 f32 lanes x unroll 4, single
+;   thread (no `par`). The checksum is the exact f32 bit pattern of the sum; 04_duckdb_tpch.c sums
+;   in the same lane order, so the two must match bit for bit.
 ; =============================================================================
 (extern malloc (sz))
 (extern free (p))
@@ -70,7 +72,7 @@
     (let last_rev 0)
     (while (< it iters)
         (tpch_q6_avx2 st 0 reds n)
-        (set last_rev (f32_to_int (idx reds 0)))
+        (set last_rev (idx reds 0))
         (set it (+ it 1)))
     (let t1 (now_ns))
     (let elapsed_us (/ (- t1 t0) 1000))

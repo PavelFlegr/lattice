@@ -5,6 +5,16 @@
 #include <stdlib.h>
 #include <time.h>
 
+/* Writes the output buffer to the file named by environment variable env_name, if it is set.
+ * run_victims.py uses this to compare the full output with the Lattice build. */
+static void dump_output(const char *env_name, const void *buf, size_t bytes) {
+    const char *path = getenv(env_name);
+    if (!path) return;
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(buf, 1, bytes, f) != bytes) { perror(path); exit(1); }
+    fclose(f);
+}
+
 static int64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -104,6 +114,7 @@ int main(void) {
 
     int64_t chk = 0;
     for (int i = 0; i < npix; i++) chk += out[i];
+    dump_output("VICTIM_DUMP", out, (size_t)npix);
     printf("RESULT name=07_bvh_pathtracer us=%lld checksum=%lld\n",
            (long long)((t1 - t0) / 1000), (long long)chk);
     free(spheres); free(bvh); free(out);
