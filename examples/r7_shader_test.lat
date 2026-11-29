@@ -1,3 +1,4 @@
+# cmd: sed -n "s/^#| //p" examples/r7_shader_test.lat | bash -euo pipefail -s -- $LATTICE
 # Regression tests for the Vulkan shader features (review 7, section H).
 # The checks are shell commands, so run this file's '#| ' lines as a script (from the repo root, it
 # exits nonzero on the first failure):

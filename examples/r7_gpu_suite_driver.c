@@ -1,5 +1,5 @@
 /*
- * C half of examples/r7_gpu_test.lats: checks the built-in GPU ops of a Lattice executable
+ * C half of examples/r7_gpu_suite.lats: checks the built-in GPU ops of a Lattice executable
  * against double-precision CPU references. See that file for the build command.
  * Shapes are small (largest allocation ~110 MB) because the GPU may be shared.
  */
@@ -55,7 +55,7 @@ void gpu_rmsnorm_bwd_eps_f32(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, i
 void gpu_sgd_update_f32(uint64_t, uint64_t, int64_t, int64_t);
 void gpu_zero_f32(uint64_t, int64_t);
 
-/* Lattice side (r7_gpu_test.lats) */
+/* Lattice side (r7_gpu_suite.lats) */
 void r7_launch_fill(uint64_t o, int64_t v, int64_t n);
 void r7_launch_fill_grid(int64_t gx, uint64_t o);
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Review-7 GPU regression tests. Run from the repository root after `make`:
-#   bash examples/r7_gpu_test.sh
+#   bash examples/r7_gpu_suite.sh
 # Needs an NVIDIA GPU with libcuda.so.1. Exits nonzero on any failure.
 set -u
 LATTICE=./lattice
@@ -37,7 +37,7 @@ expect_compile_error call_gpu_fn "'k' is a @gpu fn: launch it with gpu_launch" \
     "$KERNEL
 (fn main () (k 0 1 2) (return 0))"
 
-cc -O2 -c examples/r7_gpu_test_driver.c -o "$WORK/r7_gpu_driver.o" || exit 1
-"$LATTICE" compile examples/r7_gpu_test.lats -o "$WORK/r7_gpu_test" --ldflags "$WORK/r7_gpu_driver.o -lm" > /dev/null || exit 1
-"$WORK/r7_gpu_test" || fail=1
+cc -O2 -c examples/r7_gpu_suite_driver.c -o "$WORK/r7_gpu_driver.o" || exit 1
+"$LATTICE" compile examples/r7_gpu_suite.lats -o "$WORK/r7_gpu_suite" --ldflags "$WORK/r7_gpu_driver.o -lm" > /dev/null || exit 1
+"$WORK/r7_gpu_suite" || fail=1
 exit $fail

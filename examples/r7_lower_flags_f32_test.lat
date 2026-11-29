@@ -1,3 +1,4 @@
+# cmd: $LATTICE compile examples/r7_lower_flags_f32_test.lat -o "$R7_TMP/ir" && "$R7_TMP/ir" && $LATTICE compile examples/r7_lower_flags_f32_test.lat -o "$R7_TMP/direct" --no-red-zone && "$R7_TMP/direct"
 # C6: f32_min/f32_max/f32_sqrt must work on the direct path (used under --no-red-zone,
 # --sanitize, --return-thunk, Win64 and kernel builds) exactly as on the optimizing IR path.
 # Run (IR path, then the direct path):

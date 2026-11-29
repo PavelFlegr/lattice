@@ -2,17 +2,17 @@
 ; Review-7 GPU regression tests (RTX 5070 Ti / sm_120; needs libcuda.so.1).
 ;
 ; The Lattice side checks @gpu fn code generation (F3 signed loads, F6 shift and
-; rotate counts) against the CPU backend. examples/r7_gpu_test_driver.c checks the
+; rotate counts) against the CPU backend. examples/r7_gpu_suite_driver.c checks the
 ; built-in LLM ops against double-precision references (F1, F2, GPU #5, GPU #7,
 ; rmsnorm_bwd eps), CUDA graph capture and gpu_alloc(0) (F7), and the gpu_launch
 ; dimension range check (F4). It declares one op of every built-in PTX module, so
 ; the compiler's check that each wrapper's kernels exist covers all of them.
 ;
 ; Build & run (exits nonzero on any failure):
-;   cc -O2 -c examples/r7_gpu_test_driver.c -o /tmp/r7_gpu_driver.o
-;   ./lattice compile examples/r7_gpu_test.lats -o /tmp/r7_gpu_test --ldflags "/tmp/r7_gpu_driver.o -lm"
-;   /tmp/r7_gpu_test
-; examples/r7_gpu_test.sh does this and also checks the gpu_launch compile errors (F4).
+;   cc -O2 -c examples/r7_gpu_suite_driver.c -o /tmp/r7_gpu_driver.o
+;   ./lattice compile examples/r7_gpu_suite.lats -o /tmp/r7_gpu_suite --ldflags "/tmp/r7_gpu_driver.o -lm"
+;   /tmp/r7_gpu_suite
+; examples/r7_gpu_suite.sh does this and also checks the gpu_launch compile errors (F4).
 ; =============================================================================
 
 (extern printf (fmt a b c d))
@@ -187,7 +187,7 @@
     (set bad (+ bad (check_shifts)))
     (set bad (+ bad (r7_gpu_driver_main)))
     (if (!= bad 0) (do
-        (printf "r7_gpu_test: %lld failures\n" bad 0 0 0)
+        (printf "r7_gpu_suite: %lld failures\n" bad 0 0 0)
         (return 1)))
-    (printf "r7_gpu_test: all checks passed\n" 0 0 0 0)
+    (printf "r7_gpu_suite: all checks passed\n" 0 0 0 0)
     (return 0))

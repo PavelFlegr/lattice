@@ -70,10 +70,11 @@ test: $(TARGET)
 	./$(TARGET) build examples/filtered_energy.lat avx2_soa -o "$$dir/lat_filtered.o"; \
 	$(CC) -O2 examples/c_host_demo.c "$$dir/lat_filtered.o" -o "$$dir/c_host_demo" -lm; \
 	"$$dir/c_host_demo"; \
-	for t in unified_app.lat strata_core_test.lat unified_all.lats p0_opt_bugs_test.lat game_fixes_test.lat \
+	for t in unified_app.lat strata_core_test.lat p0_opt_bugs_test.lat game_fixes_test.lat \
 	         media_batch2_test.lat video_u8_test.lat; do \
 	    ./$(TARGET) compile "examples/$$t" -o "$$dir/run_test"; "$$dir/run_test"; \
 	done; \
+	./$(TARGET) compile examples/unified_all.lats -o "$$dir/unified_all"; \
 	./$(TARGET) compile examples/stdlib_test.lat -o "$$dir/stdlib_test" --safe-default; \
 	"$$dir/stdlib_test"; \
 	./$(TARGET) compile examples/direct_elf_hello.lat -o "$$dir/direct_hello" --direct-elf; \
@@ -109,9 +110,10 @@ test: $(TARGET)
 test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	for t in llm_gpu_ptx.lats gpu_primitives_test.lats codec_gpu_test.lat media_followup_test.lat \
-	         gpu_opt_bench.lat pool_and_pinned_bench.lat; do \
+	         gpu_opt_bench.lat pool_and_pinned_bench.lat unified_all.lats; do \
 	    ./$(TARGET) compile "examples/$$t" -o "$$dir/gpu_test"; timeout 120 "$$dir/gpu_test"; \
 	done; \
+	timeout 600 bash examples/r7_gpu_suite.sh; \
 	echo "make test-gpu: PASS"
 
 perf-bench: $(TARGET)

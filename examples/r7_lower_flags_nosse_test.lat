@@ -1,3 +1,4 @@
+# cmd: $LATTICE compile examples/r7_lower_flags_nosse_test.lat -o "$R7_TMP/t.o" --no-sse && ! objdump -d "$R7_TMP/t.o" | grep -qE "%[xy]mm" && $LATTICE compile examples/r7_lower_flags_nosse_test.lat -o "$R7_TMP/t" --no-sse && "$R7_TMP/t"
 # B1: --no-sse must not let the Plane-0 vectorizers emit SSE/AVX code.
 # Run: ./lattice compile examples/r7_lower_flags_nosse_test.lat -o /tmp/r7_nosse.o --no-sse &&
 #      ! objdump -d /tmp/r7_nosse.o | grep -E "%[xy]mm" &&

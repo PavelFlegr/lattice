@@ -1,3 +1,4 @@
+# cmd: $LATTICE compile examples/r7_lower_flags_test.lat -o "$R7_TMP/t" && "$R7_TMP/t" && sh examples/r7_lower_flags_reject/run.sh $LATTICE "$R7_TMP"
 # Regression tests for the r7-lower-flags fixes: B5 (@safe) and C5 (rodata) run here; the reject/
 # programs cover B5, C4, C5, C6 (--no-sse) and D6 (linker options, --target output names).
 # Run: ./lattice compile examples/r7_lower_flags_test.lat -o /tmp/r7_lower_flags && /tmp/r7_lower_flags

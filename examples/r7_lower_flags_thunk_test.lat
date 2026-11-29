@@ -1,3 +1,4 @@
+# cmd: $LATTICE compile examples/r7_lower_flags_thunk_test.lat -o "$R7_TMP/t.o" --return-thunk && gcc -no-pie "$R7_TMP/t.o" examples/r7_lower_flags_thunk_harness.c -o "$R7_TMP/t" && "$R7_TMP/t"
 # B2: under --return-thunk, CPU plans (1D, 2D stencil, block) must return through
 # __x86_return_thunk like Plane-0 code does, not with a raw `ret`.
 # Run: ./lattice compile examples/r7_lower_flags_thunk_test.lat -o /tmp/r7_thunk.o --return-thunk &&

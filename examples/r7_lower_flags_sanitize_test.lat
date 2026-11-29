@@ -1,3 +1,4 @@
+# cmd: $LATTICE compile examples/r7_lower_flags_sanitize_test.lat -o "$R7_TMP/t" --sanitize && "$R7_TMP/t"
 # B4: --sanitize must catch null-based accesses at a field offset or small address, and on stores.
 # Run: ./lattice compile examples/r7_lower_flags_sanitize_test.lat -o /tmp/r7_sanitize --sanitize && /tmp/r7_sanitize
 # Each bad access runs in a forked child, which must exit with status 1 (the sanitizer's).
