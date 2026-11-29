@@ -45,6 +45,11 @@ typedef struct {
     uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved;
 } MachHeader64;
 
+#define X86_64_RELOC_GOT_LOAD     3u
+
+/* LatElfReloc.r_type values (ELF numbering) */
+#define ELF_R_X86_64_PLT32        4u
+#define ELF_R_X86_64_REX_GOTPCRELX 42u
 typedef struct {
     uint32_t cmd, cmdsize;
     char     segname[16];
@@ -164,7 +169,9 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
         for (uint32_t i = 0; i < nreloc; i++) {
             const LatElfReloc *r = &obj->relocs[i];
             uint32_t symnum = 0;
-            uint32_t rtype = (r->r_type == 4) ? X86_64_RELOC_BRANCH : X86_64_RELOC_SIGNED;
+            uint32_t rtype = (r->r_type == ELF_R_X86_64_PLT32) ? X86_64_RELOC_BRANCH
+                           : (r->r_type == ELF_R_X86_64_REX_GOTPCRELX) ? X86_64_RELOC_GOT_LOAD
+                           : X86_64_RELOC_SIGNED;
             int32_t disp = (int32_t)(r->addend + 4);
             if (r->sym_index == -1 && ro_sym_idx >= 0) {
                 symnum = (uint32_t)ro_sym_idx;

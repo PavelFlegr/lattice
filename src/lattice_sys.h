@@ -22,7 +22,8 @@ typedef struct {
 typedef struct {
     size_t text_offset; /* offset in .text where 32-bit disp sits */
     int sym_index;      /* >=0: funcs[idx], -1: .rodata section sym, -2: .bss section sym */
-    uint32_t r_type;    /* R_X86_64_PLT32 (4) or R_X86_64_PC32 (2) */
+    uint32_t r_type;    /* R_X86_64_PLT32 (4), R_X86_64_PC32 (2), or R_X86_64_REX_GOTPCRELX (42)
+                           on the disp32 of a `mov reg, [rip + disp32]` (REX.W 8B modrm) */
     int64_t addend;
 } LatElfReloc;
 

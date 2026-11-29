@@ -445,6 +445,40 @@ static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
 static int find_const(const UComp *c, const char *name);
 static int find_global(const UComp *c, const char *name);
 
+/* Hosted code may end up in a shared library or PIE, where a global symbol (an extern
+ * variable, or any non-static function) can resolve to another module, out of reach of a
+ * 32-bit pc-relative displacement. Its address is therefore loaded from the GOT, which
+ * the linker relaxes back to a lea when the symbol turns out to be local. Freestanding
+ * code is linked statically and keeps the direct lea; COFF has no GOT. */
+static bool symbol_addr_via_got(const UComp *c) {
+    return !c->freestanding && !c->win64;
+}
+
+/* rax = address of symbol funcs[sym_idx] (a function or an `extern global`) */
+static void emit_symbol_addr_rax(UComp *c, int sym_idx) {
+    if (symbol_addr_via_got(c)) {
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x05);   /* mov rax, [rip + sym@GOTPCREL] */
+        add_reloc(c, c->text_len, sym_idx, R_X86_64_REX_GOTPCRELX, -4);
+    } else {
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);   /* lea rax, [rip + sym] */
+        add_reloc(c, c->text_len, sym_idx, R_X86_64_PC32, -4);
+    }
+    emit_u32(c, 0);
+}
+
+/* rax = address of a global: an extern symbol, or an offset into .rodata (-1) / .bss (-2) */
+static void emit_global_addr_rax(UComp *c, int gidx) {
+    const UGlobal *g = &c->globals[gidx];
+    if (g->extern_sym >= 0) {
+        emit_symbol_addr_rax(c, g->extern_sym);
+        return;
+    }
+    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);       /* lea rax, [rip + section + off] */
+    add_reloc(c, c->text_len, g->is_rodata ? -1 : -2, R_X86_64_PC32, (int64_t)g->offset - 4);
+    emit_u32(c, 0);
+}
+
+
 static void add_const_entry(UComp *c, const char *name, int64_t val, bool is_bit_pattern) {
     if (find_const(c, name) >= 0) { u_errf(c, "duplicate definition of constant '%s'", name); return; }
     if (c->const_count >= c->const_cap) {
@@ -2298,11 +2332,7 @@ static void parse_primary(UComp *c) {
                 copy_str64(fname, c->cur.text);
                 expect_tok(c, UTOK_IDENT, "expected function name in fn_addr()");
                 expect_tok(c, UTOK_RPAREN, "expected ')'");
-                int fidx = find_or_add_func(c, fname, true);
-                /* lea rax, [rip + 0] + R_X86_64_PC32 against function symbol */
-                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
-                add_reloc(c, c->text_len, fidx, R_X86_64_PC32, -4);
-                emit_u32(c, 0);
+                emit_symbol_addr_rax(c, find_or_add_func(c, fname, true));
                 return;
             }
             /* call_fn(fp, a0..a5) -> indirect call via r10 (enables HAL vtables) */
@@ -2698,15 +2728,7 @@ static void parse_primary(UComp *c) {
 
         int gidx = find_global(c, name);
         if (gidx >= 0) {
-            /* lea rax, [rip + 0] + R_X86_64_PC32 against extern symbol, .rodata (-1), or .bss (-2) */
-            emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
-            if (c->globals[gidx].extern_sym >= 0) {
-                add_reloc(c, c->text_len, c->globals[gidx].extern_sym, R_X86_64_PC32, -4);
-            } else {
-                int sec_sym = c->globals[gidx].is_rodata ? -1 : -2;
-                add_reloc(c, c->text_len, sec_sym, R_X86_64_PC32, (int64_t)c->globals[gidx].offset - 4);
-            }
-            emit_u32(c, 0);
+            emit_global_addr_rax(c, gidx);
             if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                 parse_postfix_read_len(c, c->globals[gidx].struct_idx, c->globals[gidx].elem_size,
                                        c->globals[gidx].arr_len, false);
@@ -3532,14 +3554,7 @@ static void parse_stmt(UComp *c) {
                     cur_elem_sz = c->locals[lidx].arr_elem_sz;
                     cur_arr_len = c->locals[lidx].arr_len;
                 } else {
-                    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
-                    if (c->globals[gidx].extern_sym >= 0) {
-                        add_reloc(c, c->text_len, c->globals[gidx].extern_sym, R_X86_64_PC32, -4);
-                    } else {
-                        int sec_sym = c->globals[gidx].is_rodata ? -1 : -2;
-                        add_reloc(c, c->text_len, sec_sym, R_X86_64_PC32, (int64_t)c->globals[gidx].offset - 4);
-                    }
-                    emit_u32(c, 0);
+                    emit_global_addr_rax(c, gidx);
                     cur_struct = c->globals[gidx].struct_idx;
                     cur_elem_sz = c->globals[gidx].elem_size;
                     cur_arr_len = c->globals[gidx].arr_len;
