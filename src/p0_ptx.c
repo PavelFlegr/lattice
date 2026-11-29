@@ -462,16 +462,18 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 break;
             }
 
-            /* Scalar f32 operations (IEEE-754 bits in low 32 bits of vreg) */
+            /* Scalar f32 operations (IEEE-754 bits in low 32 bits of vreg). add/sub/mul carry
+             * .rn: without a rounding modifier ptxas may fuse a mul and an add into an fma, so
+             * results would differ from the CPU; only an explicit f32_fma contracts. */
             case P0_F32_ADD:
             case P0_F32_SUB:
             case P0_F32_MUL:
             case P0_F32_DIV:
             case P0_F32_MIN:
             case P0_F32_MAX: {
-                const char *op = (in->op == P0_F32_ADD) ? "add.f32" :
-                                 (in->op == P0_F32_SUB) ? "sub.f32" :
-                                 (in->op == P0_F32_MUL) ? "mul.f32" :
+                const char *op = (in->op == P0_F32_ADD) ? "add.rn.f32" :
+                                 (in->op == P0_F32_SUB) ? "sub.rn.f32" :
+                                 (in->op == P0_F32_MUL) ? "mul.rn.f32" :
                                  (in->op == P0_F32_DIV) ? "div.rn.f32" :
                                  (in->op == P0_F32_MIN) ? "min.f32" : "max.f32";
                 fprintf(f,

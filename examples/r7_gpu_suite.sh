@@ -37,6 +37,18 @@ expect_compile_error call_gpu_fn "'k' is a @gpu fn: launch it with gpu_launch" \
     "$KERNEL
 (fn main () (k 0 1 2) (return 0))"
 
+# @gpu f32 add/sub/mul carry .rn, so ptxas cannot fuse them into an fma (only f32_fma may)
+printf '%s\n' '(fn @gpu k (o a b c) (store32 o (f32_sub (f32_add (f32_mul a b) c) a)))' \
+    '(fn main () (let d (gpu_alloc 4)) (gpu_launch k 1 1 1 1 1 1 0 d 1 2 3) (gpu_sync) (return 0))' \
+    > "$WORK/rn.lats"
+if ! "$LATTICE" compile "$WORK/rn.lats" -o "$WORK/rn" > "$WORK/rn.out" 2>&1; then
+    echo "FAIL rn: compile failed"; cat "$WORK/rn.out"; fail=1
+elif strings "$WORK/rn" | grep -qE '(add|sub|mul)\.f32 '; then
+    echo "FAIL rn: PTX has f32 add/sub/mul without .rn (ptxas may contract them)"; fail=1
+elif ! strings "$WORK/rn" | grep -q 'mul\.rn\.f32'; then
+    echo "FAIL rn: expected mul.rn.f32 in the embedded PTX"; fail=1
+fi
+
 cc -O2 -c examples/r7_gpu_suite_driver.c -o "$WORK/r7_gpu_driver.o" || exit 1
 "$LATTICE" compile examples/r7_gpu_suite.lats -o "$WORK/r7_gpu_suite" --ldflags "$WORK/r7_gpu_driver.o -lm" > /dev/null || exit 1
 "$WORK/r7_gpu_suite" || fail=1
