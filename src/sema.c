@@ -245,13 +245,7 @@ bool lat_verify_and_hash(LatModule *mod) {
         for (int p = 0; p < k->param_count; p++) {
             h = fnv_u32(h, (uint32_t)k->params[p].kind);
             if (k->params[p].kind == LAT_PARAM_TABLE) {
-                const LatTable *tbl = &mod->tables[k->params[p].table_idx];
-                if (tbl->field_count > LAT_MAX_TABLE_FIELDS) {
-                    lat_add_diag(mod, k->line, 1,
-                                 "kernel '%s': table param '%s' has %d fields (max %d for table; use ubo for larger structs)",
-                                 k->name, k->params[p].name, tbl->field_count, LAT_MAX_TABLE_FIELDS);
-                }
-                h = fnv_bytes(h, &tbl->content_hash, 8);
+                h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
             } else if (k->params[p].kind == LAT_PARAM_UBO) {
                 h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
                 h = fnv_u32(h, (uint32_t)k->params[p].desc_set);

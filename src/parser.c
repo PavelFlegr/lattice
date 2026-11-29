@@ -480,7 +480,7 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
             if (k->params[pidx].kind == LAT_PARAM_PUSH_CONST) {
                 return emit_inst(p, k, LAT_OP_LOAD_PUSH_CONST, pidx, fidx, 0, 0.0f, line);
             }
-            if (fidx < LAT_MAX_TABLE_FIELDS) k->reads_mask[pidx] |= (1u << fidx);
+            k->reads_mask[pidx] |= (1u << fidx);
             int32_t ld = emit_inst(p, k, LAT_OP_LOAD_FIELD, pidx, fidx, 0, 0.0f, line);
             if (ld >= 0 && p->cur.kind == TOK_LBRACK) {
                 next_token(p);
@@ -721,6 +721,15 @@ static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
             int tidx = lat_find_table(p->mod, tname);
             if (tidx < 0) {
                 lat_add_diag(p->mod, p->cur.line, 1, "unknown table '%s'", tname);
+                return false;
+            }
+            /* The per-param reads/writes masks (and the CPU/GPU stream tables) hold one bit
+             * per field, so reject wider tables here, before any field index is turned into a
+             * mask bit. ubo / push_constant params have no masks and may use all fields. */
+            if (p->mod->tables[tidx].field_count > LAT_MAX_TABLE_FIELDS) {
+                lat_add_diag(p->mod, line, 1,
+                             "table param '%s' has %d fields (max %d for a table param; use ubo or push_constant for larger structs)",
+                             pm->name, p->mod->tables[tidx].field_count, LAT_MAX_TABLE_FIELDS);
                 return false;
             }
             pm->kind = LAT_PARAM_TABLE;
