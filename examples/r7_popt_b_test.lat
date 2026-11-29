@@ -2,7 +2,8 @@
 #   A6  LE32 store idiom must not look through a MOV whose source was reassigned since
 #   A7  2-lane f32 SLP must not merge two stores across a possibly-aliasing store
 #   A8  2-lane f32 SLP must not read lane 0's scalar operands after they were reassigned
-#   A9  4x4 i64 SLP: reassigned external input hoisted, variable rotate, duplicate store slot
+#   A9  4x4 i64 SLP: reassigned external input hoisted, variable rotate, duplicate store slot,
+#       row write-back must act as a parallel copy
 #   A11 no implicit FMA contraction: the vector body must round like the scalar tail
 #   E5  x64: a variable-count rotate loads its count into RCX, so RCX must not be allocated to a vreg
 # Run: ./lattice compile examples/r7_popt_b_test.lat -o /tmp/r7b && /tmp/r7b   (traps on failure)
@@ -456,6 +457,98 @@ fn arx_dup_store_slot(sp, msg, m) {
     return 0
 }
 
+# A9 variant 4: slots 0 and 4 swap their loaded words; the row write-back is a parallel copy.
+fn arx_row_swap(sp, msg, m) {
+    let s: [16]i64
+    let k = 0
+    while k < 16 {
+        store64(s + k * 8, load64(sp + k * 8))
+        k = k + 1
+    }
+    let r = 0
+    while r < 2 {
+        let g1_a = load64(s + 0)
+        let g1_b = load64(s + 32)
+        let g1_c = load64(s + 64)
+        let g1_d = load64(s + 96)
+        let g1_t0 = g1_a + g1_b
+        store64(s + 0, g1_b)
+        store64(s + 32, g1_a)
+        store64(s + 64, g1_c)
+        store64(s + 96, g1_t0)
+        let g2_a = load64(s + 8)
+        let g2_b = load64(s + 40)
+        let g2_c = load64(s + 72)
+        let g2_d = load64(s + 104)
+        let g2_t0 = g2_a + g2_b
+        store64(s + 8, g2_b)
+        store64(s + 40, g2_a)
+        store64(s + 72, g2_c)
+        store64(s + 104, g2_t0)
+        let g3_a = load64(s + 16)
+        let g3_b = load64(s + 48)
+        let g3_c = load64(s + 80)
+        let g3_d = load64(s + 112)
+        let g3_t0 = g3_a + g3_b
+        store64(s + 16, g3_b)
+        store64(s + 48, g3_a)
+        store64(s + 80, g3_c)
+        store64(s + 112, g3_t0)
+        let g4_a = load64(s + 24)
+        let g4_b = load64(s + 56)
+        let g4_c = load64(s + 88)
+        let g4_d = load64(s + 120)
+        let g4_t0 = g4_a + g4_b
+        store64(s + 24, g4_b)
+        store64(s + 56, g4_a)
+        store64(s + 88, g4_c)
+        store64(s + 120, g4_t0)
+        let g5_a = load64(s + 0)
+        let g5_b = load64(s + 40)
+        let g5_c = load64(s + 80)
+        let g5_d = load64(s + 120)
+        let g5_t0 = g5_a + g5_b
+        store64(s + 0, g5_b)
+        store64(s + 40, g5_a)
+        store64(s + 80, g5_c)
+        store64(s + 120, g5_t0)
+        let g6_a = load64(s + 8)
+        let g6_b = load64(s + 48)
+        let g6_c = load64(s + 88)
+        let g6_d = load64(s + 96)
+        let g6_t0 = g6_a + g6_b
+        store64(s + 8, g6_b)
+        store64(s + 48, g6_a)
+        store64(s + 88, g6_c)
+        store64(s + 96, g6_t0)
+        let g7_a = load64(s + 16)
+        let g7_b = load64(s + 56)
+        let g7_c = load64(s + 64)
+        let g7_d = load64(s + 104)
+        let g7_t0 = g7_a + g7_b
+        store64(s + 16, g7_b)
+        store64(s + 56, g7_a)
+        store64(s + 64, g7_c)
+        store64(s + 104, g7_t0)
+        let g8_a = load64(s + 24)
+        let g8_b = load64(s + 32)
+        let g8_c = load64(s + 72)
+        let g8_d = load64(s + 112)
+        let g8_t0 = g8_a + g8_b
+        store64(s + 24, g8_b)
+        store64(s + 32, g8_a)
+        store64(s + 72, g8_c)
+        store64(s + 112, g8_t0)
+        r = r + 1
+    }
+    k = 0
+    while k < 16 {
+        store64(sp + k * 8, load64(s + k * 8))
+        k = k + 1
+    }
+    return 0
+}
+
 fn arx_state_hash(which, m) {
     let s: [16]i64
     let msg: [16]i64
@@ -468,6 +561,7 @@ fn arx_state_hash(which, m) {
     if which == 1 { arx_ext_reassigned(s, msg, m) }
     if which == 2 { arx_var_rotate(s, msg, m) }
     if which == 3 { arx_dup_store_slot(s, msg, m) }
+    if which == 4 { arx_row_swap(s, msg, m) }
     let h = 0
     i = 0
     while i < 16 {
@@ -539,6 +633,7 @@ fn main() {
     assert(arx_state_hash(1, 12345) == 0x18bf30894921c420)
     assert(arx_state_hash(2, 32) == 0xc65542349907677e)
     assert(arx_state_hash(3, 12345) == 0xd966b194fccba64f)
+    assert(arx_state_hash(4, 0) == 0x262aecb4b0906206)
     fma_body_matches_tail()
     printf("r7_popt_b_test: ok\n", 0, 0)
     return 0

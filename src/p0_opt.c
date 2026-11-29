@@ -3705,6 +3705,18 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                 }
             }
 
+            /* The row write-back is a parallel copy: a row that another row's write-back still
+             * reads as a loaded node (e.g. slot 0 <- old b, slot 4 <- old a) must be copied first. */
+            for (int j = 0; j < 4; j++) {
+                if (vnode[j] != r[j]) continue;
+                bool read_by_other_row = false;
+                for (int row = 0; row < 4; row++)
+                    if (row != j && b0->out_node[row] == j) read_by_other_row = true;
+                if (!read_by_other_row) continue;
+                int32_t snapshot = p0_new_vreg(fn, false);
+                out[oc++] = p0_at_src_of(p0_make_inst(P0_MOV, snapshot, r[j], -1, 0, 0), ref_in);
+                vnode[j] = snapshot;
+            }
             if (is_diag[g]) {
                 out[oc++] = p0_at_src_of(p0_make_inst(P0_MOV, r[0], vnode[b0->out_node[0]], -1, 0, 0), ref_in);
                 out[oc++] = p0_at_src_of(p0_make_inst(vperm_op, r[1], vnode[b0->out_node[1]], -1, 0x93, 0), ref_in);
