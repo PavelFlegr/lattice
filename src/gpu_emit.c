@@ -1827,6 +1827,32 @@ static void ptx_emit_gemm_store_bf16(FILE *f, const char *row_ok, const char *co
         row_ok, col_ok, byte_off, d, d, d, byte_off);
 }
 
+/* Multiply the 4 accumulators %d<d>..%d<d+3> of tile `id` by the FP8 dequantisation scales: the
+ * per-row sA[row] * per-column sB[col] (rows %r16/%r17, cols %r18/%r19, bounds %p1-%p4), or the
+ * scalar %fs4 = sA[0] * sB[0] when scalar_scale (%p12) is set. `tag` keeps the labels of the f32
+ * and bf16 epilogues apart. */
+static void ptx_emit_fp8_tile_scale(FILE *f, const char *pfx, const char *tag, int id, int d) {
+    fprintf(f,
+        "    @%%p12 bra L_%s_SC%s_SCAL_%d;\n"
+        "    mov.f32 %%fs0, 0f00000000; mov.f32 %%fs1, 0f00000000;\n"
+        "    mov.f32 %%fs2, 0f00000000; mov.f32 %%fs3, 0f00000000;\n"
+        "    mul.wide.u32 %%rd5, %%r16, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p1 ld.global.nc.f32 %%fs0, [%%rd5];\n"
+        "    mul.wide.u32 %%rd5, %%r17, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p2 ld.global.nc.f32 %%fs1, [%%rd5];\n"
+        "    mul.wide.u32 %%rd5, %%r18, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p3 ld.global.nc.f32 %%fs2, [%%rd5];\n"
+        "    mul.wide.u32 %%rd5, %%r19, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p4 ld.global.nc.f32 %%fs3, [%%rd5];\n"
+        "    mul.f32 %%fs5, %%fs0, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    mul.f32 %%fs5, %%fs0, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    mul.f32 %%fs5, %%fs1, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    mul.f32 %%fs5, %%fs1, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    bra L_%s_SC%s_DONE_%d;\n"
+        "L_%s_SC%s_SCAL_%d:\n"
+        "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+        "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+        "L_%s_SC%s_DONE_%d:\n",
+        pfx, tag, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, tag, id,
+        pfx, tag, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, tag, id);
+}
+
 static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is_fp8, bool is_ex,
                                         bool trans_a, bool trans_b) {
     const int bk = is_fp8 ? 64 : 32;
@@ -2419,11 +2445,8 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         bk, pfx, pfx
     );
 
-    if (is_ex) {
-        fprintf(f, "    @%%p10 bra L_%s_EPI_BF16;\n", pfx);
-    }
-
-    /* FP32 Epilogue: store 2x8 tiles (64 f32 accumulators) with bounds checks + optional FP8 fused scaling */
+    /* The FP8 scale factors apply to both the f32 and the bf16 epilogue, so the scalar product
+     * sA[0] * sB[0] is loaded before the bf16 branch */
     if (is_fp8 && is_ex) {
         fprintf(f,
             "    mov.f32 %%fs4, 0f3F800000;\n"
@@ -2432,6 +2455,11 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    @%%p12 mul.f32 %%fs4, %%fs0, %%fs1;\n"
         );
     }
+    if (is_ex) {
+        fprintf(f, "    @%%p10 bra L_%s_EPI_BF16;\n", pfx);
+    }
+
+    /* FP32 Epilogue: store 2x8 tiles (64 f32 accumulators) with bounds checks + optional FP8 fused scaling */
     for (int tm = 0; tm < 2; tm++) {
         for (int tn = 0; tn < 8; tn++) {
             int d = (tm * 8 + tn) * 4;
@@ -2445,28 +2473,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                 "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n",
                 tm * 16, tn * 8
             );
-            if (is_fp8 && is_ex) {
-                fprintf(f,
-                    "    @%%p12 bra L_%s_SC_SCAL_%d;\n"
-                    "    mov.f32 %%fs0, 0f00000000; mov.f32 %%fs1, 0f00000000;\n"
-                    "    mov.f32 %%fs2, 0f00000000; mov.f32 %%fs3, 0f00000000;\n"
-                    "    mul.wide.u32 %%rd5, %%r16, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p1 ld.global.nc.f32 %%fs0, [%%rd5];\n"
-                    "    mul.wide.u32 %%rd5, %%r17, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p2 ld.global.nc.f32 %%fs1, [%%rd5];\n"
-                    "    mul.wide.u32 %%rd5, %%r18, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p3 ld.global.nc.f32 %%fs2, [%%rd5];\n"
-                    "    mul.wide.u32 %%rd5, %%r19, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p4 ld.global.nc.f32 %%fs3, [%%rd5];\n"
-                    "    mul.f32 %%fs5, %%fs0, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    mul.f32 %%fs5, %%fs0, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    mul.f32 %%fs5, %%fs1, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    mul.f32 %%fs5, %%fs1, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    bra L_%s_SC_DONE_%d;\n"
-                    "L_%s_SC_SCAL_%d:\n"
-                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
-                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
-                    "L_%s_SC_DONE_%d:\n",
-                    pfx, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, id,
-                    pfx, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, id
-                );
-            }
+            if (is_fp8 && is_ex) ptx_emit_fp8_tile_scale(f, pfx, "F", id, d);
             fprintf(f,
                 "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
                 "    shl.b64 %%rd5, %%rd5, 2; add.u64 %%rd5, %%rd0, %%rd5;\n"
@@ -2526,10 +2533,13 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                     "    add.u32 %%r18, %%r5, %%r9; add.u32 %%r18, %%r18, %d; add.u32 %%r18, %%r18, %%r12;\n"
                     "    add.u32 %%r19, %%r18, 1;\n"
                     "    setp.lt.u32 %%p1, %%r16, %%r0; setp.lt.u32 %%p2, %%r17, %%r0;\n"
-                    "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n"
-                    "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
-                    "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n",
+                    "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n",
                     tm * 16, tn * 8
+                );
+                if (is_fp8) ptx_emit_fp8_tile_scale(f, pfx, "B", tm * 8 + tn, d);
+                fprintf(f,
+                    "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
+                    "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n"
                 );
                 ptx_emit_gemm_store_bf16(f, "%p1", "%p3", 0, d);
                 ptx_emit_gemm_store_bf16(f, "%p1", "%p4", 2, d + 1);
@@ -4052,7 +4062,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         ".visible .entry lat_relu2_bwd_fp8(\n"
         "    .param .u64 p_out_fp8, .param .u64 p_out_fp8_t, .param .u64 p_scale,\n"
         "    .param .u64 p_grad_out, .param .u64 p_pre,\n"
-        "    .param .u32 p_rows, .param .u32 p_cols\n"
+        "    .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_t_stride\n" /* row stride of out_fp8_t */
         ")\n{\n"
         "    .shared .align 4 .b8 tile[1056];\n" /* 32 * 33 bytes */
         "    .reg .pred %%p<7>;\n"
@@ -4064,6 +4074,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         "    ld.param.u64 %%rd2, [p_scale];   ld.param.u64 %%rd3, [p_grad_out];\n"
         "    ld.param.u64 %%rd4, [p_pre];\n"
         "    ld.param.u32 %%r0,  [p_rows];    ld.param.u32 %%r1,  [p_cols];\n"
+        "    ld.param.u32 %%r11, [p_t_stride];\n"
         "    setp.ne.u64 %%p3, %%rd0, 0;\n"  /* write row-major fp8? */
         "    setp.ne.u64 %%p4, %%rd1, 0;\n"  /* write transposed fp8_T? */
         "    setp.ne.u64 %%p5, %%rd4, 0;\n"  /* apply ReLU^2 backward derivative? */
@@ -4108,7 +4119,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         "    @!%%p1 bra L_RB8_SN;\n"
         "    mad.lo.u32 %%r10, %%r2, 33, %%r7; cvt.u64.u32 %%rd7, %%r10; add.u64 %%rd7, %%rd9, %%rd7;\n"
         "    ld.shared.u8 %%rs0, [%%rd7];\n"
-        "    mul.wide.u32 %%rd5, %%r8, %%r0; cvt.u64.u32 %%rd6, %%r9; add.u64 %%rd5, %%rd5, %%rd6;\n"
+        "    mul.wide.u32 %%rd5, %%r8, %%r11; cvt.u64.u32 %%rd6, %%r9; add.u64 %%rd5, %%rd5, %%rd6;\n"
         "    add.u64 %%rd5, %%rd1, %%rd5; st.global.u8 [%%rd5], %%rs0;\n"
         "L_RB8_SN:\n"
         "    add.u32 %%r6, %%r6, 8; bra L_RB8_ST;\n"
@@ -4523,30 +4534,75 @@ bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len) {
      *   1 block (256 threads = 8 warps) per row r in 0..rows-1.
      *   Accumulates (logsumexp(logits[r]) - logits[r, target[r]]) * scale into dLoss[0] via atom.global.add.f32.
      *   Overwrites logits[r, j] with (softmax(logits[r, j]) - (j == target[r] ? 1 : 0)) * scale.
-     *   If target[r] < 0 or target[r] >= vocab, skips loss and writes 0.0f gradient. */
+     *   If target[r] < 0 or target[r] >= vocab, skips loss and writes 0.0f gradient.
+     *   scale is p_scale, or *p_scale_ptr when that is not null (from lat_ce_mean_scale). */
     fprintf(f,
         "// Generated by Lattice GPU Backend (zero-SDK PTX 7.0 Fused Cross-Entropy Fwd+Bwd)\n"
         ".version 7.0\n"
         ".target sm_75\n"
         ".address_size 64\n\n"
+        /* Mean-reduction scale: *p_out = 1 / (number of rows whose target is in [0, vocab)), or 0 when
+         * every row is ignored. One block of 256 threads; the row index is 64-bit so it cannot wrap. */
+        ".visible .entry lat_ce_mean_scale(\n"
+        "    .param .u64 p_out,\n"
+        "    .param .u64 p_targets,\n"
+        "    .param .u32 p_rows,\n"
+        "    .param .u32 p_vocab\n"
+        ")\n{\n"
+        "    .shared .align 4 .u32 s_cnt[8];\n"
+        "    .reg .pred %%p<4>;\n"
+        "    .reg .b32  %%r<10>;\n"
+        "    .reg .b64  %%rd<6>;\n"
+        "    .reg .f32  %%f<2>;\n\n"
+        "    ld.param.u64 %%rd0, [p_out]; ld.param.u64 %%rd1, [p_targets];\n"
+        "    ld.param.u32 %%r0, [p_rows]; ld.param.u32 %%r1, [p_vocab];\n"
+        "    mov.u32 %%r2, %%tid.x; mov.u32 %%r3, 0;\n"
+        "    cvt.u64.u32 %%rd2, %%r2; cvt.u64.u32 %%rd3, %%r0;\n"
+        "L_CEM_LOOP:\n"
+        "    setp.ge.u64 %%p0, %%rd2, %%rd3; @%%p0 bra L_CEM_RED;\n"
+        "    shl.b64 %%rd4, %%rd2, 2; add.u64 %%rd4, %%rd1, %%rd4; ld.global.nc.u32 %%r4, [%%rd4];\n"
+        "    setp.lt.u32 %%p1, %%r4, %%r1; selp.u32 %%r5, 1, 0, %%p1; add.u32 %%r3, %%r3, %%r5;\n" /* unsigned: negative targets fail */
+        "    add.u64 %%rd2, %%rd2, 256; bra L_CEM_LOOP;\n"
+        "L_CEM_RED:\n"
+        "    shfl.sync.bfly.b32 %%r6, %%r3, 16, 31, 0xffffffff; add.u32 %%r3, %%r3, %%r6;\n"
+        "    shfl.sync.bfly.b32 %%r6, %%r3, 8,  31, 0xffffffff; add.u32 %%r3, %%r3, %%r6;\n"
+        "    shfl.sync.bfly.b32 %%r6, %%r3, 4,  31, 0xffffffff; add.u32 %%r3, %%r3, %%r6;\n"
+        "    shfl.sync.bfly.b32 %%r6, %%r3, 2,  31, 0xffffffff; add.u32 %%r3, %%r3, %%r6;\n"
+        "    shfl.sync.bfly.b32 %%r6, %%r3, 1,  31, 0xffffffff; add.u32 %%r3, %%r3, %%r6;\n"
+        "    and.b32 %%r7, %%r2, 31; shr.u32 %%r8, %%r2, 5;\n"
+        "    mov.u64 %%rd5, s_cnt; mul.wide.u32 %%rd4, %%r8, 4; add.u64 %%rd4, %%rd5, %%rd4;\n"
+        "    setp.eq.u32 %%p1, %%r7, 0; @%%p1 st.shared.u32 [%%rd4], %%r3;\n"
+        "    bar.sync 0;\n"
+        "    setp.ne.u32 %%p2, %%r2, 0; @%%p2 bra L_CEM_RET;\n"
+        "    mov.u32 %%r3, 0; mov.u32 %%r8, 0;\n"
+        "L_CEM_SUM:\n"
+        "    mul.wide.u32 %%rd4, %%r8, 4; add.u64 %%rd4, %%rd5, %%rd4; ld.shared.u32 %%r9, [%%rd4]; add.u32 %%r3, %%r3, %%r9;\n"
+        "    add.u32 %%r8, %%r8, 1; setp.lt.u32 %%p3, %%r8, 8; @%%p3 bra L_CEM_SUM;\n"
+        "    mov.f32 %%f1, 0f00000000;\n"
+        "    setp.ne.u32 %%p3, %%r3, 0; cvt.rn.f32.u32 %%f0, %%r3; @%%p3 rcp.rn.f32 %%f1, %%f0;\n"
+        "    st.global.f32 [%%rd0], %%f1;\n"
+        "L_CEM_RET: ret;\n}\n\n"
         ".visible .entry lat_linear_ce_f32(\n"
         "    .param .u64 p_loss,\n"
         "    .param .u64 p_logits,\n"
         "    .param .u64 p_targets,\n"
         "    .param .u32 p_vocab,\n"
-        "    .param .f32 p_scale\n"
+        "    .param .f32 p_scale,\n"
+        "    .param .u64 p_scale_ptr\n"
         ")\n{\n"
         "    .shared .align 4 .f32 s_red[8];\n"
         "    .reg .pred %%p<6>;\n"
         "    .reg .b32  %%r<10>;\n"
         "    .reg .s32  %%s0;\n"
-        "    .reg .b64  %%rd<8>;\n"
+        "    .reg .b64  %%rd<9>;\n"
         "    .reg .f32  %%f<12>;\n\n"
         "    ld.param.u64 %%rd0, [p_loss];\n"
         "    ld.param.u64 %%rd1, [p_logits];\n"
         "    ld.param.u64 %%rd2, [p_targets];\n"
         "    ld.param.u32 %%r0,  [p_vocab];\n"
         "    ld.param.f32 %%f0,  [p_scale];\n"
+        "    ld.param.u64 %%rd8, [p_scale_ptr];\n"
+        "    setp.ne.u64 %%p0, %%rd8, 0; @%%p0 ld.global.f32 %%f0, [%%rd8];\n"
         "    mov.u32 %%r1, %%tid.x; mov.u32 %%r2, %%ctaid.x; mov.u32 %%r3, %%ntid.x;\n"
         "    mul.wide.u32 %%rd3, %%r2, 4; add.u64 %%rd3, %%rd2, %%rd3;\n"
         "    ld.global.nc.s32 %%s0, [%%rd3];\n" /* target[r] */

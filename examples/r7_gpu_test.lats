@@ -1,0 +1,193 @@
+; =============================================================================
+; Review-7 GPU regression tests (RTX 5070 Ti / sm_120; needs libcuda.so.1).
+;
+; The Lattice side checks @gpu fn code generation (F3 signed loads, F6 shift and
+; rotate counts) against the CPU backend. examples/r7_gpu_test_driver.c checks the
+; built-in LLM ops against double-precision references (F1, F2, GPU #5, GPU #7,
+; rmsnorm_bwd eps), CUDA graph capture and gpu_alloc(0) (F7), and the gpu_launch
+; dimension range check (F4). It declares one op of every built-in PTX module, so
+; the compiler's check that each wrapper's kernels exist covers all of them.
+;
+; Build & run (exits nonzero on any failure):
+;   cc -O2 -c examples/r7_gpu_test_driver.c -o /tmp/r7_gpu_driver.o
+;   ./lattice compile examples/r7_gpu_test.lats -o /tmp/r7_gpu_test --ldflags "/tmp/r7_gpu_driver.o -lm"
+;   /tmp/r7_gpu_test
+; examples/r7_gpu_test.sh does this and also checks the gpu_launch compile errors (F4).
+; =============================================================================
+
+(extern printf (fmt a b c d))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_set_stream (s))
+(extern gpu_stream_create ())
+(extern gpu_stream_sync (s))
+(extern gpu_stream_destroy (s))
+(extern gpu_graph_begin (s))
+(extern gpu_graph_end (s))
+(extern gpu_graph_launch (g s))
+(extern gpu_graph_destroy (g))
+(extern r7_gpu_driver_main ())
+
+; One op of every module (the driver calls these and the rest through C prototypes)
+(extern gpu_gemm_bf16 (c a b m n k))
+(extern gpu_gemm_bf16_ex (c a b m n k flags))
+(extern gpu_gemm_fp8 (c a b m n k))
+(extern gpu_gemm_fp8_ex (c a b sa sb m_n k_flags))
+(extern gpu_flash_attn_bf16 (o q k v bh_s d_flags))
+(extern gpu_linear_ce_f32 (loss logits targets rows vocab scale_bits))
+(extern gpu_rmsnorm_f32 (o x w rows cols eps_bits))
+(extern gpu_softmax_f32 (o x rows cols))
+(extern gpu_f32_to_fp8_rowwise (dst scales src rows cols))
+(extern gpu_relu2_bwd_fp8 (o ot scale grad pre rows cols))
+(extern gpu_f32_to_fp8_dual (o ot scale src rows cols))
+
+; The 11 LLM ops whose kernels were missing (F1), plus the other llm_ops wrappers
+(extern gpu_emb_fwd_f32 (out w toks m d))
+(extern gpu_emb_bwd_f32 (gw dy toks m d))
+(extern gpu_axpby_f32 (out a b sa sb n))
+(extern gpu_scale_f32 (x s n))
+(extern gpu_sumsq_f32 (out x n))
+(extern gpu_adamw_update_f32 (w g m v lr_wd b1_b2 ibc n))
+(extern gpu_qkv_prep_bf16 (q k v qkv qnw knw cs bs_nh_nkv))
+(extern gpu_attn_tr_f32 (out in b_s h_dir))
+(extern gpu_flash_attn_bwd_bf16 (dq dk dv q k v o_do bh_s))
+(extern gpu_q_bwd_f32 (dqkv gqnw dq qkv qnw cs bs_nh_nkv))
+(extern gpu_kv_bwd_f32 (dqkv gknw dk dv qkv knw cs bs_nh_nkv))
+(extern gpu_f32_to_bf16 (dst src n))
+(extern gpu_relu2_fwd_f32 (out in n))
+(extern gpu_relu2_bwd_f32 (dx dy in n))
+(extern gpu_add_f32 (out a b n))
+(extern gpu_rmsnorm_bwd_f32 (dx dw dy in w rows_cols))
+(extern gpu_rmsnorm_bwd_eps_f32 (dx dw dy in w rows_cols eps_bits))
+(extern gpu_sgd_update_f32 (w dw lr_bits n))
+(extern gpu_zero_f32 (dst n))
+
+(struct Narrow (a i8) (b i16) (c i32) (u u16))
+
+; ---------------------------------------------------------------------------
+; F3: i8/i16/i32 local arrays and struct fields must sign-extend; u16 must not.
+; Thread t writes 7 values at out + t * 64.
+; ---------------------------------------------------------------------------
+(fn @gpu k_signed_loads (out (p Narrow))
+    (let a (array 8 i32))
+    (let b (array 8 i16))
+    (let c (array 8 i8))
+    (let i 0)
+    (while (< i 8)
+        (set (idx a i) (- 0 i 1))
+        (set (idx b i) (- 0 i 100))
+        (set (idx c i) (- 0 i 3))
+        (set i (+ i 1)))
+    (let t (gpu_tid_x))
+    (let o (+ out (* t 64)))
+    (store64 o (idx a (& t 7)))
+    (store64 (+ o 8) (idx b (& t 7)))
+    (store64 (+ o 16) (idx c (& t 7)))
+    (store64 (+ o 24) (arrow p a))
+    (store64 (+ o 32) (arrow p b))
+    (store64 (+ o 40) (arrow p c))
+    (store64 (+ o 48) (arrow p u)))
+
+(fn check_signed_loads ()
+    (let d (gpu_alloc 512))
+    (let s (array 2 i64))
+    (store8 s (- 0 7))
+    (store16 (+ s 2) (- 0 300))
+    (store32 (+ s 4) (- 0 70000))
+    (store16 (+ s 8) 65535)
+    (let ds (gpu_alloc 16))
+    (gpu_h2d ds s 16)
+    (gpu_launch k_signed_loads 1 1 1 8 1 1 0 d ds)
+    (gpu_sync)
+    (let h (array 64 i64))
+    (gpu_d2h h d 512)
+    (let bad 0)
+    (let t 0)
+    (while (< t 8)
+        (let o (* t 8))
+        (if (!= (idx h o) (- 0 t 1)) (set bad (+ bad 1)))
+        (if (!= (idx h (+ o 1)) (- 0 t 100)) (set bad (+ bad 1)))
+        (if (!= (idx h (+ o 2)) (- 0 t 3)) (set bad (+ bad 1)))
+        (if (!= (idx h (+ o 3)) (- 0 7)) (set bad (+ bad 1)))
+        (if (!= (idx h (+ o 4)) (- 0 300)) (set bad (+ bad 1)))
+        (if (!= (idx h (+ o 5)) (- 0 70000)) (set bad (+ bad 1)))
+        (if (!= (idx h (+ o 6)) 65535) (set bad (+ bad 1)))
+        (set t (+ t 1)))
+    (gpu_free d)
+    (gpu_free ds)
+    (if (!= bad 0) (printf "FAIL F3 signed loads: %lld wrong values\n" bad 0 0 0))
+    (return bad))
+
+; ---------------------------------------------------------------------------
+; F6: variable shift and rotate counts (including >= 64) must give the CPU result.
+; Thread n writes x op n for 7 ops at out + n * 56.
+; ---------------------------------------------------------------------------
+(fn @gpu k_shifts (out x)
+    (let n (gpu_tid_x))
+    (let o (+ out (* n 56)))
+    (store64 o (<< x n))
+    (store64 (+ o 8) (>> x n))
+    (store64 (+ o 16) (>>> x n))
+    (store64 (+ o 24) (rol32 x n))
+    (store64 (+ o 32) (ror32 x n))
+    (store64 (+ o 40) (rol64 x n))
+    (store64 (+ o 48) (ror64 x n)))
+
+(fn cpu_shifts (o x n)
+    (store64 o (<< x n))
+    (store64 (+ o 8) (>> x n))
+    (store64 (+ o 16) (>>> x n))
+    (store64 (+ o 24) (rol32 x n))
+    (store64 (+ o 32) (ror32 x n))
+    (store64 (+ o 40) (rol64 x n))
+    (store64 (+ o 48) (ror64 x n)))
+
+(fn check_shifts ()
+    (let count 200)
+    (let d (gpu_alloc (* count 56)))
+    (let x 0x8123456789ABCDEF)
+    (gpu_launch k_shifts 1 1 1 count 1 1 0 d x)
+    (gpu_sync)
+    (let g (array 1400 i64))
+    (let c (array 1400 i64))
+    (gpu_d2h g d (* count 56))
+    (gpu_free d)
+    (let bad 0)
+    (let n 0)
+    (while (< n count)
+        (cpu_shifts (+ c (* n 56)) x n)
+        (let k 0)
+        (while (< k 7)
+            (let at (+ (* n 7) k))
+            (if (!= (idx g at) (idx c at)) (do
+                (set bad (+ bad 1))
+                (printf "FAIL F6 count %lld op %lld: gpu %llx cpu %llx\n" n k (idx g at) (idx c at))))
+            (set k (+ k 1)))
+        (set n (+ n 1)))
+    (return bad))
+
+; ---------------------------------------------------------------------------
+; Kernel used by the driver: inside a CUDA graph (F7) and with an out-of-range grid (F4)
+; ---------------------------------------------------------------------------
+(fn @gpu k_fill_u32 (o v n)
+    (let t (+ (* (gpu_ctaid_x) (gpu_ntid_x)) (gpu_tid_x)))
+    (if (< t n) (store32 (+ o (* t 4)) v)))
+
+(fn r7_launch_fill (o v n)
+    (gpu_launch k_fill_u32 1 1 1 32 1 1 0 o v n))
+
+(fn r7_launch_fill_grid (gx o)
+    (gpu_launch k_fill_u32 gx 1 1 1 1 1 0 o 7 1))
+
+(fn main ()
+    (let bad (check_signed_loads))
+    (set bad (+ bad (check_shifts)))
+    (set bad (+ bad (r7_gpu_driver_main)))
+    (if (!= bad 0) (do
+        (printf "r7_gpu_test: %lld failures\n" bad 0 0 0)
+        (return 1)))
+    (printf "r7_gpu_test: all checks passed\n" 0 0 0 0)
+    (return 0))
