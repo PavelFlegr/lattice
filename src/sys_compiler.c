@@ -1015,6 +1015,11 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
                 next_tok(c);
             }
             expect_tok(c, STOK_RPAREN, "expected ')'");
+            /* Bootstrap objects only call libc under its own names */
+            if (c->cur.kind == STOK_IDENT && strcmp(c->cur.text, "link") == 0) {
+                sys_error(c, "link names on extern fn are not supported by build-sys (use 'lattice compile')");
+                break;
+            }
         } else if (accept_kw(c, "fn")) {
             parse_fn(c);
         } else {

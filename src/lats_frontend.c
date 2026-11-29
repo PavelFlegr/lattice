@@ -785,6 +785,25 @@ static void emit_typed_members(LatsOut *o, const SxNode *top) {
     }
 }
 
+/* Is n the `(link "sym")` option of an extern? */
+static bool is_link_option(const SxNode *n) {
+    return n->kind == SX_LIST && n->count >= 1 && sx_is_atom(n->items[0], "link");
+}
+
+/* Emit ` link "sym"` for an extern's `(link "sym")` option; the .lat parser checks the symbol */
+static void emit_link_option(LatsOut *o, const SxNode *opt) {
+    if (opt->count != 2 || opt->items[1]->kind != SX_STR) {
+        lats_error(o, opt, "%s", "the link option is (link \"symbol\")");
+        return;
+    }
+    const char *sym = sx_txt(opt->items[1]);
+    if (strpbrk(sym, "\"\\\n")) {
+        lats_error(o, opt, "link name '%s' contains a character that is not allowed in a symbol", sym);
+        return;
+    }
+    fprintf(o->out, " link \"%s\"", sym);
+}
+
 /* Lowers one macro-expanded top-level form; returns false on a malformed form */
 static bool emit_top_form(LatsOut *o, const SxNode *top) {
     const char *hd = top->items[0]->text;
@@ -800,8 +819,10 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         } else {
             fprintf(o->out, "%s", sx_txt(top->items[2]));
         }
-    } else if (strcmp(hd, "extern-global") == 0 && top->count == 2) {
+    } else if (strcmp(hd, "extern-global") == 0 && (top->count == 2 || (top->count == 3 && is_link_option(top->items[2])))) {
+        /* (extern-global name) or (extern-global name (link "sym")) */
         fprintf(o->out, "extern global %s", sx_txt(top->items[1]));
+        if (top->count == 3) emit_link_option(o, top->items[2]);
     } else if (strcmp(hd, "enum") == 0 && top->count >= 2) {
         fprintf(o->out, "enum %s {", sx_txt(top->items[1]));
         for (int i = 2; i < top->count; i++) {
@@ -854,15 +875,20 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         emit_typed_members(o, top);
         emit_block_close(o);
     } else if (strcmp(hd, "extern") == 0 && top->count >= 3) {
-        if (top->count != 3 && !(top->count == 5 && sx_is_atom(top->items[3], "->"))) {
-            lats_error(o, top, "%s", "'extern' takes (extern name (params...)) or (extern name (params...) -> type)");
+        /* An optional trailing (link "sym") names the object-file symbol */
+        int count = top->count;
+        const SxNode *link = is_link_option(top->items[count - 1]) ? top->items[count - 1] : NULL;
+        if (link) count--;
+        if (count != 3 && !(count == 5 && sx_is_atom(top->items[3], "->"))) {
+            lats_error(o, top, "%s", "'extern' takes (extern name (params...) [-> type] [(link \"symbol\")])");
             return false;
         }
         /* (extern name (p1 p2)) or (extern name ((p1 f32)) -> f32) */
         fprintf(o->out, "extern fn %s(", sx_txt(top->items[1]));
         emit_params(o, top->items[2]);
         fprintf(o->out, ")");
-        if (top->count == 5) fprintf(o->out, " -> %s", lats_atom(o, top->items[4]));
+        if (count == 5) fprintf(o->out, " -> %s", lats_atom(o, top->items[4]));
+        if (link) emit_link_option(o, link);
     } else if (strcmp(hd, "fn") == 0 && top->count >= 3) {
         int idx = 1;
         if (top->items[idx]->kind == SX_ATOM && top->items[idx]->text[0] == '@') {

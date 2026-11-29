@@ -1427,6 +1427,11 @@ fn main(argc, argv) {
                 next_tok(st)
             }
             expect_tok(st, TOK_RPAREN, "expected ')'")
+            # Bootstrap objects only call libc under its own names
+            if load64(st + ST_TOK_KIND) == TOK_IDENT && strcmp(load64(st + ST_TOK_TEXT), "link") == 0 {
+                fail(st, "link names on extern fn are not supported by the bootstrap compiler")
+                break
+            }
         } else if accept_kw(st, "fn") {
             parse_fn(st)
         } else {

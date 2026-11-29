@@ -165,6 +165,7 @@ typedef struct {
     UArgKind ret_kind;
     URetWidth ret_width;
     bool declared;   /* an `extern fn` declaration has been seen */
+    char link_name[64]; /* object-file symbol of an extern (`link "sym"`); "" = its own name */
     bool called;     /* a call was emitted (possibly before any declaration) */
     bool can_inline;
     size_t inline_off;
@@ -5827,6 +5828,11 @@ static void parse_fn(UComp *c) {
     /* Entries made by earlier calls or `extern fn` stay is_extern until a body is seen */
     int fidx = find_or_add_func(c, name, true);
     if (!c->funcs[fidx].is_extern) { u_errf(c, "duplicate definition of function '%s'", name); return; }
+    if (c->func_sigs[fidx].link_name[0]) {
+        u_errf(c, "function '%s' is declared extern with link name '%s' and cannot also be defined",
+               name, c->func_sigs[fidx].link_name);
+        return;
+    }
     c->funcs[fidx].is_extern = false;
     c->funcs[fidx].offset = c->text_len;
 
@@ -6039,7 +6045,48 @@ static void require_extern_type_name(UComp *c) {
     u_errf(c, "unknown type name '%s' in extern fn declaration", c->cur.text);
 }
 
-/* Parse `NAME(params) [-> type]` after `extern fn` and record the signature.
+/* Parse the string after `link`: the object-file symbol an extern binds to (C's
+ * `__asm__("sym")`). Only symbol characters are accepted, since the name goes verbatim
+ * into ELF/COFF/Mach-O symbol tables. */
+static void parse_link_name(UComp *c, const char *decl_name, char out[64]) {
+    if (c->cur.kind != UTOK_STR) { u_errf(c, "expected a string symbol name after 'link' on '%s'", decl_name); return; }
+    const char *sym = c->cur.text;
+    size_t len = strlen(sym);
+    if (len == 0 || len > 63) {
+        u_errf(c, "link name of '%s' must be 1 to 63 characters", decl_name);
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)sym[i];
+        if (!isalnum(ch) && ch != '_' && ch != '.' && ch != '$' && ch != '@') {
+            u_errf(c, "link name '%s' of '%s' contains a character that is not allowed in a symbol", sym, decl_name);
+            return;
+        }
+    }
+    memcpy(out, sym, len + 1);
+    next_tok(c);
+}
+
+/* Record the link name of extern entry funcs[fidx], or report a conflicting earlier declaration */
+static void set_extern_link_name(UComp *c, int fidx, const char *link_name, bool first_declaration) {
+    UFuncSig *sig = &c->func_sigs[fidx];
+    if (!first_declaration) {
+        if (strcmp(sig->link_name, link_name) != 0) {
+            u_errf(c, "extern '%s' redeclared with a different link name ('%s' vs '%s')",
+                   c->funcs[fidx].name, sig->link_name[0] ? sig->link_name : c->funcs[fidx].name,
+                   link_name[0] ? link_name : c->funcs[fidx].name);
+        }
+        return;
+    }
+    if (link_name[0] && !c->funcs[fidx].is_extern) {
+        u_errf(c, "'%s' is defined in this program and cannot also be an extern with link name '%s'",
+               c->funcs[fidx].name, link_name);
+        return;
+    }
+    copy_str64(sig->link_name, link_name);
+}
+
+/* Parse `NAME(params) [-> type] [link "sym"]` after `extern fn` and record the signature.
  * Runs twice per declaration (prescan_extern_fn_decls, then the main pass); the
  * second run only re-checks that the declaration agrees with the first. */
 static void parse_extern_fn_decl(UComp *c) {
@@ -6086,6 +6133,8 @@ static void parse_extern_fn_decl(UComp *c) {
         else sig.ret_width = parse_ret_width(c->cur.text);
         next_tok(c);
     }
+    char link_name[64] = "";
+    if (accept_kw(c, "link")) parse_link_name(c, name, link_name);
     if (c->err) return;
     /* Typed signatures drive the arity check and per-slot marshaling, so they cannot
      * be truncated; untyped ones only ever pass plain i64s. */
@@ -6098,6 +6147,7 @@ static void parse_extern_fn_decl(UComp *c) {
 
     int fidx = find_or_add_func(c, name, true);
     UFuncSig *known = &c->func_sigs[fidx];
+    set_extern_link_name(c, fidx, link_name, !known->declared);
     if (known->declared) {
         if (extern_sigs_conflict(known, &sig)) {
             u_errf(c, "extern fn '%s' redeclared with a different signature", name);
@@ -6427,11 +6477,19 @@ static bool parse_file_into(UComp *c, const char *path) {
                 char gname[64];
                 copy_str64(gname, c->cur.text);
                 expect_tok(c, UTOK_IDENT, "expected extern global name");
+                char link_name[64] = "";
+                if (accept_kw(c, "link")) parse_link_name(c, gname, link_name);
+                if (c->err) break;
                 /* Several files may declare the same linker symbol */
                 int known = find_global(c, gname);
-                if (known >= 0 && c->globals[known].extern_sym >= 0) continue;
+                if (known >= 0 && c->globals[known].extern_sym >= 0) {
+                    set_extern_link_name(c, c->globals[known].extern_sym, link_name, false);
+                    if (c->err) break;
+                    continue;
+                }
                 int sym_idx = find_or_add_func(c, gname, true);
                 add_global_entry(c, gname, 0, 8, false, 8, -1);
+                set_extern_link_name(c, sym_idx, link_name, true);
                 if (c->err) break;
                 c->globals[c->global_count - 1].extern_sym = sym_idx;
                 continue;
@@ -7171,6 +7229,55 @@ static bool run_hosted_link(const char *obj_path, const char *rt_path, const cha
     return linked;
 }
 
+/* The object file's symbols: c->funcs with each extern under its link name. Entries that
+ * end up with the same symbol (a `link "sym"` extern next to a direct `sym` call, or two
+ * externs linking to one symbol) become a single symbol, so the object never carries a
+ * duplicate; relocations are renumbered to match. The arrays are malloc'd. */
+static bool build_object_symbols(const UComp *c, LatElfFunc **out_funcs, int *out_func_count,
+                                 LatElfReloc **out_relocs) {
+    int n = c->func_count;
+    LatElfFunc *syms = (LatElfFunc *)malloc((size_t)(n > 0 ? n : 1) * sizeof(LatElfFunc));
+    int *sym_of_func = (int *)malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    LatElfReloc *relocs = (LatElfReloc *)malloc((size_t)(c->reloc_count > 0 ? c->reloc_count : 1) * sizeof(LatElfReloc));
+    if (!syms || !sym_of_func || !relocs) {
+        free(syms); free(sym_of_func); free(relocs);
+        fprintf(stderr, "error: out of memory building the symbol table\n");
+        return false;
+    }
+    /* Lattice names are unique, so symbols can only collide through a link name */
+    bool any_link_name = false;
+    for (int i = 0; i < n; i++) any_link_name |= c->func_sigs[i].link_name[0] != '\0';
+    int sym_count = 0;
+    for (int i = 0; i < n; i++) {
+        const LatElfFunc *fn = &c->funcs[i];
+        const char *symbol = c->func_sigs[i].link_name[0] ? c->func_sigs[i].link_name : fn->name;
+        int same = -1;
+        for (int k = 0; any_link_name && k < sym_count && same < 0; k++) {
+            if (strcmp(syms[k].name, symbol) == 0) same = k;
+        }
+        if (same < 0) {
+            same = sym_count++;
+            syms[same] = *fn;
+            copy_str64(syms[same].name, symbol);
+        } else if (!fn->is_extern) {
+            /* Only externs carry link names, so at most one entry per symbol is defined */
+            syms[same].offset = fn->offset;
+            syms[same].size = fn->size;
+            syms[same].is_extern = false;
+        }
+        sym_of_func[i] = same;
+    }
+    for (int r = 0; r < c->reloc_count; r++) {
+        relocs[r] = c->relocs[r];
+        if (relocs[r].sym_index >= 0) relocs[r].sym_index = sym_of_func[relocs[r].sym_index];
+    }
+    free(sym_of_func);
+    *out_funcs = syms;
+    *out_func_count = sym_count;
+    *out_relocs = relocs;
+    return true;
+}
+
 bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                               const LatCompileOpts *opts) {
     double t0 = now_ms();
@@ -7524,9 +7631,13 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     obj.rodata_size = c->rodata_len;
     obj.bss_size = c->bss_len;
     obj.bss_align = c->bss_align;
-    obj.funcs = c->funcs;
-    obj.func_count = c->func_count;
-    obj.relocs = c->relocs;
+    LatElfFunc *obj_syms = NULL;
+    LatElfReloc *obj_relocs = NULL;
+    int obj_sym_count = 0;
+    bool symbols_ok = build_object_symbols(c, &obj_syms, &obj_sym_count, &obj_relocs);
+    obj.funcs = obj_syms;
+    obj.func_count = obj_sym_count;
+    obj.relocs = obj_relocs;
     obj.reloc_count = c->reloc_count;
     obj.unwind_tables = true;
     obj.unwind_ops = c->unwind_ops;
@@ -7547,7 +7658,9 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     }
 
     bool ok;
-    if (link_hosted && !obj_path[0]) {
+    if (!symbols_ok) {
+        ok = false;
+    } else if (link_hosted && !obj_path[0]) {
         ok = false; /* open_private_temp_file already reported why */
     } else if (overwrites_source) {
         fprintf(stderr, "error: output '%s' would overwrite a source file of this program\n", out_path);
@@ -7561,6 +7674,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     } else {
         ok = lat_write_elf64_multi(obj_path, &obj);
     }
+    free(obj_syms);
+    free(obj_relocs);
     double compile_ms = now_ms() - t0;
 
     if (ok && link_hosted) {

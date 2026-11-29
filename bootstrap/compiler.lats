@@ -719,6 +719,9 @@
             (next_tok c)
             (while (== (at_close c) 0) (next_tok c))
             (next_tok c)))
+    ; Bootstrap objects only call libc under its own names
+    (if (== (load64 (+ c C_TKIND)) T_LPAREN)
+        (die_near c "(link ...) on extern is not supported by the bootstrap compiler"))
     (expect_rparen c "extern")
     (return 0))
 
