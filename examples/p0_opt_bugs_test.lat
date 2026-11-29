@@ -1,0 +1,70 @@
+# Regression tests for p0_opt.c bugs:
+#   1. p0_pass_frame_forward: unforwarded load8/load16 must not allow later store to kill earlier store
+#   2. p0_pass_bb_cse: impure write to dst (e.g. load64) must invalidate CSE cache for expressions using dst
+#   3. p0_pass_frame_forward / p0_pass_loop_sroa: derived frame pointer escaping via call or STORE_IDX
+#   4. p0_pass_loop_sroa: narrow store8/load8 in a counted loop must preserve 8-bit truncation
+
+extern fn printf(fmt, a, b)
+
+fn overwrite_ptr(p) {
+    store64(p, 777)
+    return 0
+}
+
+fn test_frame_dse_load8() {
+    let buf: [8]u8
+    store8(buf, 42)
+    let v = load8(buf)
+    store8(buf, 99)
+    return v
+}
+
+fn test_frame_dse_load16() {
+    let buf: [8]u8
+    store16(buf, 12345)
+    let v = load16(buf)
+    store16(buf, 54321)
+    return v
+}
+
+fn test_bb_cse_impure_invalidation(x, ptr) {
+    let a = x + 1
+    x = load64(ptr)
+    let b = x + 1
+    return a * 1000 + b
+}
+
+fn test_escape_derived_ptr() {
+    let buf: [2]i64
+    store64(buf + 8, 111)
+    let p = buf + 8
+    overwrite_ptr(p)
+    return load64(buf + 8)
+}
+
+fn test_loop_sroa_narrow_trunc() {
+    let buf: [8]u8
+    store8(buf, 0)
+    let i = 0
+    while i < 5 {
+        let cur = load8(buf)
+        store8(buf, cur + 100)
+        i = i + 1
+    }
+    # 5 * 100 = 500 -> 500 & 0xFF = 244 (not 500!)
+    return load8(buf)
+}
+
+fn main() {
+    assert(test_frame_dse_load8() == 42)
+    assert(test_frame_dse_load16() == 12345)
+
+    let mem: [1]i64
+    mem[0] = 20
+    assert(test_bb_cse_impure_invalidation(10, mem) == 11021)
+    assert(test_escape_derived_ptr() == 777)
+    assert(test_loop_sroa_narrow_trunc() == 244)
+
+    printf("[p0_opt regression tests: frame_dse + bb_cse + escape + loop_sroa] PASS!\n", 0, 0)
+    return 0
+}

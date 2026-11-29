@@ -72,3 +72,12 @@ test: $(TARGET)
 	./$(TARGET) compile examples/strata_core_slice.lat -o /tmp/strata_win64.obj --target=win64 --freestanding
 	objdump -h /tmp/strata_win64.obj >/dev/null
 	rm -f /tmp/lat_filtered.o /tmp/c_host_demo /tmp/unified_app /tmp/strata_core.o /tmp/strata_core_test /tmp/unified_all /tmp/stdlib_test /tmp/ring0_phase3.o /tmp/game_abi.o /tmp/game_abi_test /tmp/strata_win64.obj
+
+perf-bench: $(TARGET)
+	python3 bench/perf_loop.py --runs 3
+
+perf-gate:
+	bash bench/gate.sh
+
+perf-lock:
+	bash bench/gate.sh --lock

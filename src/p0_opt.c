@@ -584,15 +584,17 @@ static bool p0_pass_constfold(P0Func *fn) {
             }
         }
 
-        /* Fold P0_LOAD_IDX / P0_STORE_IDX with index = ADD_IMM(x, c) into disp + c*esz */
+        /* Fold P0_LOAD_IDX / P0_STORE_IDX with index = ADD_IMM/SUB_IMM(x, c) into disp +/- c*esz */
         if ((in->op == P0_LOAD_IDX || in->op == P0_STORE_IDX) &&
             in->src1 >= 0 && def_idx[in->src1] >= 0) {
             int dpos = def_idx[in->src1];
             const P0Inst *di = &fn->insts[dpos];
-            if (di->op == P0_ADD_IMM && di->src0 >= 0 && di->src0 != in->src1 &&
+            if ((di->op == P0_ADD_IMM || di->op == P0_SUB_IMM) &&
+                di->src0 >= 0 && di->src0 != in->src1 &&
                 def_idx[di->src0] < dpos) {
                 int esz = in->aux < 0 ? -in->aux : in->aux;
-                int64_t ndisp = in->imm + di->imm * (int64_t)esz;
+                int64_t delta = (di->op == P0_ADD_IMM) ? di->imm : -di->imm;
+                int64_t ndisp = in->imm + delta * (int64_t)esz;
                 if (fits_i32(ndisp)) {
                     in->src1 = di->src0;
                     in->imm = ndisp;
@@ -1166,14 +1168,46 @@ static bool p0_is_iv_increment(const P0Func *fn, int w, int32_t iv) {
 }
 
 /* Is iv set to a non-negative constant on the straight-line path into the loop header? */
-static bool p0_iv_starts_nonneg(const P0Func *fn, int hdr, int32_t iv) {
+static bool p0_iv_init_const(const P0Func *fn, int hdr, int32_t iv, int64_t *out_val) {
     for (int k = hdr - 1; k >= 0; k--) {
         const P0Inst *pi = &fn->insts[k];
         if (pi->dead) continue;
         if (pi->op == P0_LABEL) return false;
-        if (pi->dst == iv) return pi->op == P0_CONST && pi->imm >= 0;
+        if (pi->dst == iv) {
+            if (pi->op == P0_CONST && pi->imm >= 0) {
+                if (out_val) *out_val = pi->imm;
+                return true;
+            }
+            return false;
+        }
     }
     return false;
+}
+
+static void p0_range_step(const P0Inst *bi, int nv, bool *has_rng, int64_t *rlo, int64_t *rhi) {
+    if (bi->dst < 0 || bi->dst >= nv) return;
+    has_rng[bi->dst] = false;
+    if (bi->op == P0_MOV && bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0]) {
+        has_rng[bi->dst] = true; rlo[bi->dst] = rlo[bi->src0]; rhi[bi->dst] = rhi[bi->src0];
+    } else if (bi->op == P0_ADD && bi->src0 >= 0 && bi->src1 >= 0 &&
+               bi->src0 < nv && bi->src1 < nv && has_rng[bi->src0] && has_rng[bi->src1]) {
+        int64_t lo = rlo[bi->src0] + rlo[bi->src1], hi = rhi[bi->src0] + rhi[bi->src1];
+        if (lo >= 0 && hi >= lo && hi < (1LL << 30)) {
+            has_rng[bi->dst] = true; rlo[bi->dst] = lo; rhi[bi->dst] = hi;
+        }
+    } else if ((bi->op == P0_ADD_IMM || bi->op == P0_SUB_IMM) &&
+               bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0]) {
+        int64_t delta = (bi->op == P0_ADD_IMM) ? bi->imm : -bi->imm;
+        int64_t lo = rlo[bi->src0] + delta, hi = rhi[bi->src0] + delta;
+        if (lo >= 0 && hi >= lo && hi < (1LL << 30)) {
+            has_rng[bi->dst] = true; rlo[bi->dst] = lo; rhi[bi->dst] = hi;
+        }
+    } else if (bi->op == P0_SHL_IMM && bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0] &&
+               bi->imm >= 0 && bi->imm <= 16 && rlo[bi->src0] >= 0 && rhi[bi->src0] < (1LL << 24)) {
+        has_rng[bi->dst] = true;
+        rlo[bi->dst] = rlo[bi->src0] << bi->imm;
+        rhi[bi->dst] = rhi[bi->src0] << bi->imm;
+    }
 }
 
 /* ============================================================================
@@ -1181,12 +1215,10 @@ static bool p0_iv_starts_nonneg(const P0Func *fn, int hdr, int32_t iv) {
  * ============================================================================ */
 
 /*
- * Prove 0 <= iv < limit at the top of each iteration of `while iv < limit` (limit an
+ * Prove init_lo <= iv < limit at the top of each iteration of `while iv < limit` (limit an
  * imm32 > 0): iv starts at a constant >= 0, every write to it in the body adds a
  * positive imm32, and the body has no inner loop, so one iteration adds a bounded
- * amount to a value below limit and iv cannot wrap negative. That fact only holds
- * until iv is first written, so only checks in the header's straight-line block
- * that precede any write to iv are removed.
+ * amount to a value below limit and iv cannot wrap negative.
  */
 static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedLoop *loop,
                                 const bool *outer_rng, const int64_t *outer_lo, const int64_t *outer_hi) {
@@ -1194,7 +1226,8 @@ static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedL
     if (ci->op != P0_CBR_CMP_IMM || ci->imm <= 0) return;
     int64_t limit = ci->imm;
     int32_t iv = loop->iv;
-    if (!p0_iv_starts_nonneg(fn, loop->hdr, iv)) return;
+    int64_t init_lo = 0;
+    if (!p0_iv_init_const(fn, loop->hdr, iv, &init_lo)) return;
 
     for (int k = loop->cond + 1; k < loop->back; k++) {
         const P0Inst *bi = &fn->insts[k];
@@ -1205,7 +1238,7 @@ static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedL
         if (is_back_edge && lbl_pos[lbl] != loop->hdr) return; /* inner loop */
     }
 
-    /* Track affine bounds [lo, hi] for vregs derived from iv (0 <= iv <= limit - 1) and outer IVs */
+    /* Track affine bounds [lo, hi] for vregs derived from iv (init_lo <= iv <= limit - 1) and outer IVs */
     int nv = fn->vreg_count;
     bool *has_rng = (bool *)calloc((size_t)nv, sizeof(bool));
     int64_t *rlo = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
@@ -1215,7 +1248,7 @@ static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedL
         memcpy(rlo, outer_lo, (size_t)nv * sizeof(int64_t));
         memcpy(rhi, outer_hi, (size_t)nv * sizeof(int64_t));
     }
-    if (iv >= 0 && iv < nv) { has_rng[iv] = true; rlo[iv] = 0; rhi[iv] = limit - 1; }
+    if (iv >= 0 && iv < nv) { has_rng[iv] = true; rlo[iv] = init_lo; rhi[iv] = limit - 1; }
 
     for (int k = loop->cond + 1; k < loop->back; k++) {
         P0Inst *bi = &fn->insts[k];
@@ -1229,7 +1262,7 @@ static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedL
                 memcpy(rlo, outer_lo, (size_t)nv * sizeof(int64_t));
                 memcpy(rhi, outer_hi, (size_t)nv * sizeof(int64_t));
             }
-            if (iv >= 0 && iv < nv) { has_rng[iv] = true; rlo[iv] = 0; rhi[iv] = limit - 1; }
+            if (iv >= 0 && iv < nv) { has_rng[iv] = true; rlo[iv] = init_lo; rhi[iv] = limit - 1; }
             continue;
         }
         if (bi->op == P0_CBR_CMP_IMM && bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0]) {
@@ -1245,28 +1278,7 @@ static void p0_bce_counted_loop(P0Func *fn, const int *lbl_pos, const P0CountedL
             if (rlo[bi->src0] >= 0 && rhi[bi->src0] < bi->imm) bi->dead = true;
             continue;
         }
-        if (bi->dst >= 0 && bi->dst < nv) {
-            has_rng[bi->dst] = false;
-            if (bi->op == P0_MOV && bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0]) {
-                has_rng[bi->dst] = true; rlo[bi->dst] = rlo[bi->src0]; rhi[bi->dst] = rhi[bi->src0];
-            } else if (bi->op == P0_ADD && bi->src0 >= 0 && bi->src1 >= 0 &&
-                       bi->src0 < nv && bi->src1 < nv && has_rng[bi->src0] && has_rng[bi->src1]) {
-                int64_t lo = rlo[bi->src0] + rlo[bi->src1], hi = rhi[bi->src0] + rhi[bi->src1];
-                if (lo >= 0 && hi >= lo && hi < (1LL << 30)) {
-                    has_rng[bi->dst] = true; rlo[bi->dst] = lo; rhi[bi->dst] = hi;
-                }
-            } else if (bi->op == P0_ADD_IMM && bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0]) {
-                int64_t lo = rlo[bi->src0] + bi->imm, hi = rhi[bi->src0] + bi->imm;
-                if (lo >= 0 && hi >= lo && hi < (1LL << 30)) {
-                    has_rng[bi->dst] = true; rlo[bi->dst] = lo; rhi[bi->dst] = hi;
-                }
-            } else if (bi->op == P0_SHL_IMM && bi->src0 >= 0 && bi->src0 < nv && has_rng[bi->src0] &&
-                       bi->imm >= 0 && bi->imm <= 16 && rlo[bi->src0] >= 0 && rhi[bi->src0] < (1LL << 24)) {
-                has_rng[bi->dst] = true;
-                rlo[bi->dst] = rlo[bi->src0] << bi->imm;
-                rhi[bi->dst] = rhi[bi->src0] << bi->imm;
-            }
-        }
+        p0_range_step(bi, nv, has_rng, rlo, rhi);
     }
     free(has_rng);
     free(rlo);
@@ -1331,7 +1343,8 @@ static void p0_pass_bce(P0Func *fn) {
                 if (!(outer->cond < inner->hdr && inner->back < outer->back)) continue;
                 const P0Inst *oci = &fn->insts[outer->cond];
                 if (oci->op != P0_CBR_CMP_IMM || oci->imm <= 0) continue;
-                if (!p0_iv_starts_nonneg(fn, outer->hdr, outer->iv)) continue;
+                int64_t o_init = 0;
+                if (!p0_iv_init_const(fn, outer->hdr, outer->iv, &o_init)) continue;
                 bool ok = true;
                 for (int k = outer->cond + 1; k < outer->back; k++) {
                     const P0Inst *bi = &fn->insts[k];
@@ -1343,8 +1356,20 @@ static void p0_pass_bce(P0Func *fn) {
                 }
                 if (ok && outer->iv >= 0 && outer->iv < nv) {
                     orng[outer->iv] = true;
-                    olo[outer->iv] = 0;
+                    olo[outer->iv] = o_init;
                     ohi[outer->iv] = oci->imm - 1;
+                    /* Propagate straight-line affine expressions derived from outer->iv before inner->hdr */
+                    for (int k = outer->cond + 1; k < inner->hdr; k++) {
+                        const P0Inst *bi = &fn->insts[k];
+                        if (bi->dead) continue;
+                        if (bi->op == P0_LABEL || bi->dst == outer->iv) break;
+                        p0_range_step(bi, nv, orng, olo, ohi);
+                    }
+                    /* Clear any vreg that gets overwritten inside inner */
+                    for (int k = inner->hdr; k <= inner->back; k++) {
+                        const P0Inst *bi = &fn->insts[k];
+                        if (!bi->dead && bi->dst >= 0 && bi->dst < nv) orng[bi->dst] = false;
+                    }
                 }
             }
             p0_bce_counted_loop(fn, lbl_pos, inner, orng, olo, ohi);
