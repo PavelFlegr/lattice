@@ -13,8 +13,8 @@ enum {
     G_R12 = 12, G_R13 = 13, G_R14 = 14, G_R15 = 15
 };
 
-/* Allocatable GPRs: 6-7 caller-saved + 5 callee-saved (RAX, RCX scratch; RDX allocated when safe) */
-static const int CALLER_REGS[7] = { G_R10, G_R11, G_R8, G_R9, G_RDI, G_RSI, G_RDX };
+/* Allocatable GPRs: 6-8 caller-saved + 5 callee-saved (RAX scratch; RDX/RCX allocated when safe) */
+static const int CALLER_REGS[8] = { G_R10, G_R11, G_R8, G_R9, G_RDI, G_RSI, G_RDX, G_RCX };
 static const int CALLEE_REGS[5] = { G_RBX, G_R12, G_R13, G_R14, G_R15 };
 static const int SYSV_ARGS[6]   = { G_RDI, G_RSI, G_RDX, G_RCX, G_R8, G_R9 };
 
@@ -384,19 +384,34 @@ void p0_regalloc(P0Func *fn) {
 
     qsort(ivs, (size_t)iv_cnt, sizeof(LiveInt), cmp_live_start);
 
-    /* Check if G_RDX can be allocated as a 12th GP register */
+    /* Check if G_RDX (12th GP reg) and G_RCX (13th GP reg, zero-spill leaf only) can be allocated */
     bool can_alloc_rdx = true;
+    bool can_alloc_rcx = true;
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SELECT || in->op == P0_SELECT_CMP_IMM) {
             can_alloc_rdx = false;
-            break;
+            can_alloc_rcx = false;
+        }
+        if (in->op == P0_SHL || in->op == P0_LSHR || in->op == P0_ASHR ||
+            in->op == P0_SUB || in->op == P0_SUB32 || in->op == P0_CRC32Q || in->op == P0_CALL) {
+            can_alloc_rcx = false;
         }
     }
-    int n_caller = can_alloc_rdx ? 7 : 6;
 
-    /* Linear scan over 11-12 physical registers with loop-weighted spill victim selection */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool try_rcx = (attempt == 0 && can_alloc_rcx);
+        if (attempt == 0 && !can_alloc_rcx) continue;
+        int n_caller = try_rcx ? 8 : (can_alloc_rdx ? 7 : 6);
+        /* Reset GP allocations (preserve XMM allocations >= 16) */
+        for (int v = 0; v < nv; v++) {
+            if (fn->vreg_reg[v] < 16) { fn->vreg_reg[v] = -1; fn->vreg_spill[v] = 0; }
+        }
+        fn->spill_count = 0;
+        fn->used_callee_mask = 0;
+
+    /* Linear scan over 11-13 physical registers with loop-weighted spill victim selection */
     LiveInt active[16];
     int act_cnt = 0;
     bool reg_used[16];
@@ -469,6 +484,9 @@ void p0_regalloc(P0Func *fn) {
                 fn->vreg_spill[cur.vreg] = ++fn->spill_count;
             }
         }
+    }
+        /* Keep the 13-reg G_RCX allocation ONLY if it achieved zero spills (so G_RCX scratch is never needed) */
+        if (try_rcx && fn->spill_count == 0) break;
     }
 
     free(ivs);

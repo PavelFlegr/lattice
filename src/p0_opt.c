@@ -2227,9 +2227,8 @@ static bool p0_pass_bb_cse(P0Func *fn) {
             int32_t s0 = in->src0, s1 = in->src1;
             if (p0_cse_commutative(in->op) && s0 > s1) { int32_t t = s0; s0 = s1; s1 = t; }
             int hit = -1;
-            bool is_lea = (in->op == P0_LEA_SYM);
             for (int e = ntbl - 1; e >= 0; e--) {
-                if (!is_lea && i - tbl[e].pos > 16) continue;
+                if (i - tbl[e].pos > 24) continue;
                 if (tbl[e].op == in->op && tbl[e].src0 == s0 && tbl[e].src1 == s1 &&
                     tbl[e].imm == in->imm && tbl[e].aux == in->aux) {
                     hit = e;
