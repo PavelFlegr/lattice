@@ -42,14 +42,13 @@ make bootstrap >/dev/null
 make bootstrap-lats >/dev/null
 echo "    PASS"
 
-echo "==> [4/7] GPU PTX suite (examples/llm_gpu_ptx.lats)"
+echo "==> [4/7] GPU examples (make test-gpu: PTX, @gpu primitives, codec, pinned DMA, triad)"
 if [[ "$NO_GPU" -eq 1 ]]; then
-    SKIPPED+=("GPU PTX suite")
+    SKIPPED+=("GPU examples")
 else
     command -v nvidia-smi >/dev/null 2>&1 || { echo "no nvidia-smi: pass --no-gpu to skip GPU steps" >&2; exit 1; }
-    ./lattice compile examples/llm_gpu_ptx.lats -o "$tmp/llm_gpu_ptx" >/dev/null
-    timeout 60 "$tmp/llm_gpu_ptx" >/dev/null
-    echo "    PASS llm_gpu_ptx.lats"
+    make test-gpu >"$tmp/make_test_gpu.log" 2>&1 || { tail -40 "$tmp/make_test_gpu.log"; echo "make test-gpu FAILED" >&2; exit 1; }
+    echo "    PASS"
 fi
 
 echo "==> [5/7] dkernel RFC crypto/lib suites ($DKERNEL_LIB)"
