@@ -3642,6 +3642,8 @@ static void parse_stmt(UComp *c) {
                 }
                 int store_sz = 8;
                 bool target_is_aggregate = false; /* a whole struct or embedded array */
+                /* Until the walk loads a pointer, the target lies in the global itself */
+                bool target_is_rodata = gidx >= 0 && c->globals[gidx].is_rodata;
                 while (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                     if (c->cur.kind == UTOK_ARROW) {
                         next_tok(c);
@@ -3664,6 +3666,7 @@ static void parse_stmt(UComp *c) {
                             store_sz = fld->size;
                             if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                                 emit_load_sized(c, fld->size);
+                                target_is_rodata = false;
                                 cur_struct = fld->elem_struct;
                                 cur_elem_sz = (cur_struct >= 0) ? c->structs[cur_struct].total_size : 8;
                                 cur_arr_len = 0;
@@ -3692,6 +3695,7 @@ static void parse_stmt(UComp *c) {
                             cur_elem_sz = 8;
                         } else if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
                             emit_load_sized(c, stride);
+                            target_is_rodata = false;
                             cur_elem_sz = 8;
                         }
                     }
@@ -3699,6 +3703,10 @@ static void parse_stmt(UComp *c) {
                 if (c->cur.kind == UTOK_EQ) {
                     if (target_is_aggregate) {
                         u_err(c, "cannot assign a whole struct or array; assign its members or use memcpy");
+                        return;
+                    }
+                    if (target_is_rodata) {
+                        u_errf(c, "cannot assign to read-only rodata array '%s'", name);
                         return;
                     }
                     next_tok(c);
@@ -5892,6 +5900,12 @@ static bool parse_file_into(UComp *c, const char *path) {
                 if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
                 int64_t v = apply_literal_sign(c->cur.ival, neg);
                 expect_tok(c, UTOK_INT, "expected int element in rodata array");
+                int64_t max = is_u32 ? 0xFFFFFFFFLL : 0xFF;
+                if (v < 0 || v > max) {
+                    u_errf(c, "rodata_%s element %lld out of range (0..%lld)", is_u32 ? "u32" : "u8",
+                           (long long)v, (long long)max);
+                    break;
+                }
                 size_t esz = is_u32 ? 4 : 1;
                 if (tlen + esz > tcap) {
                     tcap = tcap ? tcap * 2 : 256;
@@ -5901,7 +5915,7 @@ static bool parse_file_into(UComp *c, const char *path) {
                     uint32_t u = (uint32_t)v;
                     memcpy(tmp + tlen, &u, 4);
                 } else {
-                    tmp[tlen] = (uint8_t)(v & 0xFF);
+                    tmp[tlen] = (uint8_t)v;
                 }
                 tlen += esz;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);

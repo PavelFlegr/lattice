@@ -26,7 +26,15 @@ struct S { a: i64  arr: [4]i64 }
     return safe_get(u) + a[i] + v->a
 }
 
+# C5: the largest in-range rodata values are stored exactly
+rodata_u32 RO32 = [0xFFFFFFFF, 7, 4294967295]
+rodata_u8  RO8  = [255, 0, 0xFF]
+
 fn main() {
     assert(safe_mix(1) == 11)
+    assert(RO32[0] == 0xFFFFFFFF)
+    assert(RO32[2] == 4294967295)
+    assert(RO8[0] == 255)
+    assert(RO8[2] == 255)
     return 0
 }
