@@ -447,6 +447,7 @@ static int find_global(const UComp *c, const char *name);
 
 static void add_const_entry(UComp *c, const char *name, int64_t val, bool is_bit_pattern) {
     if (find_const(c, name) >= 0) { u_errf(c, "duplicate definition of constant '%s'", name); return; }
+    if (find_global(c, name) >= 0) { u_errf(c, "constant '%s' has the name of a global", name); return; }
     if (c->const_count >= c->const_cap) {
         c->const_cap = c->const_cap ? c->const_cap * 2 : 256;
         c->consts = (UConst *)realloc(c->consts, (size_t)c->const_cap * sizeof(UConst));
@@ -460,6 +461,7 @@ static void add_const_entry(UComp *c, const char *name, int64_t val, bool is_bit
 static void add_global_entry(UComp *c, const char *name, size_t off, size_t sz,
                              bool is_rodata, int elem_size, int struct_idx) {
     if (find_global(c, name) >= 0) { u_errf(c, "duplicate definition of global '%s'", name); return; }
+    if (find_const(c, name) >= 0) { u_errf(c, "global '%s' has the name of a constant", name); return; }
     if (c->global_count >= c->global_cap) {
         c->global_cap = c->global_cap ? c->global_cap * 2 : 64;
         c->globals = (UGlobal *)realloc(c->globals, (size_t)c->global_cap * sizeof(UGlobal));
