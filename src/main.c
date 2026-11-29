@@ -185,6 +185,8 @@ static int cmd_emit_ir(const LatModule *mod, const char *plan_name) {
             printf("  emit.reduce  red[%d] (%s) <- %%%d%s\n",
                    in->arg0, lat_reduce_name((LatReduceOp)in->arg1), in->arg2,
                    low.where_inst >= 0 ? " [masked]" : "");
+        } else if (in->op == LAT_OP_DISCARD) {
+            printf("  discard      if %%%d\n", in->arg0);
         } else {
             char rbuf[32];
             if (low.reg_of[i] >= 0) snprintf(rbuf, sizeof(rbuf), "%s%d", rprefix, low.reg_of[i]);
@@ -206,12 +208,18 @@ static int cmd_emit_ir(const LatModule *mod, const char *plan_name) {
                            pl->layouts[in->arg0] == LAT_LAYOUT_SOA ? "soa" : "aos");
                     break;
                 }
+                case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST: {
+                    const LatTable *tbl = &mod->tables[k->params[in->arg0].table_idx];
+                    printf(" %s.%s\n", k->params[in->arg0].name, tbl->fields[in->arg1].name);
+                    break;
+                }
                 case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL:
-                case LAT_OP_DIV: case LAT_OP_MIN: case LAT_OP_MAX:
+                case LAT_OP_DIV: case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_POW:
                 case LAT_OP_CMP: case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
                     printf(" %%%d, %%%d\n", in->arg0, in->arg1);
                     break;
                 case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+                case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
                     printf(" %%%d\n", in->arg0);
                     break;
                 case LAT_OP_FMA:
@@ -219,6 +227,13 @@ static int cmd_emit_ir(const LatModule *mod, const char *plan_name) {
                     break;
                 case LAT_OP_ROUND_SAT:
                     printf(" %%%d (as %s)\n", in->arg0, field_type_name((LatScalarType)in->arg1));
+                    break;
+                case LAT_OP_SAMPLE2D_CH:
+                    printf(" %s(%%%d, %%%d).%c\n", k->params[in->off_x].name, in->arg0, in->arg1,
+                           "rgba"[in->arg2 & 3]);
+                    break;
+                case LAT_OP_SAMPLE2D_SHAD:
+                    printf(" %s(%%%d, %%%d) cmp %%%d\n", k->params[in->off_x].name, in->arg0, in->arg1, in->arg2);
                     break;
                 default:
                     printf("\n");
