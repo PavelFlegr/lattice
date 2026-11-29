@@ -656,6 +656,24 @@ static int gpu_count_extra_outputs(const LatModule *mod, const LatKernel *k) {
     return n;
 }
 
+/* Returns the first set-0 binding >= *next that no param claims with an explicit
+ * @binding(0, n), and advances *next past it. Compute SSBOs and then ubo/sampler params without
+ * @binding are numbered this way, so they never collide with an explicit binding. */
+static uint32_t spv_take_auto_binding(const LatKernel *k, uint32_t *next) {
+    for (;;) {
+        bool claimed = false;
+        for (int q = 0; q < k->param_count; q++) {
+            if (k->params[q].binding >= 0 && k->params[q].desc_set == 0 &&
+                (uint32_t)k->params[q].binding == *next) {
+                claimed = true;
+                break;
+            }
+        }
+        if (!claimed) return (*next)++;
+        (*next)++;
+    }
+}
+
 /* Sema already rejects these kernels for non-SPIR-V plans; this keeps a backend from silently
  * emitting nothing for an op it doesn't implement if a kernel gets here anyway. */
 static bool gpu_has_spirv_only_ops(const LatLowered *low, const char *backend) {
@@ -827,7 +845,6 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         g.t_ptr_unif_f32 = spv_id(&g);
         spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, g.t_ptr_unif_f32); spv_push(&g.types, SPV_SC_UNIFORM); spv_push(&g.types, g.t_f32);
 
-        uint32_t binding = 0;
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
             const LatTable *tbl = &mod->tables[k->params[p].table_idx];
@@ -843,13 +860,12 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                 uint32_t v = spv_id(&g);
                 spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, ptr_ssbo); spv_push(&g.types, v); spv_push(&g.types, sc);
                 spv_decorate(&g.decos, v, SPV_DEC_DESCRIPTOR_SET, true, 0);
-                spv_decorate(&g.decos, v, SPV_DEC_BINDING, true, binding++);
+                spv_decorate(&g.decos, v, SPV_DEC_BINDING, true, spv_take_auto_binding(k, &next_auto_binding));
                 if (!(k->writes_mask[p] & bit)) spv_decorate(&g.decos, v, SPV_DEC_NON_WRITABLE, false, 0);
                 if (!(k->reads_mask[p]  & bit)) spv_decorate(&g.decos, v, SPV_DEC_NON_READABLE, false, 0);
                 field_vars[p][f] = v;
             }
         }
-        next_auto_binding = binding;
     } else {
         /* Vertex or Fragment shader: Input/Output Location variables + vec4 Position/Color */
         g.t_ptr_in_f32 = spv_id(&g);
@@ -914,25 +930,8 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
             continue;
         }
         uint32_t dset = (uint32_t)pm->desc_set;
-        uint32_t bind;
-        if (pm->binding >= 0) {
-            bind = (uint32_t)pm->binding;
-        } else {
-            /* Auto-assign next free binding in set 0, skipping any explicitly claimed binding */
-            for (;;) {
-                bool used = false;
-                for (int q = 0; q < k->param_count; q++) {
-                    if (k->params[q].binding >= 0 && k->params[q].desc_set == 0 &&
-                        (uint32_t)k->params[q].binding == next_auto_binding) {
-                        used = true;
-                        break;
-                    }
-                }
-                if (!used) break;
-                next_auto_binding++;
-            }
-            bind = next_auto_binding++;
-        }
+        uint32_t bind = (pm->binding >= 0) ? (uint32_t)pm->binding
+                                           : spv_take_auto_binding(k, &next_auto_binding);
 
         if (pm->kind == LAT_PARAM_UBO) {
             const LatTable *tbl = &mod->tables[pm->table_idx];

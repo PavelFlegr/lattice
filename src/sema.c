@@ -113,6 +113,22 @@ static bool target_is_spirv(LatTarget t) {
            t == LAT_TARGET_SPIRV_FRAG;
 }
 
+/* Each explicit @binding(set, n) must name its own descriptor slot. (Auto-assigned slots --
+ * compute SSBOs, then ubo/sampler params without @binding -- skip every explicit set-0 slot.) */
+static void check_explicit_bindings(LatModule *mod, const LatKernel *k) {
+    for (int p = 0; p < k->param_count; p++) {
+        const LatParam *pm = &k->params[p];
+        if (pm->binding < 0) continue;
+        for (int q = 0; q < p; q++) {
+            const LatParam *other = &k->params[q];
+            if (other->binding == pm->binding && other->desc_set == pm->desc_set) {
+                lat_add_diag(mod, k->line, 1, "kernel '%s': parameters '%s' and '%s' both use @binding(%d, %d)",
+                             k->name, other->name, pm->name, pm->desc_set, pm->binding);
+            }
+        }
+    }
+}
+
 /* GPU emitters bind one buffer per field (SoA). */
 static void verify_target_support(LatModule *mod, const LatPlan *pl, const LatKernel *k) {
     if ((k->ubo_param_count > 0 || k->push_const_param_count > 0 || k->sampler_param_count > 0) &&
@@ -231,6 +247,7 @@ bool lat_verify_and_hash(LatModule *mod) {
         if (k->table_param_count == 0) {
             lat_add_diag(mod, k->line, 1, "kernel '%s' must take at least one table parameter", k->name);
         }
+        check_explicit_bindings(mod, k);
         for (int r = 0; r < k->require_count; r++) {
             LatRequire *req = &k->requires[r];
             if (req->param_a < 0) {
