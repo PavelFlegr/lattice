@@ -556,6 +556,29 @@ static int64_t eval_cmp(P0CmpOp cc, int64_t a, int64_t b) {
     return 0;
 }
 
+/*
+ * Does local vreg v hold the same value at position to as at position from (from < to)?
+ * A write in between breaks that, and so does a write after `to` in a loop whose back edge
+ * re-enters (from, to]: on the next iteration `to` sees the new value but `from` did not run.
+ */
+static bool p0_local_unchanged_between(const P0Func *fn, int32_t v, int from, int to) {
+    for (int k = from + 1; k < to; k++) {
+        if (!fn->insts[k].dead && fn->insts[k].dst == v) return false;
+    }
+    int *lbl_pos = p0_label_positions(fn);
+    bool written = false, ok = true;
+    for (int b = to; b < fn->inst_count && ok; b++) {
+        const P0Inst *bi = &fn->insts[b];
+        if (bi->dead) continue;
+        if (bi->dst == v) written = true;
+        int32_t lbl = p0_branch_label(bi);
+        if (!written || lbl < 0 || lbl >= fn->label_count) continue;
+        if (lbl_pos[lbl] > from && lbl_pos[lbl] <= to) ok = false;
+    }
+    free(lbl_pos);
+    return ok;
+}
+
 static bool p0_pass_constfold(P0Func *fn) {
     int nv = fn->vreg_count;
     if (nv <= 0) return false;
@@ -892,10 +915,7 @@ static bool p0_pass_constfold(P0Func *fn) {
                         } else if (!fn->vreg_is_local[idx]) {
                             idx_ok = true;
                         } else if (i - spos < 512) {
-                            idx_ok = true;
-                            for (int k = spos + 1; k < i; k++) {
-                                if (!fn->insts[k].dead && fn->insts[k].dst == idx) { idx_ok = false; break; }
-                            }
+                            idx_ok = p0_local_unchanged_between(fn, idx, spos, i);
                         }
                         if (idx_ok) {
                             if (is_ld) {
