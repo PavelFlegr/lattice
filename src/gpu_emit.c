@@ -1762,6 +1762,32 @@ static void ptx_emit_gemm_store_bf16(FILE *f, const char *row_ok, const char *co
         row_ok, col_ok, byte_off, d, d, d, byte_off);
 }
 
+/* Multiply the 4 accumulators %d<d>..%d<d+3> of tile `id` by the FP8 dequantisation scales: the
+ * per-row sA[row] * per-column sB[col] (rows %r16/%r17, cols %r18/%r19, bounds %p1-%p4), or the
+ * scalar %fs4 = sA[0] * sB[0] when scalar_scale (%p12) is set. `tag` keeps the labels of the f32
+ * and bf16 epilogues apart. */
+static void ptx_emit_fp8_tile_scale(FILE *f, const char *pfx, const char *tag, int id, int d) {
+    fprintf(f,
+        "    @%%p12 bra L_%s_SC%s_SCAL_%d;\n"
+        "    mov.f32 %%fs0, 0f00000000; mov.f32 %%fs1, 0f00000000;\n"
+        "    mov.f32 %%fs2, 0f00000000; mov.f32 %%fs3, 0f00000000;\n"
+        "    mul.wide.u32 %%rd5, %%r16, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p1 ld.global.nc.f32 %%fs0, [%%rd5];\n"
+        "    mul.wide.u32 %%rd5, %%r17, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p2 ld.global.nc.f32 %%fs1, [%%rd5];\n"
+        "    mul.wide.u32 %%rd5, %%r18, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p3 ld.global.nc.f32 %%fs2, [%%rd5];\n"
+        "    mul.wide.u32 %%rd5, %%r19, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p4 ld.global.nc.f32 %%fs3, [%%rd5];\n"
+        "    mul.f32 %%fs5, %%fs0, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    mul.f32 %%fs5, %%fs0, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    mul.f32 %%fs5, %%fs1, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    mul.f32 %%fs5, %%fs1, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+        "    bra L_%s_SC%s_DONE_%d;\n"
+        "L_%s_SC%s_SCAL_%d:\n"
+        "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+        "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+        "L_%s_SC%s_DONE_%d:\n",
+        pfx, tag, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, tag, id,
+        pfx, tag, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, tag, id);
+}
+
 static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is_fp8, bool is_ex,
                                         bool trans_a, bool trans_b) {
     const int bk = is_fp8 ? 64 : 32;
@@ -2354,11 +2380,8 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         bk, pfx, pfx
     );
 
-    if (is_ex) {
-        fprintf(f, "    @%%p10 bra L_%s_EPI_BF16;\n", pfx);
-    }
-
-    /* FP32 Epilogue: store 2x8 tiles (64 f32 accumulators) with bounds checks + optional FP8 fused scaling */
+    /* The FP8 scale factors apply to both the f32 and the bf16 epilogue, so the scalar product
+     * sA[0] * sB[0] is loaded before the bf16 branch */
     if (is_fp8 && is_ex) {
         fprintf(f,
             "    mov.f32 %%fs4, 0f3F800000;\n"
@@ -2367,6 +2390,11 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    @%%p12 mul.f32 %%fs4, %%fs0, %%fs1;\n"
         );
     }
+    if (is_ex) {
+        fprintf(f, "    @%%p10 bra L_%s_EPI_BF16;\n", pfx);
+    }
+
+    /* FP32 Epilogue: store 2x8 tiles (64 f32 accumulators) with bounds checks + optional FP8 fused scaling */
     for (int tm = 0; tm < 2; tm++) {
         for (int tn = 0; tn < 8; tn++) {
             int d = (tm * 8 + tn) * 4;
@@ -2380,28 +2408,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                 "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n",
                 tm * 16, tn * 8
             );
-            if (is_fp8 && is_ex) {
-                fprintf(f,
-                    "    @%%p12 bra L_%s_SC_SCAL_%d;\n"
-                    "    mov.f32 %%fs0, 0f00000000; mov.f32 %%fs1, 0f00000000;\n"
-                    "    mov.f32 %%fs2, 0f00000000; mov.f32 %%fs3, 0f00000000;\n"
-                    "    mul.wide.u32 %%rd5, %%r16, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p1 ld.global.nc.f32 %%fs0, [%%rd5];\n"
-                    "    mul.wide.u32 %%rd5, %%r17, 4; add.u64 %%rd5, %%rd_sa, %%rd5; @%%p2 ld.global.nc.f32 %%fs1, [%%rd5];\n"
-                    "    mul.wide.u32 %%rd5, %%r18, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p3 ld.global.nc.f32 %%fs2, [%%rd5];\n"
-                    "    mul.wide.u32 %%rd5, %%r19, 4; add.u64 %%rd5, %%rd_sb, %%rd5; @%%p4 ld.global.nc.f32 %%fs3, [%%rd5];\n"
-                    "    mul.f32 %%fs5, %%fs0, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    mul.f32 %%fs5, %%fs0, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    mul.f32 %%fs5, %%fs1, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    mul.f32 %%fs5, %%fs1, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
-                    "    bra L_%s_SC_DONE_%d;\n"
-                    "L_%s_SC_SCAL_%d:\n"
-                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
-                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
-                    "L_%s_SC_DONE_%d:\n",
-                    pfx, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, id,
-                    pfx, id, d, d, d+1, d+1, d+2, d+2, d+3, d+3, pfx, id
-                );
-            }
+            if (is_fp8 && is_ex) ptx_emit_fp8_tile_scale(f, pfx, "F", id, d);
             fprintf(f,
                 "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
                 "    shl.b64 %%rd5, %%rd5, 2; add.u64 %%rd5, %%rd0, %%rd5;\n"
@@ -2461,10 +2468,13 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                     "    add.u32 %%r18, %%r5, %%r9; add.u32 %%r18, %%r18, %d; add.u32 %%r18, %%r18, %%r12;\n"
                     "    add.u32 %%r19, %%r18, 1;\n"
                     "    setp.lt.u32 %%p1, %%r16, %%r0; setp.lt.u32 %%p2, %%r17, %%r0;\n"
-                    "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n"
-                    "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
-                    "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n",
+                    "    setp.lt.u32 %%p3, %%r18, %%r1; setp.lt.u32 %%p4, %%r19, %%r1;\n",
                     tm * 16, tn * 8
+                );
+                if (is_fp8) ptx_emit_fp8_tile_scale(f, pfx, "B", tm * 8 + tn, d);
+                fprintf(f,
+                    "    mul.wide.u32 %%rd5, %%r16, %%r1; cvt.u64.u32 %%rd6, %%r18; add.u64 %%rd5, %%rd5, %%rd6;\n"
+                    "    shl.b64 %%rd5, %%rd5, 1; add.u64 %%rd5, %%rd0, %%rd5;\n"
                 );
                 ptx_emit_gemm_store_bf16(f, "%p1", "%p3", 0, d);
                 ptx_emit_gemm_store_bf16(f, "%p1", "%p4", 2, d + 1);
