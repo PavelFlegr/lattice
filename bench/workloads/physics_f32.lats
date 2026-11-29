@@ -1,3 +1,8 @@
+; Output: FNV-1a 64 over the bits of all four final arrays, so every element of every tick counts.
+; Bit-exact agreement with physics_f32.c needs the same contraction policy on both sides: the C
+; reference is built with -ffp-contract=off (separate mul and add, as the f32_mul/f32_add here).
+(extern printf (fmt))
+
 (struct Particles
   (px (array 4096 u32))
   (py (array 4096 u32))
@@ -39,7 +44,16 @@
   (let damp (f32_div (f32_from_int 99) (f32_from_int 100)))
   (let grav (f32_neg (f32_from_int 10)))
   (let t 0)
-  (while (< t 20000)
+  (while (< t 200000)
     (tick p 4096 dt damp grav)
     (set t (+ t 1)))
-  (return (& (f32_to_int (idx (arrow p py) 0)) 255)))
+  (let h 0xcbf29ce484222325)
+  (set i 0)
+  (while (< i 4096)
+    (set h (* (^ h (idx (arrow p px) i)) 0x100000001b3))
+    (set h (* (^ h (idx (arrow p py) i)) 0x100000001b3))
+    (set h (* (^ h (idx (arrow p vx) i)) 0x100000001b3))
+    (set h (* (^ h (idx (arrow p vy) i)) 0x100000001b3))
+    (set i (+ i 1)))
+  (printf "physics_f32 fnv=%016llx py0_bits=%08x\n" h (idx (arrow p py) 0))
+  (return 0))

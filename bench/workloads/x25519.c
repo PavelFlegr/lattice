@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 
 typedef int64_t gf[16];
 
@@ -72,6 +73,9 @@ static void scalarmult(uint8_t *q, const uint8_t *n, const uint8_t *p) {
 int main(void) {
     uint8_t sk[32], pk[32], out[32];
     for (int i = 0; i < 32; i++) { sk[i] = (uint8_t)(i + 1); pk[i] = (uint8_t)(i + 3); }
-    for (int n = 0; n < 200; n++) { scalarmult(out, sk, pk); sk[0] = out[0]; }
-    return (int)out[0];
+    for (int n = 0; n < 400; n++) { scalarmult(out, sk, pk); sk[0] = out[0]; }
+    printf("x25519 out=");
+    for (int i = 0; i < 32; i++) printf("%02x", out[i]);
+    printf("\n");
+    return 0;
 }

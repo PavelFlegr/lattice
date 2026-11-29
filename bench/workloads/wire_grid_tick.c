@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct { int64_t cur[4096]; int64_t nxt[4096]; } Grid;
 
@@ -25,12 +26,16 @@ static int64_t step_grid(Grid *g) {
 }
 
 int main(void) {
-    static Grid g;
+    /* Aligned like the Lattice stack struct (32 bytes there; 64 here, also split-free). */
+    static Grid g __attribute__((aligned(64)));
     for (int i = 0; i < 4096; i++) {
         g.cur[i] = (i * 37) & 1023;
         g.nxt[i] = g.cur[i];
     }
     int64_t acc = 0;
-    for (int t = 0; t < 4000; t++) acc ^= step_grid(&g);
-    return (int)(acc & 255);
+    for (int t = 0; t < 40000; t++) acc ^= step_grid(&g);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < 4096; i++) h = (h ^ (uint64_t)g.cur[i]) * 0x100000001b3ULL;
+    printf("wire_grid_tick acc=%lld grid_fnv=%016llx\n", (long long)(acc & 255), (unsigned long long)h);
+    return 0;
 }

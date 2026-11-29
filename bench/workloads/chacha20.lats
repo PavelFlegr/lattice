@@ -1,4 +1,8 @@
-(import "/home/pavel/Projects/dkernel/lattice/lib/chacha20.lats")
+; Output: a running checksum over one byte of every block (so skipped blocks change it) plus
+; the full final block. perf_loop.py compares it byte-for-byte with the C reference and
+; chacha20.expected.
+(import "vendor/chacha20.lats")
+(extern printf (fmt))
 
 (fn main ()
   (let key (struct ChaCha20Key))
@@ -8,8 +12,14 @@
   (while (< i 32) (set (idx (arrow key bytes) i) i) (set i (+ i 1)))
   (set i 0)
   (while (< i 12) (set (idx (arrow nonce bytes) i) i) (set i (+ i 1)))
+  (let acc 0)
   (let n 0)
-  (while (< n 1048576)
+  (while (< n 2097152)
     (chacha20_block key n nonce out)
+    (set acc (+ (* acc 31) (idx (arrow out bytes) (& n 63))))
     (set n (+ n 1)))
-  (return (idx (arrow out bytes) 0)))
+  (printf "chacha20 acc=%016llx last=" acc)
+  (set i 0)
+  (while (< i 64) (printf "%02x" (idx (arrow out bytes) i)) (set i (+ i 1)))
+  (printf "\n")
+  (return 0))

@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 
 static inline uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
 static inline uint32_t load_le32(const uint8_t *p) {
@@ -31,6 +32,13 @@ int main(void) {
     uint8_t key[32], nonce[12], out[64];
     for (int i = 0; i < 32; i++) key[i] = (uint8_t)i;
     for (int i = 0; i < 12; i++) nonce[i] = (uint8_t)i;
-    for (uint32_t n = 0; n < 1048576u; n++) chacha20_block(key, n, nonce, out);
-    return (int)out[0];
+    uint64_t acc = 0;
+    for (uint32_t n = 0; n < 2097152u; n++) {
+        chacha20_block(key, n, nonce, out);
+        acc = acc * 31 + out[n & 63];
+    }
+    printf("chacha20 acc=%016llx last=", (unsigned long long)acc);
+    for (int i = 0; i < 64; i++) printf("%02x", out[i]);
+    printf("\n");
+    return 0;
 }
