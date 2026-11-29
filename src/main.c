@@ -23,7 +23,7 @@ static void print_usage(void) {
         "                  [--safe-default] [--mcmodel=kernel] [--no-red-zone] [--no-sse] [--return-thunk]\n"
         "                  [-lNAME] [-LDIR] [-Wl,...] [--ldflags \"...\"]\n"
         "  lattice fuzz-ssa [--iters N] [--seed S]\n"
-        "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp]\n"
+        "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp] [--target=linux|win64|macos]\n"
         "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
         "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n");
 }
@@ -615,15 +615,22 @@ static int run_command(int argc, char **argv) {
         /* Preprocessor flags are passed through verbatim; at most every argument is one */
         const char **cpp_args = (const char **)calloc((size_t)argc, sizeof(char *));
         if (!cpp_args) { fprintf(stderr, "bindgen error: out of memory\n"); return 1; }
-        BgOptions opts = { true, cpp_args, 0 };
+        BgOptions opts = { .use_preprocessor = true, .target = BG_TARGET_LINUX, .cpp_args = cpp_args };
         for (int i = 3; i < argc; i++) {
             const char *a = argv[i];
             bool takes_value = strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
-                               strcmp(a, "-isystem") == 0 || strcmp(a, "-include") == 0;
+                               strcmp(a, "-isystem") == 0 || strcmp(a, "-include") == 0 ||
+                               strcmp(a, "-isysroot") == 0;
             if (strcmp(a, "-o") == 0 && i + 1 < argc) {
                 out_p = argv[++i];
             } else if (strcmp(a, "--no-cpp") == 0) {
                 opts.use_preprocessor = false;
+            } else if (strcmp(a, "--target=win64") == 0) {
+                opts.target = BG_TARGET_WIN64;
+            } else if (strcmp(a, "--target=macos") == 0) {
+                opts.target = BG_TARGET_MACOS;
+            } else if (strcmp(a, "--target=linux") == 0) {
+                opts.target = BG_TARGET_LINUX;
             } else if (takes_value && i + 1 < argc) {
                 cpp_args[opts.cpp_arg_count++] = a;
                 cpp_args[opts.cpp_arg_count++] = argv[++i];

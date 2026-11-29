@@ -3,7 +3,7 @@
 # cmd: sh examples/r7_bindgen_test.sh ./lattice
 #   - C23 [[attributes]] do not turn int returns into ptr
 #   - enum returns use the enum's real underlying type, checked against the C compiler
-#   - __asm__("sym") redirects bind the real symbol (glibc C23 strtol parses "0b101")
+#   - __asm__("sym") redirects bind the C name with link "sym" (glibc C23 strtol parses "0b101")
 #   - functions returning function pointers bind as ptr; sizeof in an initializer is no function
 #   - a failed preprocessor run is an error
 set -eu
@@ -53,10 +53,10 @@ EOF
 "$LATTICE" bindgen "$dir/t.h" -o "$dir/t.lat" 2>"$dir/t.err" || fail "bindgen t.h: $(cat "$dir/t.err")"
 expect_line 'extern fn attr_ret(a0: i64) -> i32' "$dir/t.lat"
 expect_line 'extern fn attr_ret2(a0: i64) -> u32' "$dir/t.lat"
-expect_line 'extern fn __isoc23_strtol(a0: ptr, a1: ptr, a2: i64) -> i64' "$dir/t.lat"
+expect_line 'extern fn my_strtol(a0: ptr, a1: ptr, a2: i64) -> i64 link "__isoc23_strtol"' "$dir/t.lat"
 expect_line 'extern fn get_handler(a0: i64) -> ptr' "$dir/t.lat"
 expect_line 'extern fn get_cmp() -> ptr' "$dir/t.lat"
-if grep -q 'sizeof\|my_strtol(' "$dir/t.lat"; then fail "variables or the redirected C name were bound: $(cat "$dir/t.lat")"; fi
+if grep -q 'sizeof\|fn __isoc23_strtol' "$dir/t.lat"; then fail "variables or the asm label as a name were bound: $(cat "$dir/t.lat")"; fi
 
 # Enum return types: ask the C compiler for each enum's size and signedness
 cat > "$dir/enum_types.c" <<'EOF'
@@ -78,18 +78,19 @@ while IFS= read -r line; do expect_line "$line" "$dir/t.lat"; done < "$dir/enum_
 
 # glibc's C23 strtol redirect, end to end: the pre-C23 strtol parses "0b101" as 0
 "$LATTICE" bindgen /usr/include/stdlib.h -o "$dir/stdlib_bind.lat" 2>/dev/null
-expect_line 'extern fn __isoc23_strtol(a0: ptr, a1: ptr, a2: i64) -> i64' "$dir/stdlib_bind.lat"
+strtol_line='extern fn strtol(a0: ptr, a1: ptr, a2: i64) -> i64 link "__isoc23_strtol"'
+expect_line "$strtol_line" "$dir/stdlib_bind.lat"
 # Import only that binding: linking all of stdlib.h's would drag in mktemp's link warning
-grep -xF 'extern fn __isoc23_strtol(a0: ptr, a1: ptr, a2: i64) -> i64' "$dir/stdlib_bind.lat" > "$dir/strtol_bind.lat"
+grep -xF "$strtol_line" "$dir/stdlib_bind.lat" > "$dir/strtol_bind.lat"
 cat > "$dir/strtol_test.lat" <<'EOF'
 import "strtol_bind.lat"
 fn main() {
-    if __isoc23_strtol("0b101", 0, 0) != 5 { return 1 }
+    if strtol("0b101", 0, 0) != 5 { return 1 }
     return 0
 }
 EOF
 "$LATTICE" compile "$dir/strtol_test.lat" -o "$dir/strtol_test" >/dev/null
-"$dir/strtol_test" || fail "__isoc23_strtol(\"0b101\") != 5"
+"$dir/strtol_test" || fail "strtol(\"0b101\") != 5"
 
 # A header the preprocessor cannot handle is an error, not a raw-text fallback
 printf '#include "r7_no_such_header.h"\nint f(void);\n' > "$dir/bad.h"

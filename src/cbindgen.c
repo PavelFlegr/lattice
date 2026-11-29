@@ -34,9 +34,11 @@
  * and 64 bits when the values need it. Struct/union typedefs are still skipped when
  * passed by value; pointers to anything are `ptr`.
  *
- * Target ABI: the bindings are for x86-64 System V (LP64: Linux, BSD, macOS). They are
- * not valid for --target=win64 (LLP64: `long` is 32 bits, enums are always int,
- * va_list is a plain pointer), and bindgen has no option to produce those.
+ * Target ABI (--target): x86-64 System V LP64 for linux (default) and macos; win64 is
+ * LLP64, so `long`/`unsigned long` are 32 bits and `wchar_t` is 16. The preprocessor
+ * runs for the same target (find_preprocessor), so the target's own headers decide
+ * typedefs and asm labels. Enums follow GCC's rules on every target (MSVC always uses
+ * int; the two agree for enums whose values fit in an int).
  */
 
 #define BG_MAX_TYPEDEFS 16384 /* preprocessed system headers declare thousands */
@@ -64,6 +66,7 @@ typedef struct {
 } BgEnum;
 
 typedef struct {
+    bool llp64;  /* win64: long is 32 bits, wchar_t 16 */
     BgTypedef items[BG_MAX_TYPEDEFS];
     int count;
     BgEnum enums[BG_MAX_ENUMS];
@@ -138,9 +141,35 @@ static bool has_word(char words[][64], int n, const char *w) {
     return false;
 }
 
-/* Fixed-width, libc and POSIX typedefs (x86-64 SysV / LP64 widths). Lattice has
- * no u64 return type; 64-bit unsigned values read the same bits as i64. */
-static const char *map_c_typedef(const char *name) {
+static int count_word(char words[][64], int n, const char *w) {
+    int count = 0;
+    for (int i = 0; i < n; i++) count += strcmp(words[i], w) == 0;
+    return count;
+}
+
+/* Common typedefs whose width differs on Windows (mingw-w64 / MSVC CRT), for headers
+ * that use them without declaring them */
+static const char *map_win64_typedef(const char *name) {
+    static const struct { const char *c; const char *lat; } table[] = {
+        { "wchar_t", "u16" }, { "wint_t", "u16" },
+        { "off_t", "i32" },   { "clock_t", "i32" },
+        { "ino_t", "u16" },   { "mode_t", "u16" },  { "dev_t", "u32" },
+        { "pid_t", "i64" },
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strcmp(name, table[i].c) == 0) return table[i].lat;
+    }
+    return NULL;
+}
+
+/* Fixed-width, libc and POSIX typedefs (x86-64 SysV / LP64 widths, with the win64
+ * differences above). Lattice has no u64 return type; 64-bit unsigned values read the
+ * same bits as i64. */
+static const char *map_c_typedef(const char *name, const BgTypedefs *tds) {
+    if (tds && tds->llp64) {
+        const char *win = map_win64_typedef(name);
+        if (win) return win;
+    }
     static const struct { const char *c; const char *lat; } table[] = {
         { "int8_t", "i8" },   { "uint8_t", "u8" },
         { "int16_t", "i16" }, { "uint16_t", "u16" },
@@ -231,7 +260,12 @@ static const char *map_c_type(const char *t, bool is_return, const BgTypedefs *t
     if (has_word(words, n, "_Bool") || has_word(words, n, "bool")) lat = "bool";
     else if (has_word(words, n, "char")) lat = is_unsigned ? "u8" : "i8"; /* plain char is signed on x86-64 */
     else if (has_word(words, n, "short")) lat = is_unsigned ? "u16" : "i16";
-    else if (has_word(words, n, "long")) lat = "i64";
+    else if (has_word(words, n, "long")) {
+        /* LLP64 `long` is 32 bits; `long long` is 64 everywhere */
+        bool long_long = count_word(words, n, "long") >= 2;
+        if (tds && tds->llp64 && !long_long) lat = is_unsigned ? "u32" : "i32";
+        else lat = "i64";
+    }
     else if (has_word(words, n, "int") || is_unsigned || has_word(words, n, "signed")) lat = is_unsigned ? "u32" : "i32";
     else {
         const BgTypedef *td = find_header_typedef(tds, words[n - 1]);
@@ -239,7 +273,7 @@ static const char *map_c_type(const char *t, bool is_return, const BgTypedefs *t
             snprintf(why, why_cap, "typedef '%.40s': %.80s", td->name, td->why);
             return NULL;
         }
-        lat = td ? td->lat : map_c_typedef(words[n - 1]);
+        lat = td ? td->lat : map_c_typedef(words[n - 1], tds);
         /* Non-integer typedefs (float, double, pointers, void) pass through unchanged */
         if (lat && (strcmp(lat, "f32") == 0 || strcmp(lat, "f64") == 0 ||
                     strcmp(lat, "ptr") == 0 || strcmp(lat, "void") == 0)) {
@@ -584,7 +618,7 @@ static int64_t expr_unary(BgExpr *e) {
         char words[16][64], why[96];
         int n = c_type_words(inner, words, 16);
         bool is_type = n > 0 && (is_c_builtin_type_word(words[0]) || find_header_typedef(e->tds, words[0]) ||
-                                 map_c_typedef(words[0]) || strcmp(words[0], "enum") == 0);
+                                 map_c_typedef(words[0], e->tds) || strcmp(words[0], "enum") == 0);
         if (is_type && !strchr(inner, '(')) {
             const char *lat = map_c_type(inner, true, e->tds, why, sizeof(why));
             e->p = close + 1;
@@ -896,6 +930,7 @@ typedef struct {
 typedef struct {
     FILE *out;
     const BgTypedefs *tds;
+    BgTarget target;
     int count;
     int skipped;
     char (*seen_names)[128];  /* functions already bound or skipped */
@@ -951,14 +986,6 @@ static bool extract_asm_label(const char *stmt, char *out, size_t cap) {
         return *q == ')' && n > 0;
     }
     return false;
-}
-
-static bool is_lattice_identifier(const char *name) {
-    if (!(isalpha((unsigned char)name[0]) || name[0] == '_')) return false;
-    for (const char *p = name; *p; p++) {
-        if (!is_ident_char(*p)) return false;
-    }
-    return strlen(name) <= BG_MAX_LATTICE_IDENT;
 }
 
 /* C allows repeated compatible declarations (and raw mode sees both #ifdef branches);
@@ -1139,36 +1166,60 @@ static bool declares_variable(const char *stmt) {
     return false;
 }
 
-/* Emit `extern fn <name>(<params>) [-> ret]`, under the asm label's symbol if it has one */
+/* Can `link "name"` carry this symbol? (The compiler's rule: 1-63 symbol characters) */
+static bool is_link_name(const char *name) {
+    size_t len = strlen(name);
+    if (len == 0 || len > BG_MAX_LATTICE_IDENT) return false;
+    for (const char *p = name; *p; p++) {
+        if (!is_ident_char(*p) && *p != '.' && *p != '$' && *p != '@') return false;
+    }
+    return true;
+}
+
+/* The `link "..."` value for an asm label, or false (with *why) if Lattice cannot express it.
+ * Darwin labels are raw Mach-O symbols (`"_opendir$INODE64"`) while Lattice link names
+ * get the Mach-O underscore added like every other symbol, so one is removed. */
+static bool asm_label_link_name(BgTarget target, const char *label, char out[64], char *why, size_t why_cap) {
+    const char *sym = label;
+    if (target == BG_TARGET_MACOS) {
+        if (sym[0] != '_') {
+            snprintf(why, why_cap, "links as Mach-O symbol '%.100s' without the C '_' prefix", label);
+            return false;
+        }
+        sym++;
+    }
+    if (!is_link_name(sym)) {
+        snprintf(why, why_cap, "links as '%.100s' (__asm__ label), which is not a valid link name", label);
+        return false;
+    }
+    snprintf(out, 64, "%s", sym);
+    return true;
+}
+
+/* Emit `extern fn <name>(<params>) [-> ret] [link "sym"]`: the C name, linked to the asm
+ * label's symbol if it has one (glibc's C23 strtol links as __isoc23_strtol) */
 static void emit_binding(BgEmitter *em, const char *fname, char *params, const char *ret_t) {
-    const char *link_name = find_asm_label(em, fname);
-    const char *bound_name = link_name ? link_name : fname;
-    if (strlen(bound_name) > BG_MAX_LATTICE_IDENT) {
+    if (strlen(fname) > BG_MAX_LATTICE_IDENT) {
         emit_skip(em, fname, "name is longer than Lattice's 63-character identifier limit");
         return;
     }
-    if (link_name && !is_lattice_identifier(link_name)) {
-        char why[192];
-        snprintf(why, sizeof(why), "links as '%.100s' (__asm__ label), which is not a Lattice identifier", link_name);
+    char why[192] = "", link_name[64] = "";
+    const char *label = find_asm_label(em, fname);
+    if (label && !asm_label_link_name(em->target, label, link_name, why, sizeof(why))) {
         emit_skip(em, fname, why);
         return;
     }
-    char why[160] = "", decl[1024];
-    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", bound_name);
+    char decl[1024];
+    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", fname);
     if (!append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
         emit_skip(em, fname, why);
         return;
     }
     if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
-    if (link_name) {
-        /* Lattice externs link under their own name, so bind the real symbol: calling the C
-         * name would link the other (for strtol: pre-C23) implementation */
-        fprintf(em->out, "# bindgen: %s is declared __asm__(\"%s\"); call it as %s\n", fname, link_name, link_name);
-        fprintf(stderr, "[lattice bindgen] note: %s links as %s (__asm__ label); bound under that name\n",
-                fname, link_name);
-    }
-    if (strcmp(ret_t, "void") == 0) fprintf(em->out, "%s)\n", decl);
-    else fprintf(em->out, "%s) -> %s\n", decl, ret_t);
+    fprintf(em->out, "%s)", decl);
+    if (strcmp(ret_t, "void") != 0) fprintf(em->out, " -> %s", ret_t);
+    if (link_name[0] && strcmp(link_name, fname) != 0) fprintf(em->out, " link \"%s\"", link_name);
+    fprintf(em->out, "\n");
     em->count++;
 }
 
@@ -1307,22 +1358,69 @@ static void scan_header_prototypes(const char *clean, BgEmitter *em) {
     }
 }
 
-/*
- * Run `$CC -E -x c <cpp_args> header` and return its stdout, or NULL when no
- * preprocessor could be run or it reported an error. fork/exec instead of popen so
- * header paths and -D values need no shell quoting.
- */
-static char *run_preprocessor(const char *header_path, const char *const *cpp_args, int cpp_arg_count) {
+/* Is there an executable `name` in $PATH? */
+static bool program_in_path(const char *name) {
+    const char *path = getenv("PATH");
+    while (path && *path) {
+        const char *end = strchr(path, ':');
+        size_t len = end ? (size_t)(end - path) : strlen(path);
+        char candidate[PATH_MAX];
+        if (len > 0 && snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)len, path, name) < (int)sizeof(candidate) &&
+            access(candidate, X_OK) == 0) {
+            return true;
+        }
+        path = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+static bool is_clang(const char *cc) {
+    const char *base = strrchr(cc, '/');
+    return strstr(base ? base + 1 : cc, "clang") != NULL;
+}
+
+/* A C compiler whose -E preprocesses for the target, so the target's headers decide
+ * typedefs and asm labels: $CC (default cc) for linux; for win64 a mingw-w64 gcc, else
+ * clang with --target; for macos clang with --target (a macOS SDK comes from SDKROOT or
+ * -isysroot). Returns false with a message when none is available. */
+static bool find_preprocessor(BgTarget target, const char **cc_out, const char **target_flag_out) {
     const char *cc = getenv("CC");
-    if (!cc || !cc[0] || strchr(cc, ' ')) cc = "cc"; /* a multi-word $CC would need a shell */
-    const char **argv = (const char **)calloc((size_t)cpp_arg_count + 6, sizeof(char *));
+    if (!cc || !cc[0] || strchr(cc, ' ')) cc = NULL; /* a multi-word $CC would need a shell */
+    *target_flag_out = NULL;
+    if (target == BG_TARGET_LINUX) {
+        *cc_out = cc ? cc : "cc";
+        return true;
+    }
+    if (target == BG_TARGET_WIN64) {
+        if (cc && strstr(cc, "mingw32")) { *cc_out = cc; return true; }
+        if (program_in_path("x86_64-w64-mingw32-gcc")) { *cc_out = "x86_64-w64-mingw32-gcc"; return true; }
+    }
+    const char *clang_target = target == BG_TARGET_WIN64 ? "--target=x86_64-w64-mingw32" : "--target=x86_64-apple-macos";
+    if (cc && is_clang(cc)) { *cc_out = cc; *target_flag_out = clang_target; return true; }
+    if (program_in_path("clang")) { *cc_out = "clang"; *target_flag_out = clang_target; return true; }
+    fprintf(stderr, "bindgen error: --target=%s needs a preprocessor for that target: %s, or pass --no-cpp\n",
+            target == BG_TARGET_WIN64 ? "win64" : "macos",
+            target == BG_TARGET_WIN64 ? "install x86_64-w64-mingw32-gcc or clang (or set CC to either)"
+                                      : "install clang (or set CC to it)");
+    return false;
+}
+
+/*
+ * Run `$CC -E [--target=...] -x c <cpp_args> header` (see find_preprocessor) and return
+ * its stdout, or NULL when no preprocessor could be run or it reported an error.
+ * fork/exec instead of popen so header paths and -D values need no shell quoting.
+ */
+static char *run_preprocessor(const char *header_path, const char *cc, const char *target_flag,
+                              const BgOptions *opts) {
+    const char **argv = (const char **)calloc((size_t)opts->cpp_arg_count + 7, sizeof(char *));
     if (!argv) return NULL;
     int argc = 0;
     argv[argc++] = cc;
     argv[argc++] = "-E";
+    if (target_flag) argv[argc++] = target_flag;
     argv[argc++] = "-x";
     argv[argc++] = "c";
-    for (int i = 0; i < cpp_arg_count; i++) argv[argc++] = cpp_args[i];
+    for (int i = 0; i < opts->cpp_arg_count; i++) argv[argc++] = opts->cpp_args[i];
     argv[argc++] = header_path;
     argv[argc] = NULL;
 
@@ -1445,7 +1543,11 @@ static char *keep_lines_in_scope(const char *text, const BgScope *scope) {
 
 /* Is dir a directory the compiler searches for <...> includes (or one passed with -I)? */
 static bool is_include_root(const char *dir, const BgOptions *opts) {
-    static const char *const system_roots[] = { "/usr/include", "/usr/local/include" };
+    static const char *const system_roots[] = {
+        "/usr/include", "/usr/local/include",
+        /* mingw-w64 cross headers (Fedora, Debian) */
+        "/usr/x86_64-w64-mingw32/sys-root/mingw/include", "/usr/x86_64-w64-mingw32/include",
+    };
     for (size_t i = 0; i < sizeof(system_roots) / sizeof(system_roots[0]); i++) {
         if (strcmp(dir, system_roots[i]) == 0) return true;
     }
@@ -1479,11 +1581,13 @@ static bool load_header_text(const char *header_path, const BgOptions *opts,
                              char **typedef_text, char **prototype_text) {
     *typedef_text = *prototype_text = NULL;
     if (opts->use_preprocessor) {
+        const char *cc, *target_flag;
+        if (!find_preprocessor(opts->target, &cc, &target_flag)) return false;
         BgScope scope;
         bool resolved = realpath(header_path, scope.header) &&
                         header_directory(header_path, scope.dir, sizeof(scope.dir));
         scope.dir_is_include_root = resolved && is_include_root(scope.dir, opts);
-        char *pre = resolved ? run_preprocessor(header_path, opts->cpp_args, opts->cpp_arg_count) : NULL;
+        char *pre = resolved ? run_preprocessor(header_path, cc, target_flag, opts) : NULL;
         if (pre) {
             char *own = keep_lines_in_scope(pre, &scope);
             *typedef_text = strip_comments_and_directives(pre);
@@ -1521,6 +1625,7 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptio
         return 1;
     }
     BgTypedefs *tds = (BgTypedefs *)calloc(1, sizeof(BgTypedefs));
+    if (tds) tds->llp64 = opts->target == BG_TARGET_WIN64;
     char *typedef_text = NULL, *clean = NULL;
     if (!tds || !load_header_text(header_path, opts, &typedef_text, &clean)) {
         free(tds);
@@ -1538,8 +1643,13 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptio
     }
 
     fprintf(out, "# Auto-generated Lattice C-ABI bindings from %s\n", header_path);
-    fprintf(out, "# Target ABI: x86-64 System V (LP64). Not valid for --target=win64 (LLP64).\n\n");
-    BgEmitter em = { .out = out, .tds = tds, .collect_labels = true };
+    static const char *const abi_names[] = {
+        [BG_TARGET_LINUX] = "x86-64 System V (LP64), for compile without --target",
+        [BG_TARGET_WIN64] = "x86-64 Windows (LLP64), for compile --target=win64",
+        [BG_TARGET_MACOS] = "x86-64 System V (LP64) on macOS, for compile --target=macos",
+    };
+    fprintf(out, "# Target ABI: %s\n\n", abi_names[opts->target]);
+    BgEmitter em = { .out = out, .tds = tds, .target = opts->target, .collect_labels = true };
     scan_header_prototypes(clean, &em);
     em.collect_labels = false;
     scan_header_prototypes(clean, &em);
