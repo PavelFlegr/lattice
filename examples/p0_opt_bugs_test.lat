@@ -55,6 +55,76 @@ fn test_loop_sroa_narrow_trunc() {
     return load8(buf)
 }
 
+fn test_if_convert_select_cmp_imm(x) {
+    let v = x
+    if v > 1000 {
+        v = v - 500
+    }
+    return v
+}
+
+fn test_mul_imm_and_sub_lea(x) {
+    let a = x * 38
+    let b = (x - 7) * 16777619
+    return a + b
+}
+
+fn test_le32_load_store_idiom() {
+    let buf: [16]u8
+    let i = 0
+    while i < 4 {
+        let v = 0x12345678 + i * 0x11111111
+        let off = i * 4
+        buf[off]     = v & 255
+        buf[off + 1] = (v >> 8) & 255
+        buf[off + 2] = (v >> 16) & 255
+        buf[off + 3] = (v >> 24) & 255
+        i = i + 1
+    }
+    let sum = 0
+    i = 0
+    while i < 4 {
+        let off = i * 4
+        let w = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)
+        sum = sum + w
+        i = i + 1
+    }
+    return sum
+}
+
+fn test_load_cse_store_invalidation() {
+    let arr: [4]i64
+    arr[0] = 10
+    arr[1] = 20
+    let a = arr[0]
+    let a2 = arr[0]
+    arr[0] = 99
+    let b = arr[0]
+    return a * 10000 + a2 * 100 + b
+}
+
+fn test_exact_mul4_and_nested_bce() {
+    let grid: [64]i64
+    let i = 0
+    while i < 64 {
+        grid[i] = i + 1
+        i = i + 1
+    }
+    let acc = 0
+    let y = 1
+    while y < 7 {
+        let row = y * 8
+        let x = 1
+        while x < 7 {
+            let c = row + x
+            acc = acc + grid[c - 1] + grid[c + 1] + grid[c - 8] + grid[c + 8]
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return acc
+}
+
 fn main() {
     assert(test_frame_dse_load8() == 42)
     assert(test_frame_dse_load16() == 12345)
@@ -65,6 +135,14 @@ fn main() {
     assert(test_escape_derived_ptr() == 777)
     assert(test_loop_sroa_narrow_trunc() == 244)
 
-    printf("[p0_opt regression tests: frame_dse + bb_cse + escape + loop_sroa] PASS!\n", 0, 0)
+    assert(test_if_convert_select_cmp_imm(1000) == 1000)
+    assert(test_if_convert_select_cmp_imm(1001) == 501)
+    assert(test_if_convert_select_cmp_imm(-50) == -50)
+    assert(test_mul_imm_and_sub_lea(10) == 380 + 3 * 16777619)
+    assert(test_le32_load_store_idiom() == (0x12345678 + 0x23456789 + 0x3456789A + 0x456789AB))
+    assert(test_load_cse_store_invalidation() == 101099)
+    assert(test_exact_mul4_and_nested_bce() == 4680)
+
+    printf("[p0_opt regression tests: all 10 suites] PASS!\n", 0, 0)
     return 0
 }
