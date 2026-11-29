@@ -96,6 +96,8 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG: case P0_F32_SQRT:
         case P0_F32_FROM_INT: case P0_F32_TO_INT:
         case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_FMADD: case P0_VF32_DIV:
+        case P0_VF32X2_PACK: case P0_VF32X2_SPLAT: case P0_VF32X2_ADD: case P0_VF32X2_SUB:
+        case P0_VF32X2_MUL: case P0_VF32X2_DIV: case P0_VF32X2_HADD:
         case P0_VI64_SPLAT: case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
         case P0_VI64_AND: case P0_VI64_OR: case P0_VI64_XOR:
         case P0_VI64_ASHR_IMM: case P0_VI64_LSHR_IMM: case P0_VI64_SHL_IMM:
@@ -2024,6 +2026,11 @@ static void p0_pass_licm(P0Func *fn) {
             const P0Inst *bi = &fn->insts[k];
             if (!bi->dead && bi->dst >= 0 && bi->dst < nv) written_in_loop[bi->dst] = true;
         }
+        /* Count loop size and allow hoisting up to 3 non-zero float P0_CONSTs in small loops */
+        int loop_live = 0;
+        for (int k = hdr + 1; k < i; k++) if (!fn->insts[k].dead) loop_live++;
+        int f32_const_hoisted = 0;
+
         /* Check if the loop has no calls and all stores target local stack frames (P0_LEA_FRAME) */
         bool loop_stores_frame_only = true;
         for (int k = hdr + 1; k < i; k++) {
@@ -2053,10 +2060,13 @@ static void p0_pass_licm(P0Func *fn) {
             bool base_hoist = (in->op == P0_LEA_SYM || (in->op == P0_CONST && !fits_i32(in->imm)));
             bool inv_addr = (in->op == P0_ADD_IMM && in->src0 >= 0 && in->src0 < nv &&
                              !written_in_loop[in->src0]);
-            bool inv_f32 = ((in->op == P0_F32_ADD || in->op == P0_F32_SUB ||
-                             in->op == P0_F32_MUL || in->op == P0_F32_DIV) &&
-                            in->src0 >= 0 && in->src0 < nv && !written_in_loop[in->src0] &&
-                            in->src1 >= 0 && in->src1 < nv && !written_in_loop[in->src1]);
+            bool inv_f32 = (((in->op == P0_F32_ADD || in->op == P0_F32_SUB ||
+                              in->op == P0_F32_MUL || in->op == P0_F32_DIV ||
+                              in->op == P0_VF32X2_PACK) &&
+                             in->src0 >= 0 && in->src0 < nv && !written_in_loop[in->src0] &&
+                             in->src1 >= 0 && in->src1 < nv && !written_in_loop[in->src1]) ||
+                            (in->op == P0_VF32X2_SPLAT &&
+                             in->src0 >= 0 && in->src0 < nv && !written_in_loop[in->src0]));
             bool inv_vi64_ld = (loop_stores_frame_only && in->op == P0_VI64_LOAD_IDX &&
                                 in->src1 < 0 && in->src0 >= 0 && in->src0 < nv &&
                                 !written_in_loop[in->src0] &&
@@ -2069,7 +2079,26 @@ static void p0_pass_licm(P0Func *fn) {
             bool inv_vi64_ck = (in->op == P0_CONST && k + 1 < i && !fn->insts[k + 1].dead &&
                                 fn->insts[k + 1].op == P0_VI64_SPLAT && fn->insts[k + 1].src0 == in->dst &&
                                 vi64_hoisted < 10);
-            if (base_hoist || inv_vi64_ld || inv_vi64_sh || inv_vi64_sp || inv_vi64_ck ||
+            bool inv_f32_k = false;
+            if (loop_live <= 80 && f32_const_hoisted < 4 && in->op == P0_CONST &&
+                in->imm > 0 && in->imm <= 0xFFFFFFFFLL) {
+                bool is_f32_use = false, is_gp_use = false;
+                for (int u = hdr + 1; u < i; u++) {
+                    const P0Inst *ui = &fn->insts[u];
+                    if (ui->dead) continue;
+                    if (ui->src0 == in->dst || ui->src1 == in->dst || ui->src2 == in->dst) {
+                        if (ui->op == P0_F32_ADD || ui->op == P0_F32_SUB || ui->op == P0_F32_MUL ||
+                            ui->op == P0_F32_DIV || ui->op == P0_F32_MIN || ui->op == P0_F32_MAX ||
+                            ui->op == P0_CBR_F32 || ui->op == P0_F32_LT || ui->op == P0_F32_GT) {
+                            is_f32_use = true;
+                        } else {
+                            is_gp_use = true;
+                        }
+                    }
+                }
+                if (is_f32_use && !is_gp_use) inv_f32_k = true;
+            }
+            if (base_hoist || inv_f32_k || inv_vi64_ld || inv_vi64_sh || inv_vi64_sp || inv_vi64_ck ||
                 ((inv_addr || inv_f32) && extra_hoisted < 4)) {
                 /* Deduplicate identical hoisted instructions within the same loop */
                 int32_t dup_dst = -1;
@@ -2103,6 +2132,7 @@ static void p0_pass_licm(P0Func *fn) {
                 any = true;
                 if (nhoisted < 32) hoisted_idx[nhoisted++] = k;
                 if (inv_vi64_ld || inv_vi64_sh || inv_vi64_sp || inv_vi64_ck) vi64_hoisted++;
+                else if (inv_f32_k) f32_const_hoisted++;
                 else if (!base_hoist) extra_hoisted++;
             }
         }
@@ -5037,6 +5067,446 @@ static void p0_pass_rotate_loops(P0Func *fn) {
 }
 
 /* ============================================================================
+ * Pass 7c: 2-Lane f32 SLP Vectorization (vmovsd / vaddps / vsubps / vmulps / vmovlps)
+ * ============================================================================ */
+
+static void p0_pass_slp_2xf32(P0Func *fn) {
+    int nv = fn->vreg_count;
+    if (nv <= 0 || fn->inst_count < 10) return;
+
+    int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
+    int *uses = (int *)calloc((size_t)nv, sizeof(int));
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->dst >= 0 && in->dst < nv) def_cnt[in->dst]++;
+        if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
+        if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
+        if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
+        if (in->op == P0_CALL) {
+            for (int a = 0; a < (int)in->imm && a < 8; a++)
+                if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
+        }
+    }
+
+    typedef struct {
+        int kind; /* 0 = LOAD, 1 = ALU */
+        int i0, i1;
+        int32_t v0, v1;
+        int32_t vec_v;
+        P0Op vop;
+        int op0_pair; /* >=0: pair idx; -1: splat; -2: pack */
+        int op1_pair;
+        int32_t op0_a, op0_b;
+        int32_t op1_a, op1_b;
+    } SlpPair;
+
+    typedef struct {
+        int st0, st1;
+        int pair_idx;
+        int32_t base;
+        int64_t disp;
+    } SlpStore;
+
+    typedef struct {
+        int idx;
+        int pair_idx;
+    } SlpHadd;
+
+    bool any_changed = false;
+    P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 128) * sizeof(P0Inst));
+    int cap = fn->inst_count + 128;
+    int oc = 0;
+
+    int bb_start = 0;
+    while (bb_start < fn->inst_count) {
+        int bb_end = bb_start;
+        while (bb_end < fn->inst_count) {
+            const P0Inst *in = &fn->insts[bb_end];
+            if (!in->dead && bb_end > bb_start &&
+                (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CALL || in->op == P0_RET ||
+                 in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
+                 in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32)) {
+                break;
+            }
+            bb_end++;
+            if (!in->dead &&
+                (in->op == P0_BR || in->op == P0_CALL || in->op == P0_RET ||
+                 in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
+                 in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32)) {
+                break;
+            }
+        }
+
+        int bb_len = bb_end - bb_start;
+        bool did_bb = false;
+        if (bb_len >= 8 && bb_len <= 256) {
+            /* Split BB-local reassigned vregs (all defs & uses strictly inside [bb_start, bb_end)) into SSA */
+            int32_t bb_vregs[256];
+            int bb_nv = 0;
+            int bb_d[256], bb_u[256];
+            for (int i = bb_start; i < bb_end; i++) {
+                const P0Inst *in = &fn->insts[i];
+                if (in->dead) continue;
+                int32_t vs[4] = { in->dst, in->src0, in->src1, in->src2 };
+                for (int k = 0; k < 4; k++) {
+                    int32_t v = vs[k];
+                    if (v < 0 || v >= nv || def_cnt[v] <= 1) continue;
+                    int f = -1;
+                    for (int m = 0; m < bb_nv; m++) if (bb_vregs[m] == v) { f = m; break; }
+                    if (f < 0 && bb_nv < 256) { f = bb_nv++; bb_vregs[f] = v; bb_d[f] = 0; bb_u[f] = 0; }
+                    if (f >= 0) { if (k == 0) bb_d[f]++; else bb_u[f]++; }
+                }
+            }
+            for (int m = 0; m < bb_nv; m++) {
+                int32_t v = bb_vregs[m];
+                if (bb_d[m] == def_cnt[v] && bb_u[m] == uses[v]) {
+                    int old_nv = nv;
+                    int32_t cur = v;
+                    bool seen_def = false;
+                    for (int i = bb_start; i < bb_end; i++) {
+                        P0Inst *in = &fn->insts[i];
+                        if (in->dead) continue;
+                        if (seen_def) {
+                            if (in->src0 == v) in->src0 = cur;
+                            if (in->src1 == v) in->src1 = cur;
+                            if (in->src2 == v) in->src2 = cur;
+                        }
+                        if (in->dst == v) {
+                            if (seen_def) {
+                                cur = p0_new_vreg(fn, false);
+                                in->dst = cur;
+                            } else {
+                                seen_def = true;
+                            }
+                        }
+                    }
+                    if (fn->vreg_count > nv) {
+                        def_cnt = (int *)realloc(def_cnt, (size_t)fn->vreg_count * sizeof(int));
+                        uses = (int *)realloc(uses, (size_t)fn->vreg_count * sizeof(int));
+                        for (int x = nv; x < fn->vreg_count; x++) { def_cnt[x] = 0; uses[x] = 0; }
+                        nv = fn->vreg_count;
+                    }
+                    def_cnt[v] = 0; uses[v] = 0;
+                    for (int i = bb_start; i < bb_end; i++) {
+                        const P0Inst *in = &fn->insts[i];
+                        if (in->dead) continue;
+                        if (in->dst == v || in->dst >= old_nv) def_cnt[in->dst]++;
+                        if (in->src0 == v || in->src0 >= old_nv) uses[in->src0]++;
+                        if (in->src1 == v || in->src1 >= old_nv) uses[in->src1]++;
+                        if (in->src2 == v || in->src2 >= old_nv) uses[in->src2]++;
+                    }
+                }
+            }
+
+            SlpPair pairs[32];
+            int np = 0;
+            bool inst_paired[256];
+            memset(inst_paired, 0, sizeof(inst_paired));
+
+            /* Step A: Seed adjacent LOAD32(base, disp) + LOAD32(base, disp+4) pairs */
+            for (int i = bb_start; i < bb_end && np < 32; i++) {
+                const P0Inst *a = &fn->insts[i];
+                if (a->dead || inst_paired[i - bb_start]) continue;
+                if (a->op != P0_LOAD32 || a->aux != 0 || a->dst < 0 || a->src0 < 0) continue;
+                if (def_cnt[a->dst] != 1) continue;
+                for (int j = i + 1; j < bb_end; j++) {
+                    const P0Inst *b = &fn->insts[j];
+                    if (b->dead) continue;
+                    if (b->op == P0_STORE8 || b->op == P0_STORE16 || b->op == P0_STORE32 ||
+                        b->op == P0_STORE64 || b->op == P0_STORE_IDX || b->op == P0_VF32X2_STORE) break;
+                    if (inst_paired[j - bb_start]) continue;
+                    if (b->op == P0_LOAD32 && b->aux == 0 && b->dst >= 0 && b->src0 == a->src0 &&
+                        b->imm == a->imm + 4 && def_cnt[b->dst] == 1 && b->dst != a->dst) {
+                        /* Only pair two adjacent loads if they share a float consumer opcode (avoids false pairs like (spd, tx)) */
+                        bool share_op = false;
+                        for (int u0 = i + 1; u0 < bb_end && !share_op; u0++) {
+                            const P0Inst *c0 = &fn->insts[u0];
+                            if (c0->dead) continue;
+                            if (c0->op != P0_F32_ADD && c0->op != P0_F32_SUB && c0->op != P0_F32_MUL && c0->op != P0_F32_DIV) continue;
+                            if (c0->src0 != a->dst && c0->src1 != a->dst) continue;
+                            for (int u1 = i + 1; u1 < bb_end; u1++) {
+                                const P0Inst *c1 = &fn->insts[u1];
+                                if (c1->dead || u1 == u0 || c1->op != c0->op) continue;
+                                if (c1->src0 == b->dst || c1->src1 == b->dst) { share_op = true; break; }
+                            }
+                        }
+                        if (!share_op) continue;
+                        pairs[np].kind = 0;
+                        pairs[np].i0 = i; pairs[np].i1 = j;
+                        pairs[np].v0 = a->dst; pairs[np].v1 = b->dst;
+                        pairs[np].vec_v = -1;
+                        pairs[np].vop = P0_VF32X2_LOAD;
+                        pairs[np].op0_pair = -3; pairs[np].op1_pair = -3;
+                        inst_paired[i - bb_start] = true;
+                        inst_paired[j - bb_start] = true;
+                        np++;
+                        break;
+                    }
+                }
+            }
+
+            /* Step B: Propagate pairs through F32_ADD / SUB / MUL / DIV */
+            int n_alu = 0;
+            for (int round = 0; round < 16 && np > 0 && np < 32; round++) {
+                bool added = false;
+                for (int i = bb_start; i < bb_end && np < 32; i++) {
+                    const P0Inst *a = &fn->insts[i];
+                    if (a->dead || inst_paired[i - bb_start]) continue;
+                    if (a->op != P0_F32_ADD && a->op != P0_F32_SUB && a->op != P0_F32_MUL && a->op != P0_F32_DIV) continue;
+                    if (a->dst < 0 || a->src0 < 0 || a->src1 < 0 || def_cnt[a->dst] != 1) continue;
+                    for (int j = i + 1; j < bb_end; j++) {
+                        const P0Inst *b = &fn->insts[j];
+                        if (b->dead || inst_paired[j - bb_start] || b->op != a->op) continue;
+                        if (b->dst < 0 || b->src0 < 0 || b->src1 < 0 || def_cnt[b->dst] != 1 || b->dst == a->dst) continue;
+                        /* Check operand pairing (normal or swapped for commutative ADD/MUL) */
+                        int p0 = -3, p1 = -3;
+                        int32_t a0 = a->src0, b0 = b->src0, a1 = a->src1, b1 = b->src1;
+                        for (int sw = 0; sw < ((a->op == P0_F32_ADD || a->op == P0_F32_MUL) ? 2 : 1); sw++) {
+                            int32_t ta0 = a->src0, tb0 = (sw == 0) ? b->src0 : b->src1;
+                            int32_t ta1 = a->src1, tb1 = (sw == 0) ? b->src1 : b->src0;
+                            int tp0 = -2, tp1 = -2;
+                            if (ta0 == tb0) tp0 = -1;
+                            else {
+                                for (int q = 0; q < np; q++) {
+                                    if (pairs[q].v0 == ta0 && pairs[q].v1 == tb0) { tp0 = q; break; }
+                                }
+                            }
+                            if (ta1 == tb1) tp1 = -1;
+                            else {
+                                for (int q = 0; q < np; q++) {
+                                    if (pairs[q].v0 == ta1 && pairs[q].v1 == tb1) { tp1 = q; break; }
+                                }
+                            }
+                            if (tp0 >= 0 || tp1 >= 0) {
+                                p0 = tp0; p1 = tp1;
+                                a0 = ta0; b0 = tb0; a1 = ta1; b1 = tb1;
+                                break;
+                            }
+                        }
+                        if (p0 == -3) continue;
+                        /* Ensure no paired operand is itself a single-lane scalar from another pair */
+                        bool conflict = false;
+                        if (p0 == -2) {
+                            for (int q = 0; q < np; q++)
+                                if (pairs[q].v0 == a0 || pairs[q].v1 == a0 || pairs[q].v0 == b0 || pairs[q].v1 == b0) conflict = true;
+                        }
+                        if (p1 == -2) {
+                            for (int q = 0; q < np; q++)
+                                if (pairs[q].v0 == a1 || pairs[q].v1 == a1 || pairs[q].v0 == b1 || pairs[q].v1 == b1) conflict = true;
+                        }
+                        if (conflict) continue;
+
+                        pairs[np].kind = 1;
+                        pairs[np].i0 = i; pairs[np].i1 = j;
+                        pairs[np].v0 = a->dst; pairs[np].v1 = b->dst;
+                        pairs[np].vec_v = -1;
+                        pairs[np].vop = (a->op == P0_F32_ADD) ? P0_VF32X2_ADD :
+                                        (a->op == P0_F32_SUB) ? P0_VF32X2_SUB :
+                                        (a->op == P0_F32_MUL) ? P0_VF32X2_MUL : P0_VF32X2_DIV;
+                        pairs[np].op0_pair = p0; pairs[np].op1_pair = p1;
+                        pairs[np].op0_a = a0; pairs[np].op0_b = b0;
+                        pairs[np].op1_a = a1; pairs[np].op1_b = b1;
+                        inst_paired[i - bb_start] = true;
+                        inst_paired[j - bb_start] = true;
+                        np++;
+                        n_alu++;
+                        added = true;
+                        break;
+                    }
+                }
+                if (!added) break;
+            }
+
+            if (n_alu >= 3) {
+                /* Match HADD (F32_ADD of a pair's two lanes) and adjacent STORE32 pairs */
+                SlpHadd hadds[16];
+                int nhadd = 0;
+                SlpStore stores[16];
+                int nst = 0;
+                bool st_used[256];
+                memset(st_used, 0, sizeof(st_used));
+                int v_consumed[32][2];
+                memset(v_consumed, 0, sizeof(v_consumed));
+
+                /* Count uses consumed by paired ALU ops */
+                for (int q = 0; q < np; q++) {
+                    if (pairs[q].kind != 1) continue;
+                    if (pairs[q].op0_pair >= 0) { v_consumed[pairs[q].op0_pair][0]++; v_consumed[pairs[q].op0_pair][1]++; }
+                    if (pairs[q].op1_pair >= 0) { v_consumed[pairs[q].op1_pair][0]++; v_consumed[pairs[q].op1_pair][1]++; }
+                }
+                /* Match HADD */
+                for (int i = bb_start; i < bb_end && nhadd < 16; i++) {
+                    const P0Inst *in = &fn->insts[i];
+                    if (in->dead || inst_paired[i - bb_start] || in->op != P0_F32_ADD) continue;
+                    for (int q = 0; q < np; q++) {
+                        if ((in->src0 == pairs[q].v0 && in->src1 == pairs[q].v1) ||
+                            (in->src0 == pairs[q].v1 && in->src1 == pairs[q].v0)) {
+                            hadds[nhadd].idx = i;
+                            hadds[nhadd].pair_idx = q;
+                            nhadd++;
+                            v_consumed[q][0]++;
+                            v_consumed[q][1]++;
+                            break;
+                        }
+                    }
+                }
+                /* Match adjacent STORE32 pairs */
+                for (int i = bb_start; i < bb_end && nst < 16; i++) {
+                    const P0Inst *a = &fn->insts[i];
+                    if (a->dead || st_used[i - bb_start] || a->op != P0_STORE32 || a->src0 < 0 || a->src1 < 0) continue;
+                    for (int j = i + 1; j < bb_end; j++) {
+                        const P0Inst *b = &fn->insts[j];
+                        if (b->dead) continue;
+                        if (b->op == P0_LOAD8 || b->op == P0_LOAD16 || b->op == P0_LOAD32 ||
+                            b->op == P0_LOAD64 || b->op == P0_LOAD_IDX || b->op == P0_VF32X2_LOAD) break;
+                        if (st_used[j - bb_start]) continue;
+                        if (b->op == P0_STORE32 && b->src0 == a->src0 && b->imm == a->imm + 4) {
+                            for (int q = 0; q < np; q++) {
+                                if (a->src1 == pairs[q].v0 && b->src1 == pairs[q].v1) {
+                                    stores[nst].st0 = i; stores[nst].st1 = j;
+                                    stores[nst].pair_idx = q;
+                                    stores[nst].base = a->src0; stores[nst].disp = a->imm;
+                                    nst++;
+                                    st_used[i - bb_start] = true;
+                                    st_used[j - bb_start] = true;
+                                    v_consumed[q][0]++;
+                                    v_consumed[q][1]++;
+                                    break;
+                                }
+                            }
+                            if (st_used[i - bb_start]) break;
+                        }
+                    }
+                }
+
+                /* Verify every paired scalar vreg has ZERO unconsumed scalar uses */
+                bool all_consumed = true;
+                for (int q = 0; q < np; q++) {
+                    if (uses[pairs[q].v0] != v_consumed[q][0] || uses[pairs[q].v1] != v_consumed[q][1]) {
+                        all_consumed = false;
+                        break;
+                    }
+                }
+
+                if (all_consumed) {
+                    for (int q = 0; q < np; q++) pairs[q].vec_v = p0_new_vreg(fn, false);
+                    int32_t splat_src[16], splat_vec[16];
+                    int nsplat = 0;
+
+                    for (int i = bb_start; i < bb_end; i++) {
+                        const P0Inst *in = &fn->insts[i];
+                        if (in->dead) continue;
+
+                        /* Check if `i` is a paired instruction */
+                        int pidx = -1;
+                        bool is_second = false;
+                        for (int q = 0; q < np; q++) {
+                            if (pairs[q].i0 == i) { pidx = q; is_second = false; break; }
+                            if (pairs[q].i1 == i) { pidx = q; is_second = true; break; }
+                        }
+                        if (pidx >= 0) {
+                            if (!is_second) continue; /* drop first scalar inst; emit vector at second */
+                            if (oc + 6 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                            SlpPair *p = &pairs[pidx];
+                            if (p->kind == 0) {
+                                out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_LOAD, p->vec_v,
+                                                                      fn->insts[p->i0].src0, -1,
+                                                                      fn->insts[p->i0].imm, 0), in);
+                            } else {
+                                int32_t s0_v = -1, s1_v = -1;
+                                if (p->op0_pair >= 0) {
+                                    s0_v = pairs[p->op0_pair].vec_v;
+                                } else if (p->op0_pair == -1) {
+                                    for (int s = 0; s < nsplat; s++)
+                                        if (splat_src[s] == p->op0_a) { s0_v = splat_vec[s]; break; }
+                                    if (s0_v < 0) {
+                                        s0_v = p0_new_vreg(fn, false);
+                                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_SPLAT, s0_v, p->op0_a, -1, 0, 0), in);
+                                        if (nsplat < 16) { splat_src[nsplat] = p->op0_a; splat_vec[nsplat] = s0_v; nsplat++; }
+                                    }
+                                } else {
+                                    s0_v = p0_new_vreg(fn, false);
+                                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_PACK, s0_v, p->op0_a, p->op0_b, 0, 0), in);
+                                }
+                                if (p->op1_pair >= 0) {
+                                    s1_v = pairs[p->op1_pair].vec_v;
+                                } else if (p->op1_pair == -1) {
+                                    for (int s = 0; s < nsplat; s++)
+                                        if (splat_src[s] == p->op1_a) { s1_v = splat_vec[s]; break; }
+                                    if (s1_v < 0) {
+                                        s1_v = p0_new_vreg(fn, false);
+                                        out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_SPLAT, s1_v, p->op1_a, -1, 0, 0), in);
+                                        if (nsplat < 16) { splat_src[nsplat] = p->op1_a; splat_vec[nsplat] = s1_v; nsplat++; }
+                                    }
+                                } else {
+                                    s1_v = p0_new_vreg(fn, false);
+                                    out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_PACK, s1_v, p->op1_a, p->op1_b, 0, 0), in);
+                                }
+                                out[oc++] = p0_at_src_of(p0_make_inst(p->vop, p->vec_v, s0_v, s1_v, 0, 0), in);
+                            }
+                            continue;
+                        }
+
+                        /* Check HADD */
+                        int hidx = -1;
+                        for (int h = 0; h < nhadd; h++) if (hadds[h].idx == i) { hidx = h; break; }
+                        if (hidx >= 0) {
+                            if (oc + 2 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_HADD, in->dst,
+                                                                  pairs[hadds[hidx].pair_idx].vec_v, -1, 0, 0), in);
+                            continue;
+                        }
+
+                        /* Check paired STORE32 */
+                        int sidx = -1;
+                        bool st_second = false;
+                        for (int s = 0; s < nst; s++) {
+                            if (stores[s].st0 == i) { sidx = s; st_second = false; break; }
+                            if (stores[s].st1 == i) { sidx = s; st_second = true; break; }
+                        }
+                        if (sidx >= 0) {
+                            if (!st_second) continue;
+                            if (oc + 2 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_VF32X2_STORE, -1,
+                                                                  stores[sidx].base,
+                                                                  pairs[stores[sidx].pair_idx].vec_v,
+                                                                  stores[sidx].disp, 0), in);
+                            continue;
+                        }
+
+                        if (oc + 2 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                        out[oc++] = *in;
+                    }
+                    did_bb = true;
+                    any_changed = true;
+                }
+            }
+        }
+
+        if (!did_bb) {
+            for (int i = bb_start; i < bb_end; i++) {
+                if (fn->insts[i].dead) continue;
+                if (oc + 2 >= cap) { cap *= 2; out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst)); }
+                out[oc++] = fn->insts[i];
+            }
+        }
+        bb_start = bb_end;
+    }
+
+    free(def_cnt);
+    free(uses);
+    if (any_changed) {
+        free(fn->insts);
+        fn->insts = out;
+        fn->inst_count = oc;
+        fn->inst_cap = cap;
+    } else {
+        free(out);
+    }
+}
+
+/* ============================================================================
  * Full Plane-0 Optimization Pipeline
  * ============================================================================ */
 
@@ -5074,6 +5544,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_if_convert(fn);
     p0_pass_le_idioms(fn);
     p0_pass_dce(fn);
+    p0_pass_slp_2xf32(fn);
     p0_pass_licm(fn);
     for (int p = 0; p < 3; p++) {
         if (!p0_pass_loop_sroa(fn)) break;

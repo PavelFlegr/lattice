@@ -91,6 +91,15 @@ typedef enum {
     P0_VF32_MUL_MEM,   /* dst(ymm) = vmulps(src2(ymm), [src0 + src1*4 + disp]) */
     P0_VF32_FMADD,     /* dst(ymm) = src0 + src1 * src2 (vfmadd231ps) */
     P0_VF32_DIV,       /* dst(ymm) = vdivps(src0, src1) */
+    P0_VF32X2_LOAD,    /* dst(xmm) = vmovsd [src0 + disp] (2 adjacent f32s) */
+    P0_VF32X2_STORE,   /* vmovlps [src0 + disp] = src1(xmm) (2 adjacent f32s) */
+    P0_VF32X2_PACK,    /* dst(xmm) = vunpcklps(src0, src1) */
+    P0_VF32X2_SPLAT,   /* dst(xmm) = vshufps(src0, src0, 0) */
+    P0_VF32X2_ADD,     /* dst(xmm) = vaddps(src0, src1) */
+    P0_VF32X2_SUB,     /* dst(xmm) = vsubps(src0, src1) */
+    P0_VF32X2_MUL,     /* dst(xmm) = vmulps(src0, src1) */
+    P0_VF32X2_DIV,     /* dst(xmm) = vdivps(src0, src1) */
+    P0_VF32X2_HADD,    /* dst(f32) = lane0(src0) + lane1(src0) */
     P0_VI64_LOAD_IDX,  /* dst(ymm) = vmovdqu [src0 + src1*8 + disp] */
     P0_VI64_STORE_IDX, /* vmovdqu [src0 + src1*8 + disp] = src2(ymm) */
     P0_VI64_SPLAT,     /* dst(ymm) = vpbroadcastq(src0) */
