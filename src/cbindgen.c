@@ -27,11 +27,16 @@
  * header text is scanned instead.
  *
  * Typedef names are resolved from the `typedef` declarations seen (in declaration
- * order, so typedef chains work) and from a table of common libc/POSIX typedefs. Enum typedefs map to i32: enumeration constants have type int, and for
- * every value that fits in int, GCC/Clang's choice of `unsigned int` as the
- * underlying type has the same bits, so i32 is exact except for enums with
- * constants above INT_MAX. Struct/union typedefs are still skipped when passed by
- * value; pointers to anything are `ptr`.
+ * order, so typedef chains work) and from a table of common libc/POSIX typedefs.
+ * Enum return types use the enum's underlying type as GCC/Clang choose it (see
+ * enum_underlying_type): a C23 fixed type (`enum E : uint8_t`), else the smallest type
+ * for `packed` enums, else unsigned int without negative enumerators, int with them,
+ * and 64 bits when the values need it. Struct/union typedefs are still skipped when
+ * passed by value; pointers to anything are `ptr`.
+ *
+ * Target ABI: the bindings are for x86-64 System V (LP64: Linux, BSD, macOS). They are
+ * not valid for --target=win64 (LLP64: `long` is 32 bits, enums are always int,
+ * va_list is a plain pointer), and bindgen has no option to produce those.
  */
 
 #define BG_MAX_TYPEDEFS 16384 /* preprocessed system headers declare thousands */
@@ -43,9 +48,28 @@ typedef struct {
     char why[96];
 } BgTypedef;
 
+#define BG_MAX_ENUMS 8192
+
+/* An enumeration constant and its value, for evaluating later enumerators */
+typedef struct {
+    char name[64];
+    int64_t value;
+} BgEnumConst;
+
+/* A defined enum (by tag; "" for an anonymous one) and its underlying ABI type */
+typedef struct {
+    char tag[64];
+    const char *lat;  /* NULL: underlying type unknown, see why */
+    char why[96];
+} BgEnum;
+
 typedef struct {
     BgTypedef items[BG_MAX_TYPEDEFS];
     int count;
+    BgEnum enums[BG_MAX_ENUMS];
+    int enum_count;
+    BgEnumConst *consts;  /* every enumeration constant seen, in order */
+    int const_count, const_cap;
 } BgTypedefs;
 
 static const BgTypedef *find_header_typedef(const BgTypedefs *tds, const char *name) {
@@ -53,6 +77,17 @@ static const BgTypedef *find_header_typedef(const BgTypedefs *tds, const char *n
     /* Latest declaration wins (a C redefinition must be compatible anyway) */
     for (int i = tds->count - 1; i >= 0; i--) {
         if (strcmp(tds->items[i].name, name) == 0) return &tds->items[i];
+    }
+    return NULL;
+}
+
+static void blank_attributes(char *decl);
+static bool is_attribute_keyword(const char *word, size_t len);
+
+static const BgEnum *find_enum(const BgTypedefs *tds, const char *tag) {
+    if (!tds) return NULL;
+    for (int i = tds->enum_count - 1; i >= 0; i--) {
+        if (strcmp(tds->enums[i].tag, tag) == 0) return &tds->enums[i];
     }
     return NULL;
 }
@@ -155,7 +190,20 @@ static const char *map_c_type(const char *t, bool is_return, const BgTypedefs *t
         snprintf(why, why_cap, "struct/union passed by value");
         return NULL;
     }
-    if (has_word(words, n, "enum")) return is_return ? "i32" : "i64";
+    if (has_word(words, n, "enum")) {
+        /* Parameters are passed as full 64-bit values; returns need the underlying width */
+        if (!is_return) return "i64";
+        int k = 0;
+        while (strcmp(words[k], "enum") != 0) k++;
+        const BgEnum *en = k + 1 < n ? find_enum(tds, words[k + 1]) : NULL;
+        /* An enum never defined (incomplete) gets GCC's default, int-sized */
+        if (!en) return "i32";
+        if (!en->lat) {
+            snprintf(why, why_cap, "enum %.40s: %.80s", en->tag, en->why);
+            return NULL;
+        }
+        return en->lat;
+    }
     if (has_word(words, n, "long") && has_word(words, n, "double")) {
         snprintf(why, why_cap, "long double is not supported");
         return NULL;
@@ -411,7 +459,8 @@ static void declarator_name(const char *declarator, char *out, size_t cap) {
  * `typedef` keyword and its ';'). Brace bodies have already been removed, so
  * `typedef enum {...} Color` arrives as "enum Color".
  */
-static void add_typedef_decl(BgTypedefs *tds, char *decl) {
+static void add_typedef_decl(BgTypedefs *tds, char *decl, const char *enum_body_lat, const char *enum_body_why) {
+    blank_attributes(decl);
     if (strchr(decl, '(')) { add_function_pointer_typedef(tds, decl); return; }
 
     /* Split declarators at commas; the first one is preceded by the base type */
@@ -433,7 +482,14 @@ static void add_typedef_decl(BgTypedefs *tds, char *decl) {
     base[base_end] = '\0';
 
     char why[160] = "";
-    const char *base_lat = map_c_type(base, true, tds, why, sizeof(why));
+    const char *base_lat;
+    if (enum_body_why) {
+        /* `typedef enum { ... } Name`: the body (already evaluated) gives the type */
+        base_lat = enum_body_lat;
+        snprintf(why, sizeof(why), "%s", enum_body_why);
+    } else {
+        base_lat = map_c_type(base, true, tds, why, sizeof(why));
+    }
     for (int i = 0; i < decl_count; i++) {
         char name[64];
         declarator_name(decls[i], name, sizeof(name));
@@ -444,19 +500,355 @@ static void add_typedef_decl(BgTypedefs *tds, char *decl) {
     }
 }
 
-/* Collect every typedef in the stripped header text, in order */
+/* ---- Enum definitions: evaluating enumerators to find the underlying type ---- */
+
+/* Recursive-descent evaluator for enumerator values: integer and character literals,
+ * earlier enumeration constants, casts to integer types, and the C operators. Anything
+ * else (sizeof, function-like macros cpp did not expand) sets ok = false. */
+typedef struct {
+    const char *p;
+    const BgTypedefs *tds;
+    bool ok;
+} BgExpr;
+
+static void expr_skip_ws(BgExpr *e) {
+    while (isspace((unsigned char)*e->p)) e->p++;
+}
+
+static bool expr_accept(BgExpr *e, const char *op) {
+    expr_skip_ws(e);
+    size_t n = strlen(op);
+    if (strncmp(e->p, op, n) != 0) return false;
+    /* Do not take `<` from `<<`, `&` from `&&`, `|` from `||`, `=` from `==` and so on */
+    char next = e->p[n];
+    if (n == 1 && (next == op[0] || next == '=') && strchr("<>&|=!", op[0])) return false;
+    e->p += n;
+    return true;
+}
+
+static int64_t expr_conditional(BgExpr *e);
+
+static int64_t expr_char_literal(BgExpr *e) {
+    const char *p = e->p + 1;
+    int64_t v;
+    if (*p == '\\') {
+        p++;
+        switch (*p) {
+        case 'n': v = '\n'; p++; break;
+        case 't': v = '\t'; p++; break;
+        case 'r': v = '\r'; p++; break;
+        case 'a': v = '\a'; p++; break;
+        case 'b': v = '\b'; p++; break;
+        case 'f': v = '\f'; p++; break;
+        case 'v': v = '\v'; p++; break;
+        case 'x': v = (int64_t)strtoull(p + 1, (char **)&p, 16); break;
+        default:
+            if (*p >= '0' && *p <= '7') {
+                v = 0;
+                for (int k = 0; k < 3 && *p >= '0' && *p <= '7'; k++) v = v * 8 + (*p++ - '0');
+            } else {
+                v = (unsigned char)*p++; /* \\ \' \" \? */
+            }
+        }
+    } else {
+        v = (unsigned char)*p++;
+    }
+    if (*p != '\'') { e->ok = false; return 0; }
+    e->p = p + 1;
+    return (int64_t)(signed char)v; /* char constants are int; plain char is signed here */
+}
+
+/* Width-truncate v as converting to the integer ABI type lat would */
+static int64_t truncate_to(int64_t v, const char *lat) {
+    if (strcmp(lat, "i8") == 0) return (int8_t)v;
+    if (strcmp(lat, "u8") == 0 || strcmp(lat, "bool") == 0) return strcmp(lat, "bool") == 0 ? v != 0 : (uint8_t)v;
+    if (strcmp(lat, "i16") == 0) return (int16_t)v;
+    if (strcmp(lat, "u16") == 0) return (uint16_t)v;
+    if (strcmp(lat, "i32") == 0) return (int32_t)v;
+    if (strcmp(lat, "u32") == 0) return (uint32_t)v;
+    return v;
+}
+
+static int64_t expr_unary(BgExpr *e) {
+    expr_skip_ws(e);
+    if (expr_accept(e, "-")) return (int64_t)(0 - (uint64_t)expr_unary(e));
+    if (expr_accept(e, "+")) return expr_unary(e);
+    if (expr_accept(e, "~")) return ~expr_unary(e);
+    if (expr_accept(e, "!")) return !expr_unary(e);
+    if (*e->p == '(') {
+        /* A cast `(unsigned char)x` or a parenthesized expression */
+        const char *close = e->p + matching_close(e->p, 0);
+        if (*close != ')') { e->ok = false; return 0; }
+        char inner[128];
+        snprintf(inner, sizeof(inner), "%.*s", (int)(close - e->p - 1), e->p + 1);
+        char words[16][64], why[96];
+        int n = c_type_words(inner, words, 16);
+        bool is_type = n > 0 && (is_c_builtin_type_word(words[0]) || find_header_typedef(e->tds, words[0]) ||
+                                 map_c_typedef(words[0]) || strcmp(words[0], "enum") == 0);
+        if (is_type && !strchr(inner, '(')) {
+            const char *lat = map_c_type(inner, true, e->tds, why, sizeof(why));
+            e->p = close + 1;
+            int64_t v = expr_unary(e);
+            if (!lat || strcmp(lat, "ptr") == 0 || lat[0] == 'f') { e->ok = false; return 0; }
+            return truncate_to(v, lat);
+        }
+        e->p++;
+        int64_t v = expr_conditional(e);
+        if (!expr_accept(e, ")")) e->ok = false;
+        return v;
+    }
+    if (*e->p == '\'') return expr_char_literal(e);
+    if (isdigit((unsigned char)*e->p)) {
+        char *end;
+        uint64_t v = strtoull(e->p, &end, 0);
+        if (e->p[0] == '0' && (e->p[1] == 'b' || e->p[1] == 'B')) v = strtoull(e->p + 2, &end, 2);
+        while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L') end++;
+        if (is_ident_char(*end) || *end == '.') { e->ok = false; return 0; } /* float or bad suffix */
+        e->p = end;
+        return (int64_t)v;
+    }
+    if (is_ident_char(*e->p)) {
+        const char *w = e->p;
+        while (is_ident_char(*e->p)) e->p++;
+        size_t len = (size_t)(e->p - w);
+        for (int i = e->tds->const_count - 1; i >= 0; i--) {
+            if (strlen(e->tds->consts[i].name) == len && strncmp(e->tds->consts[i].name, w, len) == 0) {
+                return e->tds->consts[i].value;
+            }
+        }
+    }
+    e->ok = false; /* sizeof, an unknown name, or junk */
+    return 0;
+}
+
+/* Binary operators by C precedence, lowest last; evaluated with wrapping 64-bit math */
+static int64_t expr_binary(BgExpr *e, int level) {
+    static const char *const ops[][5] = {
+        { "*", "/", "%" }, { "+", "-" }, { "<<", ">>" }, { "<=", ">=", "<", ">" },
+        { "==", "!=" }, { "&" }, { "^" }, { "|" }, { "&&" }, { "||" },
+    };
+    if (level < 0) return expr_unary(e);
+    int64_t v = expr_binary(e, level - 1);
+    for (;;) {
+        const char *op = NULL;
+        for (int k = 0; k < 5 && ops[level][k]; k++) {
+            if (expr_accept(e, ops[level][k])) { op = ops[level][k]; break; }
+        }
+        if (!op || !e->ok) return v;
+        int64_t r = expr_binary(e, level - 1);
+        uint64_t uv = (uint64_t)v, ur = (uint64_t)r;
+        if ((op[0] == '/' || op[0] == '%') && r == 0) { e->ok = false; return 0; }
+        if (strcmp(op, "*") == 0) v = (int64_t)(uv * ur);
+        else if (strcmp(op, "/") == 0) v = (r == -1) ? (int64_t)(0 - uv) : v / r;
+        else if (strcmp(op, "%") == 0) v = (r == -1) ? 0 : v % r;
+        else if (strcmp(op, "+") == 0) v = (int64_t)(uv + ur);
+        else if (strcmp(op, "-") == 0) v = (int64_t)(uv - ur);
+        else if (strcmp(op, "<<") == 0) v = (int64_t)(uv << (ur & 63));
+        else if (strcmp(op, ">>") == 0) v = v >> (ur & 63);
+        else if (strcmp(op, "<=") == 0) v = v <= r;
+        else if (strcmp(op, ">=") == 0) v = v >= r;
+        else if (strcmp(op, "<") == 0) v = v < r;
+        else if (strcmp(op, ">") == 0) v = v > r;
+        else if (strcmp(op, "==") == 0) v = v == r;
+        else if (strcmp(op, "!=") == 0) v = v != r;
+        else if (strcmp(op, "&") == 0) v = v & r;
+        else if (strcmp(op, "^") == 0) v = v ^ r;
+        else if (strcmp(op, "|") == 0) v = v | r;
+        else if (strcmp(op, "&&") == 0) v = v && r;
+        else v = v || r;
+    }
+}
+
+static int64_t expr_conditional(BgExpr *e) {
+    int64_t cond = expr_binary(e, 9);
+    if (!expr_accept(e, "?")) return cond;
+    int64_t a = expr_conditional(e);
+    if (!expr_accept(e, ":")) { e->ok = false; return 0; }
+    int64_t b = expr_conditional(e);
+    return cond ? a : b;
+}
+
+static bool evaluate_enumerator(const char *text, const BgTypedefs *tds, int64_t *value) {
+    BgExpr e = { text, tds, true };
+    *value = expr_conditional(&e);
+    expr_skip_ws(&e);
+    return e.ok && *e.p == '\0';
+}
+
+static void add_enum_const(BgTypedefs *tds, const char *name, int64_t value) {
+    if (tds->const_count == tds->const_cap) {
+        int cap = tds->const_cap ? tds->const_cap * 2 : 1024;
+        BgEnumConst *grown = realloc(tds->consts, (size_t)cap * sizeof(*grown));
+        if (!grown) return;
+        tds->consts = grown;
+        tds->const_cap = cap;
+    }
+    BgEnumConst *c = &tds->consts[tds->const_count++];
+    snprintf(c->name, sizeof(c->name), "%s", name);
+    c->value = value;
+}
+
+/* GCC/Clang's underlying type for an enum without a fixed type, from its value range */
+static const char *enum_underlying_type(int64_t min, int64_t max, bool packed) {
+    if (packed) {
+        if (min >= 0) return max <= UINT8_MAX ? "u8" : max <= UINT16_MAX ? "u16" : max <= UINT32_MAX ? "u32" : "i64";
+        if (min >= INT8_MIN && max <= INT8_MAX) return "i8";
+        if (min >= INT16_MIN && max <= INT16_MAX) return "i16";
+    }
+    if (min >= 0 && max <= UINT32_MAX) return "u32";
+    if (min >= INT32_MIN && max <= INT32_MAX) return "i32";
+    return "i64"; /* (unsigned) long: the same 64 bits either way */
+}
+
+static bool mentions_packed(const char *s) {
+    return strstr(s, "packed") != NULL; /* `packed` or `__packed__` inside an attribute */
+}
+
+/*
+ * Parse the enum whose `enum` keyword is at clean[kw] and which has a body; record its
+ * constants and its underlying type under its tag. Returns the index just past the
+ * closing '}', or 0 when this `enum` has no body (a reference such as `enum E f(void)`).
+ * lat_out/why_out receive the type (lat NULL when unknown).
+ */
+static size_t parse_enum_definition(const char *clean, size_t kw, BgTypedefs *tds,
+                                    const char **lat_out, const char **why_out) {
+    /* Header: `enum [attributes] [tag] [: type]` up to '{' */
+    size_t open = kw + 4;
+    while (clean[open] && !strchr("{;),}", clean[open])) {
+        if (clean[open] == '[' && clean[open + 1] == '[') {
+            const char *end = strstr(clean + open, "]]");
+            if (!end) return 0;
+            open = (size_t)(end - clean) + 2;
+            continue;
+        }
+        if (clean[open] == '(') {
+            /* Only an attribute's group belongs to an enum header; any other '(' means this
+             * is a function returning the enum (whose body must not be read as enumerators) */
+            size_t w_end = open;
+            while (w_end > kw && isspace((unsigned char)clean[w_end - 1])) w_end--;
+            size_t w = w_end;
+            while (w > kw && is_ident_char(clean[w - 1])) w--;
+            if (!is_attribute_keyword(clean + w, w_end - w)) return 0;
+            open = matching_close(clean, open);
+            if (!clean[open]) return 0;
+        }
+        open++;
+    }
+    if (clean[open] != '{') return 0;
+    size_t close = matching_close(clean, open);
+    if (clean[close] != '}') return 0;
+    if (tds->enum_count >= BG_MAX_ENUMS) return close + 1;
+
+    char head[512];
+    snprintf(head, sizeof(head), "%.*s", (int)(open - kw - 4), clean + kw + 4);
+    bool packed = mentions_packed(head);
+    blank_attributes(head);
+    char *colon = strchr(head, ':');
+    char fixed_type[256] = "";
+    if (colon) { snprintf(fixed_type, sizeof(fixed_type), "%s", colon + 1); *colon = '\0'; }
+    BgEnum *en = &tds->enums[tds->enum_count++];
+    last_identifier(head, en->tag, sizeof(en->tag));
+    en->lat = NULL;
+    en->why[0] = '\0';
+
+    /* `} __attribute__((packed))` after the body */
+    const char *after = clean + close + 1;
+    while (isspace((unsigned char)*after)) after++;
+    if (strncmp(after, "__attribute__", 13) == 0 || strncmp(after, "__attribute ", 12) == 0) {
+        const char *group = strchr(after, '(');
+        if (group) {
+            size_t g_close = matching_close(group, 0);
+            char attrs[256];
+            snprintf(attrs, sizeof(attrs), "%.*s", (int)g_close, group);
+            packed = packed || mentions_packed(attrs);
+        }
+    }
+
+    /* Enumerators: `NAME [attributes] [= value]`, separated by top-level commas */
+    size_t body_len = close - open - 1;
+    char *body = (char *)malloc(body_len + 1);
+    if (!body) return close + 1;
+    memcpy(body, clean + open + 1, body_len);
+    body[body_len] = '\0';
+    blank_attributes(body);
+    int64_t next = 0, min = 0, max = 0;
+    bool any = false;
+    char *cur = body;
+    while (*cur) {
+        char *q = cur;
+        int depth = 0;
+        while (*q && !(*q == ',' && depth == 0)) {
+            if (*q == '(') depth++;
+            else if (*q == ')') depth--;
+            else if (*q == '\'') { q += literal_end(q, 0) - 1; }
+            q++;
+        }
+        bool last = *q == '\0';
+        *q = '\0';
+        char *eq = strchr(cur, '=');
+        if (eq) *eq = '\0';
+        char name[64];
+        last_identifier(cur, name, sizeof(name));
+        if (name[0]) {
+            int64_t value = next;
+            if (eq && !evaluate_enumerator(eq + 1, tds, &value)) {
+                if (!en->why[0]) snprintf(en->why, sizeof(en->why), "cannot evaluate the value of %.60s", name);
+            }
+            add_enum_const(tds, name, value);
+            if (!any || value < min) min = value;
+            if (!any || value > max) max = value;
+            any = true;
+            next = (int64_t)((uint64_t)value + 1);
+        }
+        if (last) break;
+        cur = q + 1;
+    }
+    free(body);
+
+    char why[96];
+    if (fixed_type[0]) {
+        /* C23 fixed underlying type: exactly that type, whatever the values */
+        en->lat = map_c_type(fixed_type, true, tds, why, sizeof(why));
+        en->why[0] = '\0';
+        if (!en->lat) snprintf(en->why, sizeof(en->why), "underlying type: %.70s", why);
+    } else if (!en->why[0]) {
+        en->lat = enum_underlying_type(min, max, packed);
+    }
+    *lat_out = en->lat;
+    *why_out = en->lat ? "" : en->why;
+    return close + 1;
+}
+
+static bool word_at(const char *s, size_t i, const char *word) {
+    size_t n = strlen(word);
+    return (i == 0 || !is_ident_char(s[i - 1])) && strncmp(s + i, word, n) == 0 && !is_ident_char(s[i + n]);
+}
+
+/* Collect every typedef and enum definition in the stripped header text, in order */
 static void scan_header_typedefs(const char *clean, BgTypedefs *tds) {
     size_t len = strlen(clean);
-    for (size_t i = 0; i + 7 <= len; i++) {
-        bool at_word = (i == 0 || !is_ident_char(clean[i - 1]));
-        if (!at_word || strncmp(clean + i, "typedef", 7) != 0 || is_ident_char(clean[i + 7])) continue;
+    for (size_t i = 0; i + 4 <= len; i++) {
+        if (word_at(clean, i, "enum")) {
+            const char *lat, *why;
+            size_t end = parse_enum_definition(clean, i, tds, &lat, &why);
+            if (end) i = end - 1;
+            continue;
+        }
+        if (!word_at(clean, i, "typedef")) continue;
         /* Gather the declaration up to its ';', dropping brace bodies (enum/struct members) */
         char decl[512];
         size_t dn = 0;
         int depth = 0;
         size_t j = i + 7;
+        size_t enum_kw = 0;               /* `typedef enum ... {`: where `enum` is */
+        const char *enum_lat = NULL, *enum_why = NULL;
         for (; j < len; j++) {
             char ch = clean[j];
+            if (depth == 0 && enum_kw == 0 && word_at(clean, j, "enum")) enum_kw = j;
+            if (ch == '{' && depth == 0 && enum_kw) {
+                size_t end = parse_enum_definition(clean, enum_kw, tds, &enum_lat, &enum_why);
+                if (end) { j = end - 1; continue; }
+            }
             if (ch == '{') { depth++; continue; }
             if (ch == '}') { if (depth > 0) depth--; continue; }
             if (depth > 0) continue;
@@ -464,7 +856,7 @@ static void scan_header_typedefs(const char *clean, BgTypedefs *tds) {
             if (dn < sizeof(decl) - 1) decl[dn++] = isspace((unsigned char)ch) ? ' ' : ch;
         }
         decl[dn] = '\0';
-        add_typedef_decl(tds, decl);
+        add_typedef_decl(tds, decl, enum_lat, enum_why);
         i = j;
     }
 }
@@ -494,6 +886,12 @@ static char *read_whole_file(FILE *f) {
 /* The compiler rejects longer identifiers */
 #define BG_MAX_LATTICE_IDENT 63
 
+/* `long strtol(...) __asm__("__isoc23_strtol")`: the C name links as another symbol */
+typedef struct {
+    char c_name[128];
+    char link_name[128];
+} BgAsmLabel;
+
 /* Where bindings are written, and how many were emitted or skipped */
 typedef struct {
     FILE *out;
@@ -502,7 +900,66 @@ typedef struct {
     int skipped;
     char (*seen_names)[128];  /* functions already bound or skipped */
     int seen_count, seen_cap;
+    /* First pass (collect_labels): only record asm labels, since a label on a later
+     * redeclaration (glibc's C23 strtol) applies to the earlier declarations too */
+    bool collect_labels;
+    BgAsmLabel *labels;
+    int label_count, label_cap;
 } BgEmitter;
+
+static void record_asm_label(BgEmitter *em, const char *c_name, const char *link_name) {
+    if (em->label_count == em->label_cap) {
+        int cap = em->label_cap ? em->label_cap * 2 : 64;
+        BgAsmLabel *grown = realloc(em->labels, (size_t)cap * sizeof(*grown));
+        if (!grown) return;
+        em->labels = grown;
+        em->label_cap = cap;
+    }
+    BgAsmLabel *l = &em->labels[em->label_count++];
+    snprintf(l->c_name, sizeof(l->c_name), "%s", c_name);
+    snprintf(l->link_name, sizeof(l->link_name), "%s", link_name);
+}
+
+static const char *find_asm_label(const BgEmitter *em, const char *c_name) {
+    for (int i = em->label_count - 1; i >= 0; i--) {
+        if (strcmp(em->labels[i].c_name, c_name) == 0) return em->labels[i].link_name;
+    }
+    return NULL;
+}
+
+/* The symbol named by `__asm__("pre" "name")` in stmt (string pieces concatenated), or false */
+static bool extract_asm_label(const char *stmt, char *out, size_t cap) {
+    for (const char *p = stmt; (p = strstr(p, "__asm")) != NULL; p++) {
+        if (p > stmt && is_ident_char(p[-1])) continue;
+        const char *q = p + 5;
+        if (strncmp(q, "__", 2) == 0) q += 2;
+        while (isspace((unsigned char)*q)) q++;
+        if (*q != '(') continue;
+        size_t n = 0;
+        q++;
+        for (;;) {
+            while (isspace((unsigned char)*q)) q++;
+            if (*q != '"') break;
+            q++;
+            while (*q && *q != '"') {
+                if (n + 1 < cap) out[n++] = *q;
+                q++;
+            }
+            if (*q == '"') q++;
+        }
+        out[n] = '\0';
+        return *q == ')' && n > 0;
+    }
+    return false;
+}
+
+static bool is_lattice_identifier(const char *name) {
+    if (!(isalpha((unsigned char)name[0]) || name[0] == '_')) return false;
+    for (const char *p = name; *p; p++) {
+        if (!is_ident_char(*p)) return false;
+    }
+    return strlen(name) <= BG_MAX_LATTICE_IDENT;
+}
 
 /* C allows repeated compatible declarations (and raw mode sees both #ifdef branches);
  * only the first one is bound. Returns true when name was already handled. */
@@ -535,11 +992,23 @@ static bool is_attribute_keyword(const char *word, size_t len) {
     return false;
 }
 
-/* Blank out `__attribute__((...))`, `__declspec(...)` and `__asm__("label")` wherever
- * they appear, so a leading attribute's parenthesis is not mistaken for the parameter list */
+/* Blank out `__attribute__((...))`, `__declspec(...)`, `__asm__("label")` and C23
+ * `[[...]]` attributes wherever they appear, so a leading attribute's parenthesis is not
+ * mistaken for the parameter list and `[[nodiscard]] int` is not read as an array */
 static void blank_attributes(char *decl) {
     size_t i = 0;
     while (decl[i]) {
+        if (decl[i] == '[' && decl[i + 1] == '[') {
+            /* `]]` cannot occur inside a C23 attribute except in its string arguments */
+            size_t j = i + 2;
+            while (decl[j] && !(decl[j] == ']' && decl[j + 1] == ']')) {
+                j = (decl[j] == '"') ? literal_end(decl, j) : j + 1;
+            }
+            size_t stop = decl[j] ? j + 2 : j;
+            memset(decl + i, ' ', stop - i);
+            i = stop;
+            continue;
+        }
         if (!is_ident_char(decl[i])) { i++; continue; }
         size_t len = 0;
         while (is_ident_char(decl[i + len])) len++;
@@ -660,6 +1129,49 @@ static bool find_pointer_returning_declarator(char *stmt, char **lp, char **rp, 
     return true;
 }
 
+/* Is there an '=' (an initializer) or a '[' (an array) outside parentheses before the
+ * first '('? Then the declaration is a variable, whatever parentheses follow:
+ * `static const int K = sizeof(int);`, `int buf[sizeof(long)];`. */
+static bool declares_variable(const char *stmt) {
+    for (const char *p = stmt; *p && *p != '('; p++) {
+        if (*p == '=' || *p == '[') return true;
+    }
+    return false;
+}
+
+/* Emit `extern fn <name>(<params>) [-> ret]`, under the asm label's symbol if it has one */
+static void emit_binding(BgEmitter *em, const char *fname, char *params, const char *ret_t) {
+    const char *link_name = find_asm_label(em, fname);
+    const char *bound_name = link_name ? link_name : fname;
+    if (strlen(bound_name) > BG_MAX_LATTICE_IDENT) {
+        emit_skip(em, fname, "name is longer than Lattice's 63-character identifier limit");
+        return;
+    }
+    if (link_name && !is_lattice_identifier(link_name)) {
+        char why[192];
+        snprintf(why, sizeof(why), "links as '%.100s' (__asm__ label), which is not a Lattice identifier", link_name);
+        emit_skip(em, fname, why);
+        return;
+    }
+    char why[160] = "", decl[1024];
+    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", bound_name);
+    if (!append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
+        emit_skip(em, fname, why);
+        return;
+    }
+    if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
+    if (link_name) {
+        /* Lattice externs link under their own name, so bind the real symbol: calling the C
+         * name would link the other (for strtol: pre-C23) implementation */
+        fprintf(em->out, "# bindgen: %s is declared __asm__(\"%s\"); call it as %s\n", fname, link_name, link_name);
+        fprintf(stderr, "[lattice bindgen] note: %s links as %s (__asm__ label); bound under that name\n",
+                fname, link_name);
+    }
+    if (strcmp(ret_t, "void") == 0) fprintf(em->out, "%s)\n", decl);
+    else fprintf(em->out, "%s) -> %s\n", decl, ret_t);
+    em->count++;
+}
+
 /* Bind one top-level declaration (text before its ';') if it is a function prototype */
 static void bind_declaration(char *stmt, BgEmitter *em) {
     /* `extern "C" int f(int);` declares a plain C function; `extern "C++"` ones are
@@ -669,7 +1181,10 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
     if (strncmp(stmt, "__extension__", 13) == 0) memset(stmt, ' ', 13);
     trim_ws(stmt);
     if (strncmp(stmt, "typedef", 7) == 0 && !is_ident_char(stmt[7])) return;
+    char asm_label[128];
+    bool has_asm_label = extract_asm_label(stmt, asm_label, sizeof(asm_label));
     blank_attributes(stmt);
+    if (declares_variable(stmt)) return;
 
     char *lp = strchr(stmt, '(');
     if (!lp) return; /* a variable, not a function */
@@ -678,76 +1193,55 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
     /* Text after the matching ')' is attributes or macros (`__THROW`, `__nonnull ((1, 2))`,
      * `__wur`), which do not change the ABI and are ignored */
 
-    /* `ret (*name(params))(...)`: whatever the pointee, the return value is a pointer */
-    char *before_lp = lp;
-    while (before_lp > stmt && isspace((unsigned char)before_lp[-1])) before_lp--;
-    bool name_precedes_paren = before_lp > stmt && is_ident_char(before_lp[-1]);
+    char fname[128];
+    const char *ret_t;
+    char why[160] = "";
     const char *after_open = lp + 1;
     while (isspace((unsigned char)*after_open)) after_open++;
-    if (!name_precedes_paren && *after_open == '*') {
-        char fname[128];
-        if (!find_pointer_returning_declarator(stmt, &lp, &rp, fname, sizeof(fname))) return;
-        if (already_seen(em, fname)) return;
-        if (strlen(fname) > BG_MAX_LATTICE_IDENT) {
-            emit_skip(em, fname, "name is longer than Lattice's 63-character identifier limit");
+    if (*after_open == '*') {
+        /* `ret (*name(params))(...)`: a function returning a pointer (whatever the pointee),
+         * or `ret (*name)(...)`, a function-pointer variable. No parameter list starts with
+         * '*', so this test does not depend on what precedes the '(' (`void (*signal(...`). */
+        if (!find_pointer_returning_declarator(stmt, &lp, &rp, fname, sizeof(fname))) {
+            char inner[64];
+            snprintf(inner, sizeof(inner), "declaration '%.40s...'", stmt);
+            /* A variable's group holds no parameter list; anything else is a declarator we
+             * cannot read, which must not vanish silently */
+            const char *group_close = stmt + matching_close(stmt, (size_t)(strchr(stmt, '(') - stmt));
+            if (memchr(strchr(stmt, '(') + 1, '(', (size_t)(group_close - strchr(stmt, '(')))) {
+                if (!em->collect_labels) emit_skip(em, inner, "unsupported function declarator");
+            }
             return;
         }
-        char params[BG_MAX_DECL], why[160] = "", decl[1024];
-        snprintf(params, sizeof(params), "%.*s", (int)(rp - (lp + 1)), lp + 1);
-        trim_ws(params);
-        size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", fname);
-        if (!append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
-            emit_skip(em, fname, why);
-            return;
-        }
-        if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
-        fprintf(em->out, "%s) -> ptr\n", decl);
-        em->count++;
-        return;
-    }
-    /* The return type is everything before the declarator's first '(' */
-    char prefix[BG_MAX_DECL];
-    snprintf(prefix, sizeof(prefix), "%.*s", (int)(lp - stmt), stmt);
-    trim_ws(prefix);
-
-    char fname[128];
-    if (!find_parenthesized_name(stmt, &lp, &rp, fname, sizeof(fname))) {
-        /* Ordinary prototype: the last identifier before '(' is the function name. Other
-         * parenthesized declarators have none there. */
-        if (!name_precedes_paren) return;
-        char *name_start = prefix + strlen(prefix);
-        while (name_start > prefix && is_ident_char(name_start[-1])) name_start--;
-        if (!isalpha((unsigned char)*name_start)) return;
-        snprintf(fname, sizeof(fname), "%.127s", name_start);
-        *name_start = '\0';
+        ret_t = "ptr";
+    } else {
+        /* The return type is everything before the declarator's first '(' */
+        char prefix[BG_MAX_DECL];
+        snprintf(prefix, sizeof(prefix), "%.*s", (int)(lp - stmt), stmt);
         trim_ws(prefix);
+        if (!find_parenthesized_name(stmt, &lp, &rp, fname, sizeof(fname))) {
+            /* Ordinary prototype: the last identifier before '(' is the function name */
+            char *name_start = prefix + strlen(prefix);
+            while (name_start > prefix && is_ident_char(name_start[-1])) name_start--;
+            if (!isalpha((unsigned char)*name_start)) return; /* also skips reserved __names */
+            snprintf(fname, sizeof(fname), "%.127s", name_start);
+            *name_start = '\0';
+            trim_ws(prefix);
+        }
+        if (prefix[0] == '\0') return;
+        ret_t = map_c_type(prefix, true, em->tds, why, sizeof(why));
     }
-    if (prefix[0] == '\0') return;
-    if (already_seen(em, fname)) return;
-    /* A longer name cannot be written in Lattice source at all */
-    if (strlen(fname) > BG_MAX_LATTICE_IDENT) {
-        emit_skip(em, fname, "name is longer than Lattice's 63-character identifier limit");
+
+    if (em->collect_labels) {
+        if (has_asm_label) record_asm_label(em, fname, asm_label);
         return;
     }
-
-    char why[160] = "";
-    const char *ret_t = map_c_type(prefix, true, em->tds, why, sizeof(why));
-
+    if (already_seen(em, fname)) return;
+    if (!ret_t) { emit_skip(em, fname, why); return; }
     char params[BG_MAX_DECL];
     snprintf(params, sizeof(params), "%.*s", (int)(rp - (lp + 1)), lp + 1);
     trim_ws(params);
-
-    /* Build the parameter list first so an unsupported parameter skips the whole fn */
-    char decl[1024];
-    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", fname);
-    if (ret_t && !append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
-        ret_t = NULL;
-    }
-    if (!ret_t) { emit_skip(em, fname, why); return; }
-    if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
-    if (strcmp(ret_t, "void") == 0) fprintf(em->out, "%s)\n", decl);
-    else fprintf(em->out, "%s) -> %s\n", decl, ret_t);
-    em->count++;
+    emit_binding(em, fname, params, ret_t);
 }
 
 /*
@@ -794,7 +1288,7 @@ static void scan_header_prototypes(const char *clean, BgEmitter *em) {
             if (overflow && strchr(stmt, '(')) {
                 char start[64];
                 snprintf(start, sizeof(start), "declaration '%.32s...'", stmt);
-                emit_skip(em, start, "declaration too long");
+                if (!em->collect_labels) emit_skip(em, start, "declaration too long");
             } else if (!overflow && !discard) {
                 bind_declaration(stmt, em);
             }
@@ -1001,8 +1495,11 @@ static bool load_header_text(const char *header_path, const BgOptions *opts,
             *typedef_text = *prototype_text = NULL;
             return false;
         }
-        fprintf(stderr, "[lattice bindgen] warning: preprocessing failed; scanning the raw header "
-                        "(macros, #ifdef branches and typedefs from other headers are not resolved)\n");
+        /* Scanning the raw text instead would bind both #ifdef branches and unexpanded
+         * macros, so a failed preprocessor run is an error; --no-cpp asks for raw mode */
+        fprintf(stderr, "bindgen error: preprocessing '%s' failed (see the compiler's messages above); "
+                        "fix the -I/-D options or pass --no-cpp to scan the raw header\n", header_path);
+        return false;
     }
     FILE *in = fopen(header_path, "rb");
     if (!in) return false;
@@ -1027,7 +1524,7 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptio
     char *typedef_text = NULL, *clean = NULL;
     if (!tds || !load_header_text(header_path, opts, &typedef_text, &clean)) {
         free(tds);
-        fprintf(stderr, "bindgen error: cannot read '%s'\n", header_path);
+        if (!opts->use_preprocessor) fprintf(stderr, "bindgen error: cannot read '%s'\n", header_path);
         return 1;
     }
     scan_header_typedefs(typedef_text, tds);
@@ -1035,17 +1532,22 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptio
 
     FILE *out = out_path ? fopen(out_path, "wb") : stdout;
     if (!out) {
-        free(tds); free(clean);
+        free(tds->consts); free(tds); free(clean);
         fprintf(stderr, "bindgen error: cannot write '%s'\n", out_path);
         return 1;
     }
 
-    fprintf(out, "# Auto-generated Lattice C-ABI bindings from %s\n\n", header_path);
-    BgEmitter em = { out, tds, 0, 0, NULL, 0, 0 };
+    fprintf(out, "# Auto-generated Lattice C-ABI bindings from %s\n", header_path);
+    fprintf(out, "# Target ABI: x86-64 System V (LP64). Not valid for --target=win64 (LLP64).\n\n");
+    BgEmitter em = { .out = out, .tds = tds, .collect_labels = true };
+    scan_header_prototypes(clean, &em);
+    em.collect_labels = false;
     scan_header_prototypes(clean, &em);
     free(em.seen_names);
+    free(em.labels);
 
     free(clean);
+    free(tds->consts);
     free(tds);
     if (out_path && !lat_close_output(out, out_path)) return 1;
     fprintf(stderr, "[lattice bindgen] Generated %d typed extern fn bindings (%d skipped) from %s%s%s\n",
