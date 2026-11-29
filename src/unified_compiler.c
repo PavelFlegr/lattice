@@ -650,6 +650,59 @@ static bool literal_index_out_of_bounds(UComp *c, bool is_safe, int64_t len) {
     return whole_index;
 }
 
+/* @safe fns may only dereference memory the compiler knows the extent of: typed arrays
+ * (bounds-checked) and structs. A struct-typed variable may therefore only receive another
+ * variable of the same struct type or a buffer large enough to hold one, never an
+ * arbitrary integer. */
+static bool token_continues_operand(UTokKind k) {
+    return k == UTOK_LPAREN || k == UTOK_LBRACK || k == UTOK_DOT || k == UTOK_ARROW ||
+           (k >= UTOK_EQEQ && k <= UTOK_USHR); /* binary operators */
+}
+
+/* Can the variable `name` stand for a `sidx` struct: one of that type, or a stack array or
+ * (non-extern, writable) global buffer of at least its size? */
+static bool var_holds_struct(const UComp *c, const char *name, int sidx) {
+    int64_t need = c->structs[sidx].total_size;
+    int lidx = find_local_idx(c, name);
+    if (lidx >= 0) {
+        const ULocal *l = &c->locals[lidx];
+        if (l->arr_len > 0) return l->arr_struct < 0 && l->arr_len * l->arr_elem_sz >= need;
+        return l->struct_idx == sidx;
+    }
+    int gidx = find_global(c, name);
+    if (gidx < 0) return false;
+    const UGlobal *g = &c->globals[gidx];
+    if (g->struct_idx >= 0) return g->struct_idx == sidx;
+    return g->extern_sym < 0 && !g->is_rodata && (int64_t)g->size >= need;
+}
+
+/* At the start of an expression: is it just a variable that can stand for a `sidx` struct? */
+static bool at_lone_struct_var(UComp *c, int sidx) {
+    if (c->cur.kind != UTOK_IDENT || !var_holds_struct(c, c->cur.text, sidx)) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    next_tok(c);
+    bool lone = !token_continues_operand(c->cur.kind);
+    c->pos = sp; c->line = sl; c->cur = st;
+    return lone;
+}
+
+/* @safe: reject storing the expression at the current token into a `sidx`-typed variable
+ * unless at_lone_struct_var accepts it */
+static void require_safe_struct_value(UComp *c, int sidx, const char *var) {
+    if (!c->fn_is_safe || sidx < 0 || at_lone_struct_var(c, sidx)) return;
+    u_errf(c, "@safe fn cannot make '%s' a '%s' pointer from an arbitrary value "
+              "(assign a '%s' variable or a large enough buffer, or mark the function @trusted)",
+           var, c->structs[sidx].name, c->structs[sidx].name);
+}
+
+/* @safe: indexing needs a known length to bounds-check against */
+static void require_safe_index(UComp *c, int64_t arr_len) {
+    if (c->fn_is_safe && arr_len <= 0) {
+        u_err(c, "indexing a pointer of unknown length is not allowed in @safe fn "
+                 "(use a typed array, or mark the function @trusted)");
+    }
+}
+
 /* Negate in unsigned arithmetic: -INT64_MIN is signed-overflow UB, but the literal
  * 9223372036854775808 lexes to INT64_MIN and "-9223372036854775808" must stay INT64_MIN */
 static int64_t apply_literal_sign(int64_t literal, bool negative) {
@@ -1656,6 +1709,7 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
             }
         } else if (c->cur.kind == UTOK_LBRACK) {
             next_tok(c);
+            require_safe_index(c, cur_arr_len);
             int stride = (cur_struct >= 0) ? c->structs[cur_struct].total_size
                                            : (cur_elem_sz > 0 ? cur_elem_sz : 8);
             emit_null_check(c); /* the base, before the index moves it */
@@ -3300,6 +3354,7 @@ static void parse_stmt(UComp *c) {
             }
         }
         expect_tok(c, UTOK_EQ, "expected '='");
+        require_safe_struct_value(c, struct_idx, name);
         parse_expr(c);
         int lidx = add_local(c, name, struct_idx);
         emit_store_local(c, lidx);
@@ -3478,6 +3533,11 @@ static void parse_stmt(UComp *c) {
             next_tok(c);
             int lidx = find_local_idx(c, name);
             if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
+            if (c->fn_is_safe && c->locals[lidx].arr_len > 0) {
+                u_errf(c, "@safe fn cannot reassign array '%s'", name);
+                return;
+            }
+            require_safe_struct_value(c, c->locals[lidx].struct_idx, name);
             /* Fast-path direct in-place RMW on register local: `x = x <op> imm/reg` (1 instruction!) */
             if (c->locals[lidx].reg >= 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, name) == 0) {
                 size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
@@ -3603,6 +3663,7 @@ static void parse_stmt(UComp *c) {
                         }
                     } else {
                         next_tok(c);
+                        require_safe_index(c, cur_arr_len);
                         if (literal_index_out_of_bounds(c, c->fn_is_safe, cur_arr_len)) {
                             u_err(c, "compile-time out-of-bounds array index in @safe fn");
                             return;
@@ -4502,6 +4563,8 @@ static int32_t p0b_primary(P0Build *b) {
             }
         } else {
             next_tok(c);
+            /* @safe needs a length to check against; the direct path reports the error */
+            if (b->fn->is_safe && cur_alen <= 0) { b->abort = true; break; }
             if (literal_index_out_of_bounds(c, b->fn->is_safe, cur_alen)) { b->abort = true; break; }
             int32_t idx = p0b_expr(b);
             if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
@@ -4903,6 +4966,8 @@ static void p0b_stmt_inner(P0Build *b) {
             }
         }
         if (c->cur.kind != UTOK_EQ) { b->abort = true; b->depth--; return; }
+        /* @safe limits what a struct pointer may be set to; the direct path checks it */
+        if (b->fn->is_safe && sidx >= 0) { b->abort = true; b->depth--; return; }
         next_tok(c);
         int32_t val = p0b_expr(b);
         int lidx = p0b_add_loc(b, name, sidx, 8, 0);
@@ -5052,6 +5117,9 @@ static void p0b_stmt_inner(P0Build *b) {
         if (c->cur.kind == UTOK_EQ) {
             int lidx = p0b_find_loc(b, name);
             if (lidx < 0) { b->abort = true; b->depth--; return; }
+            /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
+            bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
+            if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
             next_tok(c);
             int32_t val = p0b_expr(b);
             p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
@@ -5109,6 +5177,7 @@ static void p0b_stmt_inner(P0Build *b) {
                         }
                     } else {
                         next_tok(c);
+                        if (b->fn->is_safe && alen <= 0) { b->abort = true; break; } /* as in p0b_primary */
                         if (literal_index_out_of_bounds(c, b->fn->is_safe, alen)) { b->abort = true; break; }
                         int32_t idx = p0b_expr(b);
                         if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
