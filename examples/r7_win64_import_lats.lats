@@ -1,0 +1,3 @@
+; The .lats form of examples/r7_win64_import_test.lat's import: (extern-global NAME dllimport)
+(extern-global r7_dll_counter dllimport)
+(fn r7_import_lats_read () (return (load64 r7_dll_counter)))

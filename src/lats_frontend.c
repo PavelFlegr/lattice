@@ -802,6 +802,9 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         }
     } else if (strcmp(hd, "extern-global") == 0 && top->count == 2) {
         fprintf(o->out, "extern global %s", sx_txt(top->items[1]));
+    } else if (strcmp(hd, "extern-global") == 0 && top->count == 3 && sx_is_atom(top->items[2], "dllimport")) {
+        /* (extern-global name dllimport): data exported by a DLL, see the .lat form */
+        fprintf(o->out, "extern global %s dllimport", sx_txt(top->items[1]));
     } else if (strcmp(hd, "enum") == 0 && top->count >= 2) {
         fprintf(o->out, "enum %s {", sx_txt(top->items[1]));
         for (int i = 2; i < top->count; i++) {

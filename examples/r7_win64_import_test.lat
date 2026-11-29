@@ -1,0 +1,30 @@
+# cmd: sh examples/r7_win64_import_run.sh $LATTICE "$R7_TMP"
+# `extern global NAME dllimport` reads and writes data exported by a DLL under
+# --target=win64: the address is loaded from the import slot __imp_NAME, so it links
+# without mingw's auto-import pseudo-relocations (which put the DLL's address into a
+# 32-bit displacement and abort at startup when the DLL is more than 2 GiB away).
+# r7_win64_import_run.sh builds r7_win64_import_dll.c as a DLL, links this file against
+# its import library (also with -Wl,--disable-auto-import) and runs r7_win64_import.c
+# under wine. Other targets ignore dllimport; the script checks the ELF object refers
+# to the plain symbol.
+
+extern global r7_dll_counter dllimport   # long long in the DLL
+extern global r7_dll_table dllimport     # long long[4] in the DLL
+
+fn r7_import_bump() {
+    store64(r7_dll_counter, load64(r7_dll_counter) + 1)
+    return load64(r7_dll_counter)
+}
+
+fn r7_import_read() { return load64(r7_dll_counter) }
+
+fn r7_import_addr() { return r7_dll_counter }
+
+fn r7_import_fill_table(k) {
+    let i = 0
+    while i < 4 {
+        store64(r7_dll_table + i * 8, k * i)
+        i = i + 1
+    }
+    return load64(r7_dll_table + 24)
+}
