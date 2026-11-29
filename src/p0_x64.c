@@ -389,7 +389,7 @@ void p0_regalloc(P0Func *fn) {
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
-        if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SELECT) {
+        if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SELECT || in->op == P0_SELECT_CMP_IMM) {
             can_alloc_rdx = false;
             break;
         }
@@ -1015,6 +1015,28 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 }
                 erex(t, 0, 0, 0, d >> 3); eb(t, 0xF7);
                 eb(t, (uint8_t)(0xD0 | (d & 7)));
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_SELECT_CMP_IMM: {
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int s2 = load_vreg(t, fn, callee_cnt, in->src2, G_RDX);
+                int d = dst_reg(fn, in->dst, G_RAX);
+                emit_alu_imm(t, 7, s0, (int32_t)in->imm); /* cmp s0, imm32 */
+                uint8_t cmov_t = (uint8_t)(cc_to_setcc((P0CmpOp)in->aux) - 0x50);
+                uint8_t cmov_f = (uint8_t)(cmov_t ^ 1);
+                if (d == s1) {
+                    /* cmov<!cc> d, s2 */
+                    erex(t, 1, d >> 3, 0, s2 >> 3); eb(t, 0x0F); eb(t, cmov_f);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s2 & 7)));
+                } else {
+                    emov_rr(t, d, s2);
+                    /* cmov<cc> d, s1 */
+                    erex(t, 1, d >> 3, 0, s1 >> 3); eb(t, 0x0F); eb(t, cmov_t);
+                    eb(t, (uint8_t)(0xC0 | ((d & 7) << 3) | (s1 & 7)));
+                }
                 store_vreg(t, fn, callee_cnt, in->dst, d);
                 break;
             }

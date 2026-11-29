@@ -86,7 +86,7 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_ADD_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM:
         case P0_SHL_IMM: case P0_ASHR_IMM: case P0_LSHR_IMM:
         case P0_ROL32: case P0_ROR32: case P0_ROL64: case P0_ROR64:
-        case P0_NEG: case P0_NOT: case P0_NOT32: case P0_LNOT: case P0_SELECT:
+        case P0_NEG: case P0_NOT: case P0_NOT32: case P0_LNOT: case P0_SELECT: case P0_SELECT_CMP_IMM:
         case P0_CLZ64: case P0_CTZ64: case P0_POPCNT64:
         case P0_BSWAP32: case P0_BSWAP64: case P0_CRC32Q:
         case P0_CMP: case P0_CMP_IMM:
@@ -2346,19 +2346,23 @@ static bool p0_pass_if_convert(P0Func *fn) {
                             cap *= 2;
                             out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst));
                         }
-                        int32_t cond_v = p0_new_vreg(fn, false);
                         int32_t alt_v  = p0_new_vreg(fn, false);
                         P0CmpOp true_cc = p0_invert_cc(p0_cbr_cc(in->aux));
-                        if (in->op == P0_CBR_CMP) {
-                            out[oc++] = p0_at_src_of(p0_make_inst(P0_CMP, cond_v, in->src0, in->src1, 0, (int32_t)true_cc), in);
+                        if (in->op == P0_CBR_CMP_IMM) {
+                            op_inst.dst = alt_v;
+                            out[oc++] = op_inst;
+                            P0Inst sel = p0_make_inst(P0_SELECT_CMP_IMM, target, in->src0, alt_v, in->imm, (int32_t)true_cc);
+                            sel.src2 = target;
+                            out[oc++] = p0_at_src_of(sel, &fn->insts[body[nb - 1]]);
                         } else {
-                            out[oc++] = p0_at_src_of(p0_make_inst(P0_CMP_IMM, cond_v, in->src0, -1, in->imm, (int32_t)true_cc), in);
+                            int32_t cond_v = p0_new_vreg(fn, false);
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_CMP, cond_v, in->src0, in->src1, 0, (int32_t)true_cc), in);
+                            op_inst.dst = alt_v;
+                            out[oc++] = op_inst;
+                            P0Inst sel = p0_make_inst(P0_SELECT, target, cond_v, alt_v, 0, 0);
+                            sel.src2 = target;
+                            out[oc++] = p0_at_src_of(sel, &fn->insts[body[nb - 1]]);
                         }
-                        op_inst.dst = alt_v;
-                        out[oc++] = op_inst;
-                        P0Inst sel = p0_make_inst(P0_SELECT, target, cond_v, alt_v, 0, 0);
-                        sel.src2 = target;
-                        out[oc++] = p0_at_src_of(sel, &fn->insts[body[nb - 1]]);
                         i = lbl_idx; /* skip body and skip_lbl */
                         any = true;
                         continue;

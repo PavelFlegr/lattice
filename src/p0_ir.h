@@ -56,6 +56,7 @@ typedef enum {
     P0_NOT32,       /* dst = (uint32_t)~src0 (zero-extended to 64-bit) */
     P0_LNOT,        /* dst = !src0 */
     P0_SELECT,      /* dst = src0 ? src1 : src2 */
+    P0_SELECT_CMP_IMM, /* dst = (src0 <cc> imm32) ? src1 : src2; aux = P0CmpOp */
     P0_CLZ64,       /* dst = lzcnt(src0) */
     P0_CTZ64,       /* dst = tzcnt(src0) */
     P0_POPCNT64,    /* dst = popcnt(src0) */
