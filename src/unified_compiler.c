@@ -5939,6 +5939,17 @@ static void emit_lea_rdi_func(UComp *c, int fidx) {
     emit_u32(c, 0);
 }
 
+/* Append a compiled CPU plan to .text, relocating its return-thunk jumps */
+static void emit_compiled_plan(UComp *c, const LatCompiled *comp) {
+    size_t base = c->text_len;
+    for (size_t b = 0; b < comp->code_size; b++) emit_b(c, comp->code[b]);
+    if (comp->return_thunk_jmp_count == 0) return;
+    int thunk = find_or_add_func(c, "__x86_return_thunk", true);
+    for (int i = 0; i < comp->return_thunk_jmp_count; i++) {
+        add_reloc(c, base + comp->return_thunk_jmps[i], thunk, R_X86_64_PLT32, -4);
+    }
+}
+
 /* Create a fresh 0600 file "<tmpdir>/<prefix>XXXXXX<suffix>" and open it for writing.
  * mkstemps uses O_EXCL, so a file or symlink pre-planted by another user under a
  * guessable name can never be followed. The suffix is kept because gcc picks the
@@ -6737,7 +6748,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 add_reloc(c, c->text_len, fn_cuda, R_X86_64_PLT32, -4);
                 emit_u32(c, 0);
                 emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 24); /* add rsp, 24 */
-                emit_b(c, 0xC3);                                   /* ret */
+                emit_ret_or_thunk(c);
                 c->funcs[fidx].size = c->text_len - stub_off;
                 has_cuda_plans = true;
                 plans_compiled++;
@@ -6757,7 +6768,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 use_parallel = false;
             }
             LatCompiled comp;
-            if (!lat_compile_x64_ex(&low, &comp, use_parallel)) {
+            if (!lat_compile_x64_ex(&low, &comp, use_parallel, c->return_thunk)) {
                 fprintf(stderr, "error: failed to compile plan '%s'\n", pl->name);
                 free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
@@ -6771,7 +6782,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[fidx].is_extern = false;
                 c->funcs[fidx].offset = c->text_len;
                 c->funcs[fidx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_plan(c, &comp);
             } else if (k->is_2d) {
                 /* Persistent futex thread-pool 2D dispatcher (25-byte tail-call stub!) */
                 int nthreads = pl->parallel > 64 ? 64 : pl->parallel;
@@ -6781,7 +6792,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[widx].is_extern = false;
                 c->funcs[widx].offset = c->text_len;
                 c->funcs[widx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_plan(c, &comp);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);
@@ -6812,7 +6823,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[widx].is_extern = false;
                 c->funcs[widx].offset = c->text_len;
                 c->funcs[widx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_plan(c, &comp);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);

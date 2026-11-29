@@ -57,6 +57,10 @@ typedef struct {
     /* Emit vmovntps for f32 SoA stores. Only set while emitting the stream_store main loop that
      * runs after a runtime check that every non-temporal output address is 32-byte aligned. */
     bool nontemporal_stores;
+
+    bool return_thunk;  /* see emit_ret */
+    size_t return_thunk_jmps[LAT_MAX_RETURN_THUNK_JMPS];
+    int return_thunk_jmp_count;
 } CodeBuf;
 
 static uint32_t f32_bits(float f) {
@@ -77,6 +81,8 @@ static void cb_init(CodeBuf *cb) {
     cb->consts[CPOOL_NEG_INF]   = f32_bits(-FLT_MAX);
     cb->const_count = CPOOL_FIRST_LIT;
     cb->nontemporal_stores = false;
+    cb->return_thunk = false;
+    cb->return_thunk_jmp_count = 0;
 }
 
 static void cb_ensure(CodeBuf *cb, size_t extra) {
@@ -102,6 +108,25 @@ static void emit32(CodeBuf *cb, uint32_t v) {
         memcpy(cb->buf + cb->len, &v, 4);
         cb->len += 4;
     }
+}
+
+/* `ret`, or for --return-thunk `jmp __x86_return_thunk` with a zero rel32 whose offset is
+ * recorded for the caller to relocate */
+static void emit_ret(CodeBuf *cb) {
+    if (!cb->return_thunk) {
+        emit8(cb, 0xC3);
+        return;
+    }
+    emit8(cb, 0xE9);
+    if (cb->return_thunk_jmp_count >= LAT_MAX_RETURN_THUNK_JMPS) cb->oom = true;
+    else cb->return_thunk_jmps[cb->return_thunk_jmp_count++] = cb->len;
+    emit32(cb, 0);
+}
+
+/* Hand the recorded return-thunk jumps to the caller */
+static void copy_return_thunk_jmps(LatCompiled *out, const CodeBuf *cb) {
+    out->return_thunk_jmp_count = cb->return_thunk_jmp_count;
+    for (int i = 0; i < cb->return_thunk_jmp_count; i++) out->return_thunk_jmps[i] = cb->return_thunk_jmps[i];
 }
 
 static void patch32(CodeBuf *cb, size_t offset, int32_t val) {
@@ -1577,7 +1602,7 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
 
 /* 2D Strided Stencil Kernel Compiler:
  * ABI: void fn(float **streams, const float *scalars, int64_t width, int64_t height, int64_t stride[, uint64_t y_range]) */
-static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_range_from_r9) {
+static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_range_from_r9, bool return_thunk) {
     double t0 = now_us();
     memset(out, 0, sizeof(*out));
     const LatKernel *k = &low->mod->kernels[low->kernel_idx];
@@ -1606,6 +1631,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
 
     CodeBuf cb;
     cb_init(&cb);
+    cb.return_thunk = return_thunk;
 
     emit_push(&cb, RBP);
     emit_mov_rr(&cb, RBP, RSP);
@@ -1792,7 +1818,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
     emit_add_ri32(&cb, RSP, frame_bytes);
     emit_pop(&cb, R15); emit_pop(&cb, R14); emit_pop(&cb, R13);
     emit_pop(&cb, R12); emit_pop(&cb, RBX); emit_pop(&cb, RBP);
-    emit8(&cb, 0xC3);
+    emit_ret(&cb);
 
     while (cb.len & 3) emit8(&cb, 0x90);
     size_t cpool_start = cb.len;
@@ -1807,6 +1833,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
     memcpy(mem, cb.buf, cb.len);
     if (mprotect(mem, msz, PROT_READ | PROT_EXEC) != 0) { munmap(mem, msz); free(cb.buf); return false; }
     out->code = (uint8_t *)mem;
+    copy_return_thunk_jmps(out, &cb);
     out->code_size = cb.len;
     out->mmap_size = msz;
     out->fn = (LatKernelFn)mem;
@@ -1817,7 +1844,7 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
 
 /* Fixed-size 4x4 / 8x8 Register-Resident Block Kernel Compiler (with optional AVX2 transpose)
  * ABI: void fn(float *src, float *dst, const float *scalars, int64_t src_stride, int64_t dst_stride) */
-static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
+static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out, bool return_thunk) {
     double t0 = now_us();
     memset(out, 0, sizeof(*out));
     const LatKernel *k = &low->mod->kernels[low->kernel_idx];
@@ -1846,6 +1873,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
 
     CodeBuf cb;
     cb_init(&cb);
+    cb.return_thunk = return_thunk;
 
     emit_push(&cb, RBP);
     emit_mov_rr(&cb, RBP, RSP);
@@ -1992,7 +2020,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
     emit_add_ri32(&cb, RSP, frame_bytes);
     emit_pop(&cb, R15); emit_pop(&cb, R14); emit_pop(&cb, R13);
     emit_pop(&cb, R12); emit_pop(&cb, RBX); emit_pop(&cb, RBP);
-    emit8(&cb, 0xC3);
+    emit_ret(&cb);
 
     while (cb.len & 3) emit8(&cb, 0x90);
     size_t cpool_start = cb.len;
@@ -2007,6 +2035,7 @@ static bool lat_compile_x64_block(const LatLowered *low, LatCompiled *out) {
     memcpy(mem, cb.buf, cb.len);
     if (mprotect(mem, msz, PROT_READ | PROT_EXEC) != 0) { munmap(mem, msz); free(cb.buf); return false; }
     out->code = (uint8_t *)mem;
+    copy_return_thunk_jmps(out, &cb);
     out->code_size = cb.len;
     out->mmap_size = msz;
     out->fn = (LatKernelFn)mem;
@@ -2074,12 +2103,12 @@ static size_t emit_nontemporal_alignment_check(CodeBuf *cb, const LatLowered *lo
     return off;
 }
 
-bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from_r8) {
+bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from_r8, bool return_thunk) {
     if (low->mod->plans[low->plan_idx].block_size > 0) {
-        return lat_compile_x64_block(low, out);
+        return lat_compile_x64_block(low, out, return_thunk);
     }
     if (low->mod->kernels[low->kernel_idx].is_2d) {
-        return lat_compile_x64_2d(low, out, start_from_r8);
+        return lat_compile_x64_2d(low, out, start_from_r8, return_thunk);
     }
     double t0 = now_us();
     memset(out, 0, sizeof(*out));
@@ -2097,6 +2126,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
 
     CodeBuf cb;
     cb_init(&cb);
+    cb.return_thunk = return_thunk;
 
     /* Prologue */
     emit_push(&cb, RBP);
@@ -2245,7 +2275,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     emit_pop(&cb, R12);
     emit_pop(&cb, RBX);
     emit_pop(&cb, RBP);
-    emit8(&cb, 0xC3);
+    emit_ret(&cb);
 
     /* Align and emit constant pool right after ret */
     while (cb.len & 3) emit8(&cb, 0x90);
@@ -2275,6 +2305,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     }
 
     out->code = (uint8_t *)mem;
+    copy_return_thunk_jmps(out, &cb);
     out->code_size = cb.len;
     out->mmap_size = msz;
     out->fn = (LatKernelFn)mem;
@@ -2285,7 +2316,7 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
 }
 
 bool lat_compile_x64(const LatLowered *low, LatCompiled *out) {
-    return lat_compile_x64_ex(low, out, false);
+    return lat_compile_x64_ex(low, out, false, false);
 }
 
 void lat_free_compiled(LatCompiled *c) {
