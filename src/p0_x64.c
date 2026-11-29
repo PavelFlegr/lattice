@@ -474,7 +474,9 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         for (int i = 0; i < fn->inst_count; i++) {
             const P0Inst *in = &fn->insts[i];
             if (in->dead) continue;
-            if (in->op == P0_F32_NEG || in->op == P0_VI64_MUL || in->op == P0_VI64_ASHR_IMM) {
+            if (in->op == P0_F32_NEG || in->op == P0_VI64_MUL || in->op == P0_VI64_ASHR_IMM ||
+                in->op == P0_VF32X2_ADD || in->op == P0_VF32X2_SUB ||
+                in->op == P0_VF32X2_MUL || in->op == P0_VF32X2_DIV) {
                 need_xmm1_scratch = true; break;
             }
             if ((in->op == P0_F32_ADD || in->op == P0_F32_SUB || in->op == P0_F32_MUL ||
@@ -908,6 +910,26 @@ static int load_f32_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32
     int g = load_vreg(t, fn, callee_cnt, v, G_RAX);
     emovd_xr(t, scratch_x, g);
     return scratch_x;
+}
+
+static int load_vf32x2_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int scratch_x) {
+    if (vreg_is_xmm(fn, v)) return vreg_xmm(fn, v);
+    if (v >= 0 && fn->vreg_reg[v] < 0) {
+        int32_t off = -(callee_cnt * 8 + fn->vreg_spill[v] * 8);
+        evex3(t, scratch_x >> 3, 0, 0, 1, 0, 0, 0, 3); eb(t, 0x10); /* vmovsd scratch_x, [rbp+off] */
+        emodrm_base_disp(t, scratch_x, G_RBP, off);
+        return scratch_x;
+    }
+    return scratch_x;
+}
+
+static void store_vf32x2_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int src_x) {
+    if (v < 0 || vreg_is_xmm(fn, v)) return;
+    if (fn->vreg_reg[v] < 0) {
+        int32_t off = -(callee_cnt * 8 + fn->vreg_spill[v] * 8);
+        evex3(t, src_x >> 3, 0, 0, 1, 0, 0, 0, 3); eb(t, 0x11); /* vmovsd [rbp+off], src_x */
+        emodrm_base_disp(t, src_x, G_RBP, off);
+    }
 }
 
 static void store_f32_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int src_x) {
@@ -1888,12 +1910,13 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 evex3(t, xd >> 3, 0, s0 >> 3, 1, 0, 0, 0, 3);
                 eb(t, 0x10);
                 emodrm_base_disp(t, xd, s0, (int32_t)in->imm);
+                store_vf32x2_xmm(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VF32X2_STORE: {
                 int s0 = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
-                int xs = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 0;
+                int xs = load_vf32x2_xmm(t, fn, callee_cnt, in->src1, 0);
                 /* vmovlps [s0 + disp], xs */
                 evex3(t, xs >> 3, 0, s0 >> 3, 1, 0, 0, 0, 0);
                 eb(t, 0x13);
@@ -1909,6 +1932,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 evex3(t, xd >> 3, 0, x1 >> 3, 1, 0, x0, 0, 0);
                 eb(t, 0x14);
                 eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x1 & 7)));
+                store_vf32x2_xmm(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
@@ -1920,6 +1944,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 eb(t, 0xC6);
                 eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x0 & 7)));
                 eb(t, 0x00);
+                store_vf32x2_xmm(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
@@ -1927,19 +1952,20 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_VF32X2_SUB:
             case P0_VF32X2_MUL:
             case P0_VF32X2_DIV: {
-                int x0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int x1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int x0 = load_vf32x2_xmm(t, fn, callee_cnt, in->src0, 0);
+                int x1 = load_vf32x2_xmm(t, fn, callee_cnt, in->src1, 1);
                 int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
                 uint8_t fop = (in->op == P0_VF32X2_ADD) ? 0x58 : (in->op == P0_VF32X2_SUB) ? 0x5C :
                               (in->op == P0_VF32X2_MUL) ? 0x59 : 0x5E;
                 evex3(t, xd >> 3, 0, x1 >> 3, 1, 0, x0, 0, 0);
                 eb(t, fop);
                 eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x1 & 7)));
+                store_vf32x2_xmm(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VF32X2_HADD: {
-                int x0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int x0 = load_vf32x2_xmm(t, fn, callee_cnt, in->src0, 0);
                 int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
                 /* vmovshdup xmm0, x0; vaddss xd, x0, xmm0 */
                 evex3(t, 0, 0, x0 >> 3, 1, 0, 0, 0, 2);

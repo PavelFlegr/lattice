@@ -1,0 +1,74 @@
+; =============================================================================
+; Victim 06: High-Speed Literal Search Engine (SWAR 64-bit Prefilter, ripgrep-style)
+;   - Scans a 32 MiB log corpus for an 8-byte pattern ("ERROR_42") using
+;     64-bit SWAR first-byte broadcast + zero-byte detection + ctz64
+;   - Exact match count + offset checksum verification
+; =============================================================================
+(extern malloc (sz))
+(extern free (p))
+(extern printf (fmt))
+(extern clock_gettime (clk tp))
+
+(fn now_ns ()
+    (let ts (array 2 i64))
+    (clock_gettime 1 ts)
+    (return (+ (* (idx ts 0) 1000000000) (idx ts 1))))
+
+(fn gen_log (buf n)
+    ; Fill 32 MiB with repeating 64-byte log lines; inject "ERROR_42" every 4096 bytes
+    (let i 0)
+    (while (< i n)
+        (let c (+ 97 (& (+ i (>> i 6)) 15)))
+        (if (== (& i 63) 63) (set c 10))
+        (store8 (+ buf i) c)
+        (set i (+ i 1)))
+    (let pat 0x32345F524F525245) ; "ERROR_42" little-endian
+    (let pos 17)
+    (while (< (+ pos 8) n)
+        (store64 (+ buf pos) pat)
+        (set pos (+ pos 4096))))
+
+(fn swar_search (buf n pat)
+    ; Broadcast first byte ('E' = 0x45) across 8 lanes
+    (let b0 (& pat 255))
+    (let mask_b0 (* b0 0x0101010101010101))
+    (let lo 0x0101010101010101)
+    (let hi 0x8080808080808080)
+    (let end (- n 8))
+    (let p 0)
+    (let cnt 0)
+    (let off_sum 0)
+    (while (<= p end)
+        (let w (load64 (+ buf p)))
+        (let x (^ w mask_b0))
+        (let has_zero (& (- x lo) (& (~ x) hi)))
+        (if (!= has_zero 0)
+            (while (!= has_zero 0)
+                (let lane (>> (ctz64 has_zero) 3))
+                (let cand (+ p lane))
+                (if (&& (<= cand end) (== (load64 (+ buf cand)) pat))
+                    (do
+                        (set cnt (+ cnt 1))
+                        (set off_sum (+ off_sum cand))))
+                (set has_zero (& has_zero (- has_zero 1)))))
+        (set p (+ p 8)))
+    (return (+ (* cnt 1000000000) (& off_sum 0xFFFFFFF))))
+
+(fn main ()
+    (let n 33554432) ; 32 MiB
+    (let buf (malloc (+ n 16)))
+    (gen_log buf n)
+    (let pat 0x32345F524F525245) ; "ERROR_42"
+
+    (let chk (swar_search buf n pat))
+    (let iters 20)
+    (let t0 (now_ns))
+    (let it 0)
+    (while (< it iters)
+        (set chk (swar_search buf n pat))
+        (set it (+ it 1)))
+    (let t1 (now_ns))
+    (let elapsed_us (/ (- t1 t0) 1000))
+    (printf "RESULT name=06_ripgrep us=%lld checksum=%lld bytes=%lld\n" elapsed_us chk (* n iters))
+    (free buf)
+    (return 0))

@@ -1,0 +1,79 @@
+; =============================================================================
+; Victim 04: Mini-DuckDB Columnar OLAP Engine (TPC-H Q6 on 10,000,000 rows)
+;   SELECT SUM(l_extendedprice * l_discount)
+;   FROM lineitem
+;   WHERE l_shipdate >= 19940101 AND l_shipdate < 19950101
+;     AND l_discount >= 0.05 AND l_discount <= 0.07
+;     AND l_quantity < 24.0
+;   Uses Lattice Plane 1/2 AVX2+FMA SoA predicated reduction (par=8)
+; =============================================================================
+(extern malloc (sz))
+(extern free (p))
+(extern printf (fmt))
+(extern clock_gettime (clk tp))
+
+(table LineItem
+    (shipdate f32)
+    (discount f32)
+    (quantity f32)
+    (extprice f32))
+
+(kernel k_tpch_q6 ((li table LineItem) (rev reduce sum))
+    (where (&& (&& (&& (&& (>= (field li shipdate) 100.0)
+                           (< (field li shipdate) 465.0))
+                       (>= (field li discount) 0.05))
+                   (<= (field li discount) 0.07))
+               (< (field li quantity) 24.0)))
+    (emit rev (* (field li extprice) (field li discount))))
+
+(plan tpch_q6_avx2 k_tpch_q6 (layout li soa) (vectorize avx2) (unroll 4) (fma on))
+
+(fn now_ns ()
+    (let ts (array 2 i64))
+    (clock_gettime 1 ts)
+    (return (+ (* (idx ts 0) 1000000000) (idx ts 1))))
+
+(fn init_data (sd disc qty price n)
+    (let i 0)
+    (while (< i n)
+        (let d (% (* i 37) 1000))
+        (let dc (+ 1 (% (* i 13) 10))) ; 0.01 .. 0.10
+        (let q (+ 1 (% (* i 17) 50)))  ; 1 .. 50
+        (let p (+ 10 (% (* i 29) 100))) ; 10 .. 109
+        (store32 (+ sd (* i 4)) (f32_from_int d))
+        (store32 (+ disc (* i 4)) (f32_mul (f32_from_int dc) 0.01))
+        (store32 (+ qty (* i 4)) (f32_from_int q))
+        (store32 (+ price (* i 4)) (f32_from_int p))
+        (set i (+ i 1))))
+
+(fn main ()
+    (let n 10000000)
+    (let sd (malloc (* n 4)))
+    (let disc (malloc (* n 4)))
+    (let qty (malloc (* n 4)))
+    (let price (malloc (* n 4)))
+    (init_data sd disc qty price n)
+
+    (let st (array 4 u64))
+    (set (idx st 0) sd)
+    (set (idx st 1) disc)
+    (set (idx st 2) qty)
+    (set (idx st 3) price)
+    (let reds (array 1 u32))
+
+    ; Warmup
+    (tpch_q6_avx2 st 0 reds n)
+
+    (let iters 20)
+    (let t0 (now_ns))
+    (let it 0)
+    (let last_rev 0)
+    (while (< it iters)
+        (tpch_q6_avx2 st 0 reds n)
+        (set last_rev (f32_to_int (idx reds 0)))
+        (set it (+ it 1)))
+    (let t1 (now_ns))
+    (let elapsed_us (/ (- t1 t0) 1000))
+    (printf "RESULT name=04_duckdb_tpch us=%lld checksum=%lld rows=%lld\n" elapsed_us last_rev n)
+    (free sd) (free disc) (free qty) (free price)
+    (return 0))

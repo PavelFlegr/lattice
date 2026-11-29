@@ -1,0 +1,123 @@
+; =============================================================================
+; Victim 03: High-Speed JSON Scanner & Number/String Tape Parser
+;   - Generates a ~4 MiB realistic nested JSON array of user/order records
+;   - Parses objects, arrays, escaped strings, signed ints, booleans, null
+;   - Sums all parsed integer values + counts strings/objects for exact checksum
+; =============================================================================
+(extern malloc (sz))
+(extern free (p))
+(extern memcpy (dst src n))
+(extern printf (fmt))
+(extern clock_gettime (clk tp))
+
+(fn now_ns ()
+    (let ts (array 2 i64))
+    (clock_gettime 1 ts)
+    (return (+ (* (idx ts 0) 1000000000) (idx ts 1))))
+
+(fn append_str (dst pos s len)
+    (memcpy (+ dst pos) s len)
+    (return (+ pos len)))
+
+(fn append_int (dst pos v)
+    (let tmp (array 24 u8))
+    (let n 0)
+    (if (== v 0)
+        (do (store8 (+ dst pos) 48) (return (+ pos 1))))
+    (while (> v 0)
+        (store8 (+ tmp n) (+ 48 (% v 10)))
+        (set v (/ v 10))
+        (set n (+ n 1)))
+    (let i (- n 1))
+    (while (>= i 0)
+        (store8 (+ dst pos) (load8 (+ tmp i)))
+        (set pos (+ pos 1))
+        (set i (- i 1)))
+    (return pos))
+
+(fn gen_json (buf nrecs)
+    (let p 0)
+    (store8 (+ buf p) 91) ; '['
+    (set p (+ p 1))
+    (let i 0)
+    (while (< i nrecs)
+        (if (> i 0) (do (store8 (+ buf p) 44) (set p (+ p 1))))
+        (set p (append_str buf p "{\"id\":" 6))
+        (set p (append_int buf p (+ 1000 i)))
+        (set p (append_str buf p ",\"name\":\"user_\\\"tag\\\"_" 22))
+        (set p (append_int buf p (% i 997)))
+        (set p (append_str buf p "\",\"scores\":[" 12))
+        (set p (append_int buf p (* (% i 100) 3)))
+        (store8 (+ buf p) 44) (set p (+ p 1))
+        (set p (append_int buf p (+ 10 (% (* i 7) 500))))
+        (store8 (+ buf p) 44) (set p (+ p 1))
+        (set p (append_int buf p (% (* i 13) 1000)))
+        (if (== (& i 1) 0)
+            (set p (append_str buf p "],\"active\":true,\"meta\":{\"tier\":2,\"zip\":94107}}" 47))
+            (set p (append_str buf p "],\"active\":false,\"meta\":null}" 29)))
+        (set i (+ i 1)))
+    (store8 (+ buf p) 93) ; ']'
+    (set p (+ p 1))
+    (store8 (+ buf p) 0)
+    (return p))
+
+(fn parse_json (buf len)
+    (let p 0)
+    (let int_sum 0)
+    (let tok_cnt 0)
+    (while (< p len)
+        (let c (load8 (+ buf p)))
+        ; Skip whitespace & structural punctuation
+        (if (|| (== c 32) (|| (== c 10) (|| (== c 13) (|| (== c 9) (|| (== c 44) (== c 58))))))
+            (set p (+ p 1))
+            (if (== c 34) ; '"' string
+                (do
+                    (set p (+ p 1))
+                    (let slen 0)
+                    (while (< p len)
+                        (let sc (load8 (+ buf p)))
+                        (set p (+ p 1))
+                        (if (== sc 34) (break))
+                        (if (== sc 92) (set p (+ p 1))) ; escape
+                        (set slen (+ slen 1)))
+                    (set tok_cnt (+ tok_cnt 1))
+                    (set int_sum (+ int_sum slen)))
+                (if (|| (== c 45) (&& (>= c 48) (<= c 57))) ; number
+                    (do
+                        (let neg 0)
+                        (if (== c 45) (do (set neg 1) (set p (+ p 1))))
+                        (let v 0)
+                        (while (< p len)
+                            (let dc (load8 (+ buf p)))
+                            (if (&& (>= dc 48) (<= dc 57))
+                                (do (set v (+ (* v 10) (- dc 48))) (set p (+ p 1)))
+                                (break)))
+                        (if (!= neg 0) (set v (- 0 v)))
+                        (set int_sum (+ int_sum v))
+                        (set tok_cnt (+ tok_cnt 1)))
+                    (if (== c 116) ; true
+                        (do (set p (+ p 4)) (set tok_cnt (+ tok_cnt 1)) (set int_sum (+ int_sum 1)))
+                        (if (== c 102) ; false
+                            (do (set p (+ p 5)) (set tok_cnt (+ tok_cnt 1)))
+                            (if (== c 110) ; null
+                                (do (set p (+ p 4)) (set tok_cnt (+ tok_cnt 1)))
+                                (do (set p (+ p 1)) (set tok_cnt (+ tok_cnt 1))))))))))
+    (return (+ (* int_sum 31) tok_cnt)))
+
+(fn main ()
+    (let nrecs 36000)
+    (let buf (malloc 8388608))
+    (let len (gen_json buf nrecs))
+
+    (let iters 20)
+    (let t0 (now_ns))
+    (let chk 0)
+    (let it 0)
+    (while (< it iters)
+        (set chk (+ chk (parse_json buf len)))
+        (set it (+ it 1)))
+    (let t1 (now_ns))
+    (let elapsed_us (/ (- t1 t0) 1000))
+    (printf "RESULT name=03_json us=%lld checksum=%lld bytes=%lld\n" elapsed_us chk len)
+    (free buf)
+    (return 0))
