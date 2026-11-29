@@ -2084,12 +2084,17 @@ typedef struct {
     int pos;
 } P0CseEntry;
 
+static bool p0_cse_is_load(P0Op op) {
+    return op == P0_LOAD8 || op == P0_LOAD16 || op == P0_LOAD32 || op == P0_LOAD64 || op == P0_LOAD_IDX;
+}
+
 static bool p0_cse_eligible(P0Op op) {
     switch (op) {
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
         case P0_AND: case P0_OR: case P0_XOR: case P0_SHL: case P0_LSHR: case P0_ASHR:
         case P0_ADD_IMM: case P0_SUB_IMM: case P0_SHL_IMM: case P0_LSHR_IMM: case P0_ASHR_IMM:
         case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM: case P0_LEA_FRAME:
+        case P0_LOAD8: case P0_LOAD16: case P0_LOAD32: case P0_LOAD64: case P0_LOAD_IDX:
             return true;
         default:
             return false;
@@ -2153,8 +2158,13 @@ static bool p0_pass_bb_cse(P0Func *fn) {
             continue;
         }
 
-        /* Indexed 64-bit store -> immediate load forwarding */
+        /* Indexed 64-bit store -> immediate load forwarding (also invalidates cached loads in tbl[]) */
         if (in->op == P0_STORE_IDX) {
+            int w = 0;
+            for (int e = 0; e < ntbl; e++) {
+                if (!p0_cse_is_load(tbl[e].op)) tbl[w++] = tbl[e];
+            }
+            ntbl = w;
             if (in->aux == 8 || in->aux == -8) {
                 has_st = true;
                 st_base = in->src0;
@@ -2177,9 +2187,14 @@ static bool p0_pass_bb_cse(P0Func *fn) {
             in->aux = 0;
             changed = true;
             /* fall through to invalidate entries referencing in->dst */
-        } else if (!p0_op_is_pure(in->op) && in->op != P0_BOUNDS_CHK) {
+        } else if (!p0_op_is_pure(in->op) && in->op != P0_BOUNDS_CHK && !p0_cse_is_load(in->op)) {
             /* Must NOT continue here: fall through so writes to in->dst invalidate tbl[] and bchk_v[]. */
             has_st = false;
+            int w = 0;
+            for (int e = 0; e < ntbl; e++) {
+                if (!p0_cse_is_load(tbl[e].op)) tbl[w++] = tbl[e];
+            }
+            ntbl = w;
         }
 
         /* Pure-expression CSE within a short 16-instruction window (unbounded for LEA_SYM/LEA_FRAME) */
