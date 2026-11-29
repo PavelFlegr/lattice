@@ -345,7 +345,8 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
             if (strcmp(name, "sqrt") == 0 || strcmp(name, "abs") == 0 ||
                 strcmp(name, "sin") == 0 || strcmp(name, "cos") == 0 ||
                 strcmp(name, "floor") == 0 || strcmp(name, "fract") == 0 ||
-                strcmp(name, "exp") == 0) {
+                strcmp(name, "exp") == 0 || strcmp(name, "dFdx") == 0 ||
+                strcmp(name, "dFdy") == 0) {
                 int32_t a = parse_expr(p, k, scope);
                 p->depth--;
                 if (a < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
@@ -356,6 +357,8 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
                 else if (strcmp(name, "floor") == 0) { mop = LAT_OP_FLOOR; k->has_spirv_math = true; }
                 else if (strcmp(name, "fract") == 0) { mop = LAT_OP_FRACT; k->has_spirv_math = true; }
                 else if (strcmp(name, "exp") == 0) { mop = LAT_OP_EXP; k->has_spirv_math = true; }
+                else if (strcmp(name, "dFdx") == 0) { mop = LAT_OP_DPDX; k->has_frag_deriv = true; }
+                else if (strcmp(name, "dFdy") == 0) { mop = LAT_OP_DPDY; k->has_frag_deriv = true; }
                 return emit_inst(p, k, mop, a, 0, 0, 0.0f, line);
             }
             if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0 ||
@@ -430,6 +433,65 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
                 int32_t idx = emit_inst(p, k, LAT_OP_SAMPLE2D_CH, u, v, ch, 0.0f, line);
                 if (idx >= 0) k->insts[idx].off_x = (int16_t)pidx;
                 return idx;
+            }
+            if (strcmp(name, "sample_lod_r") == 0 || strcmp(name, "sample_lod_g") == 0 ||
+                strcmp(name, "sample_lod_b") == 0 || strcmp(name, "sample_lod_a") == 0 ||
+                strcmp(name, "sample_lod") == 0) {
+                char sname[LAT_MAX_NAME];
+                if (!expect_ident(p, sname, "sampler2D parameter")) { p->depth--; return -1; }
+                int pidx = find_param(k, sname);
+                if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_SAMPLER2D) {
+                    p->depth--;
+                    lat_add_diag(p->mod, line, 1, "'%s' is not a sampler2D parameter", sname);
+                    return -1;
+                }
+                if (!expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t u = parse_expr(p, k, scope);
+                if (u < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t v = parse_expr(p, k, scope);
+                if (v < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t lod = parse_expr(p, k, scope);
+                p->depth--;
+                if (lod < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                int ch = -1;
+                if (strcmp(name, "sample_lod_r") == 0) ch = 0;
+                else if (strcmp(name, "sample_lod_g") == 0) ch = 1;
+                else if (strcmp(name, "sample_lod_b") == 0) ch = 2;
+                else if (strcmp(name, "sample_lod_a") == 0) ch = 3;
+                else {
+                    if (!expect_tok(p, TOK_DOT, "'.r', '.g', '.b', or '.a' after sample_lod(...)")) return -1;
+                    char swiz[LAT_MAX_NAME];
+                    if (!expect_ident(p, swiz, "channel name (r|g|b|a)")) return -1;
+                    if (strcmp(swiz, "r") == 0 || strcmp(swiz, "x") == 0) ch = 0;
+                    else if (strcmp(swiz, "g") == 0 || strcmp(swiz, "y") == 0) ch = 1;
+                    else if (strcmp(swiz, "b") == 0 || strcmp(swiz, "z") == 0) ch = 2;
+                    else if (strcmp(swiz, "a") == 0 || strcmp(swiz, "w") == 0) ch = 3;
+                    else {
+                        lat_add_diag(p->mod, line, 1, "unknown sample_lod channel '.%s' (expected r, g, b, or a)", swiz);
+                        return -1;
+                    }
+                }
+                int32_t idx = emit_inst(p, k, LAT_OP_SAMPLE2D_LOD_CH, u, v, lod, 0.0f, line);
+                if (idx >= 0) {
+                    k->insts[idx].off_x = (int16_t)pidx;
+                    k->insts[idx].off_y = (int16_t)ch;
+                }
+                return idx;
+            }
+            if (strcmp(name, "ssbo_load") == 0) {
+                char bname[LAT_MAX_NAME];
+                if (!expect_ident(p, bname, "ssbo parameter")) { p->depth--; return -1; }
+                int pidx = find_param(k, bname);
+                if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_SSBO) {
+                    p->depth--;
+                    lat_add_diag(p->mod, line, 1, "'%s' is not an ssbo parameter", bname);
+                    return -1;
+                }
+                if (!expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t idx_expr = parse_expr(p, k, scope);
+                p->depth--;
+                if (idx_expr < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                return emit_inst(p, k, LAT_OP_LOAD_SSBO, idx_expr, pidx, 0, 0.0f, line);
             }
             if (strcmp(name, "sample_shadow") == 0) {
                 char sname[LAT_MAX_NAME];
@@ -560,14 +622,26 @@ static int32_t parse_expr(Parser *p, LatKernel *k, LocalScope *scope) {
 }
 
 static bool parse_table(Parser *p) {
-    if (p->mod->table_count >= LAT_MAX_TABLES) {
-        lat_add_diag(p->mod, p->cur.line, 1, "too many tables");
-        return false;
+    char tname[LAT_MAX_NAME];
+    int tline = p->cur.line;
+    if (!expect_ident(p, tname, "table name")) return false;
+    LatTable *t = NULL;
+    for (int i = 0; i < p->mod->table_count; i++) {
+        if (p->mod->tables[i].line == 0 && strcmp(p->mod->tables[i].name, tname) == 0) {
+            t = &p->mod->tables[i];
+            break;
+        }
     }
-    LatTable *t = &p->mod->tables[p->mod->table_count++];
+    if (!t) {
+        if (p->mod->table_count >= LAT_MAX_TABLES) {
+            lat_add_diag(p->mod, tline, 1, "too many tables");
+            return false;
+        }
+        t = &p->mod->tables[p->mod->table_count++];
+    }
     memset(t, 0, sizeof(*t));
-    t->line = p->cur.line;
-    if (!expect_ident(p, t->name, "table name")) return false;
+    t->line = tline;
+    snprintf(t->name, sizeof(t->name), "%s", tname);
     if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
 
     while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
@@ -746,6 +820,16 @@ static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
             pm->kind = LAT_PARAM_UBO;
             pm->table_idx = tidx;
             k->ubo_param_count++;
+            if (!parse_optional_binding(p, pm)) return false;
+        } else if (accept_kw(p, "ssbo")) {
+            char etype[LAT_MAX_NAME];
+            if (!expect_ident(p, etype, "ssbo element type (f32)")) return false;
+            if (strcmp(etype, "f32") != 0) {
+                lat_add_diag(p->mod, p->cur.line, 1, "unsupported ssbo element type '%s' (expected f32)", etype);
+                return false;
+            }
+            pm->kind = LAT_PARAM_SSBO;
+            k->ssbo_param_count++;
             if (!parse_optional_binding(p, pm)) return false;
         } else if (accept_kw(p, "push_constant")) {
             char tname[LAT_MAX_NAME];
@@ -1225,8 +1309,11 @@ static int32_t fuse_value_inst(Parser *p, LatKernel *k, const LatInst *in, const
             return emit_inst(p, k, in->op, arg_map[in->arg0], in->arg1, 0, 0.0f, line);
         case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
         case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
+        case LAT_OP_DPDX: case LAT_OP_DPDY:
         case LAT_OP_DISCARD:
             return emit_inst(p, k, in->op, imap[in->arg0], 0, 0, 0.0f, line);
+        case LAT_OP_LOAD_SSBO:
+            return emit_inst(p, k, in->op, imap[in->arg0], arg_map[in->arg1], 0, 0.0f, line);
         case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
         case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_POW:
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
@@ -1245,6 +1332,13 @@ static int32_t fuse_value_inst(Parser *p, LatKernel *k, const LatInst *in, const
         case LAT_OP_SAMPLE2D_SHAD: /* arg2 = dref value, off_x = sampler param */
             fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
             if (fused >= 0) k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
+            return fused;
+        case LAT_OP_SAMPLE2D_LOD_CH: /* arg2 = lod value, off_x = sampler param, off_y = channel */
+            fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
+            if (fused >= 0) {
+                k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
+                k->insts[fused].off_y = in->off_y;
+            }
             return fused;
         case LAT_OP_LOAD_FIELD: case LAT_OP_STORE_FIELD:
         case LAT_OP_LOAD_SCALAR: case LAT_OP_EMIT_REDUCE:
@@ -1477,8 +1571,7 @@ static bool parse_pipeline(Parser *p) {
     return check_no_inplace_stencil(p, k, "pipeline");
 }
 
-bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) {
-    memset(out_mod, 0, sizeof(*out_mod));
+bool lat_parse_source_append(const char *source, const char *path, LatModule *out_mod) {
     if (path) {
         size_t len = strlen(path);
         if (len >= sizeof(out_mod->source_path)) len = sizeof(out_mod->source_path) - 1;
@@ -1510,6 +1603,11 @@ bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) 
         }
     }
     return out_mod->diag_count == 0;
+}
+
+bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) {
+    memset(out_mod, 0, sizeof(*out_mod));
+    return lat_parse_source_append(source, path, out_mod);
 }
 
 bool lat_parse_file(const char *path, LatModule *out_mod) {

@@ -238,6 +238,8 @@ enum {
     CPU_FEAT_AVX    = 1u << 5,
     CPU_FEAT_AVX2   = 1u << 6,
     CPU_FEAT_FMA    = 1u << 7,
+    CPU_FEAT_AES    = 1u << 8,
+    CPU_FEAT_PCLMUL = 1u << 9,
 };
 
 typedef struct {
@@ -797,14 +799,54 @@ static bool var_holds_struct(const UComp *c, const char *name, int sidx) {
     return g->extern_sym < 0 && !g->is_rodata && (int64_t)g->size >= need;
 }
 
-/* At the start of an expression: is it just a variable that can stand for a `sidx` struct? */
+/* At the start of an expression: is it a lone variable or embedded struct field chain
+ * (`ep->transcript`) that can stand for a `sidx` struct? */
 static bool at_lone_struct_var(UComp *c, int sidx) {
-    if (c->cur.kind != UTOK_IDENT || !var_holds_struct(c, c->cur.text, sidx)) return false;
+    if (c->cur.kind != UTOK_IDENT) return false;
     size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    bool ok = false;
     next_tok(c);
-    bool lone = !token_continues_operand(c->cur.kind);
+    if (c->cur.kind != UTOK_ARROW) {
+        ok = var_holds_struct(c, st.text, sidx) && !token_continues_operand(c->cur.kind);
+    } else {
+        int cur_sidx = -1;
+        int lidx = find_local_idx(c, st.text);
+        if (lidx >= 0) {
+            const ULocal *l = &c->locals[lidx];
+            if (l->arr_len == 0 && l->struct_idx >= 0) cur_sidx = l->struct_idx;
+        } else {
+            int gidx = find_global(c, st.text);
+            if (gidx >= 0 && !c->globals[gidx].is_rodata && c->globals[gidx].struct_idx >= 0) {
+                cur_sidx = c->globals[gidx].struct_idx;
+            }
+        }
+        int64_t need = c->structs[sidx].total_size;
+        while (cur_sidx >= 0 && c->cur.kind == UTOK_ARROW) {
+            next_tok(c);
+            if (c->cur.kind != UTOK_IDENT) { cur_sidx = -1; break; }
+            const UStruct *st_def = &c->structs[cur_sidx];
+            const UStructField *fld = NULL;
+            for (int fi = 0; fi < st_def->field_count; fi++) {
+                if (strcmp(st_def->fields[fi].name, c->cur.text) == 0) {
+                    fld = &st_def->fields[fi];
+                    break;
+                }
+            }
+            if (!fld) { cur_sidx = -1; break; }
+            next_tok(c);
+            if (c->cur.kind == UTOK_ARROW) {
+                cur_sidx = (fld->elem_struct >= 0 && fld->arr_len == 1) ? fld->elem_struct : -1;
+            } else {
+                if (!token_continues_operand(c->cur.kind)) {
+                    ok = (fld->elem_struct == sidx && fld->arr_len == 1) ||
+                         (fld->is_array && fld->elem_struct < 0 && (int64_t)fld->size >= need);
+                }
+                break;
+            }
+        }
+    }
     c->pos = sp; c->line = sl; c->cur = st;
-    return lone;
+    return ok;
 }
 
 /* @safe: reject storing the expression at the current token into a `sidx`-typed variable
@@ -2137,9 +2179,14 @@ static UValKind builtin_or_extern_result_kind(const UComp *c, const char *name) 
         { "f32_min", VK_F32 }, { "f32_max", VK_F32 }, { "f32_sqrt", VK_F32 }, { "sqrtf", VK_F32 },
         { "f64_from_int", VK_F64 }, { "f64_from_f32", VK_F64 },
         { "f64_add", VK_F64 }, { "f64_sub", VK_F64 }, { "f64_mul", VK_F64 }, { "f64_div", VK_F64 },
+        { "f64_min", VK_F64 }, { "f64_max", VK_F64 }, { "f64_abs", VK_F64 }, { "f64_neg", VK_F64 },
+        { "f64_sqrt", VK_F64 },
         { "f32_to_int", VK_INT }, { "f64_to_int", VK_INT }, { "f32_lt", VK_INT }, { "f32_gt", VK_INT },
+        { "f64_lt", VK_INT }, { "f64_gt", VK_INT }, { "f32x8_hsum", VK_F32 },
+        { "umulh64", VK_INT },
         { "ult", VK_INT }, { "ule", VK_INT }, { "ugt", VK_INT }, { "uge", VK_INT },
         { "sizeof", VK_INT }, { "offsetof", VK_INT },
+        { "spirv_ptr", VK_RAW }, { "spirv_len", VK_INT },
         { "clz64", VK_INT }, { "ctz64", VK_INT }, { "popcnt64", VK_INT },
     };
     for (size_t i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++) {
@@ -2536,6 +2583,21 @@ static void parse_primary_operand(UComp *c) {
             emit_mov_rax_imm64(c, c->structs[sidx].fields[fidx].offset);
             return;
         }
+        if ((strcmp(name, "spirv_ptr") == 0 || strcmp(name, "spirv_len") == 0) && c->cur.kind == UTOK_LPAREN) {
+            bool is_len = (name[6] == 'l');
+            next_tok(c);
+            if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected plan name in spirv_ptr()/spirv_len()"); return; }
+            char sym[64];
+            if (strlen(c->cur.text) + 14 >= sizeof(sym)) { u_err(c, "SPIR-V plan name too long"); return; }
+            snprintf(sym, sizeof(sym), "%s%s", is_len ? "__lat_spv_len_" : "__lat_spv_ptr_", c->cur.text);
+            next_tok(c);
+            expect_tok(c, UTOK_RPAREN, "expected ')'");
+            int fidx = find_or_add_func(c, sym, true);
+            emit_b(c, 0xE8);
+            add_reloc(c, c->text_len, fidx, R_X86_64_PLT32, -4);
+            emit_u32(c, 0);
+            return;
+        }
 
         if (c->cur.kind == UTOK_LPAREN) {
             next_tok(c);
@@ -2683,7 +2745,8 @@ static void parse_primary_operand(UComp *c) {
                 return;
             }
             if (strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||
-                strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0) {
+                strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0 ||
+                strcmp(name, "f64_min") == 0 || strcmp(name, "f64_max") == 0) {
                 require_sse(c, name);
                 parse_expr_as_kind(c, VK_F64); emit_push_reg(c, GPR_RAX);
                 expect_tok(c, UTOK_COMMA, "expected ','");
@@ -2692,9 +2755,47 @@ static void parse_primary_operand(UComp *c) {
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1);
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8);
                 uint8_t op = (name[4] == 'a') ? 0x58 : (name[4] == 's') ? 0x5C :
-                             (name[4] == 'm') ? 0x59 : 0x5E;
+                             (name[4] == 'd') ? 0x5E : (name[4] == 'm' && name[5] == 'u') ? 0x59 :
+                             (name[4] == 'm' && name[5] == 'i') ? 0x5D : 0x5F;
                 emit_b(c, 0xF2); emit_b(c, 0x0F); emit_b(c, op); emit_b(c, 0xC1);
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0);
+                return;
+            }
+            if (strcmp(name, "f64_lt") == 0 || strcmp(name, "f64_gt") == 0) {
+                require_sse(c, name);
+                parse_expr_as_kind(c, VK_F64); emit_push_reg(c, GPR_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr_as_kind(c, VK_F64); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RCX);
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1);
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8);
+                if (name[4] == 'g') {
+                    emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x2E); emit_b(c, 0xC1); /* ucomisd xmm0, xmm1 */
+                } else {
+                    emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x2E); emit_b(c, 0xC8); /* ucomisd xmm1, xmm0 */
+                }
+                emit_b(c, 0x0F); emit_b(c, 0x97); emit_b(c, 0xC0); /* seta al */
+                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xB6); emit_b(c, 0xC0); /* movzx rax, al */
+                return;
+            }
+            if (strcmp(name, "f64_sqrt") == 0) {
+                require_sse(c, name);
+                parse_expr_as_kind(c, VK_F64); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0); /* movq xmm0, rax */
+                emit_b(c, 0xF2); emit_b(c, 0x0F); emit_b(c, 0x51); emit_b(c, 0xC0); /* sqrtsd xmm0, xmm0 */
+                emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movq rax, xmm0 */
+                return;
+            }
+            if (strcmp(name, "f64_neg") == 0 || strcmp(name, "f64_abs") == 0) {
+                parse_expr_as_kind(c, VK_F64); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x48); emit_b(c, 0xB9); /* movabs rcx, mask */
+                if (name[4] == 'n') {
+                    emit_u64(c, 0x8000000000000000ULL);
+                    emit_b(c, 0x48); emit_b(c, 0x31); emit_b(c, 0xC8); /* xor rax, rcx */
+                } else {
+                    emit_u64(c, 0x7FFFFFFFFFFFFFFFULL);
+                    emit_b(c, 0x48); emit_b(c, 0x21); emit_b(c, 0xC8); /* and rax, rcx */
+                }
                 return;
             }
             /* Linux x86-64 raw syscall: syscallN(num, a0..aN-1) -> rax (zero libc!) */
@@ -3052,6 +3153,41 @@ static void parse_primary_operand(UComp *c) {
                 require_unsafe(c, name);
                 expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_b(c, 0x0F); emit_b(c, 0x01); emit_b(c, 0xF8); /* swapgs */
+                return;
+            }
+            if (strcmp(name, "atomic_add32") == 0 || strcmp(name, "atomic_xchg32") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* ptr */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* val in eax */
+                emit_pop_reg(c, GPR_RCX); /* ptr in rcx */
+                if (name[7] == 'a') {
+                    emit_b(c, 0xF0); emit_b(c, 0x0F); emit_b(c, 0xC1); emit_b(c, 0x01); /* lock xadd dword ptr [rcx], eax */
+                } else {
+                    emit_b(c, 0x87); emit_b(c, 0x01); /* xchg dword ptr [rcx], eax */
+                }
+                return;
+            }
+            if (strcmp(name, "atomic_cas32") == 0 || strcmp(name, "cas32") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* ptr */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* expected */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* desired in eax */
+                emit_b(c, 0x89); emit_b(c, 0xC2); /* mov edx, eax (desired) */
+                emit_pop_reg(c, GPR_RAX);          /* expected in eax */
+                emit_pop_reg(c, GPR_RCX);          /* ptr in rcx */
+                emit_b(c, 0xF0); emit_b(c, 0x0F); emit_b(c, 0xB1); emit_b(c, 0x11); /* lock cmpxchg dword ptr [rcx], edx */
+                return;
+            }
+            if (strcmp(name, "umulh64") == 0) {
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* a */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* b in rax */
+                emit_pop_reg(c, GPR_RCX); /* a in rcx */
+                emit_b(c, 0x48); emit_b(c, 0xF7); emit_b(c, 0xE1); /* mul rcx (rdx:rax = rax * rcx) */
+                emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov rax, rdx */
                 return;
             }
             if (strcmp(name, "atomic_add64") == 0 || strcmp(name, "atomic_xchg64") == 0) {
@@ -4248,7 +4384,11 @@ static bool is_pure_leaf_builtin(const char *name) {
            strcmp(name, "f64_from_f32") == 0 || strcmp(name, "f32_from_f64") == 0 ||
            strcmp(name, "f64_from_int") == 0 || strcmp(name, "f64_to_int") == 0 ||
            strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||
-           strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0;
+           strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0 ||
+           strcmp(name, "f64_min") == 0 || strcmp(name, "f64_max") == 0 ||
+           strcmp(name, "f64_lt") == 0  || strcmp(name, "f64_gt") == 0 ||
+           strcmp(name, "f64_abs") == 0 || strcmp(name, "f64_neg") == 0 ||
+           strcmp(name, "f64_sqrt") == 0;
 }
 
 /* Fast single-pass token pre-scan of `{ ... }` to determine leaf status, control flow & local count */
@@ -4762,15 +4902,21 @@ static int32_t p0b_primary(P0Build *b) {
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_GPU_BALLOT, res, a0, a1, 0, 0));
             } else if (b->fn->is_gpu && (
-                       strcmp(name, "atomic_add_f32") == 0 || strcmp(name, "atomic_add_u32") == 0)) {
+                       strcmp(name, "atomic_add_f32") == 0 || strcmp(name, "atomic_add_u32") == 0 ||
+                       strcmp(name, "atomic_min_u32") == 0 || strcmp(name, "atomic_max_u32") == 0 ||
+                       strcmp(name, "atomic_exch_u32") == 0)) {
                 int32_t a0 = p0b_expr(b);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
+                int ak = (strcmp(name, "atomic_add_f32") == 0) ? 0 :
+                         (strcmp(name, "atomic_add_u32") == 0) ? 1 :
+                         (strcmp(name, "atomic_min_u32") == 0) ? 3 :
+                         (strcmp(name, "atomic_max_u32") == 0) ? 4 : 5;
                 res = p0_new_vreg(b->fn, false);
-                p0_emit(b->fn, p0_mk(P0_GPU_ATOMIC, res, a0, a1, 0, (name[11] == 'f') ? 0 : 1));
+                p0_emit(b->fn, p0_mk(P0_GPU_ATOMIC, res, a0, a1, 0, ak));
             } else if (b->fn->is_gpu && strcmp(name, "atomic_cas_u32") == 0) {
                 int32_t a0 = p0b_expr(b);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
@@ -4802,14 +4948,17 @@ static int32_t p0b_primary(P0Build *b) {
             } else if (b->fn->is_gpu && (
                        strcmp(name, "f32_ex2_approx") == 0 || strcmp(name, "f32_lg2_approx") == 0 ||
                        strcmp(name, "f32_rcp_approx") == 0 || strcmp(name, "f32_rsqrt_approx") == 0 ||
-                       strcmp(name, "f32_abs") == 0)) {
+                       strcmp(name, "f32_abs") == 0 ||
+                       strcmp(name, "f32_sin_approx") == 0 || strcmp(name, "f32_cos_approx") == 0)) {
                 int32_t a0 = p0b_expr(b);
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
                 int kind = (strcmp(name, "f32_ex2_approx") == 0) ? 0 :
                            (strcmp(name, "f32_lg2_approx") == 0) ? 1 :
                            (strcmp(name, "f32_rcp_approx") == 0) ? 2 :
-                           (strcmp(name, "f32_rsqrt_approx") == 0) ? 3 : 4;
+                           (strcmp(name, "f32_rsqrt_approx") == 0) ? 3 :
+                           (strcmp(name, "f32_abs") == 0) ? 4 :
+                           (strcmp(name, "f32_sin_approx") == 0) ? 5 : 6;
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_GPU_MATH, res, a0, -1, 0, kind));
             } else if (b->fn->is_gpu && (
@@ -4873,6 +5022,193 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, mi);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
+            } else if (!b->fn->is_gpu && strcmp(name, "umulh64") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_UMULH64, res, a0, a1, 0, 0));
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "f32x8_sqrt") == 0 || strcmp(name, "f32x8_hsum") == 0)) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk((name[6] == 's') ? P0_VF32_SQRT : P0_VF32_HSUM, res, a0, -1, 0, 0));
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "f32x8_min") == 0 || strcmp(name, "f32x8_max") == 0 ||
+                       strcmp(name, "f32x8_cmplt") == 0 || strcmp(name, "f32x8_cmpgt") == 0 ||
+                       strcmp(name, "u8x32_pshufb") == 0 || strcmp(name, "u8x16_pshufb") == 0 ||
+                       strcmp(name, "aesenc") == 0 || strcmp(name, "aesenclast") == 0)) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = P0_VF32_MIN;
+                int aux = 0;
+                if (strcmp(name, "f32x8_max") == 0) op = P0_VF32_MAX;
+                else if (strcmp(name, "f32x8_cmplt") == 0) { op = P0_VF32_CMP; aux = 1; }
+                else if (strcmp(name, "f32x8_cmpgt") == 0) { op = P0_VF32_CMP; aux = 14; }
+                else if (strcmp(name, "u8x32_pshufb") == 0) op = P0_VI64_PSHUFB;
+                else if (strcmp(name, "u8x16_pshufb") == 0) op = P0_VU32_PSHUFB;
+                else if (strcmp(name, "aesenc") == 0) op = P0_VAES_ENC;
+                else if (strcmp(name, "aesenclast") == 0) op = P0_VAES_ENCLAST;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, aux));
+            } else if (!b->fn->is_gpu && !c->no_sse && strcmp(name, "f32x8_blendv") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a2 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                P0Inst bi = p0_mk(P0_VF32_BLENDV, res, a0, a1, 0, 0);
+                bi.src2 = a2;
+                p0_emit(b->fn, bi);
+            } else if (!b->fn->is_gpu && !c->no_sse && strcmp(name, "pclmulqdq") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (c->cur.kind != UTOK_INT) { b->abort = true; b->depth--; return -1; }
+                int64_t imm = c->cur.ival;
+                next_tok(c);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_VPCLMUL, res, a0, a1, imm, 0));
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "simd_copy16") == 0 || strcmp(name, "simd_copy32") == 0 ||
+                       strcmp(name, "simd_cmpeq_u8x32_mask") == 0 || strcmp(name, "simd_cmpgt_i8x32_mask") == 0 ||
+                       strcmp(name, "simd_cmpeq_u8x32_mem_mask") == 0 || strcmp(name, "simd_cmpneq_u8x32_mask") == 0)) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (strcmp(name, "simd_copy16") == 0 || strcmp(name, "simd_copy32") == 0) {
+                    int sz = (strcmp(name, "simd_copy32") == 0) ? 32 : 16;
+                    p0_emit(b->fn, p0_mk(P0_SIMD_COPY, -1, a0, a1, 0, sz));
+                    res = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
+                } else {
+                    P0Op op = (strcmp(name, "simd_cmpeq_u8x32_mask") == 0 || strcmp(name, "simd_cmpgt_i8x32_mask") == 0)
+                        ? P0_SIMD_CMPEQ_U8X32 : P0_SIMD_CMPEQ_MEM_U8X32;
+                    int aux = (strcmp(name, "simd_cmpgt_i8x32_mask") == 0 || strcmp(name, "simd_cmpneq_u8x32_mask") == 0) ? 1 : 0;
+                    res = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, aux));
+                }
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "f32x8_load") == 0 || strcmp(name, "i64x4_load") == 0 ||
+                       strcmp(name, "u32x4_load") == 0 || strcmp(name, "f32x8_splat") == 0 ||
+                       strcmp(name, "i64x4_splat") == 0)) {
+                bool is_ld = (name[6] == 'l');
+                if (is_ld && b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t a0 = (strcmp(name, "f32x8_splat") == 0) ? p0b_expr_as_kind(b, VK_F32) : p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (strcmp(name, "f32x8_load") == 0)  ? P0_VF32_LOAD_IDX :
+                          (strcmp(name, "i64x4_load") == 0)  ? P0_VI64_LOAD_IDX :
+                          (strcmp(name, "u32x4_load") == 0)  ? P0_VU32_LOAD :
+                          (strcmp(name, "f32x8_splat") == 0) ? P0_VF32_SPLAT : P0_VI64_SPLAT;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, -1, 0, 0));
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "f32x8_store") == 0 || strcmp(name, "i64x4_store") == 0 ||
+                       strcmp(name, "u32x4_store") == 0)) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t ptr = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t val = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (strcmp(name, "f32x8_store") == 0) ? P0_VF32_STORE_IDX :
+                          (strcmp(name, "i64x4_store") == 0) ? P0_VI64_STORE_IDX : P0_VU32_STORE;
+                P0Inst st = p0_mk(op, -1, ptr, -1, 0, 0);
+                st.src2 = val;
+                p0_emit(b->fn, st);
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "f32x8_add") == 0 || strcmp(name, "f32x8_sub") == 0 ||
+                       strcmp(name, "f32x8_mul") == 0 || strcmp(name, "f32x8_div") == 0 ||
+                       strcmp(name, "i64x4_add") == 0 || strcmp(name, "i64x4_sub") == 0 ||
+                       strcmp(name, "i64x4_mul") == 0 || strcmp(name, "i64x4_and") == 0 ||
+                       strcmp(name, "i64x4_or") == 0  || strcmp(name, "i64x4_xor") == 0 ||
+                       strcmp(name, "u32x4_add") == 0 || strcmp(name, "u32x4_sub") == 0 ||
+                       strcmp(name, "u32x4_xor") == 0 || strcmp(name, "u32x4_and") == 0 ||
+                       strcmp(name, "u32x4_or") == 0)) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = P0_VF32_ADD;
+                if (strcmp(name, "f32x8_sub") == 0) op = P0_VF32_SUB;
+                else if (strcmp(name, "f32x8_mul") == 0) op = P0_VF32_MUL;
+                else if (strcmp(name, "f32x8_div") == 0) op = P0_VF32_DIV;
+                else if (strcmp(name, "i64x4_add") == 0) op = P0_VI64_ADD;
+                else if (strcmp(name, "i64x4_sub") == 0) op = P0_VI64_SUB;
+                else if (strcmp(name, "i64x4_mul") == 0) op = P0_VI64_MUL;
+                else if (strcmp(name, "i64x4_and") == 0) op = P0_VI64_AND;
+                else if (strcmp(name, "i64x4_or") == 0)  op = P0_VI64_OR;
+                else if (strcmp(name, "i64x4_xor") == 0) op = P0_VI64_XOR;
+                else if (strcmp(name, "u32x4_add") == 0) op = P0_VU32_ADD;
+                else if (strcmp(name, "u32x4_sub") == 0) op = P0_VU32_SUB;
+                else if (strcmp(name, "u32x4_xor") == 0) op = P0_VU32_XOR;
+                else if (strcmp(name, "u32x4_and") == 0) op = P0_VU32_AND;
+                else if (strcmp(name, "u32x4_or") == 0)  op = P0_VU32_OR;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, 0));
+            } else if (!b->fn->is_gpu && !c->no_sse && strcmp(name, "f32x8_fma") == 0) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a1 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t a2 = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                res = p0_new_vreg(b->fn, false);
+                /* P0_VF32_FMADD computes src0 + src1 * src2; f32x8_fma(a, b, c) = a*b + c */
+                P0Inst fi = p0_mk(P0_VF32_FMADD, res, a2, a0, 0, 0);
+                fi.src2 = a1;
+                p0_emit(b->fn, fi);
+            } else if (!b->fn->is_gpu && !c->no_sse && (
+                       strcmp(name, "i64x4_shl") == 0 || strcmp(name, "i64x4_lshr") == 0 ||
+                       strcmp(name, "i64x4_ashr") == 0 || strcmp(name, "i64x4_ror") == 0 ||
+                       strcmp(name, "u32x4_rol") == 0 || strcmp(name, "u32x4_shuf") == 0)) {
+                int32_t a0 = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                if (c->cur.kind != UTOK_INT) { b->abort = true; b->depth--; return -1; }
+                int64_t imm = c->cur.ival;
+                next_tok(c);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (strcmp(name, "i64x4_shl") == 0)  ? P0_VI64_SHL_IMM :
+                          (strcmp(name, "i64x4_lshr") == 0) ? P0_VI64_LSHR_IMM :
+                          (strcmp(name, "i64x4_ashr") == 0) ? P0_VI64_ASHR_IMM :
+                          (strcmp(name, "i64x4_ror") == 0)  ? P0_VI64_ROR_IMM :
+                          (strcmp(name, "u32x4_rol") == 0)  ? P0_VU32_ROL_IMM : P0_VU32_SHUFD;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, a0, -1, imm, 0));
             } else if (strcmp(name, "f32_neg") == 0 || strcmp(name, "f32_from_int") == 0 ||
                        strcmp(name, "f32_to_int") == 0 || strcmp(name, "f32_sqrt") == 0 ||
                        strcmp(name, "sqrtf") == 0) {
@@ -4916,6 +5252,21 @@ static int32_t p0b_primary(P0Build *b) {
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->structs[sidx].fields[fidx].offset, 0));
+            } else if (strcmp(name, "spirv_ptr") == 0 || strcmp(name, "spirv_len") == 0) {
+                bool is_len = (name[6] == 'l');
+                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                char sym[64];
+                if (strlen(c->cur.text) + 14 >= sizeof(sym)) { b->abort = true; b->depth--; return -1; }
+                snprintf(sym, sizeof(sym), "%s%s", is_len ? "__lat_spv_len_" : "__lat_spv_ptr_", c->cur.text);
+                next_tok(c);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int fidx = find_or_add_func(c, sym, true);
+                P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, fidx);
+                res = p0_new_vreg(b->fn, false);
+                call.dst = res;
+                p0_emit(b->fn, call);
+                b->fn->has_calls = true;
             } else if (strcmp(name, "assert") == 0 || strcmp(name, "call_fn") == 0 ||
                        strcmp(name, "fn_addr") == 0 || strcmp(name, "va_arg") == 0 ||
                        strcmp(name, "udiv") == 0 || strcmp(name, "umod") == 0 ||
@@ -5812,7 +6163,13 @@ static unsigned p0_func_cpu_features(const P0Func *fn) {
         else if (op == P0_POPCNT64) feats |= CPU_FEAT_POPCNT;
         else if (op == P0_CRC32Q) feats |= CPU_FEAT_SSE42;
         else if (op == P0_VF32_FMADD) feats |= CPU_FEAT_AVX | CPU_FEAT_FMA;
-        else if (op == P0_VF32_SPLAT || (op >= P0_VI64_LOAD_IDX && op <= P0_VI64_BLENDV)) feats |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        else if (op == P0_VAES_ENC || op == P0_VAES_ENCLAST) feats |= CPU_FEAT_AVX | CPU_FEAT_AES;
+        else if (op == P0_VPCLMUL) feats |= CPU_FEAT_AVX | CPU_FEAT_PCLMUL;
+        else if (op == P0_VF32_SPLAT || op == P0_VF32_HSUM ||
+                 (op >= P0_VI64_LOAD_IDX && op <= P0_VI64_BLENDV) ||
+                 op == P0_SIMD_COPY || op == P0_SIMD_CMPEQ_U8X32 || op == P0_SIMD_CMPEQ_MEM_U8X32) {
+            feats |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        }
         else if ((op >= P0_F32_ADD && op <= P0_VU32_ROL_MASK) || op == P0_CBR_F32) feats |= CPU_FEAT_AVX;
     }
     return feats;
@@ -5895,8 +6252,9 @@ static void parse_fn(UComp *c) {
     char name[64];
     int decl_line = c->cur.line;
     copy_str64(name, c->cur.text);
-    /* sizeof/offsetof take type names, so a function cannot stand in for them */
-    if (strcmp(name, "sizeof") == 0 || strcmp(name, "offsetof") == 0) {
+    /* sizeof/offsetof/spirv_ptr/spirv_len take type/plan names, so a function cannot stand in for them */
+    if (strcmp(name, "sizeof") == 0 || strcmp(name, "offsetof") == 0 ||
+        strcmp(name, "spirv_ptr") == 0 || strcmp(name, "spirv_len") == 0) {
         u_errf(c, "'%s' is reserved and cannot name a function", name);
         return;
     }
@@ -6819,6 +7177,7 @@ typedef enum {
     GPU_MOD_SOFTMAX,
     GPU_MOD_LLM_OPS,
     GPU_MOD_FP8_OPS,
+    GPU_MOD_NVFP4,
     GPU_MOD_COUNT,
 } GpuModuleId;
 
@@ -6834,6 +7193,7 @@ static const struct {
     [GPU_MOD_SOFTMAX] = { lat_emit_ptx_softmax, "k_ptx_softmax" },
     [GPU_MOD_LLM_OPS] = { lat_emit_ptx_llm_ops, "k_ptx_llm_ops" },
     [GPU_MOD_FP8_OPS] = { lat_emit_ptx_fp8_ops, "k_ptx_fp8_ops" },
+    [GPU_MOD_NVFP4] = { lat_emit_ptx_nvfp4, "k_ptx_nvfp4" },
 };
 
 static const struct {
@@ -6865,7 +7225,20 @@ static const struct {
       "    static const char *const k_en[4] = { \"lat_gemm_fp8_ex0\", \"lat_gemm_fp8_ex1\", \"lat_gemm_fp8_ex2\", \"lat_gemm_fp8_ex3\" };\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_gemm_fp8, k_en[fl & 3]);\n"
       "    void *args[9] = { &d_C, &d_A, &d_B, &m32, &n32, &k32, &d_sA, &d_sB, &fl };\n"
-      "    lat_cu_launch(\"cuLaunchKernel(gemm_fp8_ex)\", fn, lat_cu_blocks(n32, 128), lat_cu_blocks(m32, 128), 256, 1, args);\n"
+      "    unsigned gx = lat_cu_blocks(n32, 128), gy = lat_cu_blocks(m32, 128), gz = 1;\n"
+      "    if ((fl & 31u) == 24u && (m32 & 127u) == 0 && (n32 & 127u) == 0 && k32 >= 4096u && (k32 & 63u) == 0) {\n"
+      "        uint32_t tiles = gx * gy;\n"
+      "        if (tiles < 512u) {\n"
+      "            uint32_t target = (tiles <= 64u) ? 512u : 384u;\n"
+      "            uint32_t sk = (target + tiles - 1u) / tiles;\n"
+      "            uint32_t k64 = k32 >> 6, best = 1u;\n"
+      "            for (uint32_t c = 2u; c <= 16u && c <= sk; c <<= 1) {\n"
+      "                if ((k64 & (c - 1u)) == 0 && (k32 / c) >= 1024u) best = c;\n"
+      "            }\n"
+      "            gz = best;\n"
+      "        }\n"
+      "    }\n"
+      "    lat_cu_launch_z(\"cuLaunchKernel(gemm_fp8_ex)\", fn, gx, gy, gz, 256, 1, args);\n"
       "}\n" },
     { "gpu_gemm_bf16_ex", GPU_MOD_GEMM_BF16,
       "void gpu_gemm_bf16_ex(uint64_t d_C, uint64_t d_A, uint64_t d_B, int64_t M, int64_t N, int64_t K, int64_t flags) {\n"
@@ -7237,6 +7610,68 @@ static const struct {
       "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_relu2_bwd_fp8\");\n"
       "    lat_fp8_dual(fn, \"cuLaunchKernel(f32_to_fp8_dual)\", d_out_fp8, d_out_fp8_t, d_scale, d_src, 0, r32, c32);\n"
       "}\n" },
+    { "gpu_gemm_nvfp4_ex", GPU_MOD_NVFP4,
+      "void gpu_gemm_nvfp4_ex(uint64_t d_C, uint64_t d_Aq, uint64_t d_Bq, uint64_t d_SA, uint64_t d_SB,\n"
+      "                       uint64_t d_stA, uint64_t d_stB, int64_t m_n, int64_t k_flags) {\n"
+      "    uint32_t m32 = (uint32_t)((uint64_t)m_n >> 32), n32 = (uint32_t)m_n;\n"
+      "    uint32_t k32 = (uint32_t)((uint64_t)k_flags >> 32), fl = (uint32_t)k_flags;\n"
+      "    if (m32 == 0 || n32 == 0 || k32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_gemm_nvfp4\");\n"
+      "    void *args[11] = { &d_C, &d_Aq, &d_Bq, &d_SA, &d_SB, &d_stA, &d_stB, &m32, &n32, &k32, &fl };\n"
+      "    unsigned gx = lat_cu_blocks(n32, 128), gy = lat_cu_blocks(m32, 128), gz = 1;\n"
+      "    if ((fl & 1u) != 0 && (m32 & 127u) == 0 && (n32 & 127u) == 0 && k32 >= 4096u && (k32 & 127u) == 0) {\n"
+      "        uint32_t tiles = gx * gy;\n"
+      "        if (tiles < 512u) {\n"
+      "            uint32_t target = (tiles <= 64u) ? 512u : 384u;\n"
+      "            uint32_t sk = (target + tiles - 1u) / tiles;\n"
+      "            uint32_t k128 = k32 >> 7, best = 1u;\n"
+      "            for (uint32_t c = 2u; c <= 16u && c <= sk; c <<= 1) {\n"
+      "                if ((k128 & (c - 1u)) == 0 && (k32 / c) >= 1024u) best = c;\n"
+      "            }\n"
+      "            gz = best;\n"
+      "        }\n"
+      "    }\n"
+      "    lat_cu_launch_z_smem(\"cuLaunchKernel(gemm_nvfp4)\", fn, gx, gy, gz, 256, 1, 55296u, args);\n"
+      "}\n" },
+    { "gpu_quant_nvfp4", GPU_MOD_NVFP4,
+      "void gpu_quant_nvfp4(uint64_t d_q, uint64_t d_s, uint64_t d_scale, uint64_t d_in, int64_t rows, int64_t cols, int64_t sr_seed) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_quant_nvfp4\", rows), c32 = lat_cu_dim(\"gpu_quant_nvfp4\", cols);\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    uint32_t n_vec4 = (uint32_t)(((uint64_t)r32 * c32) >> 2);\n"
+      "    uint32_t seed32 = (uint32_t)sr_seed;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_quant_nvfp4\");\n"
+      "    void *args[6] = { &d_q, &d_s, &d_scale, &d_in, &n_vec4, &seed32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(quant_nvfp4)\", fn, lat_cu_blocks(n_vec4, 256), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_transpose_quant_nvfp4", GPU_MOD_NVFP4,
+      "void gpu_transpose_quant_nvfp4(uint64_t d_qt, uint64_t d_st, uint64_t d_scale, uint64_t d_in, int64_t rows, int64_t cols, int64_t sr_seed) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_transpose_quant_nvfp4\", rows), c32 = lat_cu_dim(\"gpu_transpose_quant_nvfp4\", cols);\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    uint32_t seed32 = (uint32_t)sr_seed;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_transpose_quant_nvfp4\");\n"
+      "    void *args[7] = { &d_qt, &d_st, &d_scale, &d_in, &r32, &c32, &seed32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(tr_quant_nvfp4)\", fn, lat_cu_blocks(c32, 32), lat_cu_blocks(r32, 32), 256, 1, args);\n"
+      "}\n" },
+    { "gpu_rmsnorm_nvfp4", GPU_MOD_NVFP4,
+      "void gpu_rmsnorm_nvfp4(uint64_t d_out_f32, uint64_t d_out_q, uint64_t d_out_s, uint64_t d_scale,\n"
+      "                       uint64_t d_in, uint64_t d_w, int64_t rows_cols, int64_t eps_bits) {\n"
+      "    uint32_t r32 = (uint32_t)((uint64_t)rows_cols >> 32), c32 = (uint32_t)rows_cols;\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_rmsnorm_nvfp4\");\n"
+      "    uint32_t eb = (uint32_t)eps_bits; float eps; __builtin_memcpy(&eps, &eb, 4);\n"
+      "    void *args[8] = { &d_out_f32, &d_out_q, &d_out_s, &d_scale, &d_in, &d_w, &c32, &eps };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(rmsnorm_nvfp4)\", fn, r32, 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_relu2_nvfp4", GPU_MOD_NVFP4,
+      "void gpu_relu2_nvfp4(uint64_t d_out_f32, uint64_t d_out_q, uint64_t d_out_s, uint64_t d_scale,\n"
+      "                     uint64_t d_in, int64_t rows, int64_t cols) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_relu2_nvfp4\", rows), c32 = lat_cu_dim(\"gpu_relu2_nvfp4\", cols);\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    uint32_t n_vec4 = (uint32_t)(((uint64_t)r32 * c32) >> 2);\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_relu2_nvfp4\");\n"
+      "    void *args[6] = { &d_out_f32, &d_out_q, &d_out_s, &d_scale, &d_in, &n_vec4 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(relu2_nvfp4)\", fn, lat_cu_blocks(n_vec4, 256), 1, 256, 1, args);\n"
+      "}\n" },
 };
 
 static bool calls_extern(const UComp *c, const char *name) {
@@ -7315,12 +7750,14 @@ static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
         "#include <stdio.h>\n"
         "#include <unistd.h>\n"
         "/* Same bit order as CPU_FEAT_* in unified_compiler.c */\n"
-        "static const char *const lat_cpu_feat_names[] = { \"SSE4.2\", \"POPCNT\", \"LZCNT\", \"BMI1\", \"BMI2\", \"AVX\", \"AVX2\", \"FMA\" };\n"
+        "static const char *const lat_cpu_feat_names[] = { \"SSE4.2\", \"POPCNT\", \"LZCNT\", \"BMI1\", \"BMI2\", \"AVX\", \"AVX2\", \"FMA\", \"AES\", \"PCLMULQDQ\" };\n"
         "__attribute__((constructor)) static void lat_check_cpu(void) {\n"
         "    unsigned a, b, c, d, have = 0;\n"
         "    if (__get_cpuid(1, &a, &b, &c, &d)) {\n"
         "        if (c & (1u << 20)) have |= 1u << 0;            /* SSE4.2 */\n"
         "        if (c & (1u << 23)) have |= 1u << 1;            /* POPCNT */\n"
+        "        if (c & (1u << 25)) have |= 1u << 8;            /* AES */\n"
+        "        if (c & (1u << 1))  have |= 1u << 9;            /* PCLMULQDQ */\n"
         "        /* AVX state must also be enabled by the OS (OSXSAVE + XCR0 bits 1-2) */\n"
         "        int os_avx = 0;\n"
         "        if ((c & (1u << 27)) && (c & (1u << 28))) {\n"
@@ -7543,7 +7980,35 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
             return false;
         }
         LatModule *mod = (LatModule *)calloc(1, sizeof(LatModule));
-        if (!lat_parse_source(c->plane12_src, in_path, mod) || !lat_verify_and_hash(mod)) {
+        /* Auto-mirror compatible Plane-0 structs as Plane-1/2 tables (line=0 so explicit tables override). */
+        for (int si = 0; si < c->struct_count && mod->table_count < LAT_MAX_TABLES; si++) {
+            const UStruct *st = &c->structs[si];
+            if (st->field_count <= 0 || st->field_count > LAT_MAX_FIELDS) continue;
+            bool ok = true;
+            for (int fi = 0; fi < st->field_count; fi++) {
+                const UStructField *sf = &st->fields[fi];
+                if (sf->is_array || sf->elem_struct >= 0 || sf->elem_size > 4 || sf->elem_size <= 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            LatTable *tbl = &mod->tables[mod->table_count++];
+            memset(tbl, 0, sizeof(*tbl));
+            tbl->line = 0;
+            snprintf(tbl->name, sizeof(tbl->name), "%s", st->name);
+            tbl->field_count = st->field_count;
+            for (int fi = 0; fi < st->field_count; fi++) {
+                const UStructField *sf = &st->fields[fi];
+                snprintf(tbl->fields[fi].name, sizeof(tbl->fields[fi].name), "%s", sf->name);
+                if (sf->value_kind == VK_F32) tbl->fields[fi].type = LAT_TYPE_F32;
+                else if (sf->elem_size == 4) tbl->fields[fi].type = LAT_TYPE_I32;
+                else if (sf->elem_size == 2 && sf->is_signed) tbl->fields[fi].type = LAT_TYPE_I16;
+                else if (sf->elem_size == 2) tbl->fields[fi].type = LAT_TYPE_U16;
+                else tbl->fields[fi].type = LAT_TYPE_U8;
+            }
+        }
+        if (!lat_parse_source_append(c->plane12_src, in_path, mod) || !lat_verify_and_hash(mod)) {
             for (int i = 0; i < mod->diag_count; i++) report_plane12_diag(c, in_path, &mod->diags[i]);
             free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
             return false;
@@ -7663,6 +8128,55 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 emit_ret_or_thunk(c);
                 c->funcs[fidx].size = c->text_len - stub_off;
                 has_cuda_plans = true;
+                plans_compiled++;
+                continue;
+            }
+            if (pl->target == LAT_TARGET_SPIRV_VERT ||
+                pl->target == LAT_TARGET_SPIRV_FRAG ||
+                pl->target == LAT_TARGET_SPIRV_COMP) {
+                /* Embed zero-dependency Vulkan SPIR-V bytecode directly in .rodata and emit
+                 * __lat_spv_ptr_<plan> / __lat_spv_len_<plan> accessors for spirv_ptr()/spirv_len(). */
+                if (strlen(pl->name) + 14 >= 64) {
+                    fprintf(stderr, "error: SPIR-V plan name '%s' is too long (max 49 characters)\n", pl->name);
+                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+                    return false;
+                }
+                uint8_t *spv_buf = NULL;
+                size_t spv_len = 0;
+                if (!lat_emit_spirv_mem(&low, &spv_buf, &spv_len, NULL)) {
+                    fprintf(stderr, "error: failed to emit SPIR-V for plan '%s'\n", pl->name);
+                    free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+                    return false;
+                }
+                size_t spv_ro = add_rodata_bytes(c, spv_buf, spv_len, 4);
+                free(spv_buf);
+
+                char sym_ptr[64], sym_len[64];
+                snprintf(sym_ptr, sizeof(sym_ptr), "__lat_spv_ptr_%s", pl->name);
+                snprintf(sym_len, sizeof(sym_len), "__lat_spv_len_%s", pl->name);
+
+                while (c->text_len & 15) emit_b(c, 0x90);
+                int f_ptr = find_or_add_func(c, sym_ptr, false);
+                size_t off_ptr = c->text_len;
+                c->funcs[f_ptr].is_extern = false;
+                c->funcs[f_ptr].offset = off_ptr;
+                /* lea rax, [rip + spv_ro]; ret */
+                emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+                add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)spv_ro - 4);
+                emit_u32(c, 0);
+                emit_ret_or_thunk(c);
+                c->funcs[f_ptr].size = c->text_len - off_ptr;
+
+                while (c->text_len & 15) emit_b(c, 0x90);
+                int f_len = find_or_add_func(c, sym_len, false);
+                size_t off_len = c->text_len;
+                c->funcs[f_len].is_extern = false;
+                c->funcs[f_len].offset = off_len;
+                /* movabs rax, spv_len; ret */
+                emit_mov_rax_imm64(c, (int64_t)spv_len);
+                emit_ret_or_thunk(c);
+                c->funcs[f_len].size = c->text_len - off_len;
+
                 plans_compiled++;
                 continue;
             }
@@ -8296,6 +8810,13 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "}\n"
                         "static inline void lat_cu_launch(const char *what, void *fn, unsigned gx, unsigned gy, unsigned bx, unsigned by, void **args) {\n"
                         "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
+                        "}\n"
+                        "static inline void lat_cu_launch_z(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, void **args) {\n"
+                        "    LAT_CU_CHK(p_launch(fn, gx, gy, gz, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
+                        "}\n"
+                        "static inline void lat_cu_launch_z_smem(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned smem, void **args) {\n"
+                        "    if (smem > 49152u && p_fsetattr) LAT_CU_CHK(p_fsetattr(fn, 8, (int)smem), \"cuFuncSetAttribute(MAX_DYNAMIC_SMEM)\");\n"
+                        "    LAT_CU_CHK(p_launch(fn, gx, gy, gz, bx, by, 1, smem, g_cur_stream, args, NULL), what);\n"
                         "}\n"
                         "/* Device scratch for wrapper temporaries, one buffer per (stream, slot). Work on one stream runs\n"
                         " * in order, so the next call on that stream may reuse the buffer, but streams never share one.\n"

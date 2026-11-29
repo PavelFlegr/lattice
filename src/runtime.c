@@ -153,6 +153,10 @@ static void eval_reference_with_magnitude(const LatModule *mod, int kernel_idx,
                 case LAT_OP_LOAD_PUSH_CONST:
                 case LAT_OP_SAMPLE2D_CH:
                 case LAT_OP_SAMPLE2D_SHAD:
+                case LAT_OP_SAMPLE2D_LOD_CH:
+                case LAT_OP_DPDX:
+                case LAT_OP_DPDY:
+                case LAT_OP_LOAD_SSBO:
                 case LAT_OP_DISCARD:     vals[i] = NAN; break;
             }
         }

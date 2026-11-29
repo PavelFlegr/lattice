@@ -1,0 +1,173 @@
+// Comprehensive Test of Explicit CPU SIMD, Scalar, and Hardware Primitives:
+//   - Byte/mask AVX2: simd_copy16/32, simd_cmpeq/cmpneq/cmpgt_u8x32_mask, u8x32_pshufb, u8x16_pshufb
+//   - f32x8 AVX2+FMA: load/store/splat/add/sub/mul/div/fma/min/max/sqrt/cmplt/cmpgt/blendv/hsum
+//   - i64x4 + u32x4 + AES-NI (aesenc/aesenclast) + PCLMULQDQ (pclmulqdq)
+//   - Scalar: umulh64, f64_lt/gt/min/max/abs/neg/sqrt, atomic_add32/xchg32/cas32
+
+extern fn printf(fmt: ptr, ...) -> i32
+
+fn test_byte_simd(a, b, dst, idx32, out32) {
+    simd_copy32(dst, a)
+    if simd_cmpeq_u8x32_mem_mask(dst, a) != 0xFFFFFFFF { return 1 }
+    if simd_cmpneq_u8x32_mask(dst, a) != 0 { return 2 }
+
+    simd_copy32(b, a)
+    store8(b + 19, load8(b + 19) ^ 1)
+    if ctz64(simd_cmpneq_u8x32_mask(a, b)) != 19 { return 3 }
+
+    store8(dst + 5, 34)
+    store8(dst + 27, 34)
+    if simd_cmpeq_u8x32_mask(dst, 34) != ((1 << 5) | (1 << 27)) { return 4 }
+
+    store8(dst + 12, 120)
+    if simd_cmpgt_i8x32_mask(dst, 100) != (1 << 12) { return 5 }
+
+    simd_copy16(b, dst)
+    if load8(b + 5) != 34 || load8(b + 12) != 120 { return 6 }
+
+    // u8x32_pshufb: reverse bytes within each 16-byte lane
+    let va = i64x4_load(a)
+    let vi = i64x4_load(idx32)
+    i64x4_store(out32, u8x32_pshufb(va, vi))
+    if load8(out32 + 0) != load8(a + 15) { return 7 }
+    if load8(out32 + 15) != load8(a + 0) { return 8 }
+
+    // u8x16_pshufb
+    let v16 = u32x4_load(a)
+    let i16 = u32x4_load(idx32)
+    u32x4_store(out32, u8x16_pshufb(v16, i16))
+    if load8(out32 + 0) != load8(a + 15) { return 9 }
+    return 0
+}
+
+fn test_f32x8_all(pa, pb, pc, pout) {
+    let va = f32x8_load(pa)
+    let vb = f32x8_load(pb)
+    let vc = f32x8_load(pc)
+    let scale = f32x8_splat(2.0)
+    // ((a*b + c)*2 - a)
+    let r = f32x8_sub(f32x8_mul(f32x8_fma(va, vb, vc), scale), va)
+    f32x8_store(pout, r)
+    // Test min/max/sqrt/cmplt/blendv/hsum:
+    // mask = (va < 4.5); selected = blendv(va, vb, mask) => lanes 0..3 pick vb(3), lanes 4..7 pick va(5,6,7,8)
+    let thresh = f32x8_splat(4.5)
+    let mask = f32x8_cmplt(va, thresh)
+    let sel = f32x8_blendv(va, vb, mask)
+    // clamp sel to [3.0, 6.0] via max/min: lanes = [3,3,3,3,5,6,6,6] -> sum = 35.0
+    let cl = f32x8_min(f32x8_max(sel, f32x8_splat(3.0)), f32x8_splat(6.0))
+    let s = f32x8_hsum(cl)
+    // sqrt([4,4,...]) = [2,2,...] -> sum = 16.0
+    let sq_sum = f32x8_hsum(f32x8_sqrt(f32x8_splat(4.0)))
+    return f32_to_int(f32_add(s, sq_sum)) // 35 + 16 = 51
+}
+
+fn test_i64x4_u32x4_crypto(pa, pb, pout) {
+    let va = i64x4_load(pa)
+    let vb = i64x4_load(pb)
+    let vk = i64x4_splat(10)
+    i64x4_store(pout, i64x4_xor(i64x4_add(va, vb), i64x4_ror(vk, 1)))
+
+    // pclmulqdq(0x3, 0x5, 0x00) in GF(2): (x + 1)*(x^2 + 1) = x^3 + x^2 + x + 1 = 0xF
+    let pm_a: [16]u8
+    let pm_b: [16]u8
+    let pm_o: [16]u8
+    store64(pm_a, 3)
+    store64(pm_a + 8, 0)
+    store64(pm_b, 5)
+    store64(pm_b + 8, 0)
+    let r_pm = pclmulqdq(u32x4_load(pm_a), u32x4_load(pm_b), 0)
+    u32x4_store(pm_o, r_pm)
+    if load64(pm_o) != 15 { return 1 }
+
+    // aesenc(0, 0) + aesenclast(0, 0): verify non-zero deterministic AES S-box/MixColumns output
+    // SubBytes(0) = 0x63 for all 16 bytes -> ShiftRows = all 0x63 -> MixColumns(0x63,0x63,0x63,0x63) = 0x63!
+    let z: [16]u8
+    let ao: [16]u8
+    store64(z, 0)
+    store64(z + 8, 0)
+    let vz = u32x4_load(z)
+    u32x4_store(ao, aesenc(vz, vz))
+    if load8(ao) != 0x63 { return 2 }
+    u32x4_store(ao, aesenclast(vz, vz))
+    if load8(ao) != 0x63 { return 3 }
+
+    // umulh64 in Plane-0 IR: (2^64 - 1) * (2^64 - 1) has high 64 bits = 2^64 - 2 = -2
+    let hi = umulh64(-1, -1)
+    if hi != -2 { return 4 }
+    return 0
+}
+
+fn main() {
+    let ba: [64]u8
+    let bb: [64]u8
+    let bd: [64]u8
+    let idx32: [32]u8
+    let out32: [32]u8
+    let i = 0
+    while i < 32 {
+        store8(ba + i, 65 + (i & 15))
+        store8(idx32 + i, 15 - (i & 15))
+        i = i + 1
+    }
+    assert(test_byte_simd(ba, bb, bd, idx32, out32) == 0)
+
+    let fa: [32]u8
+    let fb: [32]u8
+    let fc: [32]u8
+    let fo: [32]u8
+    i = 0
+    while i < 8 {
+        store32(fa + i * 4, f32_from_int(i + 1))
+        store32(fb + i * 4, f32_from_int(3))
+        store32(fc + i * 4, f32_from_int(1))
+        i = i + 1
+    }
+    assert(test_f32x8_all(fa, fb, fc, fo) == 51)
+    i = 0
+    while i < 8 {
+        assert(f32_to_int(load32(fo + i * 4)) == 5 * (i + 1) + 2)
+        i = i + 1
+    }
+
+    let ia: [32]u8
+    let ib: [32]u8
+    let io: [32]u8
+    i = 0
+    while i < 4 {
+        store64(ia + i * 8, i * 100 + 7)
+        store64(ib + i * 8, i * 10 + 3)
+        i = i + 1
+    }
+    assert(test_i64x4_u32x4_crypto(ia, ib, io) == 0)
+    i = 0
+    while i < 4 {
+        assert(load64(io + i * 8) == (((i * 100 + 7) + (i * 10 + 3)) ^ 5))
+        i = i + 1
+    }
+
+    // Direct-path umulh64 + f64 parity + 32-bit atomics
+    assert(umulh64(-1, -1) == -2)
+    let d9 = f64_from_int(9)
+    let d4 = f64_from_int(4)
+    assert(f64_to_int(f64_sqrt(d9)) == 3)
+    assert(f64_to_int(f64_min(d9, d4)) == 4)
+    assert(f64_to_int(f64_max(d9, d4)) == 9)
+    assert(f64_lt(d4, d9) == 1)
+    assert(f64_gt(d9, d4) == 1)
+    assert(f64_lt(d9, d4) == 0)
+    assert(f64_to_int(f64_abs(f64_neg(d9))) == 9)
+
+    let a32: [8]u8
+    store32(a32, 10)
+    assert(atomic_add32(a32, 5) == 10)
+    assert(load32(a32) == 15)
+    assert(atomic_xchg32(a32, 42) == 15)
+    assert(load32(a32) == 42)
+    assert(atomic_cas32(a32, 42, 99) == 42)
+    assert(load32(a32) == 99)
+    assert(atomic_cas32(a32, 42, 77) == 99)
+    assert(load32(a32) == 99)
+
+    printf("PASS simd_primitives_test (AVX2 u8x32/f32x8/i64x4/u32x4 + AES-NI + PCLMULQDQ + umulh64 + f64 + atomic32)\n")
+    return 0
+}

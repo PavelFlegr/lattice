@@ -80,7 +80,7 @@ void p0_mod_free(P0Module *m) {
 static bool p0_op_is_pure(P0Op op) {
     switch (op) {
         case P0_CONST: case P0_MOV:
-        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
+        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64:
         case P0_AND: case P0_ANDN: case P0_OR: case P0_XOR:
         case P0_SHL: case P0_ASHR: case P0_LSHR:
         case P0_ADD_IMM: case P0_ADD3_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SDIV_IMM: case P0_SREM_IMM:
@@ -97,6 +97,8 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_F32_FROM_INT: case P0_F32_TO_INT:
         case P0_GPU_SREG: case P0_GPU_FMA: case P0_GPU_MATH: case P0_GPU_CVT:
         case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_FMADD: case P0_VF32_DIV:
+        case P0_VF32_MIN: case P0_VF32_MAX: case P0_VF32_SQRT: case P0_VF32_CMP: case P0_VF32_BLENDV: case P0_VF32_HSUM:
+        case P0_VAES_ENC: case P0_VAES_ENCLAST: case P0_VPCLMUL:
         case P0_VF32X2_PACK: case P0_VF32X2_SPLAT: case P0_VF32X2_ADD: case P0_VF32X2_SUB:
         case P0_VF32X2_MUL: case P0_VF32X2_DIV: case P0_VF32X2_HADD:
         case P0_VI64_SPLAT: case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
@@ -118,6 +120,7 @@ static bool p0_op_is_store(P0Op op) {
     switch (op) {
         case P0_STORE8: case P0_STORE16: case P0_STORE32: case P0_STORE64: case P0_STORE_IDX:
         case P0_VF32_STORE_IDX: case P0_VF32X2_STORE: case P0_VI64_STORE_IDX: case P0_VU32_STORE:
+        case P0_SIMD_COPY:
         case P0_GPU_SMEM_ST: case P0_GPU_V4_ST: case P0_GPU_CP_ASYNC: case P0_GPU_ATOMIC:
             return true;
         default:
@@ -131,6 +134,7 @@ static bool p0_op_is_load(P0Op op) {
         case P0_VF32_LOAD_IDX: case P0_VF32_ADD_MEM: case P0_VF32_MUL_MEM: case P0_VF32X2_LOAD:
         case P0_VI64_LOAD_IDX: case P0_VI64_BROADCAST_IDX: case P0_VI64_ADD_MEM: case P0_VI64_PACK2_IDX:
         case P0_VU32_LOAD:
+        case P0_SIMD_COPY: case P0_SIMD_CMPEQ_U8X32: case P0_SIMD_CMPEQ_MEM_U8X32:
         case P0_GPU_SMEM_LD: case P0_GPU_V4_LD: case P0_GPU_LDMATRIX: case P0_GPU_ATOMIC:
             return true;
         default:
@@ -2114,7 +2118,10 @@ static void p0_pass_licm(P0Func *fn) {
         for (int k = hdr + 1; k < i; k++) {
             const P0Inst *bi = &fn->insts[k];
             if (bi->dead) continue;
-            if (bi->op == P0_CALL) { loop_stores_frame_only = false; break; }
+            if (bi->op == P0_CALL || bi->op == P0_GPU_BAR || bi->op == P0_GPU_CP_ASYNC ||
+                bi->op == P0_GPU_ATOMIC || bi->op == P0_GPU_SHFL || bi->op == P0_GPU_BALLOT) {
+                loop_stores_frame_only = false; break;
+            }
             if (p0_op_is_store(bi->op)) {
                 int32_t root = -1; int64_t off = 0;
                 p0_resolve_base(fn, hdr, bi->src0, &root, &off);
@@ -2152,13 +2159,15 @@ static void p0_pass_licm(P0Func *fn) {
                 (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO ||
                  in->op == P0_CBR_NONZERO || in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM ||
                  in->op == P0_CBR_F32 || in->op == P0_CBR_BITMASK || in->op == P0_CALL ||
-                 in->op == P0_RET || in->op == P0_BOUNDS_CHK || in->op == P0_SDIV || in->op == P0_SREM)) {
+                 in->op == P0_RET || in->op == P0_BOUNDS_CHK || in->op == P0_SDIV || in->op == P0_SREM ||
+                 in->op == P0_GPU_BAR || in->op == P0_GPU_CP_ASYNC || in->op == P0_GPU_ATOMIC)) {
                 always_exec = false;
             }
             if (hoist_to[k] >= 0) continue;
             if (in->dst < 0 || in->dst >= nv || fn->vreg_is_local[in->dst] || def_cnt[in->dst] != 1)
                 continue;
             bool base_hoist = (in->op == P0_LEA_SYM ||
+                               (in->op == P0_GPU_SREG && in->aux != P0_GPU_SREG_ACTIVEMASK) ||
                                (in->op == P0_CONST && !fits_i32(in->imm) && (uint64_t)in->imm > 0xFFFFFFFFULL));
             bool inv_addr = (in->op == P0_ADD_IMM && in->src0 >= 0 && in->src0 < nv &&
                              !written_in_loop[in->src0]);
@@ -4257,11 +4266,12 @@ static bool p0_cse_is_load(P0Op op) {
 
 static bool p0_cse_eligible(P0Op op) {
     switch (op) {
-        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL:
+        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64:
         case P0_AND: case P0_ANDN: case P0_OR: case P0_XOR: case P0_SHL: case P0_LSHR: case P0_ASHR:
         case P0_ADD_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SHL_IMM: case P0_LSHR_IMM: case P0_ASHR_IMM:
         case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM: case P0_LEA_FRAME:
         case P0_VI64_LSHR_IMM:
+        case P0_GPU_SREG:
         case P0_LOAD8: case P0_LOAD16: case P0_LOAD32: case P0_LOAD64: case P0_LOAD_IDX:
             return true;
         default:
@@ -4299,8 +4309,9 @@ static bool p0_pass_bb_cse(P0Func *fn) {
         P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
 
-        /* Control-flow merge/call resets tables; conditional branches preserve dominator CSE into fallthrough */
-        if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CALL || in->op == P0_RET) {
+        /* Control-flow merge/call/GPU-barrier resets tables; conditional branches preserve dominator CSE into fallthrough */
+        if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CALL || in->op == P0_RET ||
+            in->op == P0_GPU_BAR || in->op == P0_GPU_CP_ASYNC || in->op == P0_GPU_ATOMIC) {
             ntbl = 0;
             nst = 0;
             nbchk = 0;
@@ -4420,7 +4431,8 @@ static bool p0_pass_bb_cse(P0Func *fn) {
         }
 
         /* Pure-expression CSE within a short window */
-        if (p0_cse_eligible(in->op) && in->dst >= 0) {
+        if (p0_cse_eligible(in->op) && in->dst >= 0 &&
+            !(in->op == P0_GPU_SREG && in->aux == P0_GPU_SREG_ACTIVEMASK)) {
             int32_t s0 = in->src0, s1 = in->src1;
             if (p0_cse_commutative(in->op) && s0 > s1) { int32_t t = s0; s0 = s1; s1 = t; }
             int max_dist = (in->op == P0_VI64_LSHR_IMM || in->op == P0_ADD_IMM || in->op == P0_LEA_FRAME) ? 64 : 24;
@@ -6572,11 +6584,26 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     if (fn->is_gpu) {
         if (mod) p0_inline_calls(mod, fn);
         p0_pass_promote_single_def(fn);
+        for (int p = 0; p < 4; p++) {
+            bool c1 = p0_pass_constfold(fn);
+            bool c2 = p0_pass_copyprop_and_fuse(fn);
+            bool c3 = p0_pass_coalesce_moves(fn);
+            bool c4 = p0_pass_bb_cse(fn);
+            if (!c1 && !c2 && !c3 && !c4) break;
+        }
+        p0_pass_dce(fn);
+        if (p0_pass_thread_jumps(fn)) {
+            p0_pass_copyprop_and_fuse(fn);
+            p0_pass_dce(fn);
+        }
+        p0_pass_if_convert(fn);
+        p0_pass_licm(fn);
         for (int p = 0; p < 3; p++) {
             bool c1 = p0_pass_constfold(fn);
             bool c2 = p0_pass_copyprop_and_fuse(fn);
             bool c3 = p0_pass_coalesce_moves(fn);
-            if (!c1 && !c2 && !c3) break;
+            bool c4 = p0_pass_bb_cse(fn);
+            if (!c1 && !c2 && !c3 && !c4) break;
         }
         p0_pass_dce(fn);
         return;
@@ -6649,3 +6676,4 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_split_after_cold_calls(fn);
     p0_pass_dce(fn);
 }
+

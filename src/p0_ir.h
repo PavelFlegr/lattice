@@ -32,6 +32,7 @@ typedef enum {
     P0_ADD32,       /* dst = (uint32_t)(src0 + src1) (zero-extended to 64-bit) */
     P0_SUB32,       /* dst = (uint32_t)(src0 - src1) (zero-extended to 64-bit) */
     P0_MUL,         /* dst = src0 * src1 */
+    P0_UMULH64,     /* dst = ((u128)src0 * (u128)src1) >> 64 */
     P0_SDIV,        /* dst = src0 / src1 */
     P0_SREM,        /* dst = src0 % src1 */
     P0_SDIV_IMM,    /* dst = src0 / imm (imm >= 2) */
@@ -94,6 +95,11 @@ typedef enum {
     P0_VF32_MUL_MEM,   /* dst(ymm) = vmulps(src2(ymm), [src0 + src1*4 + disp]) */
     P0_VF32_FMADD,     /* dst(ymm) = src0 + src1 * src2 (vfmadd231ps) */
     P0_VF32_DIV,       /* dst(ymm) = vdivps(src0, src1) */
+    P0_VF32_MIN,       /* dst(ymm) = vminps(src0, src1) */
+    P0_VF32_MAX,       /* dst(ymm) = vmaxps(src0, src1) */
+    P0_VF32_SQRT,      /* dst(ymm) = vsqrtps(src0) */
+    P0_VF32_CMP,       /* dst(ymm) = vcmpps(src0, src1, aux) */
+    P0_VF32_BLENDV,    /* dst(ymm) = vblendvps(src0, src1, src2) */
     P0_VF32X2_LOAD,    /* dst(xmm) = vmovsd [src0 + disp] (2 adjacent f32s) */
     P0_VF32X2_STORE,   /* vmovlps [src0 + disp] = src1(xmm) (2 adjacent f32s) */
     P0_VF32X2_PACK,    /* dst(xmm) = vunpcklps(src0, src1) */
@@ -138,6 +144,14 @@ typedef enum {
     P0_VU32_SHUFD,     /* dst(xmm) = vpshufd(src0, imm8) */
     P0_VU32_PSHUFB,    /* dst(xmm) = vpshufb(src0, src1) */
     P0_VU32_ROL_MASK,  /* dst(xmm) = 128-bit byte-rotate-left mask for imm (8 or 16) */
+    P0_VAES_ENC,       /* dst(xmm) = vaesenc(src0, src1) */
+    P0_VAES_ENCLAST,   /* dst(xmm) = vaesenclast(src0, src1) */
+    P0_VPCLMUL,        /* dst(xmm) = vpclmulqdq(src0, src1, imm) */
+    /* Scalar/mask AVX2 primitives (produce scalar f32 or GP i64, not a YMM vector) */
+    P0_VF32_HSUM,            /* dst(f32) = horizontal sum of 8 f32 lanes in src0(ymm) */
+    P0_SIMD_COPY,            /* vmovdqu [src0], [src1]; aux = 16 or 32 bytes */
+    P0_SIMD_CMPEQ_U8X32,     /* dst(gp) = vpmovmskb(cmp([src0], splat(src1))); aux=0:eq, 1:gt_i8 */
+    P0_SIMD_CMPEQ_MEM_U8X32, /* dst(gp) = vpmovmskb(vpcmpeqb([src0], [src1])); aux=0:eq, 1:neq */
     P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */
     P0_LOAD16,      /* dst = *(uint16_t*)(src0 + imm) */
     P0_LOAD32,      /* dst = *(uint32_t*)(src0 + imm) */

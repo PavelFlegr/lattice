@@ -804,12 +804,15 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                             "    atom.global.add.f32 %%ft1, [%%v%d], %%ft0;\n"
                             "    mov.b32 %%rt0, %%ft1; cvt.u64.u32 %%v%d, %%rt0;\n",
                             in->src1, in->src0, in->dst);
-                } else if (in->aux == 1) {
+                } else if (in->aux == 1 || in->aux == 3 || in->aux == 4 || in->aux == 5) {
+                    const char *aop = (in->aux == 1) ? "add.u32" :
+                                      (in->aux == 3) ? "min.u32" :
+                                      (in->aux == 4) ? "max.u32" : "exch.b32";
                     fprintf(f,
                             "    cvt.u32.u64 %%rt0, %%v%d;\n"
-                            "    atom.global.add.u32 %%rt1, [%%v%d], %%rt0;\n"
+                            "    atom.global.%s %%rt1, [%%v%d], %%rt0;\n"
                             "    cvt.u64.u32 %%v%d, %%rt1;\n",
-                            in->src1, in->src0, in->dst);
+                            in->src1, aop, in->src0, in->dst);
                 } else {
                     fprintf(f,
                             "    cvt.u32.u64 %%rt0, %%v%d; cvt.u32.u64 %%rt1, %%v%d;\n"
@@ -833,7 +836,9 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 const char *op = (in->aux == 0) ? "ex2.approx.ftz.f32" :
                                  (in->aux == 1) ? "lg2.approx.ftz.f32" :
                                  (in->aux == 2) ? "rcp.approx.ftz.f32" :
-                                 (in->aux == 3) ? "rsqrt.approx.ftz.f32" : "abs.f32";
+                                 (in->aux == 3) ? "rsqrt.approx.ftz.f32" :
+                                 (in->aux == 4) ? "abs.f32" :
+                                 (in->aux == 5) ? "sin.approx.ftz.f32" : "cos.approx.ftz.f32";
                 fprintf(f,
                         "    cvt.u32.u64 %%rt0, %%v%d; mov.b32 %%ft0, %%rt0;\n"
                         "    %s %%ft1, %%ft0;\n"

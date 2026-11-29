@@ -93,6 +93,8 @@ enum {
     SPV_OP_FORD_GT           = 186,
     SPV_OP_FORD_LE           = 188,
     SPV_OP_FORD_GE           = 190,
+    SPV_OP_DPDX              = 207,
+    SPV_OP_DPDY              = 208,
     SPV_OP_SELECTION_MERGE   = 247,
     SPV_OP_LABEL             = 248,
     SPV_OP_BRANCH            = 249,
@@ -226,9 +228,10 @@ typedef struct {
     uint32_t c_u32_0, c_f32_0, c_f32_1;
     uint32_t t_s32;  /* declared on first use (ROUND_SAT) */
 
-    /* Sampler types (declared on first use) */
+    /* Sampler & read-only SSBO types (declared on first use) */
     uint32_t t_img_2d, t_sampled_img_2d, t_ptr_sampler2d;
     uint32_t t_img_2d_shadow, t_sampled_img_2d_shadow, t_ptr_sampler2d_shadow;
+    uint32_t t_ptr_ssbo_f32;
 
     /* Non-f32 table fields (declared on first use): 8/16-bit storage element types, and per
      * field type the SSBO pointer + element pointer types. needs_8bit / needs_16bit pull in
@@ -253,7 +256,7 @@ typedef struct {
 
     /* Cache for sampler2D fetches so sample(tex, u, v).r/.g/.b/.a emits 1 OpImageSample* */
     int sc_param[256];
-    uint32_t sc_u[256], sc_v[256], sc_vec4[256];
+    uint32_t sc_u[256], sc_v[256], sc_lod[256], sc_vec4[256];
     int sc_count;
 } SpvGen;
 
@@ -589,6 +592,12 @@ static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *v
             spv_push(&g->body, g->glsl_ext); spv_push(&g->body, GLSL_POW);
             spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
             return res;
+        case LAT_OP_DPDX:
+        case LAT_OP_DPDY:
+            spv_op(&g->body, (ins->op == LAT_OP_DPDX) ? SPV_OP_DPDX : SPV_OP_DPDY, 4);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
+            spv_push(&g->body, val_id[ins->arg0]);
+            return res;
         case LAT_OP_MIN:
             spv_op(&g->body, SPV_OP_EXT_INST, 7);
             spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
@@ -774,7 +783,7 @@ static bool gpu_check_graphics_stage(const LatModule *mod, const LatKernel *k, c
     return true;
 }
 
-bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us) {
+bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_bytes, double *out_us) {
     double t0 = gpu_now_us();
     const LatModule *mod = low->mod;
     const LatKernel *k = &mod->kernels[low->kernel_idx];
@@ -898,8 +907,10 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     uint32_t out_vec4_var = 0; /* gl_Position for vertex, Location 0 fragColor for fragment */
     uint32_t ubo_vars[LAT_MAX_PARAMS];
     uint32_t sampler_vars[LAT_MAX_PARAMS];
+    uint32_t ssbo_vars[LAT_MAX_PARAMS];
     memset(ubo_vars, 0, sizeof(ubo_vars));
     memset(sampler_vars, 0, sizeof(sampler_vars));
+    memset(ssbo_vars, 0, sizeof(ssbo_vars));
     uint32_t next_auto_binding = 0;
 
     if (is_compute) {
@@ -1005,11 +1016,11 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         }
     }
 
-    /* Emit Uniform Buffer Objects (UBO) and combined image samplers (sampler2D / sampler2DShadow) */
+    /* Emit UBOs, combined image samplers (sampler2D/sampler2DShadow), and read-only SSBOs */
     for (int p = 0; p < k->param_count; p++) {
         const LatParam *pm = &k->params[p];
         if (pm->kind != LAT_PARAM_UBO && pm->kind != LAT_PARAM_SAMPLER2D &&
-            pm->kind != LAT_PARAM_SAMPLER2D_SHADOW) {
+            pm->kind != LAT_PARAM_SAMPLER2D_SHADOW && pm->kind != LAT_PARAM_SSBO) {
             continue;
         }
         uint32_t dset = (uint32_t)pm->desc_set;
@@ -1046,6 +1057,26 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
             spv_decorate(&g.decos, v, SPV_DEC_DESCRIPTOR_SET, true, dset);
             spv_decorate(&g.decos, v, SPV_DEC_BINDING, true, bind);
             ubo_vars[p] = v;
+        } else if (pm->kind == LAT_PARAM_SSBO) {
+            if (!g.t_ptr_ssbo_f32) {
+                uint32_t t_rarr = spv_id(&g);
+                spv_op(&g.types, SPV_OP_TYPE_RUNTIME_ARR, 3); spv_push(&g.types, t_rarr); spv_push(&g.types, g.t_f32);
+                spv_decorate(&g.decos, t_rarr, SPV_DEC_ARRAY_STRIDE, true, 4);
+                uint32_t t_ssbo = spv_id(&g);
+                spv_op(&g.types, SPV_OP_TYPE_STRUCT, 3); spv_push(&g.types, t_ssbo); spv_push(&g.types, t_rarr);
+                spv_decorate(&g.decos, t_ssbo, SPV_DEC_BUFFER_BLOCK, false, 0);
+                spv_member_decorate(&g.decos, t_ssbo, 0, SPV_DEC_OFFSET, 0);
+                g.t_ptr_ssbo_f32 = spv_id(&g);
+                spv_op(&g.types, SPV_OP_TYPE_POINTER, 4);
+                spv_push(&g.types, g.t_ptr_ssbo_f32); spv_push(&g.types, SPV_SC_UNIFORM); spv_push(&g.types, t_ssbo);
+            }
+            uint32_t v = spv_id(&g);
+            spv_op(&g.types, SPV_OP_VARIABLE, 4);
+            spv_push(&g.types, g.t_ptr_ssbo_f32); spv_push(&g.types, v); spv_push(&g.types, SPV_SC_UNIFORM);
+            spv_decorate(&g.decos, v, SPV_DEC_DESCRIPTOR_SET, true, dset);
+            spv_decorate(&g.decos, v, SPV_DEC_BINDING, true, bind);
+            spv_decorate(&g.decos, v, SPV_DEC_NON_WRITABLE, false, 0);
+            ssbo_vars[p] = v;
         } else {
             bool is_shadow = (pm->kind == LAT_PARAM_SAMPLER2D_SHADOW);
             uint32_t t_ptr_s = spv_sampler2d_ptr_type(&g, is_shadow);
@@ -1173,14 +1204,31 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
             int pidx = ins->arg0, fidx = ins->arg1;
             LatScalarType ft = mod->tables[k->params[pidx].table_idx].fields[fidx].type;
             val_id[i] = spv_emit_block_member_load(&g, ubo_vars[pidx], (uint32_t)fidx, ft, false);
-        } else if (ins->op == LAT_OP_SAMPLE2D_CH) {
+        } else if (ins->op == LAT_OP_LOAD_SSBO) {
+            uint32_t idx_f = val_id[ins->arg0];
+            int pidx = ins->arg1;
+            uint32_t uidx = spv_id(&g);
+            spv_op(&g.body, SPV_OP_CONVERT_F_TO_U, 4);
+            spv_push(&g.body, g.t_u32); spv_push(&g.body, uidx); spv_push(&g.body, idx_f);
+            uint32_t ptr_t = spv_ptr_type(&g, &g.t_ptr_unif_f32, SPV_SC_UNIFORM, g.t_f32);
+            uint32_t ptr = spv_id(&g);
+            spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6);
+            spv_push(&g.body, ptr_t); spv_push(&g.body, ptr);
+            spv_push(&g.body, ssbo_vars[pidx]); spv_push(&g.body, g.c_u32_0); spv_push(&g.body, uidx);
+            uint32_t v = spv_id(&g);
+            spv_op(&g.body, SPV_OP_LOAD, 4);
+            spv_push(&g.body, g.t_f32); spv_push(&g.body, v); spv_push(&g.body, ptr);
+            val_id[i] = v;
+        } else if (ins->op == LAT_OP_SAMPLE2D_CH || ins->op == LAT_OP_SAMPLE2D_LOD_CH) {
+            bool has_lod = (ins->op == LAT_OP_SAMPLE2D_LOD_CH);
             int pidx = ins->off_x;
             uint32_t u_id = val_id[ins->arg0];
             uint32_t v_id = val_id[ins->arg1];
-            uint32_t ch = (uint32_t)ins->arg2;
+            uint32_t lod_id = has_lod ? val_id[ins->arg2] : 0;
+            uint32_t ch = has_lod ? (uint32_t)ins->off_y : (uint32_t)ins->arg2;
             uint32_t rgba = 0;
             for (int c = 0; c < g.sc_count; c++) {
-                if (g.sc_param[c] == pidx && g.sc_u[c] == u_id && g.sc_v[c] == v_id) {
+                if (g.sc_param[c] == pidx && g.sc_u[c] == u_id && g.sc_v[c] == v_id && g.sc_lod[c] == lod_id) {
                     rgba = g.sc_vec4[c];
                     break;
                 }
@@ -1194,18 +1242,19 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                 spv_op(&g.body, SPV_OP_LOAD, 4);
                 spv_push(&g.body, g.t_sampled_img_2d); spv_push(&g.body, si); spv_push(&g.body, sampler_vars[pidx]);
                 rgba = spv_id(&g);
-                if (!is_compute && !is_vertex) {
+                if (!has_lod && !is_compute && !is_vertex) {
                     spv_op(&g.body, SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, 5);
                     spv_push(&g.body, g.t_vec4); spv_push(&g.body, rgba); spv_push(&g.body, si); spv_push(&g.body, uv);
                 } else {
                     spv_op(&g.body, SPV_OP_IMAGE_SAMPLE_EXPLICIT_LOD, 7);
                     spv_push(&g.body, g.t_vec4); spv_push(&g.body, rgba); spv_push(&g.body, si); spv_push(&g.body, uv);
-                    spv_push(&g.body, 2 /* ImageOperands::Lod */); spv_push(&g.body, g.c_f32_0);
+                    spv_push(&g.body, 2 /* ImageOperands::Lod */); spv_push(&g.body, has_lod ? lod_id : g.c_f32_0);
                 }
                 if (g.sc_count < 256) {
                     g.sc_param[g.sc_count] = pidx;
                     g.sc_u[g.sc_count] = u_id;
                     g.sc_v[g.sc_count] = v_id;
+                    g.sc_lod[g.sc_count] = lod_id;
                     g.sc_vec4[g.sc_count] = rgba;
                     g.sc_count++;
                 }
@@ -1323,14 +1372,29 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
     for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
 
-    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || iface_vars.oom || out.oom) &&
-              lat_write_output_file(out_path, out.words, out.len * sizeof(uint32_t));
+    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || iface_vars.oom || out.oom);
 
     if (ok && out_bytes) *out_bytes = out.len * sizeof(uint32_t);
     if (ok && out_us) *out_us = gpu_now_us() - t0;
 
     free(iface_vars.words);
-    free(out.words); free(g.decos.words); free(g.types.words); free(g.body.words);
+    free(g.decos.words); free(g.types.words); free(g.body.words);
+    if (ok && out_buf) {
+        *out_buf = (uint8_t *)out.words;
+    } else {
+        free(out.words);
+        if (out_buf) *out_buf = NULL;
+    }
+    return ok;
+}
+
+bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (!lat_emit_spirv_mem(low, &buf, &len, out_us)) return false;
+    bool ok = lat_write_output_file(out_path, buf, len);
+    free(buf);
+    if (ok && out_bytes) *out_bytes = len;
     return ok;
 }
 
@@ -1888,8 +1952,8 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         ")\n.maxntid 256, 1, 1\n{\n"
         "    .shared .align 16 .b8 smem_A[24576];\n" /* 3 stages * 8192 B */
         "    .shared .align 16 .b8 smem_B[24576];\n" /* 3 stages * 8192 B */
-        "    .reg .pred %%p<14>;\n"
-        "    .reg .b32  %%r<49>;\n"
+        "    .reg .pred %%p<15>;\n"
+        "    .reg .b32  %%r<53>;\n"
         "    .reg .b32  %%f8t<24>;\n"
         "    .reg .b16  %%h<4>;\n"
         "    .reg .b32  %%a<8>;\n"
@@ -2054,6 +2118,12 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         if (trans_b) fprintf(f, "    and.b32 %%r36, %%r1, 7; setp.eq.u32 %%p1, %%r36, 0; and.pred %%p0, %%p0, %%p1;\n");
         fprintf(f, "    @!%%p0 bra L_%s_GEN;\n", pfx);
 
+        /* Split-K support (gridDim.z > 1 on aligned FP8 ex0 accum_c): partition K into [k_start=%r51, k_end=%r52) */
+        fprintf(f,
+            "    mov.u32 %%r49, %%ctaid.z; mov.u32 %%r50, %%nctaid.z; setp.gt.u32 %%p13, %%r50, 1;\n"
+            "    mov.u32 %%r51, 0; mov.u32 %%r52, %%r2;\n"
+            "    @%%p13 div.u32 %%r36, %%r2, %%r50; @%%p13 mul.lo.u32 %%r51, %%r49, %%r36; @%%p13 add.u32 %%r52, %%r51, %%r36;\n"
+        );
         /* Hoist global pointers gA0 (%rd14), gA1 (%rd15), gB0 (%rd16), gB1 (%rd17) and K-strides (%rd20, %rd21) */
         if (!trans_a) {
             fprintf(f,
@@ -2092,13 +2162,20 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             );
         }
 
+        if (is_fp8 && !trans_a && !trans_b) {
+            fprintf(f,
+                "    @%%p13 cvt.u64.u32 %%rd7, %%r51;\n"
+                "    @%%p13 add.u64 %%rd14, %%rd14, %%rd7; @%%p13 add.u64 %%rd15, %%rd15, %%rd7;\n"
+                "    @%%p13 add.u64 %%rd16, %%rd16, %%rd7; @%%p13 add.u64 %%rd17, %%rd17, %%rd7;\n"
+            );
+        }
         fprintf(f,
             "    cp.async.cg.shared.global [%%rd18],        [%%rd14], 16;\n"
             "    cp.async.cg.shared.global [%%rd18 + 4096], [%%rd15], 16;\n"
             "    cp.async.cg.shared.global [%%rd19],        [%%rd16], 16;\n"
             "    cp.async.cg.shared.global [%%rd19 + 4096], [%%rd17], 16;\n"
             "    cp.async.commit_group;\n"
-            "    setp.lt.u32 %%p6, %d, %%r2;\n"
+            "    add.u32 %%r36, %%r51, %d; setp.lt.u32 %%p6, %%r36, %%r52;\n"
             "    @!%%p6 bra L_%s_FPRO_DONE;\n"
             "    add.u64 %%rd14, %%rd14, %%rd20; add.u64 %%rd15, %%rd15, %%rd20;\n"
             "    add.u64 %%rd16, %%rd16, %%rd21; add.u64 %%rd17, %%rd17, %%rd21;\n"
@@ -2108,9 +2185,9 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    cp.async.cg.shared.global [%%rd19 + 12288], [%%rd17], 16;\n"
             "    cp.async.commit_group;\n"
             "L_%s_FPRO_DONE:\n"
-            "    mov.u32 %%r15, 0; mov.u32 %%r34, 0; mov.u32 %%r48, 2;\n"
+            "    mov.u32 %%r15, %%r51; mov.u32 %%r34, 0; mov.u32 %%r48, 2;\n"
             "L_%s_FLOOP:\n"
-            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r2;\n"
+            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r52;\n"
             "    @!%%p6 bra L_%s_FWAIT_TAIL;\n"
             "    add.u64 %%rd14, %%rd14, %%rd20; add.u64 %%rd15, %%rd15, %%rd20;\n"
             "    add.u64 %%rd16, %%rd16, %%rd21; add.u64 %%rd17, %%rd17, %%rd21;\n"
@@ -2125,7 +2202,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    cp.async.wait_group 2;\n"
             "    bra L_%s_FCOMP;\n"
             "L_%s_FWAIT_TAIL:\n"
-            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r2;\n"
+            "    add.u32 %%r16, %%r15, %d; setp.lt.u32 %%p6, %%r16, %%r52;\n"
             "    @!%%p6 bra L_%s_FWAIT0;\n"
             "    cp.async.wait_group 1;\n"
             "    bra L_%s_FCOMP;\n"
@@ -2142,7 +2219,7 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    bar.sync 0;\n"
             "    add.u32 %%r34, %%r34, 1; setp.eq.u32 %%p7, %%r34, 3; selp.u32 %%r34, 0, %%r34, %%p7;\n"
             "    add.u32 %%r15, %%r15, %d;\n"
-            "    setp.lt.u32 %%p0, %%r15, %%r2;\n"
+            "    setp.lt.u32 %%p0, %%r15, %%r52;\n"
             "    @%%p0 bra L_%s_FLOOP;\n"
             "    bra L_%s_EPI;\n"
             "L_%s_GEN:\n",
@@ -2472,6 +2549,101 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
         fprintf(f, "    @%%p10 bra L_%s_EPI_BF16;\n", pfx);
     }
 
+    /* Fast-path Split-K & Aligned Vectorized st.global.v2.f32 Epilogue for FP8 ex0! */
+    if (is_fp8 && is_ex && !trans_a && !trans_b) {
+        fprintf(f,
+            "    mov.u32 %%r50, %%nctaid.z; setp.gt.u32 %%p13, %%r50, 1;\n"
+            "    @%%p13 bra L_%s_EPI_SK;\n"
+            "    add.u32 %%r36, %%r4, 128; setp.le.u32 %%p0, %%r36, %%r0;\n"
+            "    add.u32 %%r36, %%r5, 128; setp.le.u32 %%p1, %%r36, %%r1; and.pred %%p0, %%p0, %%p1;\n"
+            "    @!%%p0 bra L_%s_EPI_GEN;\n",
+            pfx, pfx
+        );
+        /* Vectorized aligned FP32 epilogue: ZERO bounds checks, sA loaded ONCE per tm, v2.f32 loads/stores! */
+        fprintf(f, "    and.pred %%p5, %%p11, %%p12; @%%p5 bra L_%s_EPI_ACC;\n    @%%p11 bra L_%s_EPI_GEN;\n", pfx, pfx);
+        for (int tm = 0; tm < 2; tm++) {
+            fprintf(f,
+                "    add.u32 %%r16, %%r4, %%r8; add.u32 %%r16, %%r16, %d; add.u32 %%r16, %%r16, %%r10;\n"
+                "    add.u32 %%r17, %%r16, 8;\n"
+                "    @!%%p12 mul.wide.u32 %%rd5, %%r16, 4; @!%%p12 add.u64 %%rd5, %%rd_sa, %%rd5; @!%%p12 ld.global.nc.f32 %%fs0, [%%rd5];\n"
+                "    @!%%p12 mul.wide.u32 %%rd5, %%r17, 4; @!%%p12 add.u64 %%rd5, %%rd_sa, %%rd5; @!%%p12 ld.global.nc.f32 %%fs1, [%%rd5];\n"
+                "    mul.wide.u32 %%rd8, %%r16, %%r1; shl.b64 %%rd8, %%rd8, 2; add.u64 %%rd8, %%rd0, %%rd8;\n"
+                "    mul.wide.u32 %%rd9, %%r17, %%r1; shl.b64 %%rd9, %%rd9, 2; add.u64 %%rd9, %%rd0, %%rd9;\n",
+                tm * 16
+            );
+            for (int tn = 0; tn < 8; tn++) {
+                int d = (tm * 8 + tn) * 4;
+                fprintf(f,
+                    "    add.u32 %%r18, %%r5, %%r9; add.u32 %%r18, %%r18, %d; add.u32 %%r18, %%r18, %%r12;\n"
+                    "    cvt.u64.u32 %%rd6, %%r18; shl.b64 %%rd6, %%rd6, 2;\n"
+                    "    @%%p12 bra L_%s_FV_SC_%d;\n"
+                    "    add.u64 %%rd5, %%rd_sb, %%rd6; ld.global.nc.v2.f32 {%%fs2, %%fs3}, [%%rd5];\n"
+                    "    mul.f32 %%fs5, %%fs0, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+                    "    mul.f32 %%fs5, %%fs0, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+                    "    mul.f32 %%fs5, %%fs1, %%fs2; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+                    "    mul.f32 %%fs5, %%fs1, %%fs3; mul.f32 %%d%d, %%d%d, %%fs5;\n"
+                    "    bra L_%s_FV_ST_%d;\n"
+                    "L_%s_FV_SC_%d:\n"
+                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+                    "L_%s_FV_ST_%d:\n"
+                    "    add.u64 %%rd5, %%rd8, %%rd6; st.global.v2.f32 [%%rd5], {%%d%d, %%d%d};\n"
+                    "    add.u64 %%rd5, %%rd9, %%rd6; st.global.v2.f32 [%%rd5], {%%d%d, %%d%d};\n",
+                    tn * 8, pfx, tm*8+tn, d, d, d+1, d+1, d+2, d+2, d+3, d+3,
+                    pfx, tm*8+tn, pfx, tm*8+tn, d, d, d+1, d+1, d+2, d+2, d+3, d+3,
+                    pfx, tm*8+tn, d, d+1, d+2, d+3
+                );
+            }
+        }
+        fprintf(f, "    ret;\nL_%s_EPI_ACC:\n", pfx);
+        for (int tm = 0; tm < 2; tm++) {
+            fprintf(f,
+                "    add.u32 %%r16, %%r4, %%r8; add.u32 %%r16, %%r16, %d; add.u32 %%r16, %%r16, %%r10;\n"
+                "    add.u32 %%r17, %%r16, 8;\n"
+                "    mul.wide.u32 %%rd8, %%r16, %%r1; shl.b64 %%rd8, %%rd8, 2; add.u64 %%rd8, %%rd0, %%rd8;\n"
+                "    mul.wide.u32 %%rd9, %%r17, %%r1; shl.b64 %%rd9, %%rd9, 2; add.u64 %%rd9, %%rd0, %%rd9;\n",
+                tm * 16
+            );
+            for (int tn = 0; tn < 8; tn++) {
+                int d = (tm * 8 + tn) * 4;
+                fprintf(f,
+                    "    add.u32 %%r18, %%r5, %%r9; add.u32 %%r18, %%r18, %d; add.u32 %%r18, %%r18, %%r12;\n"
+                    "    cvt.u64.u32 %%rd6, %%r18; shl.b64 %%rd6, %%rd6, 2;\n"
+                    "    add.u64 %%rd5, %%rd8, %%rd6; ld.global.v2.f32 {%%ft0, %%ft1}, [%%rd5];\n"
+                    "    fma.rn.f32 %%d%d, %%d%d, %%fs4, %%ft0; fma.rn.f32 %%d%d, %%d%d, %%fs4, %%ft1;\n"
+                    "    st.global.v2.f32 [%%rd5], {%%d%d, %%d%d};\n"
+                    "    add.u64 %%rd5, %%rd9, %%rd6; ld.global.v2.f32 {%%ft0, %%ft1}, [%%rd5];\n"
+                    "    fma.rn.f32 %%d%d, %%d%d, %%fs4, %%ft0; fma.rn.f32 %%d%d, %%d%d, %%fs4, %%ft1;\n"
+                    "    st.global.v2.f32 [%%rd5], {%%d%d, %%d%d};\n",
+                    tn * 8, d, d, d+1, d+1, d, d+1, d+2, d+2, d+3, d+3, d+2, d+3
+                );
+            }
+        }
+        fprintf(f, "    ret;\nL_%s_EPI_SK:\n", pfx);
+        for (int tm = 0; tm < 2; tm++) {
+            fprintf(f,
+                "    add.u32 %%r16, %%r4, %%r8; add.u32 %%r16, %%r16, %d; add.u32 %%r16, %%r16, %%r10;\n"
+                "    add.u32 %%r17, %%r16, 8;\n"
+                "    mul.wide.u32 %%rd8, %%r16, %%r1; shl.b64 %%rd8, %%rd8, 2; add.u64 %%rd8, %%rd0, %%rd8;\n"
+                "    mul.wide.u32 %%rd9, %%r17, %%r1; shl.b64 %%rd9, %%rd9, 2; add.u64 %%rd9, %%rd0, %%rd9;\n",
+                tm * 16
+            );
+            for (int tn = 0; tn < 8; tn++) {
+                int d = (tm * 8 + tn) * 4;
+                fprintf(f,
+                    "    add.u32 %%r18, %%r5, %%r9; add.u32 %%r18, %%r18, %d; add.u32 %%r18, %%r18, %%r12;\n"
+                    "    cvt.u64.u32 %%rd6, %%r18; shl.b64 %%rd6, %%rd6, 2;\n"
+                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+                    "    mul.f32 %%d%d, %%d%d, %%fs4; mul.f32 %%d%d, %%d%d, %%fs4;\n"
+                    "    add.u64 %%rd5, %%rd8, %%rd6; red.global.add.f32 [%%rd5], %%d%d; red.global.add.f32 [%%rd5 + 4], %%d%d;\n"
+                    "    add.u64 %%rd5, %%rd9, %%rd6; red.global.add.f32 [%%rd5], %%d%d; red.global.add.f32 [%%rd5 + 4], %%d%d;\n",
+                    tn * 8, d, d, d+1, d+1, d+2, d+2, d+3, d+3, d, d+1, d+2, d+3
+                );
+            }
+        }
+        fprintf(f, "    ret;\nL_%s_EPI_GEN:\n", pfx);
+    }
+
     /* FP32 Epilogue: store 2x8 tiles (64 f32 accumulators) with bounds checks + optional FP8 fused scaling */
     for (int tm = 0; tm < 2; tm++) {
         for (int tn = 0; tn < 8; tn++) {
@@ -2590,6 +2762,7 @@ bool lat_emit_ptx_gemm_bf16(char **out_buf, size_t *out_len) {
     return true;
 }
 
+
 bool lat_emit_ptx_gemm_fp8(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
@@ -2610,6 +2783,7 @@ bool lat_emit_ptx_gemm_fp8(char **out_buf, size_t *out_len) {
     fclose(f);
     return true;
 }
+
 
 bool lat_emit_ptx_rmsnorm(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
@@ -2713,6 +2887,7 @@ bool lat_emit_ptx_rmsnorm(char **out_buf, size_t *out_len) {
     fclose(f);
     return true;
 }
+
 bool lat_emit_ptx_softmax(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
@@ -2848,6 +3023,7 @@ bool lat_emit_ptx_softmax(char **out_buf, size_t *out_len) {
     fclose(f);
     return true;
 }
+
 
 bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
@@ -3643,6 +3819,7 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
     return true;
 }
 
+
 bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
@@ -4151,6 +4328,545 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
     return true;
 }
 
+/* Native Blackwell sm_120a NVFP4 (e2m1 + 1x16 ue4m3 block scales + SplitMix32 SR) module:
+ *   1. lat_gemm_nvfp4            (128x128x128 3-stage cp.async m16n8k64.kind::mxf4nvf4 + Split-K)
+ *   2. lat_quant_nvfp4           (rowwise FP32 -> e2m1x2 + 1x16 ue4m3, RTN or unbiased SR)
+ *   3. lat_transpose_quant_nvfp4 (32x33 SMEM transpose + 1x16 NVFP4 quant, RTN or unbiased SR)
+ *   4. lat_rmsnorm_nvfp4         (fused RMSNorm -> FP32 + e2m1x2 + 1x16 ue4m3, 0 absmax pass)
+ *   5. lat_relu2_nvfp4           (fused ReLU^2 -> FP32 + e2m1x2 + 1x16 ue4m3, 0 absmax pass) */
+static void emit_nvfp4_sr_elem(FILE *f, const char *freg, const char *ureg) {
+    fprintf(f,
+        "    {\n"
+        "        .reg .f32 ax, q0, q1, q2, q;\n"
+        "        .reg .b32 sgn, qb;\n"
+        "        .reg .pred p_lt2, p_lt4, p_lt6, p_hi6;\n"
+        "        mov.b32 sgn, %s; and.b32 sgn, sgn, 0x80000000;\n"
+        "        abs.f32 ax, %s;\n"
+        "        setp.lt.f32 p_lt2, ax, 0f40000000;\n"
+        "        setp.lt.f32 p_lt4, ax, 0f40800000;\n"
+        "        setp.lt.f32 p_lt6, ax, 0f40C00000;\n"
+        "        fma.rn.f32 q0, ax, 0f40000000, %s; cvt.rmi.f32.f32 q0, q0; mul.f32 q0, q0, 0f3F000000;\n"
+        "        add.f32 q1, ax, %s; cvt.rmi.f32.f32 q1, q1;\n"
+        "        fma.rn.f32 q2, %s, 0f40000000, ax; setp.ge.f32 p_hi6, q2, 0f40C00000; selp.f32 q2, 0f40C00000, 0f40800000, p_hi6;\n"
+        "        selp.f32 q, q2, 0f40C00000, p_lt6;\n"
+        "        selp.f32 q, q1, q, p_lt4;\n"
+        "        selp.f32 q, q0, q, p_lt2;\n"
+        "        mov.b32 qb, q; or.b32 qb, qb, sgn; mov.b32 %s, qb;\n"
+        "    }\n",
+        freg, freg, ureg, ureg, ureg, freg);
+}
+
+static void emit_nvfp4_prefetch(FILE *f, const char *label_skip) {
+    fprintf(f,
+        "    setp.ge.u32 %%p2, %%r50, %%r49; @%%p2 bra %s;\n"
+        "    add.u32 %%r53, %%r31, %%r51;\n"
+        "    add.u32 %%r54, %%r53, %%r22; cp.async.cg.shared.global [%%r54], [%%rd5], 16;\n"
+        "    add.u32 %%r54, %%r53, %%r23; cp.async.cg.shared.global [%%r54], [%%rd6], 16;\n"
+        "    add.u32 %%r54, %%r53, %%r22; add.u32 %%r54, %%r54, 8192; cp.async.cg.shared.global [%%r54], [%%rd8], 16;\n"
+        "    add.u32 %%r54, %%r53, %%r23; add.u32 %%r54, %%r54, 8192; cp.async.cg.shared.global [%%r54], [%%rd9], 16;\n"
+        "    add.u32 %%r54, %%r53, %%r30; cp.async.ca.shared.global [%%r54], [%%rd10], 8;\n"
+        "    add.u64 %%rd5,  %%rd5,  64; add.u64 %%rd6,  %%rd6,  64;\n"
+        "    add.u64 %%rd8,  %%rd8,  64; add.u64 %%rd9,  %%rd9,  64;\n"
+        "    add.u64 %%rd10, %%rd10, 8;\n"
+        "    add.u32 %%r50, %%r50, 1;\n"
+        "    add.u32 %%r51, %%r51, 18432; setp.eq.u32 %%p3, %%r51, 55296; selp.u32 %%r51, 0, %%r51, %%p3;\n"
+        "%s:\n"
+        "    cp.async.commit_group;\n",
+        label_skip, label_skip);
+}
+
+bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    FILE *f = open_memstream(out_buf, out_len);
+    if (!f) return false;
+
+    fputs(
+        ".version 8.7\n"
+        ".target sm_120a\n"
+        ".address_size 64\n"
+        ".extern .shared .align 128 .b8 nv4_smem[];\n\n"
+        ".visible .entry lat_gemm_nvfp4(\n"
+        "    .param .u64 p_C, .param .u64 p_Aq, .param .u64 p_Bq,\n"
+        "    .param .u64 p_SA, .param .u64 p_SB,\n"
+        "    .param .u64 p_stA, .param .u64 p_stB,\n"
+        "    .param .u32 p_M, .param .u32 p_N, .param .u32 p_K, .param .u32 p_flags\n"
+        ") {\n"
+        "    .reg .pred %p<12>;\n"
+        "    .reg .b32  %r<64>;\n"
+        "    .reg .b32  %ra<8>;\n"
+        "    .reg .b32  %rb<16>;\n"
+        "    .reg .b32  %rsa<2>;\n"
+        "    .reg .b32  %rsb<2>;\n"
+        "    .reg .b64  %rd<24>;\n"
+        "    .reg .f32  %c<64>;\n"
+        "    .reg .f32  %f<8>;\n",
+        f);
+    for (int i = 0; i < 64; i++) fprintf(f, "    mov.f32 %%c%d, 0f00000000;\n", i);
+    fputs(
+        "    ld.param.u64 %rd0, [p_C];\n"
+        "    ld.param.u64 %rd1, [p_Aq];\n"
+        "    ld.param.u64 %rd2, [p_Bq];\n"
+        "    ld.param.u64 %rd3, [p_SA];\n"
+        "    ld.param.u64 %rd4, [p_SB];\n"
+        "    ld.param.u64 %rd20, [p_stA];\n"
+        "    ld.param.u64 %rd21, [p_stB];\n"
+        "    ld.param.u32 %r0,  [p_M];\n"
+        "    ld.param.u32 %r1,  [p_N];\n"
+        "    ld.param.u32 %r2,  [p_K];\n"
+        "    ld.param.u32 %r62, [p_flags];\n"
+        "    ld.global.nc.f32 %f1, [%rd20];\n"
+        "    ld.global.nc.f32 %f2, [%rd21];\n"
+        "    mul.f32 %f0, %f1, %f2;\n"
+        "    mul.f32 %f0, %f0, 0f3CE38E39;\n" /* * (1/36.0f) since stA,stB = absmax/448 = 6*S_tensor */
+        "    mov.u32 %r3, %tid.x;\n"
+        "    shr.u32 %r4, %r3, 5;\n"
+        "    and.b32 %r5, %r3, 31;\n"
+        "    shr.u32 %r6, %r4, 1;\n"
+        "    and.b32 %r7, %r4, 1;\n"
+        "    mov.u32 %r8, %ctaid.x; shl.b32 %r8, %r8, 7;\n"
+        "    mov.u32 %r9, %ctaid.y; shl.b32 %r9, %r9, 7;\n"
+        "    shr.u32 %r10, %r2, 7;\n"
+        "    mov.u32 %r11, %nctaid.z;\n"
+        "    mov.u32 %r12, %ctaid.z;\n"
+        "    setp.gt.u32 %p10, %r11, 1;\n"
+        "    and.b32 %r63, %r62, 1;\n"
+        "    setp.ne.u32 %p9, %r63, 0;\n"
+        "    or.pred %p11, %p10, %p9;\n" /* p11 = accum_c || is_split_k */
+        "    div.u32 %r13, %r10, %r11;\n"
+        "    mul.lo.u32 %r14, %r12, %r13;\n"
+        "    add.u32 %r15, %r14, %r13;\n"
+        "    sub.u32 %r16, %r11, 1;\n"
+        "    setp.eq.u32 %p0, %r12, %r16;\n"
+        "    selp.u32 %r15, %r10, %r15, %p0;\n"
+        "    setp.ge.u32 %p0, %r14, %r15; @%p0 bra L_NV4_EXIT;\n"
+        "    shr.u32 %r17, %r2, 1;\n"
+        "    shr.u32 %r18, %r2, 4;\n"
+        "    shr.u32 %r19, %r3, 2;\n"
+        "    and.b32 %r20, %r3, 3;\n"
+        "    and.b32 %r21, %r19, 3; xor.b32 %r21, %r20, %r21;\n"
+        "    shl.b32 %r22, %r19, 6; shl.b32 %r23, %r21, 4; add.u32 %r22, %r22, %r23;\n"
+        "    add.u32 %r23, %r22, 4096;\n"
+        "    add.u32 %r24, %r9, %r19; mul.wide.u32 %rd5, %r24, %r17;\n"
+        "    shl.b32 %r25, %r14, 6; shl.b32 %r26, %r20, 4; add.u32 %r25, %r25, %r26;\n"
+        "    cvt.u64.u32 %rd6, %r25; add.u64 %rd5, %rd1, %rd5; add.u64 %rd5, %rd5, %rd6;\n"
+        "    mul.wide.u32 %rd7, 64, %r17; add.u64 %rd6, %rd5, %rd7;\n"
+        "    add.u32 %r24, %r8, %r19; mul.wide.u32 %rd8, %r24, %r17;\n"
+        "    cvt.u64.u32 %rd9, %r25; add.u64 %rd8, %rd2, %rd8; add.u64 %rd8, %rd8, %rd9;\n"
+        "    add.u64 %rd9, %rd8, %rd7;\n"
+        "    setp.lt.u32 %p1, %r3, 128;\n"
+        "    and.b32 %r27, %r3, 127;\n"
+        "    selp.u32 %r28, %r9, %r8, %p1; add.u32 %r28, %r28, %r27;\n"
+        "    mul.wide.u32 %rd10, %r28, %r18;\n"
+        "    shl.b32 %r29, %r14, 3; cvt.u64.u32 %rd11, %r29;\n"
+        "    selp.u64 %rd12, %rd3, %rd4, %p1;\n"
+        "    add.u64 %rd10, %rd12, %rd10; add.u64 %rd10, %rd10, %rd11;\n"
+        "    shl.b32 %r30, %r3, 3; add.u32 %r30, %r30, 16384;\n"
+        "    mov.u64 %rd13, nv4_smem; cvt.u32.u64 %r31, %rd13;\n"
+        "    and.b32 %r32, %r5, 15; shr.u32 %r33, %r5, 4;\n"
+        "    shl.b32 %r34, %r6, 5; add.u32 %r35, %r34, %r32;\n"
+        "    and.b32 %r36, %r35, 3; xor.b32 %r36, %r33, %r36;\n"
+        "    shl.b32 %r37, %r35, 6; shl.b32 %r36, %r36, 4; add.u32 %r37, %r37, %r36;\n"
+        "    xor.b32 %r38, %r37, 32;\n"
+        "    and.b32 %r39, %r5, 7; shr.u32 %r40, %r5, 4; shl.b32 %r40, %r40, 3; add.u32 %r39, %r39, %r40;\n"
+        "    shr.u32 %r40, %r5, 3; and.b32 %r40, %r40, 1;\n"
+        "    shl.b32 %r41, %r7, 6; add.u32 %r41, %r41, %r39;\n"
+        "    and.b32 %r42, %r41, 3; xor.b32 %r42, %r40, %r42;\n"
+        "    shl.b32 %r43, %r41, 6; shl.b32 %r42, %r42, 4; add.u32 %r43, %r43, %r42; add.u32 %r43, %r43, 8192;\n"
+        "    xor.b32 %r44, %r43, 32;\n"
+        "    shr.u32 %r45, %r5, 2;\n"
+        "    and.b32 %r46, %r5, 1; shl.b32 %r46, %r46, 3; add.u32 %r46, %r45, %r46;\n"
+        "    add.u32 %r46, %r34, %r46; shl.b32 %r46, %r46, 3; add.u32 %r46, %r46, 16384;\n"
+        "    and.b32 %r47, %r5, 3; shl.b32 %r47, %r47, 3; add.u32 %r47, %r47, %r45;\n"
+        "    shl.b32 %r48, %r7, 6; add.u32 %r47, %r48, %r47; shl.b32 %r47, %r47, 3; add.u32 %r47, %r47, 17408;\n"
+        "    sub.u32 %r49, %r15, %r14;\n"
+        "    mov.u32 %r50, 0; mov.u32 %r51, 0; mov.u32 %r52, 0;\n",
+        f);
+    emit_nvfp4_prefetch(f, "L_NV4_PRE0");
+    emit_nvfp4_prefetch(f, "L_NV4_PRE1");
+    fputs("    mov.u32 %r55, 0;\nL_NV4_KLOOP:\n    setp.ge.u32 %p2, %r55, %r49; @%p2 bra L_NV4_KEND;\n", f);
+    emit_nvfp4_prefetch(f, "L_NV4_PREM");
+    fputs("    cp.async.wait_group 2;\n    bar.sync 0;\n    add.u32 %r56, %r31, %r52;\n", f);
+    for (int kh = 0; kh < 2; kh++) {
+        const char *a_off = kh == 0 ? "%r37" : "%r38";
+        const char *b_off = kh == 0 ? "%r43" : "%r44";
+        int s_off = kh == 0 ? 0 : 4;
+        fprintf(f,
+            "    add.u32 %%r57, %%r56, %s;\n"
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%ra0, %%ra1, %%ra2, %%ra3}, [%%r57];\n"
+            "    add.u32 %%r57, %%r57, 1024;\n"
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%ra4, %%ra5, %%ra6, %%ra7}, [%%r57];\n"
+            "    add.u32 %%r57, %%r56, %s;\n"
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%rb0, %%rb1, %%rb2, %%rb3}, [%%r57];\n"
+            "    add.u32 %%r57, %%r57, 1024;\n"
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%rb4, %%rb5, %%rb6, %%rb7}, [%%r57];\n"
+            "    add.u32 %%r57, %%r57, 1024;\n"
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%rb8, %%rb9, %%rb10, %%rb11}, [%%r57];\n"
+            "    add.u32 %%r57, %%r57, 1024;\n"
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%rb12, %%rb13, %%rb14, %%rb15}, [%%r57];\n"
+            "    add.u32 %%r57, %%r56, %%r46; ld.shared.b32 %%rsa0, [%%r57+%d]; ld.shared.b32 %%rsa1, [%%r57+%d];\n"
+            "    add.u32 %%r57, %%r56, %%r47; ld.shared.b32 %%rsb0, [%%r57+%d]; ld.shared.b32 %%rsb1, [%%r57+%d];\n",
+            a_off, b_off, s_off, 128 + s_off, s_off, 256 + s_off);
+        for (int tm = 0; tm < 2; tm++) {
+            for (int tn = 0; tn < 8; tn++) {
+                int ci = (tm * 8 + tn) * 4;
+                fprintf(f,
+                    "    mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3"
+                    " {%%c%d, %%c%d, %%c%d, %%c%d}, {%%ra%d, %%ra%d, %%ra%d, %%ra%d}, {%%rb%d, %%rb%d},"
+                    " {%%c%d, %%c%d, %%c%d, %%c%d}, %%rsa%d, {0, 0}, %%rsb%d, {0, %d};\n",
+                    ci, ci+1, ci+2, ci+3, tm*4, tm*4+1, tm*4+2, tm*4+3, tn*2, tn*2+1,
+                    ci, ci+1, ci+2, ci+3, tm, tn >> 2, tn & 3);
+            }
+        }
+    }
+    fputs(
+        "    bar.sync 0;\n"
+        "    add.u32 %r52, %r52, 18432; setp.eq.u32 %p3, %r52, 55296; selp.u32 %r52, 0, %r52, %p3;\n"
+        "    add.u32 %r55, %r55, 1; bra L_NV4_KLOOP;\n"
+        "L_NV4_KEND:\n"
+        "    cp.async.wait_group 0;\n"
+        "    add.u32 %r58, %r9, %r34; add.u32 %r58, %r58, %r45;\n"
+        "    shl.b32 %r59, %r7, 6; add.u32 %r59, %r8, %r59;\n"
+        "    and.b32 %r60, %r5, 3; shl.b32 %r60, %r60, 1; add.u32 %r59, %r59, %r60;\n"
+        "    mul.wide.u32 %rd14, %r58, %r1; cvt.u64.u32 %rd15, %r59; add.u64 %rd14, %rd14, %rd15;\n"
+        "    shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd0, %rd14;\n"
+        "    mul.wide.u32 %rd16, %r1, 32; shl.b64 %rd17, %rd16, 1;\n",
+        f);
+    for (int i = 0; i < 64; i++) fprintf(f, "    mul.f32 %%c%d, %%c%d, %%f0;\n", i, i);
+    fputs("    @%p11 bra L_NV4_EPI_ACC;\n", f);
+    for (int tm = 0; tm < 2; tm++) {
+        if (tm == 1) fputs("    add.u64 %rd14, %rd14, %rd17;\n", f);
+        fputs("    add.u64 %rd18, %rd14, %rd16;\n", f);
+        for (int tn = 0; tn < 8; tn++) {
+            int ci = (tm * 8 + tn) * 4, off = tn * 32;
+            fprintf(f, "    st.global.v2.f32 [%%rd14+%d], {%%c%d, %%c%d};\n", off, ci, ci+1);
+            fprintf(f, "    st.global.v2.f32 [%%rd18+%d], {%%c%d, %%c%d};\n", off, ci+2, ci+3);
+        }
+    }
+    fputs("    bra L_NV4_EXIT;\nL_NV4_EPI_ACC:\n", f);
+    for (int tm = 0; tm < 2; tm++) {
+        if (tm == 1) fputs("    add.u64 %rd14, %rd14, %rd17;\n", f);
+        fputs("    add.u64 %rd18, %rd14, %rd16;\n", f);
+        for (int tn = 0; tn < 8; tn++) {
+            int ci = (tm * 8 + tn) * 4, off = tn * 32;
+            fprintf(f, "    red.global.add.f32 [%%rd14+%d], %%c%d;\n", off, ci);
+            fprintf(f, "    red.global.add.f32 [%%rd14+%d], %%c%d;\n", off+4, ci+1);
+            fprintf(f, "    red.global.add.f32 [%%rd18+%d], %%c%d;\n", off, ci+2);
+            fprintf(f, "    red.global.add.f32 [%%rd18+%d], %%c%d;\n", off+4, ci+3);
+        }
+    }
+    fputs("L_NV4_EXIT:\n    ret;\n}\n\n", f);
+
+    /* 2. Row-wise NVFP4 quantizer (RTN or exact unbiased SplitMix32 SR) */
+    fputs(
+        ".visible .entry lat_quant_nvfp4(\n"
+        "    .param .u64 p_out_q, .param .u64 p_out_s, .param .u64 p_scale,\n"
+        "    .param .u64 p_in, .param .u32 p_n_vec4, .param .u32 p_sr_seed\n"
+        ") {\n"
+        "    .reg .pred %p<6>;\n"
+        "    .reg .b8   %b<4>;\n"
+        "    .reg .b16  %h<6>;\n"
+        "    .reg .b32  %r<16>;\n"
+        "    .reg .f32  %f<22>;\n"
+        "    .reg .u64  %rd<8>;\n"
+        "    ld.param.u64 %rd0, [p_out_q];\n"
+        "    ld.param.u64 %rd1, [p_out_s];\n"
+        "    ld.param.u64 %rd7, [p_scale];\n"
+        "    ld.param.u64 %rd2, [p_in];\n"
+        "    ld.param.u32 %r0,  [p_n_vec4];\n"
+        "    ld.param.u32 %r2,  [p_sr_seed];\n"
+        "    mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x;\n"
+        "    mad.lo.u32 %r5, %r3, 256, %r4;\n"
+        "    setp.ge.u32 %p0, %r5, %r0; @%p0 bra L_Q4_DONE;\n"
+        "    ld.global.nc.f32 %f20, [%rd7];\n"
+        "    max.f32 %f20, %f20, 0f2B8CBCCC;\n"       /* max(scale, 1e-12) */
+        "    mul.f32 %f0, %f20, 0f3E2AAAAB;\n"        /* s_tensor = scale / 6 */
+        "    rcp.approx.ftz.f32 %f1, %f20;\n"         /* inv_6s = 1 / scale */
+        "    cvt.u64.u32 %rd3, %r5; shl.b64 %rd4, %rd3, 4; add.u64 %rd4, %rd2, %rd4;\n"
+        "    ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd4];\n"
+        "    abs.f32 %f8, %f4; abs.f32 %f9, %f5; abs.f32 %f10, %f6; abs.f32 %f11, %f7;\n"
+        "    max.f32 %f8, %f8, %f9; max.f32 %f10, %f10, %f11; max.f32 %f8, %f8, %f10;\n"
+        "    shfl.sync.bfly.b32 %f9, %f8, 1, 0x1f, 0xffffffff; max.f32 %f8, %f8, %f9;\n"
+        "    shfl.sync.bfly.b32 %f9, %f8, 2, 0x1f, 0xffffffff; max.f32 %f8, %f8, %f9;\n"
+        "    mul.f32 %f10, %f8, %f1;\n"
+        "    cvt.rn.satfinite.e4m3x2.f32 %h0, %f10, %f10;\n"
+        "    and.b16 %h1, %h0, 0x00FF;\n"
+        "    cvt.rn.f16x2.e4m3x2 %r6, %h0; mov.b32 {%h2, %h3}, %r6; cvt.f32.f16 %f11, %h2;\n"
+        "    and.b32 %r7, %r5, 3; setp.eq.u32 %p1, %r7, 0; @!%p1 bra L_Q4_SKIPS;\n"
+        "    shr.u32 %r8, %r5, 2; cvt.u64.u32 %rd5, %r8; add.u64 %rd5, %rd1, %rd5;\n"
+        "    cvt.u32.u16 %r9, %h1; st.global.u8 [%rd5], %r9;\n"
+        "L_Q4_SKIPS:\n"
+        "    mul.f32 %f12, %f11, %f0; setp.gt.f32 %p2, %f12, 0f00000000;\n"
+        "    rcp.approx.ftz.f32 %f13, %f12; selp.f32 %f13, %f13, 0f00000000, %p2;\n"
+        "    mul.f32 %f4, %f4, %f13; mul.f32 %f5, %f5, %f13;\n"
+        "    mul.f32 %f6, %f6, %f13; mul.f32 %f7, %f7, %f13;\n"
+        "    setp.ne.u32 %p3, %r2, 0; @!%p3 bra L_Q4_PACK;\n"
+        "    xor.b32 %r10, %r5, %r2; add.u32 %r10, %r10, 0x9E3779B9;\n"
+        "    shr.u32 %r11, %r10, 16; xor.b32 %r10, %r10, %r11; mul.lo.u32 %r10, %r10, 0x85EBCA6B;\n"
+        "    shr.u32 %r11, %r10, 13; xor.b32 %r10, %r10, %r11; mul.lo.u32 %r10, %r10, 0xC2B2AE35;\n"
+        "    shr.u32 %r11, %r10, 16; xor.b32 %r10, %r10, %r11;\n"
+        "    and.b32 %r12, %r10, 0xFFFF; cvt.rn.f32.u32 %f16, %r12; mul.f32 %f16, %f16, 0f37800000;\n"
+        "    shr.u32 %r12, %r10, 16;     cvt.rn.f32.u32 %f17, %r12; mul.f32 %f17, %f17, 0f37800000;\n"
+        "    add.u32 %r10, %r10, 0x9E3779B9;\n"
+        "    shr.u32 %r11, %r10, 16; xor.b32 %r10, %r10, %r11; mul.lo.u32 %r10, %r10, 0x85EBCA6B;\n"
+        "    shr.u32 %r11, %r10, 13; xor.b32 %r10, %r10, %r11;\n"
+        "    and.b32 %r12, %r10, 0xFFFF; cvt.rn.f32.u32 %f18, %r12; mul.f32 %f18, %f18, 0f37800000;\n"
+        "    shr.u32 %r12, %r10, 16;     cvt.rn.f32.u32 %f19, %r12; mul.f32 %f19, %f19, 0f37800000;\n",
+        f);
+    emit_nvfp4_sr_elem(f, "%f4", "%f16");
+    emit_nvfp4_sr_elem(f, "%f5", "%f17");
+    emit_nvfp4_sr_elem(f, "%f6", "%f18");
+    emit_nvfp4_sr_elem(f, "%f7", "%f19");
+    fputs(
+        "L_Q4_PACK:\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b0, %f5, %f4;\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b1, %f7, %f6;\n"
+        "    mov.b16 %h4, {%b0, %b1};\n"
+        "    shl.b64 %rd6, %rd3, 1; add.u64 %rd6, %rd0, %rd6;\n"
+        "    st.global.u16 [%rd6], %h4;\n"
+        "L_Q4_DONE:\n    ret;\n}\n\n",
+        f);
+
+    /* 3. Transpose + NVFP4 Quantizer: FP32 [rows, cols] -> Q_t [cols, rows/2] + S_t [cols, rows/16]
+     *    Grid: (cols/32, rows/32, 1), Block: (256, 1, 1), 32x33 FP32 SMEM (4224 B). */
+    fputs(
+        ".visible .entry lat_transpose_quant_nvfp4(\n"
+        "    .param .u64 p_qt, .param .u64 p_st, .param .u64 p_scale,\n"
+        "    .param .u64 p_in, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_sr_seed\n"
+        ") {\n"
+        "    .shared .align 16 .b8 ttile[4224];\n"
+        "    .reg .pred %p<8>;\n"
+        "    .reg .b8   %b<2>;\n"
+        "    .reg .b16  %h<5>;\n"
+        "    .reg .b32  %r<24>;\n"
+        "    .reg .f32  %f<14>;\n"
+        "    .reg .u64  %rd<12>;\n"
+        "    ld.param.u64 %rd0, [p_qt];\n"
+        "    ld.param.u64 %rd1, [p_st];\n"
+        "    ld.param.u64 %rd2, [p_scale];\n"
+        "    ld.param.u64 %rd3, [p_in];\n"
+        "    ld.param.u32 %r0,  [p_rows];\n"
+        "    ld.param.u32 %r1,  [p_cols];\n"
+        "    ld.param.u32 %r2,  [p_sr_seed];\n"
+        "    ld.global.nc.f32 %f0, [%rd2]; max.f32 %f0, %f0, 0f2B8CBCCC;\n"
+        "    mul.f32 %f1, %f0, 0f3E2AAAAB; rcp.approx.ftz.f32 %f2, %f0;\n"
+        "    mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" /* wid, lane */
+        "    mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 5;\n" /* col0 */
+        "    mov.u32 %r7, %ctaid.y; shl.b32 %r7, %r7, 5;\n" /* row0 */
+        "    mov.u64 %rd4, ttile;\n"
+        "    mov.u32 %r8, 0;\n"
+        "L_TQ4_LD:\n"
+        "    setp.ge.u32 %p0, %r8, 32; @%p0 bra L_TQ4_BAR;\n"
+        "    add.u32 %r9, %r4, %r8;\n"                    /* ly (0..31) */
+        "    add.u32 %r10, %r7, %r9; add.u32 %r11, %r6, %r5;\n"
+        "    mul.wide.u32 %rd5, %r10, %r1; cvt.u64.u32 %rd6, %r11; add.u64 %rd5, %rd5, %rd6;\n"
+        "    shl.b64 %rd5, %rd5, 2; add.u64 %rd5, %rd3, %rd5;\n"
+        "    ld.global.nc.f32 %f3, [%rd5];\n"
+        "    mad.lo.u32 %r12, %r9, 33, %r5; shl.b32 %r12, %r12, 2; cvt.u64.u32 %rd6, %r12;\n"
+        "    add.u64 %rd6, %rd4, %rd6; st.shared.f32 [%rd6], %f3;\n"
+        "    add.u32 %r8, %r8, 8; bra L_TQ4_LD;\n"
+        "L_TQ4_BAR:\n"
+        "    bar.sync 0;\n"
+        "    shr.u32 %r13, %r0, 1;\n"                      /* rows/2 */
+        "    shr.u32 %r14, %r0, 4;\n"                      /* rows/16 */
+        "    mov.u32 %r8, 0;\n"                            /* tr = 0..3 */
+        "L_TQ4_ST:\n"
+        "    setp.ge.u32 %p0, %r8, 4; @%p0 bra L_TQ4_DONE;\n"
+        "    shl.b32 %r9, %r4, 2; add.u32 %r9, %r9, %r8;\n" /* local col (0..31) */
+        "    add.u32 %r10, %r6, %r9;\n"                     /* out_row */
+        "    mad.lo.u32 %r12, %r5, 33, %r9; shl.b32 %r12, %r12, 2; cvt.u64.u32 %rd6, %r12;\n"
+        "    add.u64 %rd6, %rd4, %rd6; ld.shared.f32 %f3, [%rd6];\n"
+        "    abs.f32 %f4, %f3;\n"
+        "    shfl.sync.bfly.b32 %f5, %f4, 1, 0x1f, 0xffffffff; max.f32 %f4, %f4, %f5;\n"
+        "    shfl.sync.bfly.b32 %f5, %f4, 2, 0x1f, 0xffffffff; max.f32 %f4, %f4, %f5;\n"
+        "    shfl.sync.bfly.b32 %f5, %f4, 4, 0x1f, 0xffffffff; max.f32 %f4, %f4, %f5;\n"
+        "    shfl.sync.bfly.b32 %f5, %f4, 8, 0x1f, 0xffffffff; max.f32 %f4, %f4, %f5;\n"
+        "    mul.f32 %f6, %f4, %f2;\n"
+        "    cvt.rn.satfinite.e4m3x2.f32 %h0, %f6, %f6; and.b16 %h1, %h0, 0x00FF;\n"
+        "    cvt.rn.f16x2.e4m3x2 %r15, %h0; mov.b32 {%h2, %h3}, %r15; cvt.f32.f16 %f7, %h2;\n"
+        "    and.b32 %r16, %r5, 15; setp.eq.u32 %p1, %r16, 0; @!%p1 bra L_TQ4_SKIPS;\n"
+        "    mul.wide.u32 %rd7, %r10, %r14;\n"
+        "    shr.u32 %r17, %r7, 4; shr.u32 %r18, %r5, 4; add.u32 %r17, %r17, %r18;\n"
+        "    cvt.u64.u32 %rd8, %r17; add.u64 %rd7, %rd7, %rd8; add.u64 %rd7, %rd1, %rd7;\n"
+        "    cvt.u32.u16 %r19, %h1; st.global.u8 [%rd7], %r19;\n"
+        "L_TQ4_SKIPS:\n"
+        "    mul.f32 %f8, %f7, %f1; setp.gt.f32 %p2, %f8, 0f00000000;\n"
+        "    rcp.approx.ftz.f32 %f9, %f8; selp.f32 %f9, %f9, 0f00000000, %p2;\n"
+        "    mul.f32 %f3, %f3, %f9;\n"
+        "    setp.ne.u32 %p3, %r2, 0; @!%p3 bra L_TQ4_PACK;\n"
+        "    add.u32 %r20, %r7, %r5; mad.lo.u32 %r20, %r10, %r0, %r20; xor.b32 %r20, %r20, %r2;\n"
+        "    add.u32 %r20, %r20, 0x9E3779B9;\n"
+        "    shr.u32 %r21, %r20, 16; xor.b32 %r20, %r20, %r21; mul.lo.u32 %r20, %r20, 0x85EBCA6B;\n"
+        "    shr.u32 %r21, %r20, 13; xor.b32 %r20, %r20, %r21; mul.lo.u32 %r20, %r20, 0xC2B2AE35;\n"
+        "    shr.u32 %r21, %r20, 16; xor.b32 %r20, %r20, %r21;\n"
+        "    and.b32 %r21, %r20, 0xFFFF; cvt.rn.f32.u32 %f10, %r21; mul.f32 %f10, %f10, 0f37800000;\n",
+        f);
+    emit_nvfp4_sr_elem(f, "%f3", "%f10");
+    fputs(
+        "L_TQ4_PACK:\n"
+        "    shfl.sync.bfly.b32 %f11, %f3, 1, 0x1f, 0xffffffff;\n"
+        "    and.b32 %r22, %r5, 1; setp.eq.u32 %p4, %r22, 0; @!%p4 bra L_TQ4_NEXT;\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b0, %f11, %f3;\n"
+        "    mul.wide.u32 %rd9, %r10, %r13;\n"
+        "    shr.u32 %r23, %r7, 1; shr.u32 %r18, %r5, 1; add.u32 %r23, %r23, %r18;\n"
+        "    cvt.u64.u32 %rd10, %r23; add.u64 %rd9, %rd9, %rd10; add.u64 %rd9, %rd0, %rd9;\n"
+        "    st.global.u8 [%rd9], %b0;\n"
+        "L_TQ4_NEXT:\n"
+        "    add.u32 %r8, %r8, 1; bra L_TQ4_ST;\n"
+        "L_TQ4_DONE:\n    ret;\n}\n\n",
+        f);
+
+    /* 4. Fused RMSNorm -> FP32 + NVFP4 (e2m1x2 + 1x16 ue4m3, fixed S_tensor=1/16 -> d_scale=0.375f, 0 absmax pass!)
+     *    Grid: (rows, 1, 1), Block: (256, 1, 1), cols % 16 == 0. */
+    fputs(
+        ".visible .entry lat_rmsnorm_nvfp4(\n"
+        "    .param .u64 p_out_f32, .param .u64 p_out_q, .param .u64 p_out_s,\n"
+        "    .param .u64 p_scale, .param .u64 p_in, .param .u64 p_w,\n"
+        "    .param .u32 p_cols, .param .f32 p_eps\n"
+        ") {\n"
+        "    .shared .align 16 .b8 rsm[32];\n"
+        "    .reg .pred %p<5>;\n"
+        "    .reg .b8   %b<2>;\n"
+        "    .reg .b16  %h<5>;\n"
+        "    .reg .b32  %r<16>;\n"
+        "    .reg .f32  %f<20>;\n"
+        "    .reg .u64  %rd<12>;\n"
+        "    ld.param.u64 %rd0, [p_out_f32];\n"
+        "    ld.param.u64 %rd1, [p_out_q];\n"
+        "    ld.param.u64 %rd2, [p_out_s];\n"
+        "    ld.param.u64 %rd3, [p_scale];\n"
+        "    ld.param.u64 %rd4, [p_in];\n"
+        "    ld.param.u64 %rd5, [p_w];\n"
+        "    ld.param.u32 %r0,  [p_cols];\n"
+        "    ld.param.f32 %f0,  [p_eps];\n"
+        "    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x;\n"
+        "    setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; and.pred %p0, %p0, %p1;\n"
+        "    @%p0 st.global.f32 [%rd3], 0f3EC00000;\n" /* d_scale = 0.375f -> S_tensor = 1/16 */
+        "    shr.u32 %r3, %r0, 2;\n"                  /* cols_vec4 */
+        "    mul.wide.u32 %rd6, %r1, %r0; shl.b64 %rd6, %rd6, 2;\n"
+        "    add.u64 %rd7, %rd4, %rd6;\n"             /* in_row */
+        "    add.u64 %rd8, %rd0, %rd6;\n"             /* out_f32_row */
+        "    mov.f32 %f1, 0f00000000;\n"
+        "    mov.u32 %r4, %r2;\n"
+        "L_RN4_SQ:\n"
+        "    setp.ge.u32 %p0, %r4, %r3; @%p0 bra L_RN4_RED;\n"
+        "    cvt.u64.u32 %rd9, %r4; shl.b64 %rd9, %rd9, 4; add.u64 %rd9, %rd7, %rd9;\n"
+        "    ld.global.nc.v4.f32 {%f2, %f3, %f4, %f5}, [%rd9];\n"
+        "    fma.rn.f32 %f1, %f2, %f2, %f1; fma.rn.f32 %f1, %f3, %f3, %f1;\n"
+        "    fma.rn.f32 %f1, %f4, %f4, %f1; fma.rn.f32 %f1, %f5, %f5, %f1;\n"
+        "    add.u32 %r4, %r4, 256; bra L_RN4_SQ;\n"
+        "L_RN4_RED:\n"
+        "    shfl.sync.bfly.b32 %f2, %f1, 16, 0x1f, 0xffffffff; add.f32 %f1, %f1, %f2;\n"
+        "    shfl.sync.bfly.b32 %f2, %f1, 8,  0x1f, 0xffffffff; add.f32 %f1, %f1, %f2;\n"
+        "    shfl.sync.bfly.b32 %f2, %f1, 4,  0x1f, 0xffffffff; add.f32 %f1, %f1, %f2;\n"
+        "    shfl.sync.bfly.b32 %f2, %f1, 2,  0x1f, 0xffffffff; add.f32 %f1, %f1, %f2;\n"
+        "    shfl.sync.bfly.b32 %f2, %f1, 1,  0x1f, 0xffffffff; add.f32 %f1, %f1, %f2;\n"
+        "    and.b32 %r5, %r2, 31; shr.u32 %r6, %r2, 5;\n"
+        "    mov.u64 %rd10, rsm;\n"
+        "    setp.eq.u32 %p0, %r5, 0; @!%p0 bra L_RN4_B1;\n"
+        "    shl.b32 %r7, %r6, 2; cvt.u64.u32 %rd11, %r7; add.u64 %rd11, %rd10, %rd11;\n"
+        "    st.shared.f32 [%rd11], %f1;\n"
+        "L_RN4_B1:\n"
+        "    bar.sync 0;\n"
+        "    ld.shared.f32 %f1, [%rd10+0];  ld.shared.f32 %f2, [%rd10+4];  add.f32 %f1, %f1, %f2;\n"
+        "    ld.shared.f32 %f2, [%rd10+8];  ld.shared.f32 %f3, [%rd10+12]; add.f32 %f2, %f2, %f3; add.f32 %f1, %f1, %f2;\n"
+        "    ld.shared.f32 %f2, [%rd10+16]; ld.shared.f32 %f3, [%rd10+20]; add.f32 %f2, %f2, %f3; add.f32 %f1, %f1, %f2;\n"
+        "    ld.shared.f32 %f2, [%rd10+24]; ld.shared.f32 %f3, [%rd10+28]; add.f32 %f2, %f2, %f3; add.f32 %f1, %f1, %f2;\n"
+        "    cvt.rn.f32.u32 %f2, %r0; rcp.approx.ftz.f32 %f2, %f2;\n"
+        "    fma.rn.f32 %f1, %f1, %f2, %f0; rsqrt.approx.ftz.f32 %f1, %f1;\n" /* inv_rms */
+        "    shr.u32 %r8, %r0, 1; mul.wide.u32 %rd10, %r1, %r8; add.u64 %rd10, %rd1, %rd10;\n" /* out_q_row */
+        "    shr.u32 %r9, %r0, 4; mul.wide.u32 %rd11, %r1, %r9; add.u64 %rd11, %rd2, %rd11;\n" /* out_s_row */
+        "    mov.u32 %r4, %r2;\n"
+        "L_RN4_WR:\n"
+        "    setp.ge.u32 %p0, %r4, %r3; @%p0 bra L_RN4_DONE;\n"
+        "    cvt.u64.u32 %rd9, %r4; shl.b64 %rd9, %rd9, 4;\n"
+        "    add.u64 %rd6, %rd7, %rd9; ld.global.nc.v4.f32 {%f2, %f3, %f4, %f5}, [%rd6];\n"
+        "    add.u64 %rd6, %rd5, %rd9; ld.global.nc.v4.f32 {%f6, %f7, %f8, %f9}, [%rd6];\n"
+        "    mul.f32 %f2, %f2, %f1; mul.f32 %f2, %f2, %f6;\n"
+        "    mul.f32 %f3, %f3, %f1; mul.f32 %f3, %f3, %f7;\n"
+        "    mul.f32 %f4, %f4, %f1; mul.f32 %f4, %f4, %f8;\n"
+        "    mul.f32 %f5, %f5, %f1; mul.f32 %f5, %f5, %f9;\n"
+        "    add.u64 %rd6, %rd8, %rd9; st.global.v4.f32 [%rd6], {%f2, %f3, %f4, %f5};\n"
+        "    abs.f32 %f10, %f2; abs.f32 %f11, %f3; abs.f32 %f12, %f4; abs.f32 %f13, %f5;\n"
+        "    max.f32 %f10, %f10, %f11; max.f32 %f12, %f12, %f13; max.f32 %f10, %f10, %f12;\n"
+        "    shfl.sync.bfly.b32 %f11, %f10, 1, 0x1f, 0xffffffff; max.f32 %f10, %f10, %f11;\n"
+        "    shfl.sync.bfly.b32 %f11, %f10, 2, 0x1f, 0xffffffff; max.f32 %f10, %f10, %f11;\n"
+        "    mul.f32 %f12, %f10, 0f402AAAAB;\n" /* * (1 / 0.375) = 2.6666667 */
+        "    cvt.rn.satfinite.e4m3x2.f32 %h0, %f12, %f12; and.b16 %h1, %h0, 0x00FF;\n"
+        "    cvt.rn.f16x2.e4m3x2 %r10, %h0; mov.b32 {%h2, %h3}, %r10; cvt.f32.f16 %f13, %h2;\n"
+        "    and.b32 %r11, %r4, 3; setp.eq.u32 %p1, %r11, 0; @!%p1 bra L_RN4_SKIPS;\n"
+        "    shr.u32 %r12, %r4, 2; cvt.u64.u32 %rd6, %r12; add.u64 %rd6, %rd11, %rd6;\n"
+        "    cvt.u32.u16 %r13, %h1; st.global.u8 [%rd6], %r13;\n"
+        "L_RN4_SKIPS:\n"
+        "    mul.f32 %f14, %f13, 0f3D800000; setp.gt.f32 %p2, %f14, 0f00000000;\n" /* S_tensor = 1/16 = 0.0625 */
+        "    rcp.approx.ftz.f32 %f15, %f14; selp.f32 %f15, %f15, 0f00000000, %p2;\n"
+        "    mul.f32 %f2, %f2, %f15; mul.f32 %f3, %f3, %f15;\n"
+        "    mul.f32 %f4, %f4, %f15; mul.f32 %f5, %f5, %f15;\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b0, %f3, %f2;\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b1, %f5, %f4;\n"
+        "    mov.b16 %h4, {%b0, %b1};\n"
+        "    cvt.u64.u32 %rd6, %r4; shl.b64 %rd6, %rd6, 1; add.u64 %rd6, %rd10, %rd6;\n"
+        "    st.global.u16 [%rd6], %h4;\n"
+        "    add.u32 %r4, %r4, 256; bra L_RN4_WR;\n"
+        "L_RN4_DONE:\n    ret;\n}\n\n",
+        f);
+
+    /* 5. Fused ReLU^2 -> FP32 + NVFP4 (e2m1x2 + 1x16 ue4m3, fixed S_tensor=1/8 -> d_scale=0.75f, 0 absmax pass!)
+     *    Grid: ((rows*cols/4 + 255)/256, 1, 1), Block: (256, 1, 1). */
+    fputs(
+        ".visible .entry lat_relu2_nvfp4(\n"
+        "    .param .u64 p_out_f32, .param .u64 p_out_q, .param .u64 p_out_s,\n"
+        "    .param .u64 p_scale, .param .u64 p_in, .param .u32 p_n_vec4\n"
+        ") {\n"
+        "    .reg .pred %p<5>;\n"
+        "    .reg .b8   %b<2>;\n"
+        "    .reg .b16  %h<5>;\n"
+        "    .reg .b32  %r<12>;\n"
+        "    .reg .f32  %f<16>;\n"
+        "    .reg .u64  %rd<10>;\n"
+        "    ld.param.u64 %rd0, [p_out_f32];\n"
+        "    ld.param.u64 %rd1, [p_out_q];\n"
+        "    ld.param.u64 %rd2, [p_out_s];\n"
+        "    ld.param.u64 %rd3, [p_scale];\n"
+        "    ld.param.u64 %rd4, [p_in];\n"
+        "    ld.param.u32 %r0,  [p_n_vec4];\n"
+        "    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x;\n"
+        "    mad.lo.u32 %r3, %r1, 256, %r2;\n"
+        "    setp.eq.u32 %p0, %r3, 0; @%p0 st.global.f32 [%rd3], 0f3F400000;\n" /* d_scale = 0.75f -> S_tensor = 1/8 */
+        "    setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_RL4_DONE;\n"
+        "    cvt.u64.u32 %rd5, %r3; shl.b64 %rd6, %rd5, 4;\n"
+        "    add.u64 %rd7, %rd4, %rd6; ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd7];\n"
+        "    max.f32 %f0, %f0, 0f00000000; mul.f32 %f0, %f0, %f0;\n"
+        "    max.f32 %f1, %f1, 0f00000000; mul.f32 %f1, %f1, %f1;\n"
+        "    max.f32 %f2, %f2, 0f00000000; mul.f32 %f2, %f2, %f2;\n"
+        "    max.f32 %f3, %f3, 0f00000000; mul.f32 %f3, %f3, %f3;\n"
+        "    add.u64 %rd7, %rd0, %rd6; st.global.v4.f32 [%rd7], {%f0, %f1, %f2, %f3};\n"
+        "    max.f32 %f4, %f0, %f1; max.f32 %f5, %f2, %f3; max.f32 %f4, %f4, %f5;\n"
+        "    shfl.sync.bfly.b32 %f5, %f4, 1, 0x1f, 0xffffffff; max.f32 %f4, %f4, %f5;\n"
+        "    shfl.sync.bfly.b32 %f5, %f4, 2, 0x1f, 0xffffffff; max.f32 %f4, %f4, %f5;\n"
+        "    mul.f32 %f6, %f4, 0f3FAAAAAB;\n" /* * (1 / 0.75) = 1.3333334 */
+        "    cvt.rn.satfinite.e4m3x2.f32 %h0, %f6, %f6; and.b16 %h1, %h0, 0x00FF;\n"
+        "    cvt.rn.f16x2.e4m3x2 %r4, %h0; mov.b32 {%h2, %h3}, %r4; cvt.f32.f16 %f7, %h2;\n"
+        "    and.b32 %r5, %r3, 3; setp.eq.u32 %p1, %r5, 0; @!%p1 bra L_RL4_SKIPS;\n"
+        "    shr.u32 %r6, %r3, 2; cvt.u64.u32 %rd8, %r6; add.u64 %rd8, %rd2, %rd8;\n"
+        "    cvt.u32.u16 %r7, %h1; st.global.u8 [%rd8], %r7;\n"
+        "L_RL4_SKIPS:\n"
+        "    mul.f32 %f8, %f7, 0f3E000000; setp.gt.f32 %p2, %f8, 0f00000000;\n" /* S_tensor = 1/8 = 0.125 */
+        "    rcp.approx.ftz.f32 %f9, %f8; selp.f32 %f9, %f9, 0f00000000, %p2;\n"
+        "    mul.f32 %f0, %f0, %f9; mul.f32 %f1, %f1, %f9;\n"
+        "    mul.f32 %f2, %f2, %f9; mul.f32 %f3, %f3, %f9;\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b0, %f1, %f0;\n"
+        "    cvt.rn.satfinite.e2m1x2.f32 %b1, %f3, %f2;\n"
+        "    mov.b16 %h4, {%b0, %b1};\n"
+        "    shl.b64 %rd9, %rd5, 1; add.u64 %rd9, %rd1, %rd9;\n"
+        "    st.global.u16 [%rd9], %h4;\n"
+        "L_RL4_DONE:\n    ret;\n}\n",
+        f);
+
+    fclose(f);
+    return true;
+}
+
 bool lat_emit_ptx_flash_attn(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
@@ -4546,6 +5262,7 @@ bool lat_emit_ptx_flash_attn(char **out_buf, size_t *out_len) {
     return true;
 }
 
+
 bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
@@ -4725,6 +5442,7 @@ bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len) {
     fclose(f);
     return true;
 }
+
 
 /* ============================================================================
  * Multi-Language Shader Emitter: WGSL, GLSL 450, Apple Metal MSL, DirectX HLSL
@@ -5529,6 +6247,8 @@ static const SpvOpInfo SPV_OP_TABLE[] = {
     { SPV_OP_FORD_GT,           "OpFOrdGreaterThan",      true,  true,  "ii",   SPV_SEC_FUNCTION },
     { SPV_OP_FORD_LE,           "OpFOrdLessThanEqual",    true,  true,  "ii",   SPV_SEC_FUNCTION },
     { SPV_OP_FORD_GE,           "OpFOrdGreaterThanEqual", true,  true,  "ii",   SPV_SEC_FUNCTION },
+    { SPV_OP_DPDX,              "OpDPdx",                 true,  true,  "i",    SPV_SEC_FUNCTION },
+    { SPV_OP_DPDY,              "OpDPdy",                 true,  true,  "i",    SPV_SEC_FUNCTION },
     { SPV_OP_SELECTION_MERGE,   "OpSelectionMerge",       false, false, "il",   SPV_SEC_FUNCTION },
     { SPV_OP_BRANCH,            "OpBranch",               false, false, "i",    SPV_SEC_FUNCTION },
     { SPV_OP_BRANCH_COND,       "OpBranchConditional",    false, false, "iiil*", SPV_SEC_FUNCTION },

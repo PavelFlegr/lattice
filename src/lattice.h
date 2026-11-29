@@ -42,6 +42,7 @@ typedef enum {
     LAT_PARAM_SAMPLER2D        = 4, /* Combined 2D image sampler (sampler2D) */
     LAT_PARAM_SAMPLER2D_SHADOW = 5, /* Combined 2D shadow comparison sampler (sampler2DShadow) */
     LAT_PARAM_PUSH_CONST       = 6, /* PushConstant struct block (packed into SPIR-V PushConstant) */
+    LAT_PARAM_SSBO             = 7, /* Read-only f32 Storage Buffer (vertex/fragment/compute SSBO) */
 } LatParamKind;
 
 typedef enum {
@@ -98,6 +99,10 @@ typedef enum {
     LAT_OP_FRACT,         /* arg0 = val (GLSL.std.450 Fract) */
     LAT_OP_EXP,           /* arg0 = val (GLSL.std.450 Exp) */
     LAT_OP_POW,           /* arg0 = base, arg1 = exp (GLSL.std.450 Pow) */
+    LAT_OP_SAMPLE2D_LOD_CH, /* arg0 = u, arg1 = v, arg2 = lod, off_x = sampler_param_idx, off_y = ch (0..3) */
+    LAT_OP_DPDX,          /* arg0 = val (SPIR-V OpDPdx, fragment-only) */
+    LAT_OP_DPDY,          /* arg0 = val (SPIR-V OpDPdy, fragment-only) */
+    LAT_OP_LOAD_SSBO,     /* arg0 = idx_inst, arg1 = ssbo_param_idx */
 } LatOp;
 
 typedef enum {
@@ -199,8 +204,10 @@ typedef struct {
     int ubo_param_count;
     int push_const_param_count;
     int sampler_param_count;
+    int ssbo_param_count;
     bool has_discard;
     bool has_spirv_math;
+    bool has_frag_deriv;
 
     LatRequire requires[LAT_MAX_REQUIRES];
     int require_count;
@@ -359,6 +366,7 @@ void lat_add_diag(LatModule *mod, int line, int col, const char *fmt, ...);
 /* parser.c */
 bool lat_parse_file(const char *path, LatModule *out_mod);
 bool lat_parse_source(const char *source, const char *path, LatModule *out_mod);
+bool lat_parse_source_append(const char *source, const char *path, LatModule *out_mod);
 
 /* sema.c */
 bool lat_verify_and_hash(LatModule *mod);
@@ -395,6 +403,7 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out);
 
 /* gpu_emit.c (direct zero-dependency SPIR-V, PTX, WGSL, GLSL, MSL, HLSL emitter) */
 bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);
+bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_bytes, double *out_us);
 bool lat_emit_ptx(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);
 bool lat_emit_ptx_mem(const LatLowered *low, char **out_buf, size_t *out_len);
 bool lat_emit_ptx_gemm_bf16(char **out_buf, size_t *out_len);
@@ -403,6 +412,7 @@ bool lat_emit_ptx_rmsnorm(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_softmax(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len);
+bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_flash_attn(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len);
 bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);

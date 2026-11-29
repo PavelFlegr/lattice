@@ -1,0 +1,158 @@
+// Single-file unified CPU + Vulkan SPIR-V test:
+// - Structs defined ONCE as Plane-0 structs, auto-mirrored into SPIR-V tables
+// - Vertex, Fragment, and Compute SPIR-V shaders embedded in .rodata
+// - Host accesses embedded bytecode directly via spirv_ptr(plan) / spirv_len(plan)
+
+extern fn printf(fmt: ptr, ...) -> i32;
+extern fn fopen(path: ptr, mode: ptr) -> ptr;
+extern fn fwrite(buf: ptr, sz: i64, cnt: i64, fp: ptr) -> i64;
+extern fn fclose(fp: ptr) -> i32;
+
+struct FrameUBO {
+    mvp_x: f32,
+    mvp_y: f32,
+    mvp_z: f32,
+    mvp_w: f32,
+    time: f32,
+    exposure: f32,
+    frame_idx: i32,
+    flags: i32,
+}
+
+struct DrawPC {
+    model_x: f32,
+    model_y: f32,
+    model_z: f32,
+    scale: f32,
+    mat_id: i32,
+}
+
+struct VertIn {
+    px: f32,
+    py: f32,
+    pz: f32,
+    u: f32,
+    v: f32,
+}
+
+struct VertOut {
+    out_x: f32,
+    out_y: f32,
+    out_z: f32,
+    out_w: f32,
+    uv_u: f32,
+    uv_v: f32,
+}
+
+struct FragOut {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+struct BufF32 {
+    val: f32,
+}
+
+kernel tri_vert(
+    vin: table VertIn,
+    vout: table VertOut,
+    frame: ubo FrameUBO @binding(0, 0),
+    pc: push_constant DrawPC,
+) {
+    vout.out_x = vin.px * pc.scale + pc.model_x + frame.mvp_x
+    vout.out_y = vin.py * pc.scale + pc.model_y + frame.mvp_y
+    vout.out_z = vin.pz * pc.scale + pc.model_z + frame.mvp_z
+    vout.out_w = 1.0
+    vout.uv_u = vin.u
+    vout.uv_v = vin.v
+}
+
+kernel tri_frag(
+    fin: table VertOut,
+    fout: table FragOut,
+    frame: ubo FrameUBO @binding(0, 0),
+    pc: push_constant DrawPC,
+) {
+    let pulse = 0.5 + 0.5 * sin(frame.time + fin.uv_u)
+    fout.r = pulse * frame.exposure
+    fout.g = fin.uv_v * pc.scale
+    fout.b = 0.25
+    fout.a = 1.0
+}
+
+kernel scale_comp(buf: table BufF32, scale: f32) {
+    buf.val = buf.val * scale
+}
+
+plan tri_vert_spv for tri_vert {
+    target = spirv_vertex
+}
+
+plan tri_frag_spv for tri_frag {
+    target = spirv_fragment
+}
+
+plan scale_comp_spv for scale_comp {
+    target = spirv_compute
+    workgroup = 64
+}
+
+fn dump_file(path, data, len) {
+    let fp = fopen(path, "wb");
+    if fp == 0 { return 1; }
+    let w = fwrite(data, 1, len, fp);
+    fclose(fp);
+    if w != len { return 2; }
+    return 0;
+}
+
+fn check_spv(label, p, n) {
+    if p == 0 {
+        printf("FAIL %s: null ptr\n", label);
+        return 1;
+    }
+    if n < 20 || (n & 3) != 0 {
+        printf("FAIL %s: bad len %lld\n", label, n);
+        return 1;
+    }
+    let magic = load32(p);
+    if magic != 0x07230203 {
+        printf("FAIL %s: bad magic 0x%x\n", label, magic);
+        return 1;
+    }
+    printf("OK   %s: %lld bytes (magic 0x%08x)\n", label, n, magic);
+    return 0;
+}
+
+fn main() {
+    if sizeof(FrameUBO) != 32 {
+        printf("FAIL: sizeof(FrameUBO) = %lld (expected 32)\n", sizeof(FrameUBO));
+        return 1;
+    }
+    if sizeof(DrawPC) != 20 {
+        printf("FAIL: sizeof(DrawPC) = %lld (expected 20)\n", sizeof(DrawPC));
+        return 1;
+    }
+
+    let vp = spirv_ptr(tri_vert_spv);
+    let vn = spirv_len(tri_vert_spv);
+    if check_spv("tri_vert_spv", vp, vn) != 0 { return 1; }
+
+    let fp = spirv_ptr(tri_frag_spv);
+    let fn_len = spirv_len(tri_frag_spv);
+    if check_spv("tri_frag_spv", fp, fn_len) != 0 { return 1; }
+
+    let cp = spirv_ptr(scale_comp_spv);
+    let cn = spirv_len(scale_comp_spv);
+    if check_spv("scale_comp_spv", cp, cn) != 0 { return 1; }
+
+    if dump_file("/tmp/unified_vert.spv", vp, vn) != 0 { return 1; }
+    if dump_file("/tmp/unified_frag.spv", fp, fn_len) != 0 { return 1; }
+    if dump_file("/tmp/unified_comp.spv", cp, cn) != 0 { return 1; }
+
+    printf("PASS unified_spirv_test (FrameUBO=%lldB, DrawPC=%lldB)\n",
+           sizeof(FrameUBO), sizeof(DrawPC));
+    return 0;
+}
