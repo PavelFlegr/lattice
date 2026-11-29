@@ -2346,6 +2346,272 @@ static bool p0_pass_if_convert(P0Func *fn) {
 }
 
 /* ============================================================================
+ * Pass 4d: Little-Endian 32-bit / 64-bit Load & Store Idiom Recognition
+ * ============================================================================ */
+
+static int p0_strip_mask(const P0Func *fn, const int *def_idx, int32_t v, int64_t mask) {
+    if (v >= 0 && def_idx[v] >= 0) {
+        const P0Inst *di = &fn->insts[def_idx[v]];
+        if (di->op == P0_AND_IMM && di->imm == mask && di->src0 >= 0) return di->src0;
+    }
+    return v;
+}
+
+static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, int want_sh, int32_t *out_ld_idx) {
+    if (v < 0 || def_idx[v] < 0) return false;
+    int pos = def_idx[v];
+    if (want_sh > 0) {
+        const P0Inst *sh = &fn->insts[pos];
+        if (sh->op != P0_SHL_IMM || sh->imm != want_sh || sh->src0 < 0 || def_idx[sh->src0] < 0) return false;
+        pos = def_idx[sh->src0];
+    }
+    const P0Inst *ld = &fn->insts[pos];
+    if ((ld->op == P0_LOAD8 && ld->aux == 0) || (ld->op == P0_LOAD_IDX && ld->aux == 1)) {
+        *out_ld_idx = pos;
+        return true;
+    }
+    return false;
+}
+
+static bool p0_match_le32_or(const P0Func *fn, const int *def_idx, int32_t v,
+                             int32_t *out_ld0, int32_t *out_ld1, int32_t *out_ld2, int32_t *out_ld3) {
+    if (v < 0 || def_idx[v] < 0) return false;
+    const P0Inst *o3 = &fn->insts[def_idx[v]];
+    if (o3->op != P0_OR || o3->src0 < 0 || o3->src1 < 0) return false;
+    int32_t ld3 = -1, rem2 = -1;
+    if (p0_match_le32_byte(fn, def_idx, o3->src1, 24, &ld3)) rem2 = o3->src0;
+    else if (p0_match_le32_byte(fn, def_idx, o3->src0, 24, &ld3)) rem2 = o3->src1;
+    else return false;
+
+    if (rem2 < 0 || def_idx[rem2] < 0) return false;
+    const P0Inst *o2 = &fn->insts[def_idx[rem2]];
+    if (o2->op != P0_OR || o2->src0 < 0 || o2->src1 < 0) return false;
+    int32_t ld2 = -1, rem1 = -1;
+    if (p0_match_le32_byte(fn, def_idx, o2->src1, 16, &ld2)) rem1 = o2->src0;
+    else if (p0_match_le32_byte(fn, def_idx, o2->src0, 16, &ld2)) rem1 = o2->src1;
+    else return false;
+
+    if (rem1 < 0 || def_idx[rem1] < 0) return false;
+    const P0Inst *o1 = &fn->insts[def_idx[rem1]];
+    if (o1->op != P0_OR || o1->src0 < 0 || o1->src1 < 0) return false;
+    int32_t ld1 = -1, ld0 = -1;
+    if (p0_match_le32_byte(fn, def_idx, o1->src1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src0, 0, &ld0)) {
+        /* matched */
+    } else if (p0_match_le32_byte(fn, def_idx, o1->src0, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src1, 0, &ld0)) {
+        /* matched */
+    } else return false;
+
+    const P0Inst *l0 = &fn->insts[ld0], *l1 = &fn->insts[ld1], *l2 = &fn->insts[ld2], *l3 = &fn->insts[ld3];
+    if (l0->op != l1->op || l0->op != l2->op || l0->op != l3->op) return false;
+    if (l0->src0 != l1->src0 || l0->src0 != l2->src0 || l0->src0 != l3->src0) return false;
+    if (l0->op == P0_LOAD_IDX && (l0->src1 != l1->src1 || l0->src1 != l2->src1 || l0->src1 != l3->src1)) return false;
+    if (l1->imm != l0->imm + 1 || l2->imm != l0->imm + 2 || l3->imm != l0->imm + 3) return false;
+
+    *out_ld0 = ld0; *out_ld1 = ld1; *out_ld2 = ld2; *out_ld3 = ld3;
+    return true;
+}
+
+static bool p0_pass_le_idioms(P0Func *fn) {
+    int nv = fn->vreg_count;
+    if (nv <= 0 || fn->inst_count < 6) return false;
+
+    int *def_idx = (int *)malloc((size_t)nv * sizeof(int));
+    for (int v = 0; v < nv; v++) def_idx[v] = -1;
+    P0TouchedSet touched;
+    touched_init(&touched, nv);
+
+    bool changed = false;
+    bool *replaced_ld = (bool *)calloc((size_t)fn->inst_count, sizeof(bool));
+    int last_mem_mod = -1;
+
+    /* Track recent 1-byte stores for LE32 store combining */
+    int st_pos[4];
+    int nst = 0;
+
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+
+        if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO ||
+            in->op == P0_CBR_NONZERO || in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM ||
+            in->op == P0_CALL || in->op == P0_RET) {
+            for (int j = 0; j < touched.count; j++) def_idx[touched.vregs[j]] = -1;
+            touched_clear(&touched);
+            last_mem_mod = i;
+            nst = 0;
+            continue;
+        }
+
+        /* 1. LE64 load: OR(SHL_IMM(hi_le32 [& 0xffffffff], 32), lo_le32 [& 0xffffffff]) */
+        if (in->op == P0_OR && in->dst >= 0 && in->src0 >= 0 && in->src1 >= 0) {
+            int32_t hi_sh = -1, lo_v = -1;
+            if (def_idx[in->src0] >= 0 && fn->insts[def_idx[in->src0]].op == P0_SHL_IMM &&
+                fn->insts[def_idx[in->src0]].imm == 32) {
+                hi_sh = fn->insts[def_idx[in->src0]].src0; lo_v = in->src1;
+            } else if (def_idx[in->src1] >= 0 && fn->insts[def_idx[in->src1]].op == P0_SHL_IMM &&
+                       fn->insts[def_idx[in->src1]].imm == 32) {
+                hi_sh = fn->insts[def_idx[in->src1]].src0; lo_v = in->src0;
+            }
+            if (hi_sh >= 0 && lo_v >= 0) {
+                int32_t hi_base = p0_strip_mask(fn, def_idx, hi_sh, 0xFFFFFFFFLL);
+                int32_t lo_base = p0_strip_mask(fn, def_idx, lo_v, 0xFFFFFFFFLL);
+                int32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                if (p0_match_le32_or(fn, def_idx, lo_base, &a0, &a1, &a2, &a3) &&
+                    p0_match_le32_or(fn, def_idx, hi_base, &b0, &b1, &b2, &b3)) {
+                    int earliest = a0 < b0 ? a0 : b0;
+                    const P0Inst *la = &fn->insts[a0], *lb = &fn->insts[b0];
+                    if (earliest > last_mem_mod && la->op == lb->op && la->src0 == lb->src0 &&
+                        lb->imm == la->imm + 4 && (la->op == P0_LOAD8 || la->src1 == lb->src1)) {
+                        if (la->op == P0_LOAD8 && def_idx[la->src0] < earliest) {
+                            in->op = P0_LOAD64; in->src0 = la->src0; in->src1 = -1;
+                            in->imm = la->imm; in->aux = 0;
+                            replaced_ld[a0] = replaced_ld[a1] = replaced_ld[a2] = replaced_ld[a3] = true;
+                            replaced_ld[b0] = replaced_ld[b1] = replaced_ld[b2] = replaced_ld[b3] = true;
+                            changed = true;
+                        } else if (la->op == P0_LOAD_IDX && la->src1 >= 0 && def_idx[la->src1] >= 0 &&
+                                   def_idx[la->src0] < earliest && def_idx[la->src1] < earliest) {
+                            const P0Inst *si = &fn->insts[def_idx[la->src1]];
+                            if (si->op == P0_SHL_IMM && si->imm == 3 && si->src0 >= 0 &&
+                                def_idx[si->src0] < def_idx[la->src1]) {
+                                in->op = P0_LOAD_IDX; in->src0 = la->src0; in->src1 = si->src0;
+                                in->imm = la->imm; in->aux = 8;
+                                replaced_ld[a0] = replaced_ld[a1] = replaced_ld[a2] = replaced_ld[a3] = true;
+                                replaced_ld[b0] = replaced_ld[b1] = replaced_ld[b2] = replaced_ld[b3] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 2. LE32 load: OR(OR(OR(b0, b1<<8), b2<<16), b3<<24) */
+        if (in->op == P0_OR && in->dst >= 0) {
+            int32_t ld0, ld1, ld2, ld3;
+            int prev_d = def_idx[in->dst];
+            def_idx[in->dst] = i;
+            if (p0_match_le32_or(fn, def_idx, in->dst, &ld0, &ld1, &ld2, &ld3)) {
+                int earliest = ld0;
+                if (ld1 < earliest) earliest = ld1;
+                if (ld2 < earliest) earliest = ld2;
+                if (ld3 < earliest) earliest = ld3;
+                const P0Inst *l0 = &fn->insts[ld0];
+                if (earliest > last_mem_mod && def_idx[l0->src0] < earliest) {
+                    if (l0->op == P0_LOAD8) {
+                        in->op = P0_LOAD32; in->src0 = l0->src0; in->src1 = -1;
+                        in->imm = l0->imm; in->aux = 0;
+                        replaced_ld[ld0] = replaced_ld[ld1] = replaced_ld[ld2] = replaced_ld[ld3] = true;
+                        changed = true;
+                    } else if (l0->op == P0_LOAD_IDX && l0->src1 >= 0 && def_idx[l0->src1] >= 0 &&
+                               def_idx[l0->src1] < earliest) {
+                        const P0Inst *si = &fn->insts[def_idx[l0->src1]];
+                        if (si->op == P0_SHL_IMM && si->imm == 2 && si->src0 >= 0 &&
+                            def_idx[si->src0] < def_idx[l0->src1]) {
+                            in->op = P0_LOAD_IDX; in->src0 = l0->src0; in->src1 = si->src0;
+                            in->imm = l0->imm; in->aux = 4;
+                            replaced_ld[ld0] = replaced_ld[ld1] = replaced_ld[ld2] = replaced_ld[ld3] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            def_idx[in->dst] = prev_d;
+        }
+
+        /* 3. LE32 store: 4 consecutive 1-byte stores of v, v>>8, v>>16, v>>24 */
+        if (in->op == P0_STORE8 || (in->op == P0_STORE_IDX && in->aux == 1)) {
+            last_mem_mod = i;
+            if (nst < 4) st_pos[nst++] = i;
+            else { st_pos[0] = st_pos[1]; st_pos[1] = st_pos[2]; st_pos[2] = st_pos[3]; st_pos[3] = i; }
+            if (nst == 4) {
+                P0Inst *s0 = &fn->insts[st_pos[0]], *s1 = &fn->insts[st_pos[1]];
+                P0Inst *s2 = &fn->insts[st_pos[2]], *s3 = &fn->insts[st_pos[3]];
+                if (s0->op == s1->op && s0->op == s2->op && s0->op == s3->op &&
+                    s0->src0 == s1->src0 && s0->src0 == s2->src0 && s0->src0 == s3->src0 &&
+                    (s0->op == P0_STORE8 || (s0->src1 == s1->src1 && s0->src1 == s2->src1 && s0->src1 == s3->src1)) &&
+                    s1->imm == s0->imm + 1 && s2->imm == s0->imm + 2 && s3->imm == s0->imm + 3) {
+                    int32_t v0 = p0_strip_mask(fn, def_idx, (s0->op == P0_STORE8) ? s0->src1 : s0->src2, 255);
+                    int32_t v1 = p0_strip_mask(fn, def_idx, (s1->op == P0_STORE8) ? s1->src1 : s1->src2, 255);
+                    int32_t v2 = p0_strip_mask(fn, def_idx, (s2->op == P0_STORE8) ? s2->src1 : s2->src2, 255);
+                    int32_t v3 = p0_strip_mask(fn, def_idx, (s3->op == P0_STORE8) ? s3->src1 : s3->src2, 255);
+                    bool v_ok = (v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0 &&
+                                 def_idx[v1] >= 0 && def_idx[v2] >= 0 && def_idx[v3] >= 0);
+                    if (v_ok) {
+                        const P0Inst *d1 = &fn->insts[def_idx[v1]];
+                        const P0Inst *d2 = &fn->insts[def_idx[v2]];
+                        const P0Inst *d3 = &fn->insts[def_idx[v3]];
+                        bool sh_ok = ((d1->op == P0_LSHR_IMM || d1->op == P0_ASHR_IMM) && d1->imm == 8  && d1->src0 == v0 &&
+                                      (d2->op == P0_LSHR_IMM || d2->op == P0_ASHR_IMM) && d2->imm == 16 && d2->src0 == v0 &&
+                                      (d3->op == P0_LSHR_IMM || d3->op == P0_ASHR_IMM) && d3->imm == 24 && d3->src0 == v0);
+                        if (sh_ok && def_idx[v0] < st_pos[0] && def_idx[s0->src0] < st_pos[0]) {
+                            if (s0->op == P0_STORE8) {
+                                s0->dead = true; s1->dead = true; s2->dead = true;
+                                s3->op = P0_STORE32; s3->src1 = v0; s3->imm = s0->imm; s3->aux = 0;
+                                nst = 0;
+                                changed = true;
+                            } else if (s0->src1 >= 0 && def_idx[s0->src1] >= 0 && def_idx[s0->src1] < st_pos[0]) {
+                                const P0Inst *si = &fn->insts[def_idx[s0->src1]];
+                                if (si->op == P0_SHL_IMM && si->imm == 2 && si->src0 >= 0 &&
+                                    def_idx[si->src0] < def_idx[s0->src1]) {
+                                    s0->dead = true; s1->dead = true; s2->dead = true;
+                                    s3->src1 = si->src0; s3->src2 = v0; s3->imm = s0->imm; s3->aux = 4;
+                                    nst = 0;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!p0_op_is_pure(in->op) && in->op != P0_BOUNDS_CHK &&
+                   in->op != P0_LOAD8 && in->op != P0_LOAD16 && in->op != P0_LOAD32 &&
+                   in->op != P0_LOAD64 && in->op != P0_LOAD_IDX) {
+            last_mem_mod = i;
+            nst = 0;
+        }
+
+        if (in->dst >= 0) {
+            def_idx[in->dst] = i;
+            touched_add(&touched, in->dst);
+        }
+    }
+
+    touched_free(&touched);
+    free(def_idx);
+    if (changed) {
+        /* First kill dead shift/or chains, then drop any now-unused replaced byte loads */
+        int *uses = (int *)calloc((size_t)nv, sizeof(int));
+        for (int iter = 0; iter < 5; iter++) {
+            memset(uses, 0, (size_t)nv * sizeof(int));
+            for (int i = 0; i < fn->inst_count; i++) {
+                const P0Inst *in = &fn->insts[i];
+                if (in->dead) continue;
+                if (in->src0 >= 0) uses[in->src0]++;
+                if (in->src1 >= 0) uses[in->src1]++;
+                if (in->src2 >= 0) uses[in->src2]++;
+                if (in->op == P0_CALL) {
+                    for (int a = 0; a < (int)in->imm && a < 8; a++)
+                        if (in->call_args[a] >= 0) uses[in->call_args[a]]++;
+                }
+            }
+            bool killed = false;
+            for (int i = 0; i < fn->inst_count; i++) {
+                P0Inst *in = &fn->insts[i];
+                if (in->dead || in->dst < 0 || uses[in->dst] != 0) continue;
+                if (p0_op_is_pure(in->op) || replaced_ld[i]) {
+                    in->dead = true;
+                    killed = true;
+                }
+            }
+            if (!killed) break;
+        }
+        free(uses);
+    }
+    free(replaced_ld);
+    return changed;
+}
+
+/* ============================================================================
  * Pass 7: Dead Code Elimination (DCE)
  * ============================================================================ */
 
@@ -2401,6 +2667,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_dce(fn);
     p0_pass_if_convert(fn);
     p0_pass_bce(fn);
+    if (p0_pass_le_idioms(fn)) p0_pass_dce(fn);
     p0_pass_licm(fn);
     for (int p = 0; p < 3; p++) {
         if (!p0_pass_loop_sroa(fn)) break;
