@@ -180,6 +180,7 @@ typedef struct {
 typedef struct {
     char name[64];
     int param_count;
+    bool is_gpu; /* declared `@gpu fn`: a kernel for gpu_launch, not callable from host code */
 } UUserFn;
 
 /* What the current function body says about one variable name */
@@ -2062,6 +2063,41 @@ static void parse_call_argument(UComp *c, const UFuncSig *sig, int index, uint32
     emit_convert_value(c, kind, wanted);
 }
 
+/*
+ * gpu_launch(kernel, gx, gy, gz, bx, by, bz, smem, args...) is lowered only by the Plane-0
+ * IR path, which hands the call here when it is malformed or the function cannot use that
+ * path. With cur just past `(`, report the most specific problem.
+ */
+static void report_gpu_launch_error(UComp *c) {
+    if (c->cur.kind != UTOK_IDENT) {
+        u_err(c, "gpu_launch expects the name of a @gpu fn as its first argument");
+        return;
+    }
+    char kname[64];
+    copy_str64(kname, c->cur.text);
+    next_tok(c);
+    int nvals = 0;
+    while (c->cur.kind == UTOK_COMMA && !c->err) {
+        next_tok(c);
+        parse_expr(c);
+        nvals++;
+    }
+    if (c->err) return;
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+    const UUserFn *kernel = find_user_fn(c, kname);
+    if (!kernel || !kernel->is_gpu) {
+        u_errf(c, "gpu_launch target '%s' is not a @gpu fn", kname);
+    } else if (nvals < 7) {
+        u_errf(c, "gpu_launch(%s, ...) needs gx, gy, gz, bx, by, bz and smem before the kernel arguments", kname);
+    } else if (nvals - 7 != kernel->param_count) {
+        u_errf(c, "gpu_launch passes %d argument(s) to @gpu fn '%s', which takes %d",
+               nvals - 7, kname, kernel->param_count);
+    } else {
+        u_err(c, "gpu_launch is only supported in functions compiled through the Plane-0 IR "
+                 "(hosted Linux x86-64 without --sanitize, --target=win64 or kernel-mode flags)");
+    }
+}
+
 static void parse_primary(UComp *c) {
     if (c->cur.kind == UTOK_INT || c->cur.kind == UTOK_FLOAT) {
         emit_mov_rax_imm64(c, c->cur.ival);
@@ -2659,7 +2695,17 @@ static void parse_primary(UComp *c) {
                 return;
             }
 
+            if (strcmp(name, "gpu_launch") == 0) {
+                report_gpu_launch_error(c);
+                return;
+            }
+
         ordinary_call:;
+            if (user_fn && user_fn->is_gpu) {
+                u_errf(c, "'%s' is a @gpu fn: launch it with gpu_launch(%s, gx, gy, gz, bx, by, bz, smem, args...)",
+                       name, name);
+                return;
+            }
             int nargs = 0;
             /* Copy: argument expressions may add funcs and realloc func_sigs. The index is
              * taken first because adding this one can realloc it too. */
@@ -4042,6 +4088,9 @@ static int32_t p0b_primary(P0Build *b) {
                 char kname[64];
                 copy_str64(kname, c->cur.text);
                 next_tok(c);
+                /* A wrong target or argument count is reported by the direct path */
+                const UUserFn *kernel = find_user_fn(c, kname);
+                if (!kernel || !kernel->is_gpu) { b->abort = true; b->depth--; return -1; }
                 int kfidx = find_or_add_func(c, kname, true);
                 int32_t packed_v[23]; /* 7 dims/smem + up to 16 kernel args */
                 int nvals = 0;
@@ -4050,7 +4099,9 @@ static int32_t p0b_primary(P0Build *b) {
                     if (nvals >= 23) { b->abort = true; b->depth--; return -1; }
                     packed_v[nvals++] = p0b_expr(b);
                 }
-                if (c->cur.kind != UTOK_RPAREN || nvals < 7) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN || nvals < 7 || nvals - 7 != kernel->param_count) {
+                    b->abort = true; b->depth--; return -1;
+                }
                 next_tok(c);
                 int nargs = nvals - 7;
                 if (!p0b_reserve_stack(b, (int64_t)nvals * 8)) { b->abort = true; b->depth--; return -1; }
@@ -4380,6 +4431,8 @@ static int32_t p0b_primary(P0Build *b) {
                 b->abort = true; b->depth--; return -1;
             } else {
             ordinary_call:;
+                /* Host code reaches a @gpu fn only through gpu_launch; the direct path reports it */
+                if (user_fn && user_fn->is_gpu && !b->fn->is_gpu) { b->abort = true; b->depth--; return -1; }
                 /* Direct function call (up to 8 i64 args) */
                 int fidx = find_or_add_func(c, name, true);
                 c->func_sigs[fidx].called = true;
@@ -5594,7 +5647,7 @@ static char *load_lat_source(const char *path) {
     return src;
 }
 
-static void add_user_fn(UComp *c, const char *name, int param_count) {
+static void add_user_fn(UComp *c, const char *name, int param_count, bool is_gpu) {
     if (c->user_fn_count >= c->user_fn_cap) {
         c->user_fn_cap = c->user_fn_cap ? c->user_fn_cap * 2 : 128;
         c->user_fns = (UUserFn *)realloc(c->user_fns, (size_t)c->user_fn_cap * sizeof(UUserFn));
@@ -5602,6 +5655,7 @@ static void add_user_fn(UComp *c, const char *name, int param_count) {
     UUserFn *fn = &c->user_fns[c->user_fn_count++];
     copy_str64(fn->name, name);
     fn->param_count = param_count;
+    fn->is_gpu = is_gpu;
 }
 
 /*
@@ -5628,7 +5682,15 @@ static bool collect_user_fns(UComp *c, const char *path) {
 
     int depth = 0;
     bool ok = true;
+    bool after_gpu_attr = false; /* the previous tokens were `@gpu` */
     while (ok && c->cur.kind != UTOK_EOF && !c->err) {
+        if (depth == 0 && c->cur.kind == UTOK_AT) {
+            next_tok(c);
+            after_gpu_attr = accept_kw(c, "gpu");
+            continue;
+        }
+        bool is_gpu = after_gpu_attr;
+        after_gpu_attr = false;
         if (c->cur.kind == UTOK_LBRACE) depth++;
         else if (c->cur.kind == UTOK_RBRACE) depth--;
         else if (depth == 0 && accept_kw(c, "import")) {
@@ -5654,7 +5716,7 @@ static bool collect_user_fns(UComp *c, const char *path) {
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);
                 param_count++;
             }
-            add_user_fn(c, name, param_count);
+            add_user_fn(c, name, param_count, is_gpu);
             continue;
         }
         next_tok(c);
@@ -7179,6 +7241,12 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    uint64_t gx = packed[0], gy = packed[1], gz = packed[2];\n"
                         "    uint64_t bx = packed[3], by = packed[4], bz = packed[5], smem = packed[6];\n"
                         "    if (gx == 0 || gy == 0 || gz == 0 || bx == 0 || by == 0 || bz == 0) return;\n"
+                        "    /* cuLaunchKernel takes 32-bit dims: a larger (or negative) value must not wrap */\n"
+                        "    if ((gx | gy | gz | bx | by | bz | smem) > 0xFFFFFFFFULL) {\n"
+                        "        fprintf(stderr, \"lattice gpu: gpu_launch(%s): grid (%lld, %lld, %lld), block (%lld, %lld, %lld) or smem %lld out of 32-bit range\\n\",\n"
+                        "                entry, (long long)gx, (long long)gy, (long long)gz, (long long)bx, (long long)by, (long long)bz, (long long)smem);\n"
+                        "        exit(1);\n"
+                        "    }\n"
                         "    if (nargs < 0 || nargs > 16) { fprintf(stderr, \"lattice gpu: invalid kernel arg count %lld\\n\", (long long)nargs); exit(1); }\n"
                         "    void *fn = lat_cuda_get_fn(ptx, entry);\n"
                         "    if (smem > 49152 && p_fsetattr) LAT_CU_CHK(p_fsetattr(fn, 8, (int)smem), \"cuFuncSetAttribute(MAX_DYNAMIC_SMEM)\");\n"
