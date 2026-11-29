@@ -183,7 +183,7 @@ fn many_live_vectors(n, m) {
     return s
 }
 
-# A12: the counter differs per lane.
+# A12: the counter differs per lane (int i is converted to f32 by f32_add).
 fn f32_add_counter(n) {
     let a: [64]f32
     let k = 0
@@ -195,7 +195,7 @@ fn f32_add_counter(n) {
     }
     let s = 0
     k = 0
-    while k < 64 { s = s + a[k]  k = k + 1 }
+    while k < 64 { s = s + f32_to_int(a[k])  k = k + 1 }
     return s
 }
 

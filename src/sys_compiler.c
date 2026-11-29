@@ -230,17 +230,41 @@ static void skip_ws(SysComp *c) {
     }
 }
 
+static int hex_digit_value(char d) {
+    if (d >= '0' && d <= '9') return d - '0';
+    if (d >= 'a' && d <= 'f') return d - 'a' + 10;
+    if (d >= 'A' && d <= 'F') return d - 'A' + 10;
+    return -1;
+}
+
+/* Same escapes as `lattice compile`: \n \t \r \\ \' \", \xHH and octal \o..\ooo;
+ * anything else is an error */
 static char read_escape(SysComp *c) {
     if (!c->src[c->pos]) return '\0';
     char ch = c->src[c->pos++];
     if (ch == 'n') return '\n';
     if (ch == 't') return '\t';
     if (ch == 'r') return '\r';
-    if (ch == '0') return '\0';
     if (ch == '\\') return '\\';
     if (ch == '\'') return '\'';
     if (ch == '"') return '"';
-    return ch;
+    if (ch == 'x') {
+        int hi = hex_digit_value(c->src[c->pos]);
+        int lo = (hi >= 0) ? hex_digit_value(c->src[c->pos + 1]) : -1;
+        if (lo < 0) { sys_error(c, "\\x escape needs two hex digits"); return '\0'; }
+        c->pos += 2;
+        return (char)(hi * 16 + lo);
+    }
+    if (ch >= '0' && ch <= '7') {
+        int val = ch - '0';
+        for (int i = 0; i < 2 && c->src[c->pos] >= '0' && c->src[c->pos] <= '7'; i++) {
+            val = val * 8 + (c->src[c->pos++] - '0');
+        }
+        if (val > 255) { sys_error(c, "octal escape is larger than \\377"); return '\0'; }
+        return (char)val;
+    }
+    sys_error(c, "unknown escape sequence");
+    return '\0';
 }
 
 static void next_tok(SysComp *c) {
@@ -268,21 +292,28 @@ static void next_tok(SysComp *c) {
     }
 
     if (isdigit((unsigned char)ch)) {
-        int64_t val = 0;
+        /* Accumulate unsigned, as `lattice compile` does: 2^63..2^64-1 are valid bit
+         * patterns, anything larger is an error rather than wrapping */
+        uint64_t val = 0;
         if (ch == '0' && (c->src[c->pos + 1] == 'x' || c->src[c->pos + 1] == 'X')) {
             c->pos += 2;
+            int digits = 0;
             while (isxdigit((unsigned char)c->src[c->pos])) {
-                char d = c->src[c->pos++];
-                int v = (d >= '0' && d <= '9') ? (d - '0') :
-                        (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
-                val = (val << 4) | v;
+                int v = hex_digit_value(c->src[c->pos++]);
+                val = (val << 4) | (uint64_t)v;
+                if (digits > 0 || v != 0) digits++; /* leading zeros never overflow */
             }
+            if (digits > 16) sys_error(c, "hex integer literal does not fit in 64 bits");
         } else {
+            bool overflow = false;
             while (isdigit((unsigned char)c->src[c->pos])) {
-                val = val * 10 + (c->src[c->pos++] - '0');
+                uint64_t d = (uint64_t)(c->src[c->pos++] - '0');
+                if (val > (UINT64_MAX - d) / 10) overflow = true;
+                val = val * 10 + d;
             }
+            if (overflow) sys_error(c, "integer literal does not fit in 64 bits");
         }
-        t->ival = val;
+        t->ival = (int64_t)val;
         t->kind = STOK_INT;
         bool hex_without_digits = ch == '0' && c->pos >= 2 &&
                                   (c->src[c->pos - 1] == 'x' || c->src[c->pos - 1] == 'X');

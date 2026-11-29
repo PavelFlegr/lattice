@@ -91,6 +91,20 @@ typedef struct {
     int line;
 } UToken;
 
+/*
+ * Lattice values are untyped 64-bit words. These kinds record only what the source
+ * makes evident. They decide where values are converted: arguments for f32/f64
+ * parameters (externs, Lattice functions, f32/f64 builtins), and values stored
+ * into f32/f64 variables, struct fields and array elements.
+ */
+typedef enum {
+    VK_ZERO = 0, /* literal 0, or no evidence yet: the same bits in every kind */
+    VK_INT,
+    VK_F32,
+    VK_F64,
+    VK_RAW,      /* unknown bits: passed through unchanged */
+} UValKind;
+
 typedef struct {
     char name[64];
     int size;        /* total byte size (elem_size * count if is_array) */
@@ -98,7 +112,7 @@ typedef struct {
     int elem_struct; /* >= 0 if element type is a struct */
     int64_t arr_len; /* > 0 if fixed-size array */
     int offset;
-    bool is_float;
+    UValKind value_kind; /* evident kind of the member's value (or of one element of an array member) */
     bool is_signed;
     bool is_array;   /* true for fixed-size embedded arrays like data: [4096]u8 or txs: [64]MvccTx */
 } UStructField;
@@ -158,18 +172,6 @@ typedef struct {
     int inline_nargs;
 } UFuncSig;
 
-/*
- * Lattice values are untyped 64-bit words. These kinds record only what the source
- * makes evident, and are used only to convert arguments for extern f32/f64 parameters.
- */
-typedef enum {
-    VK_ZERO = 0, /* literal 0, or no evidence yet: the same bits in every kind */
-    VK_INT,
-    VK_F32,
-    VK_F64,
-    VK_RAW,      /* unknown bits: passed through unchanged */
-} UValKind;
-
 typedef struct {
     char name[64];
     int64_t val;
@@ -181,12 +183,16 @@ typedef struct {
     char name[64];
     int param_count;
     bool is_gpu; /* declared `@gpu fn`: a kernel for gpu_launch, not callable from host code */
+    UValKind param_kinds[16]; /* VK_F32 / VK_F64 for float-annotated params, else VK_RAW */
 } UUserFn;
 
-/* What the current function body says about one variable name */
+/* What the current function body says about one variable: a parameter or one `let`
+ * (an inner `let` of the same name is a different variable) */
 typedef struct {
     char name[64];
-    int struct_idx;    /* >= 0 if annotated as a struct */
+    size_t decl_pos;   /* lexer position just after a `let`'s name (0 for parameters) */
+    int struct_idx;    /* >= 0 if annotated as a struct, or an array of structs */
+    UValKind elem_kind; /* element kind of a `[N]T` stack array */
     bool annotated;    /* has a type annotation, or is a parameter */
     UValKind declared; /* the annotation's kind */
     UValKind assigned; /* join of the kinds of the values assigned to it */
@@ -201,6 +207,7 @@ typedef struct {
     int arr_struct;  /* >= 0 if stack array of structs */
     int64_t arr_len; /* > 0 element count for @safe automatic bounds checks */
     bool arr_signed; /* true if signed integer array element (i16/i32) */
+    bool is_aggregate; /* holds the address of its own stack struct or array */
 } ULocal;
 
 typedef struct {
@@ -302,10 +309,15 @@ typedef struct {
     int user_fn_count;
     int user_fn_cap;
 
-    /* Variable kinds of the function being compiled on the direct path */
+    /* Variable kinds of the function being compiled */
     UVarInfo *vars;
     int var_count;
     int var_cap;
+    /* Indices into vars that are in scope at the current token, innermost last. Kept in
+     * step with the block scoping of locals by the kind pre-pass and by both lowerings. */
+    int *visible_vars;
+    int visible_count;
+    int visible_cap;
 
     /* Deduplicated imports */
     char (*imported)[PATH_MAX];
@@ -472,6 +484,7 @@ static int find_global(const UComp *c, const char *name);
 
 static void add_const_entry(UComp *c, const char *name, int64_t val, bool is_bit_pattern) {
     if (find_const(c, name) >= 0) { u_errf(c, "duplicate definition of constant '%s'", name); return; }
+    if (find_global(c, name) >= 0) { u_errf(c, "constant '%s' has the name of a global", name); return; }
     if (c->const_count >= c->const_cap) {
         c->const_cap = c->const_cap ? c->const_cap * 2 : 256;
         c->consts = (UConst *)realloc(c->consts, (size_t)c->const_cap * sizeof(UConst));
@@ -485,6 +498,7 @@ static void add_const_entry(UComp *c, const char *name, int64_t val, bool is_bit
 static void add_global_entry(UComp *c, const char *name, size_t off, size_t sz,
                              bool is_rodata, int elem_size, int struct_idx) {
     if (find_global(c, name) >= 0) { u_errf(c, "duplicate definition of global '%s'", name); return; }
+    if (find_const(c, name) >= 0) { u_errf(c, "global '%s' has the name of a constant", name); return; }
     if (c->global_count >= c->global_cap) {
         c->global_cap = c->global_cap ? c->global_cap * 2 : 64;
         c->globals = (UGlobal *)realloc(c->globals, (size_t)c->global_cap * sizeof(UGlobal));
@@ -586,6 +600,7 @@ static int add_local(UComp *c, const char *name, int struct_idx) {
     l->arr_struct = -1;
     l->arr_len = 0;
     l->arr_signed = false;
+    l->is_aggregate = false;
     if (c->fn_is_leaf) {
         int max_reg = 6 + c->fn_callee_saved;
         if (idx < max_reg) {
@@ -753,19 +768,22 @@ static int64_t parse_const_size(UComp *c) {
 
 /* Helper: resolve primitive or struct element type size & struct_idx */
 static void parse_elem_type(UComp *c, int *out_sz, int *out_align, int *out_sidx,
-                            bool *out_flt, bool *out_signed) {
+                            UValKind *out_kind, bool *out_signed) {
     *out_sidx = -1;
-    *out_flt = false;
+    /* Floats, i64 and 1-2 byte ints are evidently what they say; 4-byte ints, u64 and
+     * ptr members often carry other bits */
+    *out_kind = VK_RAW;
     if (out_signed) *out_signed = false;
-    if (strcmp(c->cur.text, "u8") == 0) { *out_sz = 1; *out_align = 1; }
-    else if (strcmp(c->cur.text, "i8") == 0) { *out_sz = 1; *out_align = 1; if (out_signed) *out_signed = true; }
-    else if (strcmp(c->cur.text, "u16") == 0) { *out_sz = 2; *out_align = 2; }
-    else if (strcmp(c->cur.text, "i16") == 0) { *out_sz = 2; *out_align = 2; if (out_signed) *out_signed = true; }
+    if (strcmp(c->cur.text, "u8") == 0) { *out_sz = 1; *out_align = 1; *out_kind = VK_INT; }
+    else if (strcmp(c->cur.text, "i8") == 0) { *out_sz = 1; *out_align = 1; *out_kind = VK_INT; if (out_signed) *out_signed = true; }
+    else if (strcmp(c->cur.text, "u16") == 0) { *out_sz = 2; *out_align = 2; *out_kind = VK_INT; }
+    else if (strcmp(c->cur.text, "i16") == 0) { *out_sz = 2; *out_align = 2; *out_kind = VK_INT; if (out_signed) *out_signed = true; }
     else if (strcmp(c->cur.text, "u32") == 0) { *out_sz = 4; *out_align = 4; }
     else if (strcmp(c->cur.text, "i32") == 0) { *out_sz = 4; *out_align = 4; if (out_signed) *out_signed = true; }
-    else if (strcmp(c->cur.text, "f32") == 0) { *out_sz = 4; *out_align = 4; *out_flt = true; }
-    else if (strcmp(c->cur.text, "i64") == 0 || strcmp(c->cur.text, "u64") == 0 ||
-             strcmp(c->cur.text, "ptr") == 0 || strcmp(c->cur.text, "f64") == 0) { *out_sz = 8; *out_align = 8; }
+    else if (strcmp(c->cur.text, "f32") == 0) { *out_sz = 4; *out_align = 4; *out_kind = VK_F32; }
+    else if (strcmp(c->cur.text, "f64") == 0) { *out_sz = 8; *out_align = 8; *out_kind = VK_F64; }
+    else if (strcmp(c->cur.text, "i64") == 0) { *out_sz = 8; *out_align = 8; *out_kind = VK_INT; }
+    else if (strcmp(c->cur.text, "u64") == 0 || strcmp(c->cur.text, "ptr") == 0) { *out_sz = 8; *out_align = 8; }
     else {
         int sidx = find_struct(c, c->cur.text);
         if (sidx >= 0 && !c->structs[sidx].is_complete) {
@@ -950,17 +968,43 @@ static void skip_ws(UComp *c) {
     }
 }
 
+static int hex_digit_value(char d) {
+    if (d >= '0' && d <= '9') return d - '0';
+    if (d >= 'a' && d <= 'f') return d - 'a' + 10;
+    if (d >= 'A' && d <= 'F') return d - 'A' + 10;
+    return -1;
+}
+
+/* After a backslash: \n \t \r \\ \' \", \xHH (two hex digits) and octal \o, \oo, \ooo
+ * (so \0 is NUL). Anything else is an error rather than standing for itself. */
 static char read_escape(UComp *c) {
     if (!c->src[c->pos]) { u_lex_err(c, "unterminated escape sequence"); return '\0'; }
     char ch = c->src[c->pos++];
     if (ch == 'n') return '\n';
     if (ch == 't') return '\t';
     if (ch == 'r') return '\r';
-    if (ch == '0') return '\0';
     if (ch == '\\') return '\\';
     if (ch == '\'') return '\'';
     if (ch == '"') return '"';
-    return ch;
+    if (ch == 'x') {
+        int hi = hex_digit_value(c->src[c->pos]);
+        int lo = (hi >= 0) ? hex_digit_value(c->src[c->pos + 1]) : -1;
+        if (lo < 0) { u_lex_err(c, "\\x escape needs two hex digits"); return '\0'; }
+        c->pos += 2;
+        return (char)(hi * 16 + lo);
+    }
+    if (ch >= '0' && ch <= '7') {
+        int val = ch - '0';
+        for (int i = 0; i < 2 && c->src[c->pos] >= '0' && c->src[c->pos] <= '7'; i++) {
+            val = val * 8 + (c->src[c->pos++] - '0');
+        }
+        if (val > 255) { u_lex_err(c, "octal escape is larger than \\377"); return '\0'; }
+        return (char)val;
+    }
+    char msg[64];
+    snprintf(msg, sizeof(msg), "unknown escape sequence '\\%c'", ch);
+    u_lex_err(c, msg);
+    return '\0';
 }
 
 /* A number running into identifier characters (`12abc`, `0x`, `1_000`) is one malformed
@@ -1816,11 +1860,27 @@ static void emit_raw_syscall(UComp *c, int nargs) {
     emit_b(c, 0x0F); emit_b(c, 0x05); /* syscall (clobbers rcx, r11) */
 }
 
+static bool is_float_kind(UValKind kind) { return kind == VK_F32 || kind == VK_F64; }
+
+/* Tokens that extend an expression past the operand before them */
+static bool continues_expression(UTokKind k) {
+    switch (k) {
+        case UTOK_PLUS: case UTOK_MINUS: case UTOK_STAR: case UTOK_SLASH: case UTOK_MOD:
+        case UTOK_AMP: case UTOK_AMPAMP: case UTOK_PIPE: case UTOK_PIPEPIPE: case UTOK_CARET:
+        case UTOK_SHL: case UTOK_SHR: case UTOK_USHR:
+        case UTOK_EQEQ: case UTOK_NE: case UTOK_LT: case UTOK_LE: case UTOK_GT: case UTOK_GE:
+        case UTOK_LBRACK: case UTOK_ARROW: case UTOK_DOT: case UTOK_LPAREN:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /*
  * Float literals are f32 bit patterns, so `sqrt(2.0)` would hand an f64 parameter the
- * f32 bits of 2.0 (a denormal). When an argument is exactly a float literal (optionally
- * negated), consume it and return its f64 bits instead; any other argument is left
- * untouched (computed f32 values still need f64_from_f32).
+ * f32 bits of 2.0 (a denormal), and converting them would round 0.1 to f32 first. Where
+ * an f64 is wanted and a (possibly negated) float literal is the whole expression,
+ * consume it and return its exact f64 bits instead.
  */
 static bool parse_float_literal_as_f64(UComp *c, int64_t *bits_out) {
     UToken saved_tok = c->cur;
@@ -1831,7 +1891,7 @@ static bool parse_float_literal_as_f64(UComp *c, int64_t *bits_out) {
     if (c->cur.kind == UTOK_FLOAT) {
         double value = negative ? -c->cur.dval : c->cur.dval;
         next_tok(c);
-        if (c->cur.kind == UTOK_COMMA || c->cur.kind == UTOK_RPAREN) {
+        if (!continues_expression(c->cur.kind)) {
             memcpy(bits_out, &value, sizeof(value));
             return true;
         }
@@ -1872,17 +1932,60 @@ static UValKind join_kinds(UValKind a, UValKind b) {
     return (a == b) ? a : VK_RAW;
 }
 
-static UVarInfo *find_var_info(const UComp *c, const char *name) {
-    for (int i = 0; i < c->var_count; i++) {
-        if (strcmp(c->vars[i].name, name) == 0) return &c->vars[i];
+/* Index in c->vars of the innermost variable called `name` in scope, or -1 */
+static int find_visible_var(const UComp *c, const char *name) {
+    for (int i = c->visible_count - 1; i >= 0; i--) {
+        if (strcmp(c->vars[c->visible_vars[i]].name, name) == 0) return c->visible_vars[i];
     }
-    return NULL;
+    return -1;
 }
 
-/* An annotation is believed unless an assigned value is evidently of another kind */
+static UVarInfo *find_var_info(const UComp *c, const char *name) {
+    int idx = find_visible_var(c, name);
+    return (idx >= 0) ? &c->vars[idx] : NULL;
+}
+
+static void push_visible_var(UComp *c, int var_idx) {
+    if (c->visible_count >= c->visible_cap) {
+        c->visible_cap = c->visible_cap ? c->visible_cap * 2 : 64;
+        c->visible_vars = (int *)realloc(c->visible_vars, (size_t)c->visible_cap * sizeof(int));
+    }
+    c->visible_vars[c->visible_count++] = var_idx;
+}
+
+/* The `let` whose name token ended at lexer position decl_pos, or -1 */
+static int find_let_var(const UComp *c, size_t decl_pos) {
+    for (int i = 0; i < c->var_count; i++) {
+        if (c->vars[i].decl_pos == decl_pos) return i;
+    }
+    return -1;
+}
+
+/* A lowering reached the end of a `let` (cur was its name at decl_pos): bring the
+ * variable the kind pre-pass recorded for it into scope */
+static void declare_let_var(UComp *c, size_t decl_pos) {
+    int idx = find_let_var(c, decl_pos);
+    if (idx >= 0) push_visible_var(c, idx);
+}
+
+/* The parameters are c->vars[0..param_count): only they are in scope at a body's start */
+static void reset_visible_vars(UComp *c, int param_count) {
+    c->visible_count = 0;
+    for (int i = 0; i < param_count; i++) push_visible_var(c, i);
+}
+
+/* Values stored into a float variable are converted to its kind (store_kind_of_var),
+ * so its annotation holds. Otherwise an annotation is believed unless an assigned
+ * value is evidently of another kind. */
 static UValKind var_kind(const UVarInfo *v) {
     if (!v->annotated) return v->assigned;
+    if (is_float_kind(v->declared)) return v->declared;
     return (v->assigned == VK_ZERO || v->assigned == v->declared) ? v->declared : VK_RAW;
+}
+
+/* Kind a value assigned to the variable is converted to: its float annotation, if any */
+static UValKind store_kind_of_var(const UVarInfo *v) {
+    return (v && v->annotated && is_float_kind(v->declared)) ? v->declared : VK_RAW;
 }
 
 static UValKind int_constant_kind(int64_t v, bool is_bit_pattern) {
@@ -1929,9 +2032,9 @@ static void skip_bracketed(UComp *c) {
 
 static UValKind scan_expr_kind(UComp *c, int nesting);
 
-/* `->field` / `[i]` chains: only float and 1-2 byte members have an evident kind */
-static UValKind scan_postfix_kind(UComp *c, int struct_idx, UValKind kind) {
-    UValKind element_kind = VK_RAW;
+/* `->field` / `[i]` chains after an operand of `kind`; element_kind is the kind of its
+ * elements if it is a typed array */
+static UValKind scan_postfix_kind(UComp *c, int struct_idx, UValKind kind, UValKind element_kind) {
     while (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
         if (c->cur.kind == UTOK_LBRACK) {
             skip_bracketed(c);
@@ -1948,7 +2051,7 @@ static UValKind scan_postfix_kind(UComp *c, int struct_idx, UValKind kind) {
         if (fidx < 0) continue;
         const UStructField *fld = &c->structs[struct_idx_before].fields[fidx];
         struct_idx = fld->elem_struct;
-        UValKind member = fld->is_float ? VK_F32 : (fld->elem_size <= 2) ? VK_INT : VK_RAW;
+        UValKind member = fld->value_kind;
         if (fld->is_array) element_kind = member;
         else kind = member;
     }
@@ -1966,7 +2069,7 @@ static UValKind scan_primary_kind(UComp *c, int nesting) {
         next_tok(c);
         UValKind kind = scan_expr_kind(c, nesting + 1);
         if (c->cur.kind == UTOK_RPAREN) next_tok(c);
-        return scan_postfix_kind(c, -1, kind);
+        return scan_postfix_kind(c, -1, kind, VK_RAW);
     }
     if (c->cur.kind != UTOK_IDENT) { next_tok(c); return VK_RAW; }
 
@@ -1987,14 +2090,14 @@ static UValKind scan_primary_kind(UComp *c, int nesting) {
             if (!find_user_fn(c, name)) kind = builtin_or_extern_result_kind(c, name);
             skip_bracketed(c);
         }
-        return scan_postfix_kind(c, -1, kind);
+        return scan_postfix_kind(c, -1, kind, VK_RAW);
     }
     const UVarInfo *var = find_var_info(c, name);
-    if (var) return scan_postfix_kind(c, var->struct_idx, var_kind(var));
+    if (var) return scan_postfix_kind(c, var->struct_idx, var_kind(var), var->elem_kind);
     int cidx = find_const(c, name);
     if (cidx >= 0) return int_constant_kind(c->consts[cidx].val, c->consts[cidx].is_bit_pattern);
     int gidx = find_global(c, name);
-    return scan_postfix_kind(c, gidx >= 0 ? c->globals[gidx].struct_idx : -1, VK_RAW);
+    return scan_postfix_kind(c, gidx >= 0 ? c->globals[gidx].struct_idx : -1, VK_RAW, VK_RAW);
 }
 
 static UValKind scan_unary_kind(UComp *c, int nesting) {
@@ -2047,69 +2150,107 @@ static UValKind peek_expr_kind(UComp *c) {
     return kind;
 }
 
-static UVarInfo *add_var_info(UComp *c, const char *name) {
-    UVarInfo *v = find_var_info(c, name);
-    if (v) return v;
+static int new_var_info(UComp *c, const char *name, size_t decl_pos) {
     if (c->var_count >= c->var_cap) {
         c->var_cap = c->var_cap ? c->var_cap * 2 : 64;
         c->vars = (UVarInfo *)realloc(c->vars, (size_t)c->var_cap * sizeof(UVarInfo));
     }
-    v = &c->vars[c->var_count++];
+    UVarInfo *v = &c->vars[c->var_count];
     memset(v, 0, sizeof(*v));
     copy_str64(v->name, name);
+    v->decl_pos = decl_pos;
     v->struct_idx = -1;
-    return v;
+    v->elem_kind = VK_RAW;
+    return c->var_count++;
 }
 
-/* Record `: Type`; a name annotated two different ways has no reliable kind */
-static void annotate_var(UVarInfo *v, int struct_idx, UValKind declared) {
-    if (v->annotated && v->declared != declared) declared = VK_RAW;
-    if (v->annotated && v->struct_idx != struct_idx) struct_idx = -1;
+/* Kind of one element of a `[N]T` array (as for struct members, see parse_elem_type) */
+static UValKind array_elem_kind(const char *type_name) {
+    if (strcmp(type_name, "f32") == 0) return VK_F32;
+    if (strcmp(type_name, "f64") == 0) return VK_F64;
+    if (strcmp(type_name, "u8") == 0 || strcmp(type_name, "i8") == 0 || strcmp(type_name, "u16") == 0 ||
+        strcmp(type_name, "i16") == 0 || strcmp(type_name, "i64") == 0) return VK_INT;
+    return VK_RAW;
+}
+
+static void annotate_var(UVarInfo *v, int struct_idx, UValKind declared, UValKind elem_kind) {
     v->annotated = true;
     v->declared = declared;
     v->struct_idx = struct_idx;
+    v->elem_kind = elem_kind;
 }
 
-/* One pass over a function body, joining every `let` and assignment into its name's
- * kind. Returns true if anything changed. */
-static bool join_body_assignments(UComp *c) {
+/* With cur on the type after `let name:`, record the annotation and consume the type */
+static void scan_let_annotation(UComp *c, UVarInfo *v) {
+    int struct_idx = -1;
+    UValKind declared = VK_RAW, elem_kind = VK_RAW;
+    if (c->cur.kind == UTOK_LBRACK) {
+        skip_bracketed(c);
+        struct_idx = find_struct(c, c->cur.text);
+        elem_kind = array_elem_kind(c->cur.text);
+    } else {
+        struct_idx = find_struct(c, c->cur.text);
+        if (struct_idx < 0) scalar_annotation_kind(c->cur.text, &declared);
+    }
+    next_tok(c);
+    annotate_var(v, struct_idx, declared, elem_kind);
+}
+
+#define U_MAX_SCAN_BRACES 512
+
+/* One pass over a function body, joining every `let` and assignment into its variable's
+ * kind. Names resolve with the lowerings' block scoping: a `let` is in scope after its
+ * initializer until its block (or `case` arm) ends. Returns true if anything changed. */
+static bool join_body_assignments(UComp *c, int param_count) {
     size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
     bool changed = false;
+    int scope_starts[U_MAX_SCAN_BRACES]; /* visible_count at each open `{` */
     int depth = 0;
     UTokKind prev = UTOK_EOF;
+    reset_visible_vars(c, param_count);
     while (c->cur.kind != UTOK_EOF && !c->err) {
-        if (c->cur.kind == UTOK_LBRACE) depth++;
-        if (c->cur.kind == UTOK_RBRACE && --depth == 0) break;
+        if (c->cur.kind == UTOK_LBRACE) {
+            if (depth >= U_MAX_SCAN_BRACES) break; /* the lowerings reject such nesting */
+            scope_starts[depth++] = c->visible_count;
+        } else if (c->cur.kind == UTOK_RBRACE) {
+            if (--depth == 0) break;
+            c->visible_count = scope_starts[depth];
+        }
         if (c->cur.kind != UTOK_IDENT || prev == UTOK_ARROW) {
             prev = c->cur.kind;
             next_tok(c);
             continue;
         }
+        /* Each switch arm is its own scope */
+        if (depth > 0 && (strcmp(c->cur.text, "case") == 0 || strcmp(c->cur.text, "default") == 0)) {
+            c->visible_count = scope_starts[depth - 1];
+        }
         bool is_let = strcmp(c->cur.text, "let") == 0;
         if (is_let) next_tok(c);
         char name[64];
         copy_str64(name, c->cur.text);
+        size_t decl_pos = c->pos;
         prev = c->cur.kind;
         next_tok(c);
-        if (is_let && c->cur.kind == UTOK_COLON) {
-            next_tok(c);
-            int struct_idx = -1;
-            UValKind declared = VK_RAW;
-            if (c->cur.kind == UTOK_LBRACK) {
-                skip_bracketed(c);
-                struct_idx = find_struct(c, c->cur.text);
-            } else {
-                struct_idx = find_struct(c, c->cur.text);
-                if (struct_idx < 0) scalar_annotation_kind(c->cur.text, &declared);
+        int var = -1;
+        if (is_let) {
+            var = find_let_var(c, decl_pos);
+            if (var < 0) var = new_var_info(c, name, decl_pos);
+            if (c->cur.kind == UTOK_COLON) {
+                next_tok(c);
+                scan_let_annotation(c, &c->vars[var]);
             }
-            next_tok(c);
-            annotate_var(add_var_info(c, name), struct_idx, declared);
+            if (c->cur.kind != UTOK_EQ) { push_visible_var(c, var); continue; }
+        } else {
+            if (c->cur.kind != UTOK_EQ) continue;
+            var = find_visible_var(c, name);
         }
-        if (c->cur.kind != UTOK_EQ) continue;
         next_tok(c);
         prev = UTOK_EQ;
         UValKind kind = scan_expr_kind(c, 0);
-        UVarInfo *v = add_var_info(c, name);
+        if (is_let) push_visible_var(c, var); /* the initializer still sees an outer `name` */
+        if (var < 0) continue;
+        UVarInfo *v = &c->vars[var];
         /* Unknown bits do not contradict an annotation */
         if (v->annotated && kind == VK_RAW) continue;
         UValKind joined = join_kinds(v->assigned, kind);
@@ -2119,36 +2260,61 @@ static bool join_body_assignments(UComp *c) {
     return changed;
 }
 
-/* Called with cur on the body's `{`, after the parameters are in c->vars */
-static void infer_var_kinds(UComp *c) {
+/* Called with cur on the body's `{`, after the parameters are c->vars[0..param_count) */
+static void infer_var_kinds(UComp *c, int param_count) {
     /* Kinds only move up a short lattice, so a few passes reach the fixed point */
-    for (int pass = 0; pass < 8 && join_body_assignments(c); pass++) { }
+    for (int pass = 0; pass < 8 && join_body_assignments(c, param_count); pass++) { }
+    reset_visible_vars(c, param_count);
 }
 
-/*
- * Parse one call argument into rax. For extern f32/f64 parameters, int and other-width
- * float values are converted; variadic floats are promoted to double as C does.
- */
-static void parse_call_argument(UComp *c, const UFuncSig *sig, int index, uint32_t *double_mask) {
-    UArgKind param = (sig->has_sig && index < sig->param_count) ? sig->param_kinds[index] : UARG_I64;
-    bool variadic_slot = sig->is_variadic && index >= sig->param_count && index < 32;
-    UValKind wanted = (param == UARG_F64) ? VK_F64 : (param == UARG_F32) ? VK_F32 : VK_RAW;
-    if (wanted == VK_RAW && !variadic_slot) { parse_expr(c); return; }
+static void parse_expr(UComp *c);
 
+/* Parse an expression into rax as a value of kind `wanted`. For VK_F32/VK_F64, a float
+ * literal is encoded at that width and evident ints and other-width floats are
+ * converted; unknown bits pass unchanged. Other kinds are not converted. */
+static void parse_expr_as_kind(UComp *c, UValKind wanted) {
+    if (!is_float_kind(wanted)) { parse_expr(c); return; }
     int64_t f64_bits;
-    if ((wanted == VK_F64 || variadic_slot) && parse_float_literal_as_f64(c, &f64_bits)) {
+    if (wanted == VK_F64 && parse_float_literal_as_f64(c, &f64_bits)) {
         emit_mov_rax_imm64(c, f64_bits);
-        if (variadic_slot) *double_mask |= 1u << index;
         return;
     }
     UValKind kind = peek_expr_kind(c);
     parse_expr(c);
-    if (variadic_slot) {
-        if (kind != VK_F32 && kind != VK_F64) return;
-        wanted = VK_F64;
-        *double_mask |= 1u << index;
+    if (kind == VK_INT || (is_float_kind(kind) && kind != wanted)) {
+        require_sse(c, "int/float conversion");
+        emit_convert_value(c, kind, wanted);
     }
-    emit_convert_value(c, kind, wanted);
+}
+
+/*
+ * Parse one call argument into rax. For f32/f64 parameters of externs and of the
+ * program's own functions, int and other-width float values are converted; variadic
+ * floats are promoted to double as C does.
+ */
+static void parse_call_argument(UComp *c, const UFuncSig *sig, const UUserFn *user_fn, int index,
+                                uint32_t *double_mask) {
+    if (user_fn) {
+        parse_expr_as_kind(c, index < 16 ? user_fn->param_kinds[index] : VK_RAW);
+        return;
+    }
+    bool variadic_slot = sig->is_variadic && index >= sig->param_count && index < 32;
+    if (!variadic_slot) {
+        UArgKind param = (sig->has_sig && index < sig->param_count) ? sig->param_kinds[index] : UARG_I64;
+        parse_expr_as_kind(c, (param == UARG_F64) ? VK_F64 : (param == UARG_F32) ? VK_F32 : VK_RAW);
+        return;
+    }
+    int64_t f64_bits;
+    if (parse_float_literal_as_f64(c, &f64_bits)) {
+        emit_mov_rax_imm64(c, f64_bits);
+        *double_mask |= 1u << index;
+        return;
+    }
+    UValKind kind = peek_expr_kind(c);
+    parse_expr(c);
+    if (!is_float_kind(kind)) return;
+    emit_convert_value(c, kind, VK_F64);
+    *double_mask |= 1u << index;
 }
 
 /*
@@ -2186,7 +2352,7 @@ static void report_gpu_launch_error(UComp *c) {
     }
 }
 
-static void parse_primary(UComp *c) {
+static void parse_primary_operand(UComp *c) {
     if (c->cur.kind == UTOK_INT || c->cur.kind == UTOK_FLOAT) {
         emit_mov_rax_imm64(c, c->cur.ival);
         next_tok(c);
@@ -2279,7 +2445,7 @@ static void parse_primary(UComp *c) {
             }
             /* f32_neg(x): flip IEEE-754 sign bit */
             if (strcmp(name, "f32_neg") == 0) {
-                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                parse_expr_as_kind(c, VK_F32); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_b(c, 0x35); emit_u32(c, 0x80000000u); /* xor eax, 0x80000000 */
                 return;
             }
@@ -2296,7 +2462,7 @@ static void parse_primary(UComp *c) {
             /* f32_to_int(f32_bits) -> truncated i64 in rax */
             if (strcmp(name, "f32_to_int") == 0) {
                 require_sse(c, name);
-                parse_expr(c);
+                parse_expr_as_kind(c, VK_F32);
                 expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0);
                 emit_b(c, 0xF3); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x2C); emit_b(c, 0xC0);
@@ -2307,9 +2473,9 @@ static void parse_primary(UComp *c) {
                 strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
                 strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0) {
                 require_sse(c, name);
-                parse_expr(c); emit_push_reg(c, GPR_RAX);
+                parse_expr_as_kind(c, VK_F32); emit_push_reg(c, GPR_RAX);
                 expect_tok(c, UTOK_COMMA, "expected ','");
-                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                parse_expr_as_kind(c, VK_F32); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_pop_reg(c, GPR_RCX); /* rcx = a, rax = b */
                 /* movd xmm0, ecx; movd xmm1, eax */
                 emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1);
@@ -2354,13 +2520,13 @@ static void parse_primary(UComp *c) {
             /* f64 conversions & arithmetic: f64_from_f32, f32_from_f64, f64_from_int, f64_to_int, f64_add/sub/mul/div */
             if (strcmp(name, "f64_from_f32") == 0) {
                 require_sse(c, name);
-                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                parse_expr_as_kind(c, VK_F32); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_convert_value(c, VK_F32, VK_F64);
                 return;
             }
             if (strcmp(name, "f32_from_f64") == 0) {
                 require_sse(c, name);
-                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                parse_expr_as_kind(c, VK_F64); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0);
                 emit_b(c, 0xF2); emit_b(c, 0x0F); emit_b(c, 0x5A); emit_b(c, 0xC0); /* cvtsd2ss xmm0, xmm0 */
                 emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0);
@@ -2375,7 +2541,7 @@ static void parse_primary(UComp *c) {
             }
             if (strcmp(name, "f64_to_int") == 0) {
                 require_sse(c, name);
-                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                parse_expr_as_kind(c, VK_F64); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0);
                 emit_b(c, 0xF2); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x2C); emit_b(c, 0xC0);
                 return;
@@ -2383,9 +2549,9 @@ static void parse_primary(UComp *c) {
             if (strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||
                 strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0) {
                 require_sse(c, name);
-                parse_expr(c); emit_push_reg(c, GPR_RAX);
+                parse_expr_as_kind(c, VK_F64); emit_push_reg(c, GPR_RAX);
                 expect_tok(c, UTOK_COMMA, "expected ','");
-                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                parse_expr_as_kind(c, VK_F64); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 emit_pop_reg(c, GPR_RCX);
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1);
                 emit_b(c, 0x66); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8);
@@ -2826,10 +2992,11 @@ static void parse_primary(UComp *c) {
             const UFuncSig callee_sig = c->func_sigs[callee_idx];
             uint32_t double_mask = 0;
             while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !c->err) {
-                parse_call_argument(c, &callee_sig, nargs, &double_mask);
+                parse_call_argument(c, &callee_sig, user_fn, nargs, &double_mask);
                 emit_push_reg(c, GPR_RAX);
                 nargs++;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);
+                else if (c->cur.kind != UTOK_RPAREN) { u_err(c, "expected ',' or ')' after call argument"); return; }
             }
             expect_tok(c, UTOK_RPAREN, "expected ')'");
             if (user_fn && nargs != user_fn->param_count) {
@@ -2878,6 +3045,15 @@ static void parse_primary(UComp *c) {
     }
     if (c->cur.kind == UTOK_BAD_NUMBER) { u_errf(c, "malformed number '%s'", c->cur.text); return; }
     u_err(c, "expected expression");
+}
+
+static void parse_primary(UComp *c) {
+    parse_primary_operand(c);
+    /* Typed locals and globals consumed their own `[i]` / `->f` chain. Indexing any other
+     * operand (`f(x)[1]`, `(G)[1]`) reads untyped 8-byte elements, as on the IR path. */
+    if (!c->err && (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW)) {
+        parse_postfix_read_len(c, -1, 8, 0, false);
+    }
 }
 
 static void parse_unary(UComp *c);
@@ -3230,7 +3406,7 @@ static void parse_expr(UComp *c) {
 }
 
 static void parse_block(UComp *c);
-static void parse_switch_arm(UComp *c);
+static void parse_scoped_stmt(UComp *c);
 
 /* Is cur a float literal, possibly negated? */
 static bool at_float_literal(UComp *c) {
@@ -3391,8 +3567,10 @@ static void parse_stmt(UComp *c) {
     if (accept_kw(c, "let")) {
         char name[64];
         copy_str64(name, c->cur.text);
+        size_t decl_pos = c->pos;
         expect_tok(c, UTOK_IDENT, "expected variable name");
         int struct_idx = -1;
+        UValKind declared = VK_RAW;
         if (c->cur.kind == UTOK_COLON) {
             next_tok(c);
             /* Stack-allocated fixed buffer: let buf: [N]u8 | [sizeof(T)]u8 | [64]u32 | [16]MyStruct */
@@ -3401,9 +3579,10 @@ static void parse_stmt(UComp *c) {
                 int64_t count = parse_const_size(c);
                 expect_tok(c, UTOK_RBRACK, "expected ']'");
                 int elem_sz = 1, elem_align = 1, elem_sidx = -1;
-                bool elem_flt = false, elem_signed = false;
-                parse_elem_type(c, &elem_sz, &elem_align, &elem_sidx, &elem_flt, &elem_signed);
-                (void)elem_align; (void)elem_flt;
+                UValKind elem_kind = VK_RAW;
+                bool elem_signed = false;
+                parse_elem_type(c, &elem_sz, &elem_align, &elem_sidx, &elem_kind, &elem_signed);
+                (void)elem_align; (void)elem_kind; /* the kind pre-pass records it */
                 if (count < 0 || (elem_sz > 0 && count > U_MAX_FRAME_BYTES / elem_sz)) {
                     u_err(c, "stack array too large");
                     return;
@@ -3416,9 +3595,12 @@ static void parse_stmt(UComp *c) {
                 c->locals[lidx].arr_struct = elem_sidx;
                 c->locals[lidx].arr_len = count;
                 c->locals[lidx].arr_signed = elem_signed;
+                c->locals[lidx].is_aggregate = true;
                 emit_store_local(c, lidx);
+                declare_let_var(c, decl_pos);
                 return;
             }
+            scalar_annotation_kind(c->cur.text, &declared);
             struct_idx = parse_type_annotation(c);
             /* Stack-allocated struct without `= expr`: `let eng: StrataEngine`! */
             if (c->cur.kind != UTOK_EQ && struct_idx >= 0) {
@@ -3426,15 +3608,18 @@ static void parse_stmt(UComp *c) {
                 int32_t base_off = local_rbp_offset(c, c->stack_local_count);
                 emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x85); emit_u32(c, (uint32_t)base_off);
                 int lidx = add_local(c, name, struct_idx);
+                c->locals[lidx].is_aggregate = true;
                 emit_store_local(c, lidx);
+                declare_let_var(c, decl_pos);
                 return;
             }
         }
         expect_tok(c, UTOK_EQ, "expected '='");
         require_safe_struct_value(c, struct_idx, name);
-        parse_expr(c);
+        parse_expr_as_kind(c, declared);
         int lidx = add_local(c, name, struct_idx);
         emit_store_local(c, lidx);
+        declare_let_var(c, decl_pos);
         return;
     }
     if (accept_kw(c, "return")) {
@@ -3484,7 +3669,7 @@ static void parse_stmt(UComp *c) {
                 emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jne next_case */
                 size_t jne_off = c->text_len; emit_u32(c, 0);
                 c->parse_depth++;
-                parse_switch_arm(c);
+                parse_scoped_stmt(c);
                 c->parse_depth--;
                 emit_b(c, 0xE9);
                 if (end_cnt >= end_cap) {
@@ -3503,7 +3688,7 @@ static void parse_stmt(UComp *c) {
                 has_default = true;
                 def_pos = c->text_len;
                 c->parse_depth++;
-                parse_switch_arm(c);
+                parse_scoped_stmt(c);
                 c->parse_depth--;
                 emit_b(c, 0xE9);
                 if (end_cnt >= end_cap) {
@@ -3539,8 +3724,7 @@ static void parse_stmt(UComp *c) {
             emit_b(c, 0xE9);
             size_t jmp_off = c->text_len; emit_u32(c, 0);
             patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
-            if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "if") == 0) parse_stmt(c);
-            else parse_block(c);
+            parse_scoped_stmt(c); /* a block, `else if`, or any single statement */
             patch_i32(c, jmp_off, (int32_t)(c->text_len - (jmp_off + 4)));
         } else {
             patch_i32(c, jz_off, (int32_t)(c->text_len - (jz_off + 4)));
@@ -3610,6 +3794,11 @@ static void parse_stmt(UComp *c) {
             next_tok(c);
             int lidx = find_local_idx(c, name);
             if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
+            /* `t = s` would only repoint t at s's storage */
+            if (c->locals[lidx].is_aggregate) {
+                u_err(c, "cannot assign a whole struct or array; assign its members or use memcpy");
+                return;
+            }
             if (c->fn_is_safe && c->locals[lidx].arr_len > 0) {
                 u_errf(c, "@safe fn cannot reassign array '%s'", name);
                 return;
@@ -3674,7 +3863,7 @@ static void parse_stmt(UComp *c) {
                 }
                 c->pos = sp; c->line = sl; c->cur = st;
             }
-            parse_expr(c);
+            parse_expr_as_kind(c, store_kind_of_var(find_var_info(c, name)));
             emit_store_local(c, lidx);
             return;
         }
@@ -3713,6 +3902,14 @@ static void parse_stmt(UComp *c) {
                 bool target_is_aggregate = false; /* a whole struct or embedded array */
                 /* Until the walk loads a pointer, the target lies in the global itself */
                 bool target_is_rodata = gidx >= 0 && c->globals[gidx].is_rodata;
+                /* Float targets convert the stored value: store_kind is the target's,
+                 * elem_kind that of the elements of the array indexed next */
+                UValKind store_kind = VK_RAW;
+                UValKind elem_kind = VK_RAW;
+                if (lidx >= 0) {
+                    const UVarInfo *var = find_var_info(c, name);
+                    if (var) elem_kind = var->elem_kind;
+                }
                 while (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                     if (c->cur.kind == UTOK_ARROW) {
                         next_tok(c);
@@ -3726,6 +3923,8 @@ static void parse_stmt(UComp *c) {
                             emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
                         }
                         target_is_aggregate = fld->is_array;
+                        store_kind = fld->is_array ? VK_RAW : fld->value_kind;
+                        elem_kind = fld->is_array ? fld->value_kind : VK_RAW;
                         if (fld->is_array) {
                             cur_struct = fld->elem_struct;
                             cur_elem_sz = fld->elem_size;
@@ -3759,6 +3958,8 @@ static void parse_stmt(UComp *c) {
                         emit_index_addr(c, stride);
                         store_sz = stride;
                         target_is_aggregate = (cur_struct >= 0);
+                        store_kind = elem_kind;
+                        elem_kind = VK_RAW;
                         cur_arr_len = 0;
                         if (cur_struct >= 0) {
                             cur_elem_sz = 8;
@@ -3780,7 +3981,7 @@ static void parse_stmt(UComp *c) {
                     }
                     next_tok(c);
                     emit_push_reg(c, GPR_RAX); /* save target lvalue address */
-                    parse_expr(c);             /* rhs value in rax */
+                    parse_expr_as_kind(c, store_kind); /* rhs value in rax */
                     emit_pop_reg(c, GPR_RCX);  /* target addr in rcx */
                     emit_store_sized(c, store_sz);
                     return;
@@ -3803,19 +4004,23 @@ static void parse_stmt(UComp *c) {
 static void parse_block(UComp *c) {
     expect_tok(c, UTOK_LBRACE, "expected '{'");
     int outer_local_count = c->local_count;
+    int outer_visible_count = c->visible_count;
     while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
         parse_stmt(c);
     }
     expect_tok(c, UTOK_RBRACE, "expected '}'");
     c->local_count = outer_local_count;
+    c->visible_count = outer_visible_count;
 }
 
-/* A `case` body is a scope even when it is a single statement without braces */
-static void parse_switch_arm(UComp *c) {
+/* A `case` or `else` body is a scope even when it is a single statement without braces */
+static void parse_scoped_stmt(UComp *c) {
     if (c->cur.kind == UTOK_LBRACE) { parse_block(c); return; }
     int outer_local_count = c->local_count;
+    int outer_visible_count = c->visible_count;
     parse_stmt(c);
     c->local_count = outer_local_count;
+    c->visible_count = outer_visible_count;
 }
 
 static void parse_struct_def(UComp *c) {
@@ -3845,14 +4050,15 @@ static void parse_struct_def(UComp *c) {
         expect_tok(c, UTOK_IDENT, "expected field name");
         expect_tok(c, UTOK_COLON, "expected ':'");
         int align_sz = 8, total_sz = 8, elem_sz = 8, elem_sidx = -1;
-        bool is_flt = false, is_arr = false, is_signed = false;
+        UValKind value_kind = VK_RAW;
+        bool is_arr = false, is_signed = false;
         if (c->cur.kind == UTOK_LBRACK) {
             /* Fixed-size embedded array: [N]u8 | [N]u32 | [N]i64 | [N]MyStruct */
             is_arr = true;
             next_tok(c);
             int64_t arr_n = parse_const_size(c);
             expect_tok(c, UTOK_RBRACK, "expected ']'");
-            parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &is_flt, &is_signed);
+            parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &value_kind, &is_signed);
             if (arr_n < 0 || (elem_sz > 0 && arr_n > U_MAX_STRUCT_BYTES / elem_sz)) {
                 u_err(c, "struct array field too large");
                 return;
@@ -3860,7 +4066,7 @@ static void parse_struct_def(UComp *c) {
             total_sz = (int)(arr_n * elem_sz);
             f->arr_len = arr_n;
         } else {
-            parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &is_flt, &is_signed);
+            parse_elem_type(c, &elem_sz, &align_sz, &elem_sidx, &value_kind, &is_signed);
             total_sz = elem_sz;
             if (elem_sidx >= 0) {
                 /* Embedded sub-struct field: behaves like pointer-yielding interior struct,
@@ -3878,7 +4084,7 @@ static void parse_struct_def(UComp *c) {
         f->size = total_sz;
         f->elem_size = elem_sz;
         f->elem_struct = elem_sidx;
-        f->is_float = is_flt;
+        f->value_kind = value_kind;
         f->is_signed = is_signed;
         f->is_array = is_arr;
         off += total_sz;
@@ -3993,6 +4199,7 @@ typedef struct {
     int     arr_elem_sz;
     int64_t arr_len;
     bool    arr_signed;
+    bool    is_aggregate; /* as ULocal.is_aggregate */
 } P0Loc;
 
 typedef struct {
@@ -4023,6 +4230,7 @@ static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int6
     b->locs[idx].arr_elem_sz = elem_sz;
     b->locs[idx].arr_len = arr_len;
     b->locs[idx].arr_signed = false;
+    b->locs[idx].is_aggregate = false;
     return idx;
 }
 
@@ -4059,6 +4267,29 @@ static int32_t p0b_extend_ret(P0Build *b, int32_t v, URetWidth w) {
     int32_t ext = p0_new_vreg(b->fn, false);
     p0_emit(b->fn, p0_mk(is_signed ? P0_ASHR_IMM : P0_LSHR_IMM, ext, hi, -1, 64 - bits, 0));
     return ext;
+}
+
+/* IR twin of parse_expr_as_kind. The IR has no f64 conversions, so those (and any
+ * conversion under --no-sse) fall back to the direct path. */
+static int32_t p0b_expr_as_kind(P0Build *b, UValKind wanted) {
+    UComp *c = b->c;
+    if (!is_float_kind(wanted)) return p0b_expr(b);
+    int64_t f64_bits;
+    if (wanted == VK_F64 && parse_float_literal_as_f64(c, &f64_bits)) {
+        int32_t lit = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, lit, -1, -1, f64_bits, 0));
+        return lit;
+    }
+    UValKind kind = peek_expr_kind(c);
+    int32_t val = p0b_expr(b);
+    if (b->abort || !(kind == VK_INT || (is_float_kind(kind) && kind != wanted))) return val;
+    if (kind != VK_INT || wanted != VK_F32 || (c->no_sse && !b->fn->is_gpu)) {
+        b->abort = true;
+        return val;
+    }
+    int32_t converted = p0_new_vreg(b->fn, false);
+    p0_emit(b->fn, p0_mk(P0_F32_FROM_INT, converted, val, -1, 0, 0));
+    return converted;
 }
 
 static int p0b_find_user_func(const UComp *c, const char *name) {
@@ -4197,10 +4428,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0 ||
                        strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0) {
                 if (c->no_sse && !b->fn->is_gpu) { b->abort = true; b->depth--; return -1; }
-                int32_t a0 = p0b_expr(b);
+                int32_t a0 = p0b_expr_as_kind(b, VK_F32);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
-                int32_t a1 = p0b_expr(b);
+                int32_t a1 = p0b_expr_as_kind(b, VK_F32);
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "f32_add") == 0) ? P0_F32_ADD :
@@ -4501,7 +4732,8 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32_to_int") == 0 || strcmp(name, "f32_sqrt") == 0 ||
                        strcmp(name, "sqrtf") == 0) {
                 if (c->no_sse && name[4] != 'n') { b->abort = true; b->depth--; return -1; }
-                int32_t a0 = p0b_expr(b);
+                bool takes_int = strcmp(name, "f32_from_int") == 0;
+                int32_t a0 = takes_int ? p0b_expr(b) : p0b_expr_as_kind(b, VK_F32);
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "f32_neg") == 0) ? P0_F32_NEG :
@@ -4580,8 +4812,10 @@ static int32_t p0b_primary(P0Build *b) {
                         UValKind kind = peek_expr_kind(c);
                         if (kind == VK_F32 || kind == VK_F64) { b->abort = true; b->depth--; return -1; }
                     }
-                    call.call_args[na++] = p0b_expr(b);
+                    UValKind wanted = (user_fn && na < 16) ? user_fn->param_kinds[na] : VK_RAW;
+                    call.call_args[na++] = p0b_expr_as_kind(b, wanted);
                     if (c->cur.kind == UTOK_COMMA) next_tok(c);
+                    else if (c->cur.kind != UTOK_RPAREN) b->abort = true; /* the direct path reports it */
                 }
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 /* Let the direct path report the arity error */
@@ -4987,7 +5221,7 @@ static void p0b_cond_branch(P0Build *b, int32_t l_true, int32_t l_false, bool fa
 static void p0b_block(P0Build *b);
 
 static void p0b_stmt(P0Build *b);
-static void p0b_switch_arm(P0Build *b);
+static void p0b_scoped_stmt(P0Build *b);
 
 /* Grow the IR frame; oversized frames go to the direct path, which reports them */
 static bool p0b_reserve_stack(P0Build *b, int64_t bytes) {
@@ -5007,8 +5241,11 @@ static void p0b_stmt_inner(P0Build *b) {
 
     if (accept_kw(c, "let")) {
         if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
-        char name[64]; copy_str64(name, c->cur.text); next_tok(c);
+        char name[64]; copy_str64(name, c->cur.text);
+        size_t decl_pos = c->pos;
+        next_tok(c);
         int sidx = -1;
+        UValKind annotated_kind = VK_RAW;
         if (c->cur.kind == UTOK_COLON) {
             next_tok(c);
             if (c->cur.kind == UTOK_LBRACK) {
@@ -5039,12 +5276,13 @@ static void p0b_stmt_inner(P0Build *b) {
                 if (!p0b_reserve_stack(b, cnt * esz)) { b->depth--; return; }
                 int lidx = p0b_add_loc(b, name, elem_sidx, esz, cnt);
                 b->locs[lidx].arr_signed = esigned;
+                b->locs[lidx].is_aggregate = true;
                 p0_emit(b->fn, p0_mk(P0_LEA_FRAME, b->locs[lidx].vreg, -1, -1, b->fn->stack_buf_bytes, 0));
+                declare_let_var(c, decl_pos);
                 b->depth--;
                 return;
             }
             sidx = find_struct(c, c->cur.text);
-            UValKind annotated_kind;
             if (sidx < 0 && !scalar_annotation_kind(c->cur.text, &annotated_kind)) {
                 b->abort = true; b->depth--; return; /* the direct path reports it */
             }
@@ -5053,7 +5291,9 @@ static void p0b_stmt_inner(P0Build *b) {
                 int64_t size = c->structs[sidx].total_size;
                 if (!p0b_reserve_stack(b, size < 8 ? 8 : size)) { b->depth--; return; }
                 int lidx = p0b_add_loc(b, name, sidx, 8, 0);
+                b->locs[lidx].is_aggregate = true;
                 p0_emit(b->fn, p0_mk(P0_LEA_FRAME, b->locs[lidx].vreg, -1, -1, b->fn->stack_buf_bytes, 0));
+                declare_let_var(c, decl_pos);
                 b->depth--;
                 return;
             }
@@ -5062,9 +5302,10 @@ static void p0b_stmt_inner(P0Build *b) {
         /* @safe limits what a struct pointer may be set to; the direct path checks it */
         if (b->fn->is_safe && sidx >= 0) { b->abort = true; b->depth--; return; }
         next_tok(c);
-        int32_t val = p0b_expr(b);
+        int32_t val = p0b_expr_as_kind(b, annotated_kind);
         int lidx = p0b_add_loc(b, name, sidx, 8, 0);
         p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
+        declare_let_var(c, decl_pos);
         b->depth--;
         return;
     }
@@ -5088,8 +5329,7 @@ static void p0b_stmt_inner(P0Build *b) {
             int32_t l_end = p0_new_label(b->fn);
             p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
             p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_else));
-            if (c->cur.kind == UTOK_LBRACE) p0b_block(b);
-            else p0b_stmt(b);
+            p0b_scoped_stmt(b);
             p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
         } else {
             p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_else));
@@ -5168,7 +5408,7 @@ static void p0b_stmt_inner(P0Build *b) {
                     p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, disc, kv, 0,
                                          p0_cbr_aux(P0_CC_NE, l_next)));
                 }
-                p0b_switch_arm(b);
+                p0b_scoped_stmt(b);
                 p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
                 p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_next));
             } else if (accept_kw(c, "default")) {
@@ -5179,7 +5419,7 @@ static void p0b_stmt_inner(P0Build *b) {
                 has_default = true;
                 p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_after_def));
                 p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_def));
-                p0b_switch_arm(b);
+                p0b_scoped_stmt(b);
                 p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
                 p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_after_def));
             } else {
@@ -5209,12 +5449,13 @@ static void p0b_stmt_inner(P0Build *b) {
 
         if (c->cur.kind == UTOK_EQ) {
             int lidx = p0b_find_loc(b, name);
-            if (lidx < 0) { b->abort = true; b->depth--; return; }
+            /* The direct path reports undefined names and whole-aggregate assignments */
+            if (lidx < 0 || b->locs[lidx].is_aggregate) { b->abort = true; b->depth--; return; }
             /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
             bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
             if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
             next_tok(c);
-            int32_t val = p0b_expr(b);
+            int32_t val = p0b_expr_as_kind(b, store_kind_of_var(find_var_info(c, name)));
             p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
             b->depth--;
             return;
@@ -5223,9 +5464,12 @@ static void p0b_stmt_inner(P0Build *b) {
             int lidx = p0b_find_loc(b, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
             int32_t base = -1; int esz = 8; int64_t alen = 0; int sidx = -1;
+            UValKind elem_kind = VK_RAW; /* of the elements of the array indexed next */
             if (lidx >= 0) {
                 base = b->locs[lidx].vreg; esz = b->locs[lidx].arr_elem_sz;
                 alen = b->locs[lidx].arr_len; sidx = b->locs[lidx].struct_idx;
+                const UVarInfo *var = find_var_info(c, name);
+                if (var) elem_kind = var->elem_kind;
             } else if (gidx >= 0 && c->globals[gidx].extern_sym < 0 && !c->globals[gidx].is_rodata) {
                 base = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_LEA_SYM, base, -1, -1, (int64_t)c->globals[gidx].offset, -2));
@@ -5241,6 +5485,7 @@ static void p0b_stmt_inner(P0Build *b) {
                         if (fidx < 0) { b->abort = true; break; }
                         const UStructField *sf = &c->structs[sidx].fields[fidx];
                         next_tok(c);
+                        elem_kind = VK_RAW;
                         if (sf->is_array) {
                             int32_t ptr = p0_new_vreg(b->fn, false);
                             p0_emit(b->fn, p0_mk(P0_ADD_IMM, ptr, base, -1, sf->offset, 0));
@@ -5248,9 +5493,10 @@ static void p0b_stmt_inner(P0Build *b) {
                             sidx = sf->elem_struct;
                             esz = sf->elem_size;
                             alen = sf->elem_size > 0 ? (int64_t)(sf->size / sf->elem_size) : 0;
+                            elem_kind = sf->value_kind;
                         } else if (c->cur.kind == UTOK_EQ) {
                             next_tok(c);
-                            int32_t val = p0b_expr(b);
+                            int32_t val = p0b_expr_as_kind(b, sf->value_kind);
                             P0Op op = (sf->size == 1) ? P0_STORE8 : (sf->size == 2) ? P0_STORE16 :
                                       (sf->size == 4) ? P0_STORE32 : P0_STORE64;
                             p0_emit(b->fn, p0_mk(op, -1, base, val, sf->offset, 0));
@@ -5290,7 +5536,7 @@ static void p0b_stmt_inner(P0Build *b) {
                             esz = 8; alen = 0;
                         } else if (c->cur.kind == UTOK_EQ && (esz == 1 || esz == 2 || esz == 4 || esz == 8)) {
                             next_tok(c);
-                            int32_t val = p0b_expr(b);
+                            int32_t val = p0b_expr_as_kind(b, elem_kind);
                             P0Inst si = p0_mk(P0_STORE_IDX, -1, base, idx, 0, esz);
                             si.src2 = val;
                             p0_emit(b->fn, si);
@@ -5334,19 +5580,24 @@ static void p0b_block(P0Build *b) {
     if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; return; }
     next_tok(c);
     int outer_loc_cnt = b->loc_cnt; /* block scope, as in parse_block */
+    int outer_visible_count = c->visible_count;
     while (!b->abort && c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) {
         p0b_stmt(b);
     }
     b->loc_cnt = outer_loc_cnt;
+    c->visible_count = outer_visible_count;
     if (c->cur.kind != UTOK_RBRACE) { b->abort = true; return; }
     next_tok(c);
 }
 
-static void p0b_switch_arm(P0Build *b) {
+/* IR twin of parse_scoped_stmt */
+static void p0b_scoped_stmt(P0Build *b) {
     if (b->c->cur.kind == UTOK_LBRACE) { p0b_block(b); return; }
     int outer_loc_cnt = b->loc_cnt;
+    int outer_visible_count = b->c->visible_count;
     p0b_stmt(b);
     b->loc_cnt = outer_loc_cnt;
+    b->c->visible_count = outer_visible_count;
 }
 
 /* P0_CBR_CMP(_IMM) packs its target label into the low 16 bits of `aux` (condition
@@ -5380,6 +5631,7 @@ static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx, int decl
         int lidx = p0b_add_loc(&b, param_names[i], param_structs[i], 8, 0);
         p0_emit(fn, p0_mk(P0_PARAM, b.locs[lidx].vreg, -1, -1, i, 0));
     }
+    reset_visible_vars(c, param_count);
 
     p0b_block(&b);
     if (fn->label_count > P0_MAX_LOWERED_LABELS) b.abort = true;
@@ -5477,6 +5729,7 @@ static void parse_fn(UComp *c) {
     int param_structs[16];
     int param_count = 0;
     c->var_count = 0;
+    c->visible_count = 0;
     while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !c->err) {
         if (param_count >= 16) { u_err(c, "function exceeds maximum parameter count (16)"); return; }
         copy_str64(param_names[param_count], c->cur.text);
@@ -5493,16 +5746,19 @@ static void parse_fn(UComp *c) {
             scalar_annotation_kind(c->cur.text, &declared);
             sidx = parse_type_annotation(c);
         }
-        annotate_var(add_var_info(c, param_names[param_count]), sidx, declared);
+        int var = new_var_info(c, param_names[param_count], 0);
+        annotate_var(&c->vars[var], sidx, declared, VK_RAW);
+        push_visible_var(c, var);
         param_structs[param_count] = sidx;
         param_count++;
         if (c->cur.kind == UTOK_COMMA) next_tok(c);
+        else if (c->cur.kind != UTOK_RPAREN) { u_err(c, "expected ',' or ')' after parameter"); return; }
     }
     expect_tok(c, UTOK_RPAREN, "expected ')'");
     /* The IR attempt below resets c->err, so header errors must stop here */
     if (c->err) return;
 
-    infer_var_kinds(c);
+    infer_var_kinds(c, param_count);
 
     /* Route eligible Plane-0 functions through the optimizing IR + linear-scan regalloc backend */
     P0Func *p0_fn = try_lower_fn_to_p0(c, name, fidx, decl_line, param_names, param_structs, param_count);
@@ -5541,6 +5797,7 @@ static void parse_fn(UComp *c) {
     for (int i = 0; i < param_count; i++) {
         add_local(c, param_names[i], param_structs[i]);
     }
+    reset_visible_vars(c, param_count);
 
     /* Emit minimal prologue: pure leaf with <=6 locals gets ZERO prologue instructions! */
     size_t frame_patch = 0;
@@ -5699,6 +5956,7 @@ static void parse_extern_fn_decl(UComp *c) {
         if (declared_params < U_MAX_EXTERN_PARAMS) sig.param_kinds[declared_params] = ak;
         declared_params++;
         if (c->cur.kind == UTOK_COMMA) next_tok(c);
+        else if (c->cur.kind != UTOK_RPAREN) { u_err(c, "expected ',' or ')' after parameter"); return; }
     }
     expect_tok(c, UTOK_RPAREN, "expected ')'");
     if (c->cur.kind == UTOK_ARROW) {
@@ -5810,15 +6068,16 @@ static char *load_lat_source(const char *path) {
     return src;
 }
 
-static void add_user_fn(UComp *c, const char *name, int param_count, bool is_gpu) {
+static UUserFn *add_user_fn(UComp *c, const char *name, bool is_gpu) {
     if (c->user_fn_count >= c->user_fn_cap) {
         c->user_fn_cap = c->user_fn_cap ? c->user_fn_cap * 2 : 128;
         c->user_fns = (UUserFn *)realloc(c->user_fns, (size_t)c->user_fn_cap * sizeof(UUserFn));
     }
     UUserFn *fn = &c->user_fns[c->user_fn_count++];
+    memset(fn, 0, sizeof(*fn));
     copy_str64(fn->name, name);
-    fn->param_count = param_count;
     fn->is_gpu = is_gpu;
+    return fn;
 }
 
 /*
@@ -5872,14 +6131,20 @@ static bool collect_user_fns(UComp *c, const char *path) {
             copy_str64(name, c->cur.text);
             next_tok(c);
             if (c->cur.kind == UTOK_LPAREN) next_tok(c);
-            int param_count = 0;
+            UUserFn *fn = add_user_fn(c, name, is_gpu);
             while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_LBRACE && c->cur.kind != UTOK_EOF) {
                 next_tok(c); /* name */
-                if (c->cur.kind == UTOK_COLON) { next_tok(c); next_tok(c); }
+                /* Call sites convert arguments for f32/f64 parameters */
+                UValKind kind = VK_RAW;
+                if (c->cur.kind == UTOK_COLON) {
+                    next_tok(c);
+                    if (scalar_annotation_kind(c->cur.text, &kind) && !is_float_kind(kind)) kind = VK_RAW;
+                    next_tok(c);
+                }
+                if (fn->param_count < 16) fn->param_kinds[fn->param_count] = kind;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);
-                param_count++;
+                fn->param_count++;
             }
-            add_user_fn(c, name, param_count, is_gpu);
             continue;
         }
         next_tok(c);
@@ -6015,6 +6280,7 @@ static bool parse_file_into(UComp *c, const char *path) {
             expect_tok(c, UTOK_IDENT, "expected enum name");
             expect_tok(c, UTOK_LBRACE, "expected '{'");
             int64_t next_val = 0;
+            bool next_overflows = false; /* the previous member was INT64_MAX */
             while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF && !c->err) {
                 char ename[64];
                 copy_str64(ename, c->cur.text);
@@ -6027,9 +6293,13 @@ static bool parse_file_into(UComp *c, const char *path) {
                     next_val = apply_literal_sign(c->cur.ival, neg);
                     is_hex = c->cur.is_hex;
                     expect_tok(c, UTOK_INT, "expected enum integer value");
+                } else if (next_overflows) {
+                    u_errf(c, "enum member '%s' would be past the largest i64 value", ename);
+                    break;
                 }
                 add_const_entry(c, ename, next_val, is_hex);
-                next_val++;
+                next_overflows = (next_val == INT64_MAX);
+                if (!next_overflows) next_val++;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);
             }
             expect_tok(c, UTOK_RBRACE, "expected '}'");
@@ -6798,6 +7068,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     if (parsed) parsed = parse_file_into(c, in_path);
     free(c->user_fns);
     free(c->vars);
+    free(c->visible_vars);
     if (!parsed) {
         p0_mod_free(&c->p0_mod);
         free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);

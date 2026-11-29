@@ -247,16 +247,54 @@
     (exit 1)
     (return 0))
 
-; Escape table matches stage0: \n \t \r \0, anything else stands for itself
-; (covering backslash, double quote and single quote). A backslash right
-; before EOF is an error: stepping past the NUL would read beyond the buffer.
-(fn decode_escape (e)
+; Escape table matches stage0: \n \t \r, backslash, double and single quote,
+; \xHH and octal \o..\ooo (so \0 is NUL); anything else is an error. A
+; backslash right before EOF is an error: stepping past the NUL would read
+; beyond the buffer. `p` is the position just after the backslash.
+(fn hex_digit_value (d)
+    (if (&& (>= d 48) (<= d 57)) (return (- d 48)))
+    (if (&& (>= d 65) (<= d 70)) (return (- d 55)))
+    (if (&& (>= d 97) (<= d 102)) (return (- d 87)))
+    (return (- 0 1)))
+
+(fn is_octal_digit (d)
+    (return (&& (>= d 48) (<= d 55))))
+
+; Characters after the backslash that the escape at p spans
+(fn escape_length (src p)
+    (let e (load8 (+ src p)))
+    (if (== e 120) (return 3)) ; x
+    (if (== (is_octal_digit e) 0) (return 1))
+    (let n 1)
+    (while (&& (< n 3) (is_octal_digit (load8 (+ src (+ p n)))))
+        (set n (+ n 1)))
+    (return n))
+
+(fn decode_escape (src p)
+    (let e (load8 (+ src p)))
     (if (== e 0) (die "unterminated string literal"))
     (if (== e 110) (return 10))  ; n
     (if (== e 116) (return 9))   ; t
     (if (== e 114) (return 13))  ; r
-    (if (== e 48) (return 0))    ; 0
-    (return e))
+    (if (|| (== e 92) (|| (== e 34) (== e 39))) (return e))
+    (if (== e 120) ; x
+        (do
+            (let hi (hex_digit_value (load8 (+ src (+ p 1)))))
+            (let lo (hex_digit_value (load8 (+ src (+ p 2)))))
+            (if (|| (< hi 0) (< lo 0)) (die "\\x escape needs two hex digits"))
+            (return (+ (* hi 16) lo))))
+    (if (is_octal_digit e)
+        (do
+            (let len (escape_length src p))
+            (let v 0)
+            (let i 0)
+            (while (< i len)
+                (set v (+ (* v 8) (- (load8 (+ src (+ p i))) 48)))
+                (set i (+ i 1)))
+            (if (> v 255) (die "octal escape is larger than \\377"))
+            (return v)))
+    (die "unknown escape sequence")
+    (return 0))
 
 (fn next_tok (c)
     (let src (load64 (+ c C_SRC)))
@@ -288,7 +326,8 @@
                 (if (== b 92) ; backslash
                     (do
                         (set pos (+ pos 1))
-                        (set b (decode_escape (load8 (+ src pos))))))
+                        (set b (decode_escape src pos))
+                        (set pos (+ pos (- (escape_length src pos) 1)))))
                 (if (>= n MAX_TOK_LEN) (tok_too_long "string literal"))
                 (store8 (+ buf n) b)
                 (set n (+ n 1))
@@ -338,6 +377,11 @@
     (exit 1)
     (return 0))
 
+(fn die_int_overflow (s)
+    (printf "error: integer literal '%s' does not fit in 64 bits\n" s 0 0 0 0)
+    (exit 1)
+    (return 0))
+
 ; Value of the digit character d in base 10 or 16, or -1 if it is not one
 (fn digit_value (d base)
     (if (&& (>= d 48) (<= d 57)) (return (- d 48)))
@@ -358,10 +402,20 @@
     (if (&& (== (load8 (+ s i)) 48) (|| (== second 120) (== second 88))) ; 0x 0X
         (do (set base 16) (set i (+ i 2))))
     (if (== (load8 (+ s i)) 0) (die_bad_int s))
+    ; Past 2^64-1 is an error rather than wrapping (2^63.. are bit patterns)
     (let v 0)
+    (let digits 0)
     (while (!= (load8 (+ s i)) 0)
         (let dv (digit_value (load8 (+ s i)) base))
         (if (< dv 0) (die_bad_int s))
+        (if (== base 16)
+            (do
+                (if (|| (> digits 0) (!= dv 0)) (set digits (+ digits 1)))
+                (if (> digits 16) (die_int_overflow s))))
+        ; v is unsigned: 2^64-1 = 1844674407370955161 * 10 + 5
+        (if (&& (== base 10)
+                (|| (< v 0) (|| (> v 1844674407370955161) (&& (== v 1844674407370955161) (> dv 5)))))
+            (die_int_overflow s))
         (set v (+ (* v base) dv))
         (set i (+ i 1)))
     (if neg (return (- 0 v)))
