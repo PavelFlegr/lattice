@@ -124,6 +124,7 @@ typedef struct {
     int elem_size;   /* 1, 4, 8 for rodata_u8/u32 or 0 */
     int struct_idx;  /* >= 0 if `global NAME: StructName` */
     int extern_sym;  /* >= 0 if `extern global NAME` (linker script symbol) */
+    bool dllimport;  /* `extern global NAME dllimport`: data exported by a DLL (Win64) */
     int64_t arr_len; /* > 0 element count for @safe automatic bounds checks */
     bool is_rodata;  /* true = .rodata (-1), false = .bss (-2) */
 } UGlobal;
@@ -550,9 +551,23 @@ static void emit_symbol_addr_rax(UComp *c, int sym_idx) {
     emit_u32(c, 0);
 }
 
+/* A DLL's data is reached through its import address table: for `extern global NAME
+ * dllimport` the loader stores NAME's address in the pointer __imp_NAME, which the import
+ * library defines in the executable (MSVC's __declspec(dllimport) model). Other targets
+ * reach another module's data through the GOT already, so they ignore dllimport. */
+static bool global_uses_import_slot(const UComp *c, const UGlobal *g) {
+    return g->dllimport && c->win64;
+}
+
 /* rax = address of a global: an extern symbol, or an offset into .rodata (-1) / .bss (-2) */
 static void emit_global_addr_rax(UComp *c, int gidx) {
     const UGlobal *g = &c->globals[gidx];
+    if (g->extern_sym >= 0 && global_uses_import_slot(c, g)) {
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x05);   /* mov rax, [rip + __imp_NAME] */
+        add_reloc(c, c->text_len, g->extern_sym, R_X86_64_PC32, -4);
+        emit_u32(c, 0);
+        return;
+    }
     if (g->extern_sym >= 0) {
         emit_symbol_addr_rax(c, g->extern_sym);
         return;
@@ -589,6 +604,7 @@ static void add_global_entry(UComp *c, const char *name, size_t off, size_t sz,
     c->globals[c->global_count].elem_size = elem_size;
     c->globals[c->global_count].struct_idx = struct_idx;
     c->globals[c->global_count].extern_sym = -1;
+    c->globals[c->global_count].dllimport = false;
     c->globals[c->global_count].arr_len = (elem_size > 0 && struct_idx < 0) ? (int64_t)(sz / (size_t)elem_size) : 0;
     c->globals[c->global_count].is_rodata = is_rodata;
     c->global_count++;
@@ -6527,25 +6543,54 @@ static bool parse_file_into(UComp *c, const char *path) {
             expect_tok(c, UTOK_RBRACE, "expected '}'");
         } else if (accept_kw(c, "extern")) {
             if (accept_kw(c, "global")) {
-                /* External linker-script symbol: `extern global kernelTextStart` */
+                /* Symbol defined elsewhere: `extern global kernelTextStart` (another object
+                 * or a linker script), `extern global name dllimport` (data a DLL exports) */
                 char gname[64];
                 copy_str64(gname, c->cur.text);
                 expect_tok(c, UTOK_IDENT, "expected extern global name");
+                /* Optional `link "sym"` and `dllimport`, in either order */
                 char link_name[64] = "";
-                if (accept_kw(c, "link")) parse_link_name(c, gname, link_name);
+                bool dllimport = false;
+                for (;;) {
+                    if (accept_kw(c, "link")) parse_link_name(c, gname, link_name);
+                    else if (accept_kw(c, "dllimport")) dllimport = true;
+                    else break;
+                    if (c->err) break;
+                }
                 if (c->err) break;
                 /* Several files may declare the same linker symbol */
                 int known = find_global(c, gname);
                 if (known >= 0 && c->globals[known].extern_sym >= 0) {
+                    if (c->globals[known].dllimport != dllimport) {
+                        u_errf(c, "extern global '%s' is declared both with and without dllimport", gname);
+                        break;
+                    }
                     set_extern_link_name(c, c->globals[known].extern_sym, link_name, false);
                     if (c->err) break;
                     continue;
                 }
-                int sym_idx = find_or_add_func(c, gname, true);
+                /* Win64 code reaches DLL data through the import address table entry __imp_<sym> */
+                char sym_name[64];
+                char import_link_name[64] = "";
+                if (dllimport && c->win64) {
+                    size_t longest = strlen(gname) > strlen(link_name) ? strlen(gname) : strlen(link_name);
+                    if (longest + strlen("__imp_") >= sizeof(sym_name)) {
+                        u_errf(c, "dllimport global name '%s' is too long", link_name[0] ? link_name : gname);
+                        break;
+                    }
+                    /* Lengths checked above (57 = 63 - strlen("__imp_")) */
+                    snprintf(sym_name, sizeof(sym_name), "__imp_%.57s", gname);
+                    if (link_name[0]) snprintf(import_link_name, sizeof(import_link_name), "__imp_%.57s", link_name);
+                } else {
+                    copy_str64(sym_name, gname);
+                    copy_str64(import_link_name, link_name);
+                }
+                int sym_idx = find_or_add_func(c, sym_name, true);
                 add_global_entry(c, gname, 0, 8, false, 8, -1);
-                set_extern_link_name(c, sym_idx, link_name, true);
+                set_extern_link_name(c, sym_idx, import_link_name, true);
                 if (c->err) break;
                 c->globals[c->global_count - 1].extern_sym = sym_idx;
+                c->globals[c->global_count - 1].dllimport = dllimport;
                 continue;
             }
             if (!accept_kw(c, "fn")) { u_err(c, "expected 'fn' or 'global' after 'extern'"); break; }

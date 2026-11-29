@@ -149,7 +149,16 @@ expect_line 'extern fn k() -> i64' "$dir/raw.lat"
 
 if ! command -v x86_64-w64-mingw32-gcc >/dev/null || ! command -v wine >/dev/null; then
     echo "r7_linkname_test: SKIP win64 run (needs x86_64-w64-mingw32-gcc and wine)"
-    echo "r7_linkname_test: PASS"
+    # link "sym" together with dllimport: Win64 code loads the IAT entry of the link name
+printf 'extern global env link "environ" dllimport\nfn main() { return load64(env) }\n' > "$dir/imp.lat"
+printf '(extern-global env2 dllimport (link "environ"))\n(fn main () (return (load64 env2)))\n' > "$dir/imp.lats"
+for src in imp.lat imp.lats; do
+    "$LATTICE" compile "$dir/$src" -o "$dir/$src.obj" --target=win64 --freestanding >/dev/null \
+        || fail "$src: link + dllimport did not compile"
+    objdump -t "$dir/$src.obj" | grep -q ' __imp_environ$' || fail "$src: no __imp_environ symbol"
+done
+
+echo "r7_linkname_test: PASS"
     exit 0
 fi
 "$LATTICE" bindgen "$dir/win_abi.h" --target=win64 -o "$dir/win_abi.lat" 2>"$dir/win.err" || fail "bindgen win64: $(cat "$dir/win.err")"

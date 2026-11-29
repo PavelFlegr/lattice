@@ -1,0 +1,7 @@
+; .lats for bootstrap/compiler.lats, driven by examples/r7_bootstrap_unwind_test.sh
+(extern r7_unwind_cb (x))
+(fn r7_lats_inner (x) (return (r7_unwind_cb (+ x 1))))
+(fn r7_lats_outer (x)
+    (let y (r7_lats_inner x))
+    (if (== y 0) (return 0))
+    (return (+ y 1)))

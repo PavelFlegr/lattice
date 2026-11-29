@@ -316,6 +316,8 @@ enum {
     DWARF_REG_RBP          = 6,
     DWARF_REG_RSP          = 7,
     DWARF_REG_RA           = 16,
+    DWARF_REG_A64_LR       = 30, /* x30, the AArch64 link register */
+    DWARF_REG_A64_SP       = 31,
     CFI_MAX_EPILOGUE_NEST  = 8,
 };
 
@@ -479,9 +481,13 @@ uint8_t *lat_build_eh_frame(const LatElfObject *obj, int ptr_size, size_t *out_l
     if (!order || !refs) { free(order); free(refs); return NULL; }
 
     ByteBuf b = { NULL, 0, 0, false };
-    /* CIE: augmentation "zR" (FDE address encoding), code alignment 1, data alignment -8,
-     * return address in DWARF column 16; at entry CFA = rsp + 8 and the return address
-     * is at CFA - 8. */
+    /* CIE: augmentation "zR" (FDE address encoding), code alignment 1, data alignment -8.
+     * x86-64: return address in DWARF column 16; at entry CFA = rsp + 8 and the return
+     * address is at CFA - 8.
+     * AArch64: return address in x30 (column 30), CFA = sp at entry. The arm64 code
+     * generator only emits frameless leaves (no sp change, caller-saved registers only),
+     * so these initial rules describe every instruction and x30 stays live throughout. */
+    const bool is_arm64 = obj->e_machine == EM_AARCH64;
     const uint8_t ptr_encoding = DW_EH_PE_pcrel | (ptr_size == 4 ? DW_EH_PE_sdata4 : DW_EH_PE_absptr);
     bb_u32(&b, 0);                    /* length, patched */
     bb_u32(&b, 0);                    /* CIE id */
@@ -489,17 +495,26 @@ uint8_t *lat_build_eh_frame(const LatElfObject *obj, int ptr_size, size_t *out_l
     bb_bytes(&b, "zR", 3);
     bb_uleb(&b, 1);
     bb_sleb(&b, -8);
-    bb_uleb(&b, DWARF_REG_RA);
+    bb_uleb(&b, is_arm64 ? DWARF_REG_A64_LR : DWARF_REG_RA);
     bb_uleb(&b, 1);                   /* augmentation data length */
     bb_u8(&b, ptr_encoding);
-    cfi_def_cfa(&b, DWARF_REG_RSP, 8);
-    bb_u8(&b, (uint8_t)(DW_CFA_offset | DWARF_REG_RA)); bb_uleb(&b, 1);
+    if (is_arm64) {
+        cfi_def_cfa(&b, DWARF_REG_A64_SP, 0);
+    } else {
+        cfi_def_cfa(&b, DWARF_REG_RSP, 8);
+        bb_u8(&b, (uint8_t)(DW_CFA_offset | DWARF_REG_RA)); bb_uleb(&b, 1);
+    }
     bb_pad_entry(&b, 0, 8);
     bb_patch_u32(&b, 0, (uint32_t)(b.len - 4));
 
     bool ok = true;
     int op_cursor = 0;
     const int op_count = obj->unwind_ops ? obj->unwind_op_count : 0;
+    if (is_arm64 && op_count > 0) {
+        /* LatUnwindOp describes x86-64 instructions only */
+        fprintf(stderr, "internal error: x86-64 unwind ops in an AArch64 object\n");
+        ok = false;
+    }
     for (int k = 0; k < nfuncs && ok; k++) {
         const LatElfFunc *fn = &obj->funcs[order[k]];
         size_t start = fn->offset, end = fn->offset + fn->size;
@@ -544,8 +559,9 @@ bool lat_obj_references_section(const LatElfObject *obj, int section_sym_index) 
 
 bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     /*
-     * Keep exact 8-section layout when there is no .bss and no line info
-     * so stage0/stage1/stage2 bootstrap objects remain bit-for-bit identical.
+     * Keep exact 8-section layout (+ .eh_frame/.rela.eh_frame) when there is no .bss
+     * and no line info: bootstrap/compiler.lat and compiler.lats write that layout by
+     * hand, and `make bootstrap` needs build-sys (stage0) output to match it byte for byte.
      * A zero-size .bss global still has relocations against the .bss section
      * symbol, so the section must exist whenever anything references it.
      */
@@ -554,7 +570,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     const bool extended = has_bss || has_dbg;
     /* .eh_frame/.rela.eh_frame are appended after the sections above, so objects
      * without unwind tables keep their layout */
-    const bool has_unwind = obj->unwind_tables && obj->e_machine != EM_AARCH64;
+    const bool has_unwind = obj->unwind_tables;
 
     static const char shstrtab_base[] =
         "\0"
@@ -682,7 +698,8 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
             return false;
         }
         for (int i = 0; i < ehframe_rela_count; i++) {
-            ehframe_relas[i] = make_rela(refs[i].field_off, (uint32_t)sym_text, R_X86_64_PC32);
+            ehframe_relas[i] = make_rela(refs[i].field_off, (uint32_t)sym_text,
+                                         is_arm64 ? R_AARCH64_PREL32 : R_X86_64_PC32);
             ehframe_relas[i].r_addend = (Elf64_Sxword)refs[i].text_off;
         }
         free(refs);
@@ -891,7 +908,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     }
     if (has_unwind) {
         shdrs[sec_ehframe].sh_name      = sh_ehframe_off;
-        shdrs[sec_ehframe].sh_type      = SHT_X86_64_UNWIND;
+        shdrs[sec_ehframe].sh_type      = is_arm64 ? SHT_PROGBITS : SHT_X86_64_UNWIND;
         shdrs[sec_ehframe].sh_flags     = SHF_ALLOC;
         shdrs[sec_ehframe].sh_offset    = (Elf64_Off)ehframe_off;
         shdrs[sec_ehframe].sh_size      = (Elf64_Xword)ehframe_sz;
@@ -1144,5 +1161,6 @@ bool lat_write_elf64_object_arm64(const char *out_path, const char *symbol_name,
     obj.funcs = &fn;
     obj.func_count = 1;
     obj.e_machine = EM_AARCH64;
+    obj.unwind_tables = true; /* frameless leaf: no unwind ops */
     return lat_write_elf64_multi(out_path, &obj);
 }

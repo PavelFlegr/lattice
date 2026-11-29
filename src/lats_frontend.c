@@ -790,6 +790,17 @@ static bool is_link_option(const SxNode *n) {
     return n->kind == SX_LIST && n->count >= 1 && sx_is_atom(n->items[0], "link");
 }
 
+/* Options after (extern-global name ...): at most one (link "sym") and one dllimport */
+static bool extern_global_options_ok(const SxNode *top) {
+    int links = 0, dllimports = 0;
+    for (int i = 2; i < top->count; i++) {
+        if (is_link_option(top->items[i])) links++;
+        else if (sx_is_atom(top->items[i], "dllimport")) dllimports++;
+        else return false;
+    }
+    return links <= 1 && dllimports <= 1;
+}
+
 /* Emit ` link "sym"` for an extern's `(link "sym")` option; the .lat parser checks the symbol */
 static void emit_link_option(LatsOut *o, const SxNode *opt) {
     if (opt->count != 2 || opt->items[1]->kind != SX_STR) {
@@ -819,10 +830,14 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         } else {
             fprintf(o->out, "%s", sx_txt(top->items[2]));
         }
-    } else if (strcmp(hd, "extern-global") == 0 && (top->count == 2 || (top->count == 3 && is_link_option(top->items[2])))) {
-        /* (extern-global name) or (extern-global name (link "sym")) */
+    } else if (strcmp(hd, "extern-global") == 0 && top->count >= 2 && top->count <= 4 &&
+               extern_global_options_ok(top)) {
+        /* (extern-global name [(link "sym")] [dllimport]): see the .lat form */
         fprintf(o->out, "extern global %s", sx_txt(top->items[1]));
-        if (top->count == 3) emit_link_option(o, top->items[2]);
+        for (int i = 2; i < top->count; i++) {
+            if (is_link_option(top->items[i])) emit_link_option(o, top->items[i]);
+            else fprintf(o->out, " dllimport");
+        }
     } else if (strcmp(hd, "enum") == 0 && top->count >= 2) {
         fprintf(o->out, "enum %s {", sx_txt(top->items[1]));
         for (int i = 2; i < top->count; i++) {

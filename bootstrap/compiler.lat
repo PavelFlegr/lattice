@@ -107,6 +107,15 @@ const LOOP_STRIDE    = 2064
 
 const ST_NEST_DEPTH  = 192   # current parse_unary/parse_stmt recursion depth
 
+# Frame layout for .eh_frame: the text offset of every epilogue (growable array) and the
+# (start, size) of every defined function in text order. Stage0 (build-sys) describes the
+# same frames with LatUnwindOps, which src/elf_emit.c encodes to the same bytes.
+const ST_EPILOGUES      = 200
+const ST_EPILOGUE_COUNT = 208
+const ST_EPILOGUE_CAP   = 216
+const ST_FN_RANGES      = 224   # MAX_FUNCS entries of 16 bytes: start(8), size(8)
+const ST_FN_RANGE_COUNT = 232
+
 # Fixed table capacities (must match SYS_MAX_* in src/sys_compiler.c so that
 # both stage0 and the self-hosted stages reject the same oversized inputs)
 const MAX_FUNCS      = 512
@@ -586,7 +595,26 @@ fn emit_store_local(st, slot) {
     return 0
 }
 
+fn record_epilogue(st) {
+    let cnt = load64(st + ST_EPILOGUE_COUNT)
+    if cnt >= load64(st + ST_EPILOGUE_CAP) {
+        let ncap = load64(st + ST_EPILOGUE_CAP) * 2
+        if ncap == 0 { ncap = 1024 }
+        let grown = realloc(load64(st + ST_EPILOGUES), ncap * 8)
+        if grown == 0 {
+            fail(st, "out of memory")
+            return 0
+        }
+        store64(st + ST_EPILOGUES, grown)
+        store64(st + ST_EPILOGUE_CAP, ncap)
+    }
+    store64(load64(st + ST_EPILOGUES) + cnt * 8, load64(st + ST_TEXT_LEN))
+    store64(st + ST_EPILOGUE_COUNT, cnt + 1)
+    return 0
+}
+
 fn emit_epilogue(st) {
+    record_epilogue(st)
     emit_b(st, 0x48) emit_b(st, 0x89) emit_b(st, 0xEC)
     emit_b(st, 0x5D)
     emit_b(st, 0xC3)
@@ -1154,6 +1182,12 @@ fn parse_fn(st) {
     let fsz = ((load64(st + ST_LOCAL_COUNT) * 8) + 15) & (~15)
     patch_i32(st, frame_patch, fsz)
     store64(fentry + FUNC_OFF_SIZE, load64(st + ST_TEXT_LEN) - start_off)
+    # Compilation stops after a duplicate definition fails, so ranges fit MAX_FUNCS + 1
+    let range_cnt = load64(st + ST_FN_RANGE_COUNT)
+    let range = load64(st + ST_FN_RANGES) + range_cnt * 16
+    store64(range, start_off)
+    store64(range + 8, load64(st + ST_TEXT_LEN) - start_off)
+    store64(st + ST_FN_RANGE_COUNT, range_cnt + 1)
     return 0
 }
 
@@ -1184,6 +1218,86 @@ fn write_shdr_tail(buf, idx, sz, link, info, align) {
     return 0
 }
 
+# ---- .eh_frame: DWARF call frame information (same bytes as src/elf_emit.c) ----
+
+# DW_CFA_advance_loc* by delta bytes; returns the new write position
+fn cfa_advance(buf, pos, delta) {
+    if delta == 0 { return pos }
+    if delta < 64 {
+        store8(buf + pos, 0x40 | delta)
+        return pos + 1
+    }
+    if delta <= 0xFF {
+        store8(buf + pos, 0x02) store8(buf + pos + 1, delta)
+        return pos + 2
+    }
+    if delta <= 0xFFFF {
+        store8(buf + pos, 0x03) store8(buf + pos + 1, delta & 0xFF) store8(buf + pos + 2, delta >> 8)
+        return pos + 3
+    }
+    store8(buf + pos, 0x04) store32(buf + pos + 1, delta)
+    return pos + 5
+}
+
+# One FDE per defined function. Every function is `push rbp; mov rbp, rsp; sub rsp, N`
+# then the body, with epilogues `mov rsp, rbp; pop rbp; ret`. Each FDE's pc_begin gets an
+# R_X86_64_PC32 against the .text section symbol (ELF symbol 2) in relas.
+# Returns the .eh_frame size.
+fn build_eh_frame(st, buf, relas) {
+    # CIE: "zR", code align 1, data align -8, return address r16, pcrel|sdata4 pointers,
+    # CFA = rsp + 8 with the return address at CFA - 8
+    store32(buf + 0, 20)
+    store8(buf + 8, 1)
+    store8(buf + 9, 'z') store8(buf + 10, 'R')
+    store8(buf + 12, 1) store8(buf + 13, 0x78) store8(buf + 14, 16) store8(buf + 15, 1)
+    store8(buf + 16, 0x1B)
+    store8(buf + 17, 0x0C) store8(buf + 18, 7) store8(buf + 19, 8)
+    store8(buf + 20, 0x90) store8(buf + 21, 1)
+    let pos = 24
+
+    let epis = load64(st + ST_EPILOGUES)
+    let epi_cnt = load64(st + ST_EPILOGUE_COUNT)
+    let ranges = load64(st + ST_FN_RANGES)
+    let range_cnt = load64(st + ST_FN_RANGE_COUNT)
+    let epi = 0
+    let k = 0
+    while k < range_cnt {
+        let fn_start = load64(ranges + k * 16)
+        let fn_size = load64(ranges + k * 16 + 8)
+        let fde = pos
+        store32(buf + fde + 4, fde + 4)        # CIE pointer: back to offset 0
+        store32(buf + fde + 12, fn_size)       # pc_begin (+8) is relocated
+        let rp = relas + k * 24
+        store64(rp + 0, fde + 8)
+        store64(rp + 8, (2 << 32) | R_X86_64_PC32)
+        store64(rp + 16, fn_start)
+        pos = fde + 17                         # augmentation data length 0
+
+        # push rbp: CFA = rsp + 16, rbp saved at CFA - 16; mov rbp, rsp: CFA = rbp + 16
+        store8(buf + pos, 0x41) store8(buf + pos + 1, 0x0E) store8(buf + pos + 2, 16)
+        store8(buf + pos + 3, 0x86) store8(buf + pos + 4, 2)
+        store8(buf + pos + 5, 0x43) store8(buf + pos + 6, 0x0C) store8(buf + pos + 7, 6) store8(buf + pos + 8, 16)
+        pos = pos + 9
+        let loc = fn_start + 4
+        while epi < epi_cnt && load64(epis + epi * 8) < fn_start + fn_size {
+            let at = load64(epis + epi * 8)
+            # remember_state; after pop rbp: CFA = rsp + 8, rbp restored; after ret: restore_state
+            pos = cfa_advance(buf, pos, at - loc)
+            store8(buf + pos, 0x0A)
+            store8(buf + pos + 1, 0x44) store8(buf + pos + 2, 0x0C) store8(buf + pos + 3, 7) store8(buf + pos + 4, 8)
+            store8(buf + pos + 5, 0xC6)
+            store8(buf + pos + 6, 0x41) store8(buf + pos + 7, 0x0B)
+            pos = pos + 8
+            loc = at + 5
+            epi = epi + 1
+        }
+        pos = align_up(pos - fde, 8) + fde     # DW_CFA_nop padding (buf is zeroed)
+        store32(buf + fde, pos - fde - 4)
+        k = k + 1
+    }
+    return pos
+}
+
 fn write_elf64(st, out_path) {
     let text = load64(st + ST_TEXT)
     let text_sz = load64(st + ST_TEXT_LEN)
@@ -1197,8 +1311,9 @@ fn write_elf64(st, out_path) {
     let rcnt = load64(st + ST_RELOC_COUNT)
     let relocs = load64(st + ST_RELOCS)
 
-    # Build .shstrtab (69 bytes matching stage0 byte-for-byte, including final NUL)
-    let shstr = calloc(1, 69)
+    # Build .shstrtab (161 bytes matching stage0's unwind layout byte-for-byte, including
+    # the names of sections only other objects have)
+    let shstr = calloc(1, 161)
     memcpy(shstr + 1,  ".text", 6)
     memcpy(shstr + 7,  ".rodata", 8)
     memcpy(shstr + 15, ".rela.text", 11)
@@ -1206,23 +1321,41 @@ fn write_elf64(st, out_path) {
     memcpy(shstr + 34, ".strtab", 8)
     memcpy(shstr + 42, ".shstrtab", 10)
     memcpy(shstr + 52, ".note.GNU-stack", 16)
-    let shstr_sz = 69
+    memcpy(shstr + 68, ".bss", 5)
+    memcpy(shstr + 73, ".debug_line", 12)
+    memcpy(shstr + 85, ".rela.debug_line", 17)
+    memcpy(shstr + 102, ".debug_info", 12)
+    memcpy(shstr + 114, ".rela.debug_info", 17)
+    memcpy(shstr + 131, ".debug_abbrev", 14)
+    memcpy(shstr + 146, ".rela.eh_frame", 15)   # .eh_frame is its tail, at 151
+    let shstr_sz = 161
+
+    # Build .eh_frame and its relocations: CIE 24 bytes, per function at most
+    # 17 header + 9 prologue + 7 padding bytes, per epilogue at most 13 bytes
+    let fn_ranges = load64(st + ST_FN_RANGE_COUNT)
+    let ehframe = calloc(1, 24 + fn_ranges * 33 + load64(st + ST_EPILOGUE_COUNT) * 13)
+    let rela_eh = calloc(fn_ranges + 1, 24)
+    let ehframe_sz = build_eh_frame(st, ehframe, rela_eh)
+    let rela_eh_sz = fn_ranges * 24
 
     # Build .strtab & .symtab
     let strtab = calloc(1, 65536)
     let str_len = 1
-    let num_syms = 2 + fcnt
+    let num_syms = 3 + fcnt
     let symtab_sz = num_syms * 24
     let syms = calloc(num_syms, 24)
 
     # sym[1] = .rodata section symbol (STB_LOCAL=0, STT_SECTION=3, shndx=2)
     store8(syms + 24 + 4, 3)
     store8(syms + 24 + 6, 2)
+    # sym[2] = .text section symbol, the target of the .eh_frame relocations
+    store8(syms + 48 + 4, 3)
+    store8(syms + 48 + 6, 1)
 
     let i = 0
     while i < fcnt {
         let fn_p = funcs + i * FUNC_STRIDE
-        let sym_p = syms + (2 + i) * 24
+        let sym_p = syms + (3 + i) * 24
         store32(sym_p + 0, str_len)
         let nlen = strlen(fn_p)
         memcpy(strtab + str_len, fn_p, nlen + 1)
@@ -1250,7 +1383,7 @@ fn write_elf64(st, out_path) {
         let ep = relas + i * 24
         let sym_idx = load64(rp + 8)
         let elf_sym = 1
-        if sym_idx >= 0 { elf_sym = 2 + sym_idx }
+        if sym_idx >= 0 { elf_sym = 3 + sym_idx }
         let r_type = load64(rp + 16)
         store64(ep + 0, load64(rp + 0))
         store64(ep + 8, (elf_sym << 32) | r_type)
@@ -1265,8 +1398,10 @@ fn write_elf64(st, out_path) {
     let symtab_off   = align_up(rela_off + rela_sz, 8)
     let strtab_off   = symtab_off + symtab_sz
     let shstrtab_off = strtab_off + str_len
-    let shdr_off     = align_up(shstrtab_off + shstr_sz, 8)
-    let total_sz     = shdr_off + 8 * 64
+    let ehframe_off  = align_up(shstrtab_off + shstr_sz, 8)
+    let rela_eh_off  = align_up(ehframe_off + ehframe_sz, 8)
+    let shdr_off     = align_up(rela_eh_off + rela_eh_sz, 8)
+    let total_sz     = shdr_off + 10 * 64
 
     let out = calloc(1, total_sz)
 
@@ -1282,7 +1417,7 @@ fn write_elf64(st, out_path) {
     store8(out + 52, 64)  # e_ehsize
     store8(out + 54, 0)
     store8(out + 58, 64)  # e_shentsize
-    store8(out + 60, 8)   # e_shnum
+    store8(out + 60, 10)  # e_shnum
     store8(out + 62, 6)   # e_shstrndx = .shstrtab
 
     if text_sz > 0 { memcpy(out + text_off, text, text_sz) }
@@ -1291,6 +1426,8 @@ fn write_elf64(st, out_path) {
     memcpy(out + symtab_off, syms, symtab_sz)
     memcpy(out + strtab_off, strtab, str_len)
     memcpy(out + shstrtab_off, shstr, shstr_sz)
+    memcpy(out + ehframe_off, ehframe, ehframe_sz)
+    if rela_eh_sz > 0 { memcpy(out + rela_eh_off, rela_eh, rela_eh_sz) }
 
     let sh = out + shdr_off
     # [1] .text: SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6
@@ -1303,9 +1440,9 @@ fn write_elf64(st, out_path) {
     write_shdr_head(sh, 3, 15, 4, 0, rela_off)
     write_shdr_tail(sh, 3, rela_sz, 4, 1, 8)
     store64(sh + 3 * 64 + 56, 24)
-    # [4] .symtab: SHT_SYMTAB=2, link=5 (.strtab), info=2, entsz=24
+    # [4] .symtab: SHT_SYMTAB=2, link=5 (.strtab), info=3 (first global), entsz=24
     write_shdr_head(sh, 4, 26, 2, 0, symtab_off)
-    write_shdr_tail(sh, 4, symtab_sz, 5, 2, 8)
+    write_shdr_tail(sh, 4, symtab_sz, 5, 3, 8)
     store64(sh + 4 * 64 + 56, 24)
     # [5] .strtab: SHT_STRTAB=3
     write_shdr_head(sh, 5, 34, 3, 0, strtab_off)
@@ -1316,6 +1453,13 @@ fn write_elf64(st, out_path) {
     # [7] .note.GNU-stack: SHT_PROGBITS=1
     write_shdr_head(sh, 7, 52, 1, 0, shdr_off)
     write_shdr_tail(sh, 7, 0, 0, 0, 1)
+    # [8] .eh_frame: SHT_X86_64_UNWIND=0x70000001, SHF_ALLOC=2
+    write_shdr_head(sh, 8, 151, 0x70000001, 2, ehframe_off)
+    write_shdr_tail(sh, 8, ehframe_sz, 0, 0, 8)
+    # [9] .rela.eh_frame: SHT_RELA=4, SHF_INFO_LINK=0x40, link=4 (.symtab), info=8, entsz=24
+    write_shdr_head(sh, 9, 146, 4, 0x40, rela_eh_off)
+    write_shdr_tail(sh, 9, rela_eh_sz, 4, 8, 8)
+    store64(sh + 9 * 64 + 56, 24)
 
     let f = fopen(out_path, "wb")
     if f == 0 {
@@ -1326,7 +1470,7 @@ fn write_elf64(st, out_path) {
     # a full disk may only show up when fclose flushes
     let close_rc = fclose(f)
 
-    free(out) free(relas) free(syms) free(strtab) free(shstr)
+    free(out) free(relas) free(syms) free(strtab) free(shstr) free(ehframe) free(rela_eh)
     if nw != total_sz || close_rc != 0 {
         printf("error: failed to write '%s'\n", out_path, 0, 0, 0, 0)
         return 0
@@ -1388,6 +1532,7 @@ fn main(argc, argv) {
     store64(st + ST_CONSTS, calloc(MAX_CONSTS, CONST_STRIDE))
     store64(st + ST_LOCALS, calloc(MAX_LOCALS, LOCAL_STRIDE))
     store64(st + ST_LOOPS, calloc(MAX_LOOPS, LOOP_STRIDE))
+    store64(st + ST_FN_RANGES, calloc(MAX_FUNCS + 1, 16))   # + a duplicate that failed
 
     next_tok(st)
 
