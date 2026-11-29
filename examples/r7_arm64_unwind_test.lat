@@ -1,0 +1,27 @@
+# cmd: sh examples/r7_arm64_unwind_run.sh $LATTICE "$R7_TMP"
+# AArch64 plan objects carry unwind tables: ELF .eh_frame (CIE with return address column
+# x30) and Mach-O __eh_frame. r7_arm64_unwind.c runs the plan on a NULL stream under
+# qemu-aarch64 so it faults inside the NEON kernel, then unwinds from the SIGSEGV handler
+# with _Unwind_Backtrace and checks the walk gets through the plan into its C callers.
+# Commands: examples/r7_arm64_unwind_run.sh.
+
+table Arm64UnwindRow {
+    x: f32
+    y: f32
+}
+
+kernel arm64_unwind_scale(r: table Arm64UnwindRow, k: f32) {
+    r.y = r.x * k
+}
+
+plan arm64_unwind_neon for arm64_unwind_scale {
+    layout r = soa
+    target = arm64
+    vectorize = neon
+}
+
+plan arm64_unwind_macos for arm64_unwind_scale {
+    layout r = soa
+    target = macos_arm64
+    vectorize = neon
+}

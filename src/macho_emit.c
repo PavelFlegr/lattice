@@ -2,6 +2,7 @@
 #include "lattice_sys.h"
 #include "file_io.h"
 
+#include <elf.h> /* EM_AARCH64 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,7 +104,7 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
      * back to symbol 0, an unrelated symbol. */
     bool has_ro  = obj->rodata_size > 0 || lat_obj_references_section(obj, -1);
     bool has_bss = obj->bss_size > 0 || lat_obj_references_section(obj, -2);
-    bool has_eh  = obj->unwind_tables && !is_arm64;
+    bool has_eh  = obj->unwind_tables;
     uint32_t nsects = 1u + (has_ro ? 1u : 0u) + (has_eh ? 1u : 0u) + (has_bss ? 1u : 0u);
     uint8_t ro_sect_idx  = has_ro ? 2 : 0;
     uint8_t bss_sect_idx = has_bss ? (uint8_t)nsects : 0;
@@ -356,7 +357,8 @@ bool lat_write_macho64_object(const char *out_path, const char *symbol_name,
     obj.text_size = kernel->code_size;
     obj.funcs = &fn;
     obj.func_count = 1;
-    obj.unwind_tables = !is_arm64;
+    obj.unwind_tables = true;
+    obj.e_machine = is_arm64 ? EM_AARCH64 : 0; /* selects the CIE; arm64 kernels have no ops */
     obj.unwind_ops = kernel->unwind_ops;
     obj.unwind_op_count = kernel->unwind_op_count;
     return lat_write_macho64_multi(out_path, &obj, is_arm64);

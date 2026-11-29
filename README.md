@@ -49,7 +49,7 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 - **Fixed-Size Block Kernels (`block = 4x4|8x8`, `transpose = on`)**: register-resident block transforms with in-register AVX2 4×4 and 8×8 transpose for codecs (DCT/IDCT/Hadamard).
 - **Persistent Cache-Line-Aligned Futex Thread Pool (`parallel = N`)**: zero-syscall spin+futex dispatch for 1D and 2D plans in hosted Linux executables (object files, macOS, `--freestanding` and `--direct-elf` builds run them single-threaded; object files and macOS warn about it; `--target=win64` rejects CPU kernel plans), plus `stream_store = on` (`vmovntps` + `sfence`).
 - **Multi-Stage Kernel Fusion (`pipeline`) & Algebraic Rewrites**: automatic store-to-load forwarding, constant folding, reciprocal hoisting, and `fast_math = on` rewrites.
-- **AArch64 + ARM NEON Backend (`target = arm64`, `vectorize = neon`)**: direct `EM_AARCH64` ELF64 `.o` emission with zero external assembler.
+- **AArch64 + ARM NEON Backend (`target = arm64`, `vectorize = neon`)**: direct `EM_AARCH64` ELF64 `.o` emission with zero external assembler. ELF and Mach-O arm64 objects carry unwind tables (`.eh_frame` / `__eh_frame`, AArch64 CIE with the return address in x30), so debuggers, `_Unwind_Backtrace` and signal-handler backtraces get through a NEON kernel; the kernels are frameless leaves (no stack frame, caller-saved registers only), and ld64.lld turns the FDE into a DWARF-mode compact unwind entry.
 
 ### 3. Plane 1/2 — 6 Zero-SDK GPU Compute & Graphics Backends
 - **NVIDIA CUDA PTX 7.0–8.4 (`target = ptx` & `@gpu fn`)**:
