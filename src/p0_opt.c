@@ -2493,7 +2493,9 @@ static void p0_pass_autovec_f32(P0Func *fn) {
                     /* Loop-invariant address calc (base + field_off) */
                     if (bi->src0 < 0 || bi->src0 == loop.iv || in_loop_def[bi->src0]) { ok = false; break; }
                 } else if (bi->op == P0_LOAD_IDX) {
-                    if (bi->aux != 4 || bi->src1 != loop.iv || bi->src0 < 0 || bi->dst < 0) { ok = false; break; }
+                    if (bi->aux != 4 || bi->src1 != loop.iv || bi->src0 < 0 || bi->src0 == loop.iv || bi->dst < 0) {
+                        ok = false; break;
+                    }
                     int32_t r; int64_t off;
                     p0_resolve_base(fn, loop.hdr, bi->src0, &r, &off);
                     /* Also resolve in-loop ADD_IMM(inv_base, c) */
@@ -2509,7 +2511,8 @@ static void p0_pass_autovec_f32(P0Func *fn) {
                     mem_root[nmem] = r; mem_off[nmem] = off + bi->imm; mem_is_store[nmem] = false; nmem++;
                     vec_vreg[bi->dst] = true;
                 } else if (bi->op == P0_STORE_IDX) {
-                    if (bi->aux != 4 || bi->src1 != loop.iv || bi->src0 < 0 || bi->src2 < 0 || !vec_vreg[bi->src2]) {
+                    if (bi->aux != 4 || bi->src1 != loop.iv || bi->src0 < 0 || bi->src0 == loop.iv ||
+                        bi->src2 < 0 || !vec_vreg[bi->src2]) {
                         ok = false; break;
                     }
                     int32_t r; int64_t off;
@@ -2528,6 +2531,8 @@ static void p0_pass_autovec_f32(P0Func *fn) {
                 } else if (bi->op == P0_F32_ADD || bi->op == P0_F32_SUB ||
                            bi->op == P0_F32_MUL || bi->op == P0_F32_DIV) {
                     if (bi->dst < 0 || bi->src0 < 0 || bi->src1 < 0) { ok = false; break; }
+                    /* iv differs per lane, so it must not be splatted like an invariant */
+                    if (bi->src0 == loop.iv || bi->src1 == loop.iv) { ok = false; break; }
                     if ((in_loop_def[bi->src0] && !vec_vreg[bi->src0]) ||
                         (in_loop_def[bi->src1] && !vec_vreg[bi->src1])) { ok = false; break; }
                     vec_vreg[bi->dst] = true;
