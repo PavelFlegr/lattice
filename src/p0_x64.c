@@ -13,8 +13,8 @@ enum {
     G_R12 = 12, G_R13 = 13, G_R14 = 14, G_R15 = 15
 };
 
-/* Allocatable GPRs: 6 caller-saved + 5 callee-saved (RAX, RCX, RDX reserved as scratch) */
-static const int CALLER_REGS[6] = { G_R10, G_R11, G_R8, G_R9, G_RDI, G_RSI };
+/* Allocatable GPRs: 6-7 caller-saved + 5 callee-saved (RAX, RCX scratch; RDX allocated when safe) */
+static const int CALLER_REGS[7] = { G_R10, G_R11, G_R8, G_R9, G_RDI, G_RSI, G_RDX };
 static const int CALLEE_REGS[5] = { G_RBX, G_R12, G_R13, G_R14, G_R15 };
 static const int SYSV_ARGS[6]   = { G_RDI, G_RSI, G_RDX, G_RCX, G_R8, G_R9 };
 
@@ -384,7 +384,19 @@ void p0_regalloc(P0Func *fn) {
 
     qsort(ivs, (size_t)iv_cnt, sizeof(LiveInt), cmp_live_start);
 
-    /* Linear scan over 11 physical registers with loop-weighted spill victim selection */
+    /* Check if G_RDX can be allocated as a 12th GP register */
+    bool can_alloc_rdx = true;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SELECT) {
+            can_alloc_rdx = false;
+            break;
+        }
+    }
+    int n_caller = can_alloc_rdx ? 7 : 6;
+
+    /* Linear scan over 11-12 physical registers with loop-weighted spill victim selection */
     LiveInt active[16];
     int act_cnt = 0;
     bool reg_used[16];
@@ -416,7 +428,7 @@ void p0_regalloc(P0Func *fn) {
             }
         }
         if (chosen < 0 && !cur.crosses_call) {
-            for (int k = 0; k < 6; k++) {
+            for (int k = 0; k < n_caller; k++) {
                 if (!reg_used[CALLER_REGS[k]]) { chosen = CALLER_REGS[k]; break; }
             }
         }
@@ -944,7 +956,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 } else {
                     int s1 = fn->vreg_reg[in->src1];
                     if (d == G_RAX) rax_vreg = -1;
-                    if (d == s1 && d != s0) { emov_rr(t, G_RDX, s1); s1 = G_RDX; }
+                    if (d == s1 && d != s0) { emov_rr(t, G_RCX, s1); s1 = G_RCX; }
                     emov_rr(t, d, s0);
                     erex(t, 1, s1 >> 3, 0, d >> 3); eb(t, 0x29); eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
                 }
@@ -981,8 +993,8 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
                 int d = dst_reg(fn, in->dst, G_RAX);
                 if (d == s1 && d != s0) {
-                    emov_rr(t, G_RDX, s1);
-                    s1 = G_RDX;
+                    emov_rr(t, G_RCX, s1);
+                    s1 = G_RCX;
                 }
                 if (d != s0) {
                     erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
@@ -1210,7 +1222,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
                 int d = dst_reg(fn, in->dst, G_RAX);
-                if (d == s1 && d != s0) { emov_rr(t, G_RDX, s1); s1 = G_RDX; }
+                if (d == s1 && d != s0) { emov_rr(t, G_RCX, s1); s1 = G_RCX; }
                 emov_rr(t, d, s0);
                 eb(t, 0xF2); erex(t, 1, d >> 3, 0, s1 >> 3);
                 eb(t, 0x0F); eb(t, 0x38); eb(t, 0xF1);
@@ -1462,7 +1474,11 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     emodrm_sib_disp(t, xs, s0, s1, 2, (int32_t)in->imm);
                     break;
                 }
-                int s2 = load_vreg(t, fn, callee_cnt, in->src2, G_RDX);
+                int s2_scratch = (s0 != G_RAX && s1 != G_RAX) ? G_RAX :
+                                 (s0 != G_RCX && s1 != G_RCX) ? G_RCX : G_RDX;
+                bool saved_rdx = (s2_scratch == G_RDX && fn->vreg_reg[in->src2] < 0);
+                if (saved_rdx) eb(t, 0x52); /* push rdx */
+                int s2 = load_vreg(t, fn, callee_cnt, in->src2, s2_scratch);
                 int sc = (in->aux == 1) ? 0 : (in->aux == 2) ? 1 : (in->aux == 4) ? 2 : 3;
                 if (in->aux == 1) {
                     if (s2 >= 4 || s1 >= 8 || s0 >= 8) erex_force(t, 0, s2 >> 3, s1 >> 3, s0 >> 3);
@@ -1479,6 +1495,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     eb(t, 0x89);
                 }
                 emodrm_sib_disp(t, s2, s0, s1, sc, (int32_t)in->imm);
+                if (saved_rdx) eb(t, 0x5A); /* pop rdx */
                 break;
             }
 
