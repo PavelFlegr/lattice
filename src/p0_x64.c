@@ -460,11 +460,13 @@ void p0_regalloc(P0Func *fn) {
                 xused[chosen] = true;
                 xact[xact_cnt++] = cur;
             } else {
-                /* Evict the active XMM interval with lowest weight (tie-break: furthest end) */
+                /* Evict active XMM interval with lowest weight (or <=2x weight if much longer-lived) */
                 int victim = -1;
                 for (int a = 0; a < xact_cnt; a++) {
-                    if (xact[a].weight < cur.weight ||
-                        (xact[a].weight == cur.weight && xact[a].end > cur.end)) {
+                    bool better = (xact[a].weight < cur.weight) ||
+                                  (xact[a].weight == cur.weight && xact[a].end > cur.end) ||
+                                  (xact[a].weight <= cur.weight * 2 && xact[a].end > cur.end + 32);
+                    if (better) {
                         if (victim < 0 || xact[a].weight < xact[victim].weight ||
                             (xact[a].weight == xact[victim].weight && xact[a].end > xact[victim].end)) {
                             victim = a;
@@ -504,7 +506,8 @@ void p0_regalloc(P0Func *fn) {
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
-        if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SELECT || in->op == P0_SELECT_CMP_IMM) {
+        if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SDIV_IMM || in->op == P0_SREM_IMM ||
+            in->op == P0_SELECT || in->op == P0_SELECT_CMP_IMM) {
             can_alloc_rdx = false;
             can_alloc_rcx = false;
         }
@@ -573,13 +576,15 @@ void p0_regalloc(P0Func *fn) {
             if (is_callee_saved(chosen)) fn->used_callee_mask |= (uint16_t)(1u << chosen);
             active[act_cnt++] = cur;
         } else {
-            /* Spill the active interval with the LOWEST loop-weighted use count (tie-break: furthest end) */
+            /* Spill the active interval with the LOWEST loop-weighted use count (or <=2x weight if much longer-lived) */
             int victim = -1;
             for (int a = 0; a < act_cnt; a++) {
                 int ar = fn->vreg_reg[active[a].vreg];
                 if (cur.crosses_call && !is_callee_saved(ar)) continue;
-                if (active[a].weight < cur.weight ||
-                    (active[a].weight == cur.weight && active[a].end > cur.end)) {
+                bool better = (active[a].weight < cur.weight) ||
+                              (active[a].weight == cur.weight && active[a].end > cur.end) ||
+                              (active[a].weight <= cur.weight * 2 && active[a].end > cur.end + 32);
+                if (better) {
                     if (victim < 0 || active[a].weight < active[victim].weight ||
                         (active[a].weight == active[victim].weight && active[a].end > active[victim].end)) {
                         victim = a;
@@ -1285,6 +1290,77 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 eb(t, 0x48); eb(t, 0x99); /* cqo */
                 eb(t, 0x48); eb(t, 0xF7); eb(t, 0xF9); /* idiv rcx */
                 store_vreg(t, fn, callee_cnt, in->dst, in->op == P0_SDIV ? G_RAX : G_RDX);
+                break;
+            }
+
+            case P0_SDIV_IMM:
+            case P0_SREM_IMM: {
+                int64_t d = in->imm;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                if (d >= 2 && (d & (d - 1)) == 0) {
+                    int k = 0;
+                    while ((1LL << k) < d) k++;
+                    emov_rr(t, G_RAX, s0);
+                    emov_rr(t, G_RDX, G_RAX);
+                    eb(t, 0x48); eb(t, 0xC1); eb(t, 0xFA); eb(t, 63);
+                    eb(t, 0x48); eb(t, 0xC1); eb(t, 0xEA); eb(t, (uint8_t)(64 - k));
+                    eb(t, 0x48); eb(t, 0x01); eb(t, 0xC2);
+                    eb(t, 0x48); eb(t, 0xC1); eb(t, 0xFA); eb(t, (uint8_t)k);
+                    if (in->op == P0_SREM_IMM) {
+                        eb(t, 0x48); eb(t, 0xC1); eb(t, 0xE2); eb(t, (uint8_t)k);
+                        eb(t, 0x48); eb(t, 0x29); eb(t, 0xD0);
+                        store_vreg(t, fn, callee_cnt, in->dst, G_RAX);
+                    } else {
+                        store_vreg(t, fn, callee_cnt, in->dst, G_RDX);
+                    }
+                } else {
+                    /* Granlund-Montgomery signed 64-bit magic multiplier for d >= 3 */
+                    uint64_t ad = (uint64_t)d;
+                    uint64_t two63 = 1ULL << 63;
+                    uint64_t anc = two63 - 1 - (two63 % ad);
+                    int p = 63;
+                    uint64_t q1 = two63 / anc, r1 = two63 - q1 * anc;
+                    uint64_t q2 = two63 / ad,  r2 = two63 - q2 * ad;
+                    uint64_t delta;
+                    do {
+                        p++;
+                        q1 *= 2; r1 *= 2;
+                        if (r1 >= anc) { q1++; r1 -= anc; }
+                        q2 *= 2; r2 *= 2;
+                        if (r2 >= ad) { q2++; r2 -= ad; }
+                        delta = ad - r2;
+                    } while (q1 < delta || (q1 == delta && r1 == 0));
+                    uint64_t mag = q2 + 1;
+                    int sh = p - 64;
+                    bool need_add = (mag >= two63);
+
+                    int nreg = s0;
+                    if (s0 == G_RAX) { emov_rr(t, G_RCX, G_RAX); nreg = G_RCX; }
+                    emov_ri64(t, G_RAX, (int64_t)mag);
+                    erex(t, 1, 0, 0, nreg >> 3); eb(t, 0xF7); eb(t, (uint8_t)(0xE8 | (nreg & 7))); /* imul nreg */
+                    if (need_add) {
+                        erex(t, 1, nreg >> 3, 0, 0); eb(t, 0x01); eb(t, (uint8_t)(0xC0 | ((nreg & 7) << 3) | G_RDX));
+                    }
+                    if (sh > 0) {
+                        eb(t, 0x48); eb(t, 0xC1); eb(t, 0xFA); eb(t, (uint8_t)sh); /* sar rdx, sh */
+                    }
+                    emov_rr(t, G_RAX, nreg);
+                    eb(t, 0x48); eb(t, 0xC1); eb(t, 0xE8); eb(t, 63); /* shr rax, 63 */
+                    eb(t, 0x48); eb(t, 0x01); eb(t, 0xC2);            /* add rdx, rax */
+                    if (in->op == P0_SREM_IMM) {
+                        if (d >= -2147483648LL && d <= 2147483647LL) {
+                            eb(t, 0x48); eb(t, 0x69); eb(t, (uint8_t)(0xC0 | (G_RDX << 3) | G_RDX)); e32(t, (uint32_t)(int32_t)d);
+                        } else {
+                            emov_ri64(t, G_RAX, d);
+                            eb(t, 0x48); eb(t, 0x0F); eb(t, 0xAF); eb(t, (uint8_t)(0xC0 | (G_RDX << 3) | G_RAX));
+                        }
+                        emov_rr(t, G_RAX, nreg);
+                        eb(t, 0x48); eb(t, 0x29); eb(t, 0xD0); /* sub rax, rdx */
+                        store_vreg(t, fn, callee_cnt, in->dst, G_RAX);
+                    } else {
+                        store_vreg(t, fn, callee_cnt, in->dst, G_RDX);
+                    }
+                }
                 break;
             }
 

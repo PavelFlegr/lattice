@@ -32,6 +32,8 @@ typedef enum {
     P0_MUL,         /* dst = src0 * src1 */
     P0_SDIV,        /* dst = src0 / src1 */
     P0_SREM,        /* dst = src0 % src1 */
+    P0_SDIV_IMM,    /* dst = src0 / imm (imm >= 2) */
+    P0_SREM_IMM,    /* dst = src0 % imm (imm >= 2) */
     P0_AND,         /* dst = src0 & src1 */
     P0_OR,          /* dst = src0 | src1 */
     P0_XOR,         /* dst = src0 ^ src1 */
