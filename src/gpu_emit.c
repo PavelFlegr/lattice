@@ -132,7 +132,11 @@ enum {
 enum {
     SPV_CAP_SHADER             = 1,
     SPV_CAP_STORAGE_BUF_16BIT  = 4433, /* SPV_KHR_16bit_storage */
+    SPV_CAP_UNIFORM_16BIT      = 4434, /* StorageUniform16 (UniformAndStorageBuffer16BitAccess) */
+    SPV_CAP_PUSH_CONST_16BIT   = 4435, /* StoragePushConstant16 */
     SPV_CAP_STORAGE_BUF_8BIT   = 4448, /* SPV_KHR_8bit_storage */
+    SPV_CAP_UNIFORM_8BIT       = 4449, /* UniformAndStorageBuffer8BitAccess */
+    SPV_CAP_PUSH_CONST_8BIT    = 4450, /* StoragePushConstant8 */
 };
 
 /* Decorations */
@@ -212,8 +216,8 @@ typedef struct {
     uint32_t t_void, t_bool, t_u32, t_f32, t_vec2, t_uvec3, t_vec4, t_fn;
     uint32_t t_ptr_in_f32, t_ptr_out_f32, t_ptr_out_vec4, t_ptr_in_uvec3;
     uint32_t t_ptr_unif_f32, t_ptr_pc_f32, t_ptr_pc_u32;
-    uint32_t t_ptr_unif_int[2]; /* [0] = u32, [1] = s32 for UBO integer fields */
-    uint32_t t_ptr_pc_int[2];   /* [0] = u32, [1] = s32 for PushConstant integer fields */
+    /* Per LatScalarType: pointer to a non-f32 ubo / push_constant member (declared on first use) */
+    uint32_t t_ptr_ubo_member[5], t_ptr_pc_member[5];
     uint32_t c_u32_0, c_f32_0, c_f32_1;
     uint32_t t_s32;  /* declared on first use (ROUND_SAT) */
 
@@ -228,6 +232,8 @@ typedef struct {
     uint32_t t_ptr_ssbo_ty[5], t_ptr_elem_ty[5];
     uint32_t t_ptr_in_int[2], t_ptr_out_int[2];  /* [0] = u32, [1] = s32 */
     bool needs_8bit, needs_16bit;
+    /* u8/u16/i16 members of a ubo / push_constant block need their own 8/16-bit capabilities */
+    bool needs_ubo_8bit, needs_ubo_16bit, needs_pc_8bit, needs_pc_16bit;
 
     /* `fma = off`: decorate float arithmetic NoContraction so drivers can't fuse mul+add */
     bool no_contraction;
@@ -397,6 +403,23 @@ static uint32_t spv_ptr_type(SpvGen *g, uint32_t *slot, uint32_t sc, uint32_t po
     return *slot;
 }
 
+/* Member type of a ubo (push_const = false) or push_constant block field: the field's own width,
+ * so the block matches the host struct byte for byte (see lat_block_field_offsets) */
+static uint32_t spv_block_member_type(SpvGen *g, LatScalarType t, bool push_const) {
+    switch (t) {
+        case LAT_TYPE_U8:
+            if (push_const) g->needs_pc_8bit = true; else g->needs_ubo_8bit = true;
+            return spv_int_type(g, &g->t_u8, 8, 0);
+        case LAT_TYPE_U16:
+        case LAT_TYPE_I16:
+            if (push_const) g->needs_pc_16bit = true; else g->needs_ubo_16bit = true;
+            return (t == LAT_TYPE_U16) ? spv_int_type(g, &g->t_u16, 16, 0) : spv_int_type(g, &g->t_s16, 16, 1);
+        case LAT_TYPE_I32: return spv_s32_type(g);
+        case LAT_TYPE_F32: break;
+    }
+    return g->t_f32;
+}
+
 /*
  * SSBO for a non-f32 field: i32 uses the same Uniform + BufferBlock form as f32; 8/16-bit
  * elements need the StorageBuffer storage class (+ Block), which is what
@@ -437,6 +460,24 @@ static uint32_t spv_emit_widen(SpvGen *g, LatScalarType t, uint32_t raw, bool ra
         raw = spv_emit_unop(g, u ? SPV_OP_UCONVERT : SPV_OP_SCONVERT, spv_field_int_type(g, t), raw);
     }
     return spv_emit_unop(g, u ? SPV_OP_CONVERT_U_TO_F : SPV_OP_CONVERT_S_TO_F, g->t_f32, raw);
+}
+
+/* Loads member `member_idx` of a ubo / push_constant block variable, widened to f32 */
+static uint32_t spv_emit_block_member_load(SpvGen *g, uint32_t block_var, uint32_t member_idx,
+                                           LatScalarType t, bool push_const) {
+    uint32_t sc = push_const ? SPV_SC_PUSH_CONST : SPV_SC_UNIFORM;
+    uint32_t member_t = spv_block_member_type(g, t, push_const);
+    uint32_t *ptr_slot = (t == LAT_TYPE_F32) ? (push_const ? &g->t_ptr_pc_f32 : &g->t_ptr_unif_f32)
+                                             : (push_const ? &g->t_ptr_pc_member[t] : &g->t_ptr_ubo_member[t]);
+    uint32_t ptr_t = spv_ptr_type(g, ptr_slot, sc, member_t);
+    uint32_t ptr = spv_id(g);
+    spv_op(&g->body, SPV_OP_ACCESS_CHAIN, 5);
+    spv_push(&g->body, ptr_t); spv_push(&g->body, ptr); spv_push(&g->body, block_var);
+    spv_push(&g->body, spv_get_uconst(g, member_idx));
+    uint32_t v = spv_id(g);
+    spv_op(&g->body, SPV_OP_LOAD, 4);
+    spv_push(&g->body, member_t); spv_push(&g->body, v); spv_push(&g->body, ptr);
+    return (t == LAT_TYPE_F32) ? v : spv_emit_widen(g, t, v, false);
 }
 
 /*
@@ -753,11 +794,14 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     g.t_ptr_pc_u32 = spv_id(&g);
     spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, g.t_ptr_pc_u32); spv_push(&g.types, SPV_SC_PUSH_CONST); spv_push(&g.types, g.t_u32);
 
-    /* PushConstant block: [0]=count(u32) (for compute), scalar f32 params, then push_constant struct params */
+    /* PushConstant block: [0]=count(u32) (for compute), scalar f32 params, then the push_constant
+     * params' fields at the byte offsets lat_push_constant_layout gives (the host struct layout) */
     bool is_compute = (pl->target == LAT_TARGET_SPIRV_COMP);
     bool is_vertex  = (pl->target == LAT_TARGET_SPIRV_VERT);
-    int pc_param_base[LAT_MAX_PARAMS];
+    int pc_param_base[LAT_MAX_PARAMS]; /* member index of each push_constant param's field 0 */
     memset(pc_param_base, 0, sizeof(pc_param_base));
+    uint32_t pc_field_offset[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
+    lat_push_constant_layout(mod, k, is_compute, pc_field_offset);
     int pc_members = (is_compute ? 1 : 0) + k->scalar_param_count;
     for (int p = 0; p < k->param_count; p++) {
         if (k->params[p].kind == LAT_PARAM_PUSH_CONST) {
@@ -769,26 +813,28 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     if (pc_members > 0) {
         /* Pre-resolve member types so lazy OpTypeInt emissions don't interleave into OpTypeStruct */
         uint32_t *pc_mtypes = (uint32_t *)malloc((size_t)pc_members * sizeof(uint32_t));
+        uint32_t *pc_moffsets = (uint32_t *)malloc((size_t)pc_members * sizeof(uint32_t));
         int mi = 0;
-        if (is_compute) pc_mtypes[mi++] = g.t_u32;
-        for (int s = 0; s < k->scalar_param_count; s++) pc_mtypes[mi++] = g.t_f32;
+        if (is_compute) { pc_moffsets[mi] = 0; pc_mtypes[mi++] = g.t_u32; }
+        for (int s = 0; s < k->scalar_param_count; s++) { pc_moffsets[mi] = (uint32_t)mi * 4; pc_mtypes[mi++] = g.t_f32; }
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind != LAT_PARAM_PUSH_CONST) continue;
             const LatTable *tbl = &mod->tables[k->params[p].table_idx];
             for (int f = 0; f < tbl->field_count; f++) {
-                LatScalarType ft = tbl->fields[f].type;
-                pc_mtypes[mi++] = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
+                pc_moffsets[mi] = pc_field_offset[p][f];
+                pc_mtypes[mi++] = spv_block_member_type(&g, tbl->fields[f].type, true);
             }
         }
         uint32_t t_pc_st = spv_id(&g);
         spv_op(&g.types, SPV_OP_TYPE_STRUCT, (uint32_t)(2 + pc_members));
         spv_push(&g.types, t_pc_st);
         for (int m = 0; m < pc_members; m++) spv_push(&g.types, pc_mtypes[m]);
-        free(pc_mtypes);
         spv_decorate(&g.decos, t_pc_st, SPV_DEC_BLOCK, false, 0);
         for (int m = 0; m < pc_members; m++) {
-            spv_member_decorate(&g.decos, t_pc_st, (uint32_t)m, SPV_DEC_OFFSET, (uint32_t)(m * 4));
+            spv_member_decorate(&g.decos, t_pc_st, (uint32_t)m, SPV_DEC_OFFSET, pc_moffsets[m]);
         }
+        free(pc_mtypes);
+        free(pc_moffsets);
         uint32_t t_ptr_pc = spv_id(&g);
         spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_ptr_pc); spv_push(&g.types, SPV_SC_PUSH_CONST); spv_push(&g.types, t_pc_st);
         pc_var = spv_id(&g);
@@ -937,17 +983,18 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
             const LatTable *tbl = &mod->tables[pm->table_idx];
             /* Pre-resolve member types so lazy OpTypeInt emissions don't interleave into OpTypeStruct */
             uint32_t ubo_mtypes[LAT_MAX_FIELDS];
+            uint32_t ubo_moffsets[LAT_MAX_FIELDS];
             for (int f = 0; f < tbl->field_count; f++) {
-                LatScalarType ft = tbl->fields[f].type;
-                ubo_mtypes[f] = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
+                ubo_mtypes[f] = spv_block_member_type(&g, tbl->fields[f].type, false);
             }
+            lat_block_field_offsets(tbl, 0, ubo_moffsets);
             uint32_t t_ubo_st = spv_id(&g);
             spv_op(&g.types, SPV_OP_TYPE_STRUCT, (uint32_t)(2 + tbl->field_count));
             spv_push(&g.types, t_ubo_st);
             for (int f = 0; f < tbl->field_count; f++) spv_push(&g.types, ubo_mtypes[f]);
             spv_decorate(&g.decos, t_ubo_st, SPV_DEC_BLOCK, false, 0);
             for (int f = 0; f < tbl->field_count; f++) {
-                spv_member_decorate(&g.decos, t_ubo_st, (uint32_t)f, SPV_DEC_OFFSET, (uint32_t)(f * 4));
+                spv_member_decorate(&g.decos, t_ubo_st, (uint32_t)f, SPV_DEC_OFFSET, ubo_moffsets[f]);
             }
             uint32_t t_ptr_ubo = spv_id(&g);
             spv_op(&g.types, SPV_OP_TYPE_POINTER, 4);
@@ -1084,35 +1131,11 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         } else if (ins->op == LAT_OP_LOAD_PUSH_CONST) {
             int pidx = ins->arg0, fidx = ins->arg1;
             LatScalarType ft = mod->tables[k->params[pidx].table_idx].fields[fidx].type;
-            uint32_t load_t = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
-            uint32_t ptr_t = (ft == LAT_TYPE_F32)
-                ? g.t_ptr_pc_f32
-                : spv_ptr_type(&g, &g.t_ptr_pc_int[field_type_unsigned(ft) ? 0 : 1], SPV_SC_PUSH_CONST, load_t);
-            uint32_t mem_idx = spv_get_uconst(&g, (uint32_t)(pc_param_base[pidx] + fidx));
-            uint32_t ptr = spv_id(&g);
-            spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 5);
-            spv_push(&g.body, ptr_t); spv_push(&g.body, ptr); spv_push(&g.body, pc_var); spv_push(&g.body, mem_idx);
-            uint32_t v = spv_id(&g);
-            spv_op(&g.body, SPV_OP_LOAD, 4);
-            spv_push(&g.body, load_t); spv_push(&g.body, v); spv_push(&g.body, ptr);
-            if (ft != LAT_TYPE_F32) v = spv_emit_widen(&g, ft, v, true);
-            val_id[i] = v;
+            val_id[i] = spv_emit_block_member_load(&g, pc_var, (uint32_t)(pc_param_base[pidx] + fidx), ft, true);
         } else if (ins->op == LAT_OP_LOAD_UBO) {
             int pidx = ins->arg0, fidx = ins->arg1;
             LatScalarType ft = mod->tables[k->params[pidx].table_idx].fields[fidx].type;
-            uint32_t load_t = (ft == LAT_TYPE_F32) ? g.t_f32 : spv_field_int_type(&g, ft);
-            uint32_t ptr_t = (ft == LAT_TYPE_F32)
-                ? spv_ptr_type(&g, &g.t_ptr_unif_f32, SPV_SC_UNIFORM, g.t_f32)
-                : spv_ptr_type(&g, &g.t_ptr_unif_int[field_type_unsigned(ft) ? 0 : 1], SPV_SC_UNIFORM, load_t);
-            uint32_t mem_idx = spv_get_uconst(&g, (uint32_t)fidx);
-            uint32_t ptr = spv_id(&g);
-            spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 5);
-            spv_push(&g.body, ptr_t); spv_push(&g.body, ptr); spv_push(&g.body, ubo_vars[pidx]); spv_push(&g.body, mem_idx);
-            uint32_t v = spv_id(&g);
-            spv_op(&g.body, SPV_OP_LOAD, 4);
-            spv_push(&g.body, load_t); spv_push(&g.body, v); spv_push(&g.body, ptr);
-            if (ft != LAT_TYPE_F32) v = spv_emit_widen(&g, ft, v, true);
-            val_id[i] = v;
+            val_id[i] = spv_emit_block_member_load(&g, ubo_vars[pidx], (uint32_t)fidx, ft, false);
         } else if (ins->op == LAT_OP_SAMPLE2D_CH) {
             int pidx = ins->off_x;
             uint32_t u_id = val_id[ins->arg0];
@@ -1224,11 +1247,17 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_SHADER);
     if (g.needs_16bit) { spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_STORAGE_BUF_16BIT); }
     if (g.needs_8bit)  { spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_STORAGE_BUF_8BIT); }
+    if (g.needs_ubo_16bit) { spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_UNIFORM_16BIT); }
+    if (g.needs_ubo_8bit)  { spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_UNIFORM_8BIT); }
+    if (g.needs_pc_16bit)  { spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_PUSH_CONST_16BIT); }
+    if (g.needs_pc_8bit)   { spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_PUSH_CONST_8BIT); }
+    bool any_16bit = g.needs_16bit || g.needs_ubo_16bit || g.needs_pc_16bit;
+    bool any_8bit = g.needs_8bit || g.needs_ubo_8bit || g.needs_pc_8bit;
     const char *exts[3];
     int ext_count = 0;
     if (g.needs_8bit || g.needs_16bit) exts[ext_count++] = "SPV_KHR_storage_buffer_storage_class";
-    if (g.needs_16bit) exts[ext_count++] = "SPV_KHR_16bit_storage";
-    if (g.needs_8bit)  exts[ext_count++] = "SPV_KHR_8bit_storage";
+    if (any_16bit) exts[ext_count++] = "SPV_KHR_16bit_storage";
+    if (any_8bit)  exts[ext_count++] = "SPV_KHR_8bit_storage";
     for (int e = 0; e < ext_count; e++) {
         spv_op(&out, SPV_OP_EXTENSION, 1 + spv_str_words(exts[e]));
         spv_push_str(&out, exts[e]);
