@@ -57,12 +57,16 @@ static void sx_free(SxNode *n) {
     free(n);
 }
 
-static void sx_push(SxNode *list, SxNode *child) {
+static bool sx_push(SxNode *list, SxNode *child) {
     if (list->count >= list->cap) {
-        list->cap = list->cap ? list->cap * 2 : 8;
-        list->items = (SxNode **)realloc(list->items, (size_t)list->cap * sizeof(SxNode *));
+        int ncap = list->cap ? list->cap * 2 : 8;
+        SxNode **nitems = (SxNode **)realloc(list->items, (size_t)ncap * sizeof(SxNode *));
+        if (!nitems) return false;
+        list->items = nitems;
+        list->cap = ncap;
     }
     list->items[list->count++] = child;
+    return true;
 }
 
 static void sx_skip_ws(SxParser *p) {
@@ -97,7 +101,18 @@ static SxNode *sx_parse_char_literal(SxParser *p) {
     p->pos++; /* closing quote */
     size_t len = p->pos - start;
     SxNode *n = sx_new(SX_ATOM, line);
+    if (!n) {
+        snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+        p->err = true;
+        return NULL;
+    }
     n->text = (char *)malloc(len + 1);
+    if (!n->text) {
+        sx_free(n);
+        snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+        p->err = true;
+        return NULL;
+    }
     memcpy(n->text, p->src + start, len);
     n->text[len] = '\0';
     n->src_start = start;
@@ -121,6 +136,12 @@ static SxNode *sx_parse_one(SxParser *p) {
         }
         p->pos++;
         SxNode *list = sx_new(SX_LIST, line);
+        if (!list) {
+            snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+            p->err = true;
+            p->depth--;
+            return NULL;
+        }
         list->src_start = start;
         for (;;) {
             sx_skip_ws(p);
@@ -137,7 +158,13 @@ static SxNode *sx_parse_one(SxParser *p) {
                 return list;
             }
             SxNode *ch = sx_parse_one(p);
-            if (ch) sx_push(list, ch);
+            if (ch && !sx_push(list, ch)) {
+                sx_free(ch);
+                snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+                p->err = true;
+                p->depth--;
+                return list;
+            }
             if (p->err) { p->depth--; return list; }
         }
     }
@@ -164,7 +191,18 @@ static SxNode *sx_parse_one(SxParser *p) {
             return NULL;
         }
         SxNode *n = sx_new(SX_STR, line);
+        if (!n) {
+            snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+            p->err = true;
+            return NULL;
+        }
         n->text = (char *)malloc(len + 1);
+        if (!n->text) {
+            sx_free(n);
+            snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+            p->err = true;
+            return NULL;
+        }
         memcpy(n->text, p->src + s0, len);
         n->text[len] = '\0';
         n->src_start = start;
@@ -188,7 +226,18 @@ static SxNode *sx_parse_one(SxParser *p) {
     }
     size_t len = p->pos - a0;
     SxNode *n = sx_new(SX_ATOM, line);
+    if (!n) {
+        snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+        p->err = true;
+        return NULL;
+    }
     n->text = (char *)malloc(len + 1);
+    if (!n->text) {
+        sx_free(n);
+        snprintf(p->err_msg, sizeof(p->err_msg), "line %d: out of memory", line);
+        p->err = true;
+        return NULL;
+    }
     memcpy(n->text, p->src + a0, len);
     n->text[len] = '\0';
     n->src_start = start;
@@ -271,20 +320,36 @@ static void sx_collect_macro_locals(const SxNode *n, const SxMacro *m, int gensy
     for (int i = 0; i < n->count; i++) sx_collect_macro_locals(n->items[i], m, gensym, ren, ctx);
 }
 
-/* True if item i of list n names a struct member, which a local rename must not touch:
- * (arrow p x), (dot p x), (field p x ...), (offsetof S x) */
-static bool sx_is_member_name_slot(const SxNode *n, int i) {
-    if (i != 2 || n->kind != SX_LIST || n->count < 3 || n->items[0]->kind != SX_ATOM) return false;
+#define SX_MAX_AST_DEPTH 512
+
+/* True if item i of list n is a call target, struct member name, or type name, which a
+ * macro-local `let` rename must not touch: slot 0 of any form, (arrow/dot/field/offsetof
+ * p x), (struct T), (sizeof T), (offsetof T x), (array N T). */
+static bool sx_is_non_var_slot(const SxNode *n, int i) {
+    if (n->kind != SX_LIST || n->count == 0 || n->items[0]->kind != SX_ATOM) return false;
+    if (i == 0) return true;
     const char *hd = n->items[0]->text;
-    return strcmp(hd, "arrow") == 0 || strcmp(hd, "dot") == 0 || strcmp(hd, "field") == 0 ||
-           strcmp(hd, "offsetof") == 0;
+    if (i == 1) {
+        return strcmp(hd, "struct") == 0 || strcmp(hd, "sizeof") == 0 || strcmp(hd, "offsetof") == 0;
+    }
+    if (i == 2 && n->count >= 3) {
+        return strcmp(hd, "arrow") == 0 || strcmp(hd, "dot") == 0 || strcmp(hd, "field") == 0 ||
+               strcmp(hd, "offsetof") == 0 || strcmp(hd, "array") == 0;
+    }
+    return false;
 }
 
 /* Clones a macro body, substituting arguments for parameters and applying `ren`.
  * With m == NULL it is a plain deep copy (used for the argument trees themselves). */
 static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, int argc,
-                              const SxRenameSet *ren, SxMacroCtx *ctx) {
+                              const SxRenameSet *ren, SxMacroCtx *ctx, int depth) {
     if (!n || ctx->err) return NULL;
+    if (depth > SX_MAX_AST_DEPTH) {
+        ctx->err = true;
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg),
+                 "line %d: macro expansion exceeded maximum AST depth (%d)", n->line, SX_MAX_AST_DEPTH);
+        return NULL;
+    }
     if (++ctx->nodes_created > 65536) {
         ctx->err = true;
         snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: macro expansion exceeded maximum node limit (65536)", n->line);
@@ -294,23 +359,40 @@ static SxNode *sx_clone_subst(const SxNode *n, const SxMacro *m, SxNode **args, 
     if (m && n->kind == SX_ATOM) {
         for (int i = 0; i < m->param_count && i < argc; i++) {
             if (strcmp(n->text, m->params[i]) == 0) {
-                return sx_clone_subst(args[i], NULL, NULL, 0, NULL, ctx);
+                return sx_clone_subst(args[i], NULL, NULL, 0, NULL, ctx, depth + 1);
             }
         }
         renamed = sx_find_rename(ren, n->text);
     }
     SxNode *c = sx_new(n->kind, n->line);
+    if (!c) {
+        ctx->err = true;
+        snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: out of memory", n->line);
+        return NULL;
+    }
     const char *text = renamed ? renamed : n->text;
     if (text) {
         size_t l = strlen(text);
         c->text = (char *)malloc(l + 1);
+        if (!c->text) {
+            sx_free(c);
+            ctx->err = true;
+            snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: out of memory", n->line);
+            return NULL;
+        }
         memcpy(c->text, text, l + 1);
     }
     for (int i = 0; i < n->count; i++) {
-        const SxRenameSet *child_ren = sx_is_member_name_slot(n, i) ? NULL : ren;
-        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, child_ren, ctx);
+        const SxRenameSet *child_ren = sx_is_non_var_slot(n, i) ? NULL : ren;
+        SxNode *ch = sx_clone_subst(n->items[i], m, args, argc, child_ren, ctx, depth + 1);
         if (ctx->err) { sx_free(ch); sx_free(c); return NULL; }
-        sx_push(c, ch);
+        if (!sx_push(c, ch)) {
+            sx_free(ch);
+            sx_free(c);
+            ctx->err = true;
+            snprintf(ctx->err_msg, sizeof(ctx->err_msg), "line %d: out of memory", n->line);
+            return NULL;
+        }
     }
     return c;
 }
@@ -346,7 +428,7 @@ static SxNode *sx_expand_macros(SxNode *n, SxMacro *macros, int mcnt, int depth,
                 SxRenameSet ren;
                 ren.count = 0;
                 sx_collect_macro_locals(macros[i].body, &macros[i], ++ctx->gensym_counter, &ren, ctx);
-                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1, &ren, ctx);
+                SxNode *exp = sx_clone_subst(macros[i].body, &macros[i], &n->items[1], n->count - 1, &ren, ctx, 0);
                 sx_free(n);
                 if (ctx->err) { sx_free(exp); return NULL; }
                 ctx->active[ctx->active_n++] = macros[i].name;
@@ -378,6 +460,7 @@ typedef struct {
     FILE *out;
     const char *path;
     int line;          /* 1-based line currently being written */
+    int depth;         /* current AST recursion depth in emit_expr / emit_stmt */
     bool line_empty;   /* nothing written on `line` yet, so no separator is needed */
     bool err;
 } LatsOut;
@@ -440,8 +523,8 @@ static bool is_binop_form(const SxNode *n) {
     return n && n->kind == SX_LIST && n->count >= 3 && n->items[0]->kind == SX_ATOM && is_binop(n->items[0]->text);
 }
 
-static void emit_expr(LatsOut *o, const SxNode *n) {
-    if (!n) return;
+static void emit_expr_inner(LatsOut *o, const SxNode *n) {
+    if (!n || o->err) return;
     if (n->kind == SX_ATOM) {
         fprintf(o->out, "%s", n->text);
         return;
@@ -524,6 +607,17 @@ static void emit_expr(LatsOut *o, const SxNode *n) {
     fprintf(o->out, ")");
 }
 
+static void emit_expr(LatsOut *o, const SxNode *n) {
+    if (!n || o->err) return;
+    if (o->depth >= SX_MAX_AST_DEPTH) {
+        lats_error(o, n, "%s", "maximum expression nesting depth exceeded (512)");
+        return;
+    }
+    o->depth++;
+    emit_expr_inner(o, n);
+    o->depth--;
+}
+
 static bool is_logical_form(const SxNode *n) {
     return is_binop_form(n) && (strcmp(n->items[0]->text, "&&") == 0 || strcmp(n->items[0]->text, "||") == 0);
 }
@@ -570,7 +664,7 @@ static void emit_block_close(LatsOut *o) {
     lats_word(o, "}");
 }
 
-static void emit_stmt(LatsOut *o, const SxNode *n) {
+static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
     if (!n || o->err) return;
     if (n->kind != SX_LIST) {
         /* A bare atom or string does nothing as a statement; dropping it silently would
@@ -728,6 +822,17 @@ static void emit_stmt(LatsOut *o, const SxNode *n) {
 
     /* Expression statement (e.g. function call) */
     emit_expr(o, n);
+}
+
+static void emit_stmt(LatsOut *o, const SxNode *n) {
+    if (!n || o->err) return;
+    if (o->depth >= SX_MAX_AST_DEPTH) {
+        lats_error(o, n, "%s", "maximum statement nesting depth exceeded (512)");
+        return;
+    }
+    o->depth++;
+    emit_stmt_inner(o, n);
+    o->depth--;
 }
 
 /* Parameter lists: (v table Vec) / (r reduce sum) -> `v: table Vec`, (k f32) -> `k: f32`, bare atom */
@@ -1005,12 +1110,26 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
                 failed = true;
                 break;
             }
+            if (strlen(top->items[1]->text) >= sizeof(macros[0].name)) {
+                fprintf(stderr, "%s:%d: .lats error: macro name '%s' exceeds maximum 63 characters\n",
+                        path, top->line, top->items[1]->text);
+                sx_free(top);
+                failed = true;
+                break;
+            }
             SxMacro *m = &macros[mcnt++];
             memset(m, 0, sizeof(*m));
             snprintf(m->name, sizeof(m->name), "%s", top->items[1]->text);
             for (int i = 0; i < top->items[2]->count; i++) {
                 if (top->items[2]->items[i]->kind != SX_ATOM) {
                     fprintf(stderr, "%s:%d: .lats error: macro parameter must be an identifier\n", path, top->line);
+                    sx_free(top);
+                    failed = true;
+                    break;
+                }
+                if (strlen(top->items[2]->items[i]->text) >= sizeof(m->params[0])) {
+                    fprintf(stderr, "%s:%d: .lats error: macro parameter '%s' exceeds maximum 63 characters\n",
+                            path, top->line, top->items[2]->items[i]->text);
                     sx_free(top);
                     failed = true;
                     break;

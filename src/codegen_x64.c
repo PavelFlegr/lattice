@@ -1836,7 +1836,6 @@ static bool lat_compile_x64_2d(const LatLowered *low, LatCompiled *out, bool y_r
 
     patch32(&cb, skip_y_jge, (int32_t)((int64_t)cb.len - (int64_t)(skip_y_jge + 4)));
 
-    if (pl->stream_store && avx2) { emit8(&cb, 0x0F); emit8(&cb, 0xAE); emit8(&cb, 0xF8); }
     if (avx2) { emit8(&cb, 0xC5); emit8(&cb, 0xF8); emit8(&cb, 0x77); }
 
     emit_add_ri32(&cb, RSP, frame_bytes);
@@ -2153,6 +2152,27 @@ bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from
     const LatKernel *k = &low->mod->kernels[low->kernel_idx];
     const LatPlan *pl = &low->mod->plans[low->plan_idx];
     bool avx2 = (pl->vec_mode == LAT_VEC_AVX2);
+    if (avx2) {
+        /* Defense-in-depth: sema checks this, but reject unsupported AoS layouts here too */
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
+                const LatTable *tbl = &low->mod->tables[k->params[p].table_idx];
+                bool all_f32 = true, all_u8 = true;
+                for (int f = 0; f < tbl->field_count; f++) {
+                    if (tbl->fields[f].type != LAT_TYPE_F32) all_f32 = false;
+                    if (tbl->fields[f].type != LAT_TYPE_U8)  all_u8  = false;
+                }
+                bool aos_ok = (all_f32 && (tbl->field_count == 2 || tbl->field_count == 4)) ||
+                              (all_u8  && (tbl->field_count == 3 || tbl->field_count == 4));
+                if (!aos_ok) {
+                    fprintf(stderr,
+                            "x64 backend error: avx2 aos supports 2/4-channel f32 or 3/4-channel u8 (table '%s' has %d fields)\n",
+                            k->params[p].name, tbl->field_count);
+                    return false;
+                }
+            }
+        }
+    }
     int vec_width = avx2 ? 8 : 1;
     int unroll = pl->unroll;
     int step = vec_width * unroll;

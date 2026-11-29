@@ -99,15 +99,24 @@ def run_once(cmd: list[str], env_extra: dict) -> dict:
 
 
 def per_frame_us(result: dict, key: str = "us") -> float:
-    return int(result[key]) / int(result.get("frames", 1))
+    if key not in result:
+        raise VictimError(f"RESULT line missing '{key}' field: {result}")
+    try:
+        return int(result[key]) / int(result.get("frames", 1))
+    except (ValueError, ZeroDivisionError) as e:
+        raise VictimError(f"invalid timing in RESULT line {result}: {e}")
 
 
 def read_elements(path: str, fmt: str) -> list:
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     if fmt == "u8":
         return list(data)
     if fmt == "f32":
-        return list(struct.unpack(f"<{len(data) // 4}f", data))
+        try:
+            return list(struct.unpack(f"<{len(data) // 4}f", data))
+        except struct.error as e:
+            raise VictimError(f"{path}: malformed f32 dump ({e})")
     if fmt == "rgb8":
         return list(data[i] for i in range(len(data)) if i % 4 != 3)
     raise ValueError(fmt)
@@ -124,6 +133,12 @@ def compare_dump(name: str, env_var: str, lat_path: str, ref_path: str, spec: di
         diffs = [abs(a - b) / max(1.0, abs(b)) for a, b in zip(lat, ref)]
     else:
         diffs = [abs(a - b) for a, b in zip(lat, ref)]
+    nan_at = next((i for i, d in enumerate(diffs) if d != d), None)
+    if nan_at is not None:
+        raise VictimError(
+            f"OUTPUT MISMATCH {name} {env_var}: NaN at {nan_at}: "
+            f"lattice={lat[nan_at]!r} reference={ref[nan_at]!r}"
+        )
     worst = max(diffs)
     worst_at = diffs.index(worst)
     n_diff = sum(1 for d in diffs if d != 0)
@@ -131,8 +146,7 @@ def compare_dump(name: str, env_var: str, lat_path: str, ref_path: str, spec: di
     # Outliers: elements past max_diff. Only specs with max_outlier_frac tolerate any.
     outliers = sum(1 for d in diffs if d > spec["max_diff"])
     outlier_frac = outliers / len(ref)
-    bad = (outlier_frac > spec.get("max_outlier_frac", 0.0) or frac > spec["max_frac"]
-           or any(d != d for d in diffs))
+    bad = outlier_frac > spec.get("max_outlier_frac", 0.0) or frac > spec["max_frac"]
     summary = (f"{name} {env_var}: {n_diff}/{len(ref)} elements differ, {outliers} past "
                f"{spec['max_diff']:g}, max |diff| {worst:g} at {worst_at} "
                f"(limits: {spec['max_frac']:.2%} differing, {spec.get('max_outlier_frac', 0.0):.3%} past)")
@@ -172,6 +186,8 @@ def run_victim(name: str, kind: str, dumps: dict, runs: int, tmp: str) -> dict:
     # The checksum covers the CPU result, which must be exact; pure GPU victims are checked by dump.
     if kind != "gpu":
         for r_lat, r_c in zip(lat_runs, c_runs):
+            if "checksum" not in r_lat or "checksum" not in r_c:
+                raise VictimError(f"missing checksum in RESULT for {name}: lat={r_lat} c={r_c}")
             if r_lat["checksum"] != r_c["checksum"]:
                 raise VictimError(f"CHECKSUM MISMATCH on {name}: lat={r_lat['checksum']} vs c={r_c['checksum']}")
     for var, spec in dumps.items():
@@ -290,9 +306,16 @@ def main() -> int:
                 "victims": {**(baseline or {}).get("victims", {}),
                             **{n: {"lat_us": r["lat_us"], "c_us": r["c_us"]}
                                for n, r in rows.items() if r["kind"] != "gpu"}}}
-        with open(BASELINE_PATH, "w") as f:
-            json.dump(snap, f, indent=2)
-            f.write("\n")
+        fd, tmp_path = tempfile.mkstemp(prefix=".baseline_", suffix=".tmp", dir=os.path.dirname(BASELINE_PATH))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(snap, f, indent=2)
+                f.write("\n")
+            os.replace(tmp_path, BASELINE_PATH)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
         print(f"Locked victim baseline -> {BASELINE_PATH}")
         return 0
 

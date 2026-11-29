@@ -43,8 +43,11 @@ void ssa_free(SsaFunc *f) {
 
 int32_t ssa_emit(SsaFunc *f, SsaOp op, int32_t a0, int32_t a1, int32_t a2, int64_t imm) {
     if (f->count >= f->cap) {
-        f->cap = f->cap ? f->cap * 2 : 64;
-        f->insts = (SsaInst *)realloc(f->insts, (size_t)f->cap * sizeof(SsaInst));
+        int ncap = f->cap ? f->cap * 2 : 64;
+        SsaInst *ni = (SsaInst *)realloc(f->insts, (size_t)ncap * sizeof(SsaInst));
+        if (!ni) return -1;
+        f->insts = ni;
+        f->cap = ncap;
     }
     int32_t id = f->count++;
     SsaInst *in = &f->insts[id];
@@ -62,18 +65,20 @@ int32_t ssa_emit(SsaFunc *f, SsaOp op, int32_t a0, int32_t a1, int32_t a2, int64
 /* Pure reference interpreter (exact x86-64 64-bit two's-complement semantics) */
 int64_t ssa_interp(const SsaFunc *f, const int64_t *args) {
     int64_t *vals = (int64_t *)calloc((size_t)(f->count + 1), sizeof(int64_t));
+    if (!vals) return 0;
     int64_t ret = 0;
     for (int i = 0; i < f->count; i++) {
         const SsaInst *in = &f->insts[i];
         if (in->dead) continue;
         uint64_t u0 = (in->arg0 >= 0 && in->arg0 < i) ? (uint64_t)vals[in->arg0] : 0;
         uint64_t u1 = (in->arg1 >= 0 && in->arg1 < i) ? (uint64_t)vals[in->arg1] : 0;
+        uint64_t u2 = (in->arg2 >= 0 && in->arg2 < i) ? (uint64_t)vals[in->arg2] : 0;
         int64_t s0 = (int64_t)u0;
         int64_t s1 = (int64_t)u1;
         switch (in->op) {
             case SSA_NOP:    break;
             case SSA_CONST:  vals[i] = in->imm; break;
-            case SSA_PARAM:  vals[i] = args[in->arg0]; break;
+            case SSA_PARAM:  vals[i] = (args && in->arg0 >= 0 && in->arg0 < 4) ? args[in->arg0] : 0; break;
             case SSA_ADD:    vals[i] = (int64_t)(u0 + u1); break;
             case SSA_SUB:    vals[i] = (int64_t)(u0 - u1); break;
             case SSA_MUL:    vals[i] = (int64_t)(u0 * u1); break;
@@ -85,8 +90,8 @@ int64_t ssa_interp(const SsaFunc *f, const int64_t *args) {
             case SSA_USHR:   vals[i] = (int64_t)(u0 >> (u1 & 63u)); break;
             case SSA_SLT:    vals[i] = (s0 < s1) ? 1 : 0; break;
             case SSA_SEQ:    vals[i] = (s0 == s1) ? 1 : 0; break;
-            case SSA_SELECT: vals[i] = (vals[in->arg0] != 0) ? vals[in->arg1] : vals[in->arg2]; break;
-            case SSA_RET:    ret = vals[in->arg0]; goto done;
+            case SSA_SELECT: vals[i] = (u0 != 0) ? (int64_t)u1 : (int64_t)u2; break;
+            case SSA_RET:    ret = (int64_t)u0; goto done;
         }
     }
 done:
@@ -120,6 +125,7 @@ static void mark_live(const SsaInst *insts, int32_t id, bool *live) {
 void ssa_optimize(SsaFunc *f) {
     f->insts_before_opt = f->count;
     int32_t *remap = (int32_t *)malloc((size_t)(f->count + 1) * sizeof(int32_t));
+    if (!remap) return;
     for (int i = 0; i < f->count; i++) remap[i] = i;
 
     /* Pass 1 & 2: Constant Folding + Algebraic Simplification + GVN (single forward pass!) */
@@ -211,6 +217,7 @@ void ssa_optimize(SsaFunc *f) {
 
     /* Pass 3: Dead Code Elimination */
     bool *live = (bool *)calloc((size_t)(f->count + 1), sizeof(bool));
+    if (!live) { free(remap); return; }
     for (int i = 0; i < f->count; i++) {
         if (f->insts[i].op == SSA_RET) mark_live(f->insts, i, live);
     }
@@ -230,12 +237,17 @@ typedef struct {
     uint8_t *buf;
     size_t len;
     size_t cap;
+    bool oom;
 } XBuf;
 
 static void xb_b(XBuf *b, uint8_t v) {
+    if (b->oom) return;
     if (b->len + 1 > b->cap) {
-        b->cap = b->cap ? b->cap * 2 : 1024;
-        b->buf = (uint8_t *)realloc(b->buf, b->cap);
+        size_t ncap = b->cap ? b->cap * 2 : 1024;
+        uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+        if (!nb) { b->oom = true; return; }
+        b->buf = nb;
+        b->cap = ncap;
     }
     b->buf[b->len++] = v;
 }
@@ -305,20 +317,28 @@ static double now_us(void) {
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
 }
 
+static void xb_epilogue(XBuf *b) {
+    xb_b(b, 0x48); xb_b(b, 0x8D); xb_b(b, 0x65); xb_b(b, (uint8_t)(int8_t)-40);
+    xb_b(b, 0x41); xb_b(b, 0x5F); xb_b(b, 0x41); xb_b(b, 0x5E);
+    xb_b(b, 0x41); xb_b(b, 0x5D); xb_b(b, 0x41); xb_b(b, 0x5C);
+    xb_b(b, 0x5B); xb_b(b, 0x5D); xb_b(b, 0xC3);
+}
+
 bool ssa_compile_x64(SsaFunc *f, SsaCompiled *out) {
     double t0 = now_us();
     memset(out, 0, sizeof(*out));
 
     /* Linear-scan register allocation over ALLOC_REGS[0..10] */
     int *last_use = (int *)malloc((size_t)(f->count + 1) * sizeof(int));
+    if (!last_use) return false;
     for (int i = 0; i < f->count; i++) last_use[i] = i;
     for (int i = 0; i < f->count; i++) {
         const SsaInst *in = &f->insts[i];
         if (in->dead) continue;
         int ar = op_arity(in->op);
-        if (ar >= 1 && i > last_use[in->arg0]) last_use[in->arg0] = i;
-        if (ar >= 2 && i > last_use[in->arg1]) last_use[in->arg1] = i;
-        if (ar >= 3 && i > last_use[in->arg2]) last_use[in->arg2] = i;
+        if (ar >= 1 && in->arg0 >= 0 && in->arg0 < f->count && i > last_use[in->arg0]) last_use[in->arg0] = i;
+        if (ar >= 2 && in->arg1 >= 0 && in->arg1 < f->count && i > last_use[in->arg1]) last_use[in->arg1] = i;
+        if (ar >= 3 && in->arg2 >= 0 && in->arg2 < f->count && i > last_use[in->arg2]) last_use[in->arg2] = i;
     }
 
     int owner[11];
@@ -365,6 +385,7 @@ bool ssa_compile_x64(SsaFunc *f, SsaCompiled *out) {
     xb_store_slot(&b, param_slots[2], G_RDX);
     xb_store_slot(&b, param_slots[3], G_RCX);
 
+    bool has_ret = false;
     for (int i = 0; i < f->count; i++) {
         const SsaInst *in = &f->insts[i];
         if (in->dead) continue;
@@ -376,6 +397,7 @@ bool ssa_compile_x64(SsaFunc *f, SsaCompiled *out) {
                 xb_mov_imm64(&b, dst, in->imm);
                 break;
             case SSA_PARAM:
+                if (in->arg0 < 0 || in->arg0 >= 4) { free(b.buf); return false; }
                 xb_load_slot(&b, dst, param_slots[in->arg0]);
                 break;
             case SSA_ADD:
@@ -445,11 +467,8 @@ bool ssa_compile_x64(SsaFunc *f, SsaCompiled *out) {
             case SSA_RET: {
                 int rv = get_val_in_reg(&b, f, in->arg0, G_RAX);
                 xb_mov_rr(&b, G_RAX, rv);
-                /* Epilogue */
-                xb_b(&b, 0x48); xb_b(&b, 0x8D); xb_b(&b, 0x65); xb_b(&b, (uint8_t)(int8_t)-40);
-                xb_b(&b, 0x41); xb_b(&b, 0x5F); xb_b(&b, 0x41); xb_b(&b, 0x5E);
-                xb_b(&b, 0x41); xb_b(&b, 0x5D); xb_b(&b, 0x41); xb_b(&b, 0x5C);
-                xb_b(&b, 0x5B); xb_b(&b, 0x5D); xb_b(&b, 0xC3);
+                xb_epilogue(&b);
+                has_ret = true;
                 break;
             }
         }
@@ -459,12 +478,19 @@ bool ssa_compile_x64(SsaFunc *f, SsaCompiled *out) {
         }
     }
 
+    if (!has_ret) {
+        /* Fallback epilogue returning 0 so functions without SSA_RET never fall off into zero-filled mmap */
+        xb_mov_imm64(&b, G_RAX, 0);
+        xb_epilogue(&b);
+    }
+
+    if (b.oom || b.len == 0) { free(b.buf); return false; }
     size_t page = 4096;
     size_t msz = (b.len + page - 1) & ~(page - 1);
     void *mem = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) { free(b.buf); return false; }
     memcpy(mem, b.buf, b.len);
-    mprotect(mem, msz, PROT_READ | PROT_EXEC);
+    if (mprotect(mem, msz, PROT_READ | PROT_EXEC) != 0) { munmap(mem, msz); free(b.buf); return false; }
 
     out->code = (uint8_t *)mem;
     out->code_size = b.len;

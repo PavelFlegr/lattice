@@ -251,10 +251,16 @@ static int cmd_emit_asm(const LatModule *mod, const char *plan_name, const char 
         return 1;
     }
     const LatPlan *pl = &mod->plans[pidx];
+    bool is_arm64 = (pl->target == LAT_TARGET_CPU_ARM64 || pl->target == LAT_TARGET_MACOS_ARM64);
+    bool is_x64 = (pl->target == LAT_TARGET_CPU_X64 || pl->target == LAT_TARGET_MACOS_X64);
+    if (!is_arm64 && !is_x64) {
+        fprintf(stderr, "error: emit-asm only supports CPU targets (plan '%s' targets a non-CPU backend)\n",
+                pl->name);
+        return 1;
+    }
     LatLowered low;
     if (!lat_lower_plan(mod, pl->kernel_idx, pidx, &low)) return 1;
 
-    bool is_arm64 = (pl->target == LAT_TARGET_CPU_ARM64 || pl->target == LAT_TARGET_MACOS_ARM64);
     LatCompiled comp;
     bool ok_c = is_arm64 ? lat_compile_arm64(&low, &comp) : lat_compile_x64(&low, &comp);
     if (!ok_c) {
@@ -600,9 +606,12 @@ static int run_command(int argc, char **argv) {
                 continue;
             }
             if (match_value_option("--seed", argc, argv, &i, &value) && value) {
-                char *end = NULL;
-                seed = (uint64_t)strtoull(value, &end, 0);
-                if (*end == '\0') continue;
+                if (value[0] != '\0') {
+                    errno = 0;
+                    char *end = NULL;
+                    seed = (uint64_t)strtoull(value, &end, 0);
+                    if (errno != ERANGE && *end == '\0') continue;
+                }
             }
             fprintf(stderr, "error: bad fuzz-ssa argument '%s'\n", argv[i]);
             return 1;
@@ -621,7 +630,12 @@ static int run_command(int argc, char **argv) {
             bool takes_value = strcmp(a, "-I") == 0 || strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
                                strcmp(a, "-isystem") == 0 || strcmp(a, "-include") == 0 ||
                                strcmp(a, "-isysroot") == 0;
-            if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+            if (strcmp(a, "-o") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "bindgen error: option '%s' requires a value\n", a);
+                    free(cpp_args);
+                    return 1;
+                }
                 out_p = argv[++i];
             } else if (strcmp(a, "--no-cpp") == 0) {
                 opts.use_preprocessor = false;
@@ -631,10 +645,16 @@ static int run_command(int argc, char **argv) {
                 opts.target = BG_TARGET_MACOS;
             } else if (strcmp(a, "--target=linux") == 0) {
                 opts.target = BG_TARGET_LINUX;
-            } else if (takes_value && i + 1 < argc) {
+            } else if (takes_value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "bindgen error: option '%s' requires a value\n", a);
+                    free(cpp_args);
+                    return 1;
+                }
                 cpp_args[opts.cpp_arg_count++] = a;
                 cpp_args[opts.cpp_arg_count++] = argv[++i];
-            } else if (strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0) {
+            } else if ((strncmp(a, "-I", 2) == 0 || strncmp(a, "-D", 2) == 0 || strncmp(a, "-U", 2) == 0) &&
+                       a[2] != '\0') {
                 cpp_args[opts.cpp_arg_count++] = a;
             } else {
                 fprintf(stderr, "bindgen error: unknown option '%s'\n", a);

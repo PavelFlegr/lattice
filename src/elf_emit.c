@@ -353,8 +353,10 @@ static void cfi_def_cfa(ByteBuf *b, int dwarf_reg, int32_t offset) {
 }
 
 /* Register saved at CFA - cfa_distance (data alignment factor is -8) */
-static void cfi_saved_at(ByteBuf *b, int hw_reg, int32_t cfa_distance) {
+static bool cfi_saved_at(ByteBuf *b, int hw_reg, int32_t cfa_distance) {
+    if (cfa_distance <= 0 || cfa_distance % 8 != 0) return false;
     bb_u8(b, (uint8_t)(DW_CFA_offset | DWARF_REG_OF_HW[hw_reg])); bb_uleb(b, (uint64_t)(cfa_distance / 8));
+    return true;
 }
 
 /* rsp moved while it locates the CFA */
@@ -374,13 +376,14 @@ static bool build_fde_program(ByteBuf *out, size_t fn_start, const LatUnwindOp *
     bool ok = true;
     for (int i = 0; i < count && ok; i++) {
         const LatUnwindOp *op = &ops[i];
+        if (op->text_offset < loc) { ok = false; break; }
         bool saved_reg = op->reg < 16 && is_callee_saved_hw(op->reg);
         insn.len = 0;
         switch ((LatUnwindKind)op->kind) {
         case LAT_UNWIND_PUSH:
             st.sp_depth += 8;
             cfi_sp_moved(b, &st);
-            if (saved_reg) cfi_saved_at(b, op->reg, st.sp_depth);
+            if (saved_reg && !cfi_saved_at(b, op->reg, st.sp_depth)) ok = false;
             break;
         case LAT_UNWIND_POP:
             st.sp_depth -= 8;
@@ -410,8 +413,7 @@ static bool build_fde_program(ByteBuf *out, size_t fn_start, const LatUnwindOp *
             st.sp_depth = st.fp_depth - op->value;
             break;
         case LAT_UNWIND_SAVE_REG:
-            ok = saved_reg;
-            if (ok) cfi_saved_at(b, op->reg, st.sp_depth - op->value);
+            ok = saved_reg && cfi_saved_at(b, op->reg, st.sp_depth - op->value);
             break;
         case LAT_UNWIND_RESTORE_REG:
             ok = saved_reg;
@@ -973,6 +975,12 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
  */
 bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
                          const char *entry_name) {
+    if (obj->e_machine != 0 && obj->e_machine != EM_X86_64) {
+        fprintf(stderr, "direct-elf error: unsupported e_machine %u (only x86-64 is supported)\n",
+                (unsigned)obj->e_machine);
+        return false;
+    }
+
     int entry_idx = -1;
     for (int i = 0; i < obj->func_count; i++) {
         if (!obj->funcs[i].is_extern && strcmp(obj->funcs[i].name, entry_name) == 0) {
@@ -987,7 +995,9 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
 
     const uint64_t BASE_VADDR = 0x400000ULL;
     const size_t PAGE = 0x1000;
-    const bool has_bss = obj->bss_size > 0;
+    /* Map a RW .bss page whenever .bss is non-empty or referenced by a relocation
+     * (e.g. a zero-size global), so resolved .bss addresses always land in mapped memory. */
+    const bool has_bss = obj->bss_size > 0 || lat_obj_references_section(obj, -2);
     const int phnum = has_bss ? 4 : 3;
     const size_t HDR_SIZE = sizeof(Elf64_Ehdr) + (size_t)phnum * sizeof(Elf64_Phdr);
     const size_t STUB_OFF = align_up(HDR_SIZE, 16);
@@ -1025,18 +1035,37 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     memcpy(st, START_STUB, sizeof(START_STUB));
     uint64_t entry_vaddr = BASE_VADDR + TEXT_OFF + obj->funcs[entry_idx].offset;
     uint64_t call_next_vaddr = BASE_VADDR + STUB_OFF + CALL_OFF + CALL_LEN;
-    int32_t entry_rel = (int32_t)(entry_vaddr - call_next_vaddr);
+    int64_t entry_rel64 = (int64_t)entry_vaddr - (int64_t)call_next_vaddr;
+    if (entry_rel64 < INT32_MIN || entry_rel64 > INT32_MAX) {
+        fprintf(stderr, "direct-elf error: entry function '%s' is out of 32-bit call range\n", entry_name);
+        free(buf);
+        return false;
+    }
+    int32_t entry_rel = (int32_t)entry_rel64;
     memcpy(st + CALL_OFF + 1, &entry_rel, 4);
 
     /* Resolve all relocations directly in-memory */
     for (int i = 0; i < obj->reloc_count; i++) {
         const LatElfReloc *r = &obj->relocs[i];
+        if (r->text_offset > obj->text_size || obj->text_size - r->text_offset < 4) {
+            fprintf(stderr, "direct-elf error: relocation offset 0x%zx exceeds .text size 0x%zx\n",
+                    r->text_offset, obj->text_size);
+            free(buf);
+            return false;
+        }
+        if (r->r_type != R_X86_64_PC32 && r->r_type != R_X86_64_PLT32 &&
+            r->r_type != R_X86_64_REX_GOTPCRELX) {
+            fprintf(stderr, "direct-elf error: unsupported relocation type %u at .text+0x%zx\n",
+                    r->r_type, r->text_offset);
+            free(buf);
+            return false;
+        }
         uint64_t target_vaddr = 0;
         if (r->sym_index == -1) {
             target_vaddr = BASE_VADDR + RODATA_OFF;
         } else if (r->sym_index == -2) {
             target_vaddr = BASE_VADDR + BSS_OFF;
-        } else {
+        } else if (r->sym_index >= 0 && r->sym_index < obj->func_count) {
             if (obj->funcs[r->sym_index].is_extern) {
                 fprintf(stderr, "direct-elf error: unresolved extern symbol '%s'\n",
                         obj->funcs[r->sym_index].name);
@@ -1044,6 +1073,10 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
                 return false;
             }
             target_vaddr = BASE_VADDR + TEXT_OFF + obj->funcs[r->sym_index].offset;
+        } else {
+            fprintf(stderr, "direct-elf error: invalid relocation symbol index %d\n", r->sym_index);
+            free(buf);
+            return false;
         }
         uint64_t patch_vaddr = BASE_VADDR + TEXT_OFF + r->text_offset;
         int64_t disp64 = (int64_t)target_vaddr + r->addend - (int64_t)patch_vaddr;
@@ -1104,7 +1137,7 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
         phdrs[ph].p_vaddr  = BASE_VADDR + BSS_OFF;
         phdrs[ph].p_paddr  = BASE_VADDR + BSS_OFF;
         phdrs[ph].p_filesz = 0;
-        phdrs[ph].p_memsz  = obj->bss_size;
+        phdrs[ph].p_memsz  = obj->bss_size > 0 ? obj->bss_size : 1;
         phdrs[ph].p_align  = PAGE;
         ph++;
     }

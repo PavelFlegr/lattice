@@ -3,6 +3,7 @@
 #include "file_io.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,7 +102,7 @@ static int c_type_words(const char *t, char words[][64], int max_words) {
     static const char *const ignored[] = {
         "const", "volatile", "extern", "static", "inline", "register",
         "restrict", "__restrict", "__restrict__", "__inline", "__inline__",
-        "__extension__",
+        "__extension__", "_Atomic", "__const", "__volatile__",
     };
     int n = 0;
     const char *p = t;
@@ -448,17 +449,19 @@ static bool is_pointer_qualifier(const char *word, size_t len) {
  * function type (`typedef void fn_t(void *ctx);`), which is only usable through a
  * pointer, so it is not recorded.
  */
-static void add_function_pointer_typedef(BgTypedefs *tds, const char *decl) {
-    size_t open = (size_t)(strchr(decl, '(') - decl);
-    size_t close = matching_close(decl, open);
-    if (decl[close] != ')') return;
-    const char *after = decl + close + 1;
+static void add_one_function_pointer_typedef(BgTypedefs *tds, const char *seg) {
+    const char *lp = strchr(seg, '(');
+    if (!lp) return;
+    size_t open = (size_t)(lp - seg);
+    size_t close = matching_close(seg, open);
+    if (seg[close] != ')') return;
+    const char *after = seg + close + 1;
     while (isspace((unsigned char)*after)) after++;
     if (*after != '(' && *after != '[') return;
 
     const char *last_star = NULL;
     for (size_t i = open + 1; i < close; i++) {
-        if (decl[i] == '*') last_star = decl + i;
+        if (seg[i] == '*') last_star = seg + i;
     }
     if (!last_star) return;
 
@@ -475,8 +478,31 @@ static void add_function_pointer_typedef(BgTypedefs *tds, const char *decl) {
     size_t n = 0;
     while (is_ident_char(p[n]) && n < sizeof(name) - 1) { name[n] = p[n]; n++; }
     name[n] = '\0';
-    if (isdigit((unsigned char)name[0])) return;
+    if (n == 0 || isdigit((unsigned char)name[0])) return;
     add_typedef(tds, name, "ptr", NULL);
+}
+
+static void add_function_pointer_typedef(BgTypedefs *tds, const char *decl) {
+    /* Split on top-level commas to handle `typedef int (*fp1)(int), (*fp2)(int);` */
+    const char *cur = decl;
+    while (*cur) {
+        int pdepth = 0;
+        const char *q = cur;
+        while (*q) {
+            if (*q == '(') pdepth++;
+            else if (*q == ')' && pdepth > 0) pdepth--;
+            else if (*q == ',' && pdepth == 0) break;
+            q++;
+        }
+        char seg[512];
+        size_t slen = (size_t)(q - cur);
+        if (slen >= sizeof(seg)) slen = sizeof(seg) - 1;
+        memcpy(seg, cur, slen);
+        seg[slen] = '\0';
+        add_one_function_pointer_typedef(tds, seg);
+        if (!*q) break;
+        cur = q + 1;
+    }
 }
 
 /* A declarator's name: its last identifier before any array dimension, so
@@ -539,10 +565,13 @@ static void add_typedef_decl(BgTypedefs *tds, char *decl, const char *enum_body_
 /* Recursive-descent evaluator for enumerator values: integer and character literals,
  * earlier enumeration constants, casts to integer types, and the C operators. Anything
  * else (sizeof, function-like macros cpp did not expand) sets ok = false. */
+#define BG_EXPR_MAX_DEPTH 128
+
 typedef struct {
     const char *p;
     const BgTypedefs *tds;
     bool ok;
+    int depth;
 } BgExpr;
 
 static void expr_skip_ws(BgExpr *e) {
@@ -564,9 +593,11 @@ static int64_t expr_conditional(BgExpr *e);
 
 static int64_t expr_char_literal(BgExpr *e) {
     const char *p = e->p + 1;
+    if (*p == '\0') { e->ok = false; return 0; }
     int64_t v;
     if (*p == '\\') {
         p++;
+        if (*p == '\0') { e->ok = false; return 0; }
         switch (*p) {
         case 'n': v = '\n'; p++; break;
         case 't': v = '\t'; p++; break;
@@ -603,7 +634,9 @@ static int64_t truncate_to(int64_t v, const char *lat) {
     return v;
 }
 
-static int64_t expr_unary(BgExpr *e) {
+static int64_t expr_unary(BgExpr *e);
+
+static int64_t expr_unary_inner(BgExpr *e) {
     expr_skip_ws(e);
     if (expr_accept(e, "-")) return (int64_t)(0 - (uint64_t)expr_unary(e));
     if (expr_accept(e, "+")) return expr_unary(e);
@@ -655,12 +688,22 @@ static int64_t expr_unary(BgExpr *e) {
     return 0;
 }
 
+static int64_t expr_unary(BgExpr *e) {
+    /* Cap recursion depth so deeply nested expressions cannot overflow the stack */
+    if (!e->ok || e->depth >= BG_EXPR_MAX_DEPTH) { e->ok = false; return 0; }
+    e->depth++;
+    int64_t v = expr_unary_inner(e);
+    e->depth--;
+    return v;
+}
+
 /* Binary operators by C precedence, lowest last; evaluated with wrapping 64-bit math */
 static int64_t expr_binary(BgExpr *e, int level) {
     static const char *const ops[][5] = {
         { "*", "/", "%" }, { "+", "-" }, { "<<", ">>" }, { "<=", ">=", "<", ">" },
         { "==", "!=" }, { "&" }, { "^" }, { "|" }, { "&&" }, { "||" },
     };
+    if (!e->ok || e->depth >= BG_EXPR_MAX_DEPTH) { e->ok = false; return 0; }
     if (level < 0) return expr_unary(e);
     int64_t v = expr_binary(e, level - 1);
     for (;;) {
@@ -694,16 +737,24 @@ static int64_t expr_binary(BgExpr *e, int level) {
 }
 
 static int64_t expr_conditional(BgExpr *e) {
+    if (!e->ok || e->depth >= BG_EXPR_MAX_DEPTH) { e->ok = false; return 0; }
+    e->depth++;
     int64_t cond = expr_binary(e, 9);
-    if (!expr_accept(e, "?")) return cond;
-    int64_t a = expr_conditional(e);
-    if (!expr_accept(e, ":")) { e->ok = false; return 0; }
-    int64_t b = expr_conditional(e);
-    return cond ? a : b;
+    int64_t res = cond;
+    if (e->ok && expr_accept(e, "?")) {
+        int64_t a = expr_conditional(e);
+        if (!expr_accept(e, ":")) { e->ok = false; res = 0; }
+        else {
+            int64_t b = expr_conditional(e);
+            res = cond ? a : b;
+        }
+    }
+    e->depth--;
+    return res;
 }
 
 static bool evaluate_enumerator(const char *text, const BgTypedefs *tds, int64_t *value) {
-    BgExpr e = { text, tds, true };
+    BgExpr e = { text, tds, true, 0 };
     *value = expr_conditional(&e);
     expr_skip_ws(&e);
     return e.ok && *e.p == '\0';
@@ -862,6 +913,10 @@ static bool word_at(const char *s, size_t i, const char *word) {
 static void scan_header_typedefs(const char *clean, BgTypedefs *tds) {
     size_t len = strlen(clean);
     for (size_t i = 0; i + 4 <= len; i++) {
+        if (clean[i] == '"' || clean[i] == '\'') {
+            i = literal_end(clean, i) - 1;
+            continue;
+        }
         if (word_at(clean, i, "enum")) {
             const char *lat, *why;
             size_t end = parse_enum_definition(clean, i, tds, &lat, &why);
@@ -878,6 +933,16 @@ static void scan_header_typedefs(const char *clean, BgTypedefs *tds) {
         const char *enum_lat = NULL, *enum_why = NULL;
         for (; j < len; j++) {
             char ch = clean[j];
+            if (ch == '"' || ch == '\'') {
+                size_t end = literal_end(clean, j);
+                if (depth == 0) {
+                    for (size_t k = j; k < end; k++) {
+                        if (dn < sizeof(decl) - 1) decl[dn++] = isspace((unsigned char)clean[k]) ? ' ' : clean[k];
+                    }
+                }
+                j = end - 1;
+                continue;
+            }
             if (depth == 0 && enum_kw == 0 && word_at(clean, j, "enum")) enum_kw = j;
             if (ch == '{' && depth == 0 && enum_kw) {
                 size_t end = parse_enum_definition(clean, enum_kw, tds, &enum_lat, &enum_why);
@@ -962,14 +1027,24 @@ static const char *find_asm_label(const BgEmitter *em, const char *c_name) {
     return NULL;
 }
 
-/* The symbol named by `__asm__("pre" "name")` in stmt (string pieces concatenated), or false */
+/* The symbol named by `__asm__("pre" "name")` / `__asm(...)` / `asm(...)` in stmt
+ * (string pieces concatenated), skipping unrelated string/char literals, or false */
 static bool extract_asm_label(const char *stmt, char *out, size_t cap) {
-    for (const char *p = stmt; (p = strstr(p, "__asm")) != NULL; p++) {
-        if (p > stmt && is_ident_char(p[-1])) continue;
-        const char *q = p + 5;
-        if (strncmp(q, "__", 2) == 0) q += 2;
+    size_t i = 0;
+    while (stmt[i]) {
+        if (stmt[i] == '"' || stmt[i] == '\'') {
+            i = literal_end(stmt, i);
+            continue;
+        }
+        size_t kw_len = 0;
+        if (word_at(stmt, i, "__asm__")) kw_len = 7;
+        else if (word_at(stmt, i, "__asm")) kw_len = 5;
+        else if (word_at(stmt, i, "asm")) kw_len = 3;
+        if (kw_len == 0) { i++; continue; }
+
+        const char *q = stmt + i + kw_len;
         while (isspace((unsigned char)*q)) q++;
-        if (*q != '(') continue;
+        if (*q != '(') { i += kw_len; continue; }
         size_t n = 0;
         q++;
         for (;;) {
@@ -977,13 +1052,16 @@ static bool extract_asm_label(const char *stmt, char *out, size_t cap) {
             if (*q != '"') break;
             q++;
             while (*q && *q != '"') {
+                if (*q == '\\' && q[1]) q++;
                 if (n + 1 < cap) out[n++] = *q;
                 q++;
             }
             if (*q == '"') q++;
         }
+        while (isspace((unsigned char)*q)) q++;
         out[n] = '\0';
-        return *q == ')' && n > 0;
+        if (*q == ')' && n > 0) return true;
+        i += kw_len;
     }
     return false;
 }
@@ -1127,6 +1205,23 @@ static bool find_parenthesized_name(char *stmt, char **lp, char **rp, char *fnam
     return true;
 }
 
+/* Public C function name: starts with a letter or single underscore (e.g. `_open`,
+ * `_exit`), while still skipping double-underscore reserved names (`__...`). */
+static bool is_public_func_name(const char *name, size_t len) {
+    if (len == 0) return false;
+    if (isalpha((unsigned char)name[0])) return true;
+    return name[0] == '_' && len > 1 && name[1] != '_';
+}
+
+static bool has_word_before(const char *stmt, const char *end, const char *word) {
+    size_t limit = (size_t)(end - stmt);
+    size_t wlen = strlen(word);
+    for (size_t i = 0; i + wlen <= limit; i++) {
+        if (word_at(stmt, i, word)) return true;
+    }
+    return false;
+}
+
 /*
  * `void (*signal(int sig, void (*h)(int)))(int)`: a function returning a function
  * pointer. The first '(' opens `(*name(params))`; on success lp/rp are moved to name's
@@ -1145,7 +1240,7 @@ static bool find_pointer_returning_declarator(char *stmt, char **lp, char **rp, 
     }
     char *name = p;
     while (is_ident_char(*p)) p++;
-    if (p == name || !isalpha((unsigned char)*name)) return false;
+    if (!is_public_func_name(name, (size_t)(p - name))) return false;
     snprintf(fname, cap, "%.*s", (int)(p - name), name);
     while (isspace((unsigned char)*p)) p++;
     if (*p != '(') return false;
@@ -1239,6 +1334,8 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
 
     char *lp = strchr(stmt, '(');
     if (!lp) return; /* a variable, not a function */
+    /* Internal-linkage prototypes (`static` / `static inline`) have no external symbol */
+    if (has_word_before(stmt, lp, "static")) return;
     char *rp = stmt + matching_close(stmt, (size_t)(lp - stmt));
     if (*rp != ')') return;
     /* Text after the matching ')' is attributes or macros (`__THROW`, `__nonnull ((1, 2))`,
@@ -1274,7 +1371,7 @@ static void bind_declaration(char *stmt, BgEmitter *em) {
             /* Ordinary prototype: the last identifier before '(' is the function name */
             char *name_start = prefix + strlen(prefix);
             while (name_start > prefix && is_ident_char(name_start[-1])) name_start--;
-            if (!isalpha((unsigned char)*name_start)) return; /* also skips reserved __names */
+            if (!is_public_func_name(name_start, strlen(name_start))) return; /* skips reserved __names */
             snprintf(fname, sizeof(fname), "%.127s", name_start);
             *name_start = '\0';
             trim_ws(prefix);
@@ -1442,7 +1539,7 @@ static char *run_preprocessor(const char *header_path, const char *cc, const cha
     char *text = from_cpp ? read_whole_file(from_cpp) : NULL;
     if (from_cpp) fclose(from_cpp); else close(pipe_fds[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { free(text); return NULL; }
     return text;
 }
@@ -1476,7 +1573,15 @@ typedef struct {
 static bool file_belongs_to_header(const BgScope *scope, const char *resolved) {
     if (!path_is_under(resolved, scope->dir)) return false;
     if (!scope->dir_is_include_root) return true;
-    return strchr(resolved + strlen(scope->dir) + 1, '/') != NULL;
+    size_t dlen = strlen(scope->dir);
+    const char *rel;
+    if (dlen == 1 && scope->dir[0] == '/') {
+        rel = resolved + 1;
+    } else {
+        if (resolved[dlen] != '/') return false;
+        rel = resolved + dlen + 1;
+    }
+    return strchr(rel, '/') != NULL;
 }
 
 /*

@@ -160,12 +160,17 @@ typedef struct {
     uint32_t *words;
     size_t len;
     size_t cap;
+    bool oom;
 } SpvBuf;
 
 static void spv_push(SpvBuf *b, uint32_t w) {
+    if (b->oom) return;
     if (b->len >= b->cap) {
-        b->cap = b->cap ? b->cap * 2 : 256;
-        b->words = (uint32_t *)realloc(b->words, b->cap * sizeof(uint32_t));
+        size_t ncap = b->cap ? b->cap * 2 : 256;
+        uint32_t *nw = (uint32_t *)realloc(b->words, ncap * sizeof(uint32_t));
+        if (!nw) { b->oom = true; return; }
+        b->words = nw;
+        b->cap = ncap;
     }
     b->words[b->len++] = w;
 }
@@ -841,6 +846,12 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         /* Pre-resolve member types so lazy OpTypeInt emissions don't interleave into OpTypeStruct */
         uint32_t *pc_mtypes = (uint32_t *)malloc((size_t)pc_members * sizeof(uint32_t));
         uint32_t *pc_moffsets = (uint32_t *)malloc((size_t)pc_members * sizeof(uint32_t));
+        if (!pc_mtypes || !pc_moffsets) {
+            free(pc_mtypes);
+            free(pc_moffsets);
+            free(g.decos.words); free(g.types.words); free(g.body.words);
+            return false;
+        }
         int mi = 0;
         if (is_compute) { pc_moffsets[mi] = 0; pc_mtypes[mi++] = g.t_u32; }
         for (int s = 0; s < k->scalar_param_count; s++) { pc_moffsets[mi] = (uint32_t)mi * 4; pc_mtypes[mi++] = g.t_f32; }
@@ -868,8 +879,8 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_ptr_pc); spv_push(&g.types, pc_var); spv_push(&g.types, SPV_SC_PUSH_CONST);
     }
 
-    uint32_t iface_vars[128];
-    int iface_count = 0;
+    /* Dynamic buffer so shaders with many Input/Output variables never truncate OpEntryPoint */
+    SpvBuf iface_vars = {0};
     uint32_t field_vars[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
     uint32_t field_out_vars[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
     uint32_t field_elem_ptr[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS]; /* compute: pointer-to-element type */
@@ -898,12 +909,12 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         gl_gid_var = spv_id(&g);
         spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, g.t_ptr_in_uvec3); spv_push(&g.types, gl_gid_var); spv_push(&g.types, SPV_SC_INPUT);
         spv_decorate(&g.decos, gl_gid_var, SPV_DEC_BUILTIN, true, 28 /* GlobalInvocationId */);
-        iface_vars[iface_count++] = gl_gid_var;
+        spv_push(&iface_vars, gl_gid_var);
         /* gl_NumWorkGroups: the row pitch of a 2D dispatch (see the flat index in main) */
         gl_nwg_var = spv_id(&g);
         spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, g.t_ptr_in_uvec3); spv_push(&g.types, gl_nwg_var); spv_push(&g.types, SPV_SC_INPUT);
         spv_decorate(&g.decos, gl_nwg_var, SPV_DEC_BUILTIN, true, 24 /* NumWorkgroups */);
-        iface_vars[iface_count++] = gl_nwg_var;
+        spv_push(&iface_vars, gl_nwg_var);
 
         /* Shared SSBO types: RuntimeArray<f32> inside BufferBlock struct */
         uint32_t t_rarr = spv_id(&g);
@@ -955,7 +966,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
         } else {
             spv_decorate(&g.decos, out_vec4_var, SPV_DEC_LOCATION, true, 0 /* fragColor */);
         }
-        iface_vars[iface_count++] = out_vec4_var;
+        spv_push(&iface_vars, out_vec4_var);
 
         int in_loc[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS], out_loc[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
         gpu_stage_locations(mod, k, is_vertex, in_loc, out_loc);
@@ -977,7 +988,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                     spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, (uint32_t)in_loc[p][f]);
                     if (is_int && !is_vertex) spv_decorate(&g.decos, v, SPV_DEC_FLAT, false, 0);
                     field_vars[p][f] = v;
-                    if (iface_count < 128) iface_vars[iface_count++] = v;
+                    spv_push(&iface_vars, v);
                 }
                 if (out_loc[p][f] >= 0) {
                     /* Fields 0..3 go into out_vec4_var (gl_Position / fragColor); fields 4+ are extra varyings */
@@ -988,7 +999,7 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
                     spv_decorate(&g.decos, v, SPV_DEC_LOCATION, true, (uint32_t)out_loc[p][f]);
                     if (is_int && is_vertex) spv_decorate(&g.decos, v, SPV_DEC_FLAT, false, 0);
                     field_out_vars[p][f] = v;
-                    if (iface_count < 128) iface_vars[iface_count++] = v;
+                    spv_push(&iface_vars, v);
                 }
             }
         }
@@ -1295,9 +1306,9 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     spv_op(&out, SPV_OP_MEMORY_MODEL, 3); spv_push(&out, 0); spv_push(&out, 1);
     /* 4. EntryPoint */
     uint32_t exec_model = is_compute ? 5u : is_vertex ? 0u : 4u;
-    spv_op(&out, SPV_OP_ENTRY_POINT, 3 + spv_str_words("main") + (uint32_t)iface_count);
+    spv_op(&out, SPV_OP_ENTRY_POINT, 3 + spv_str_words("main") + (uint32_t)iface_vars.len);
     spv_push(&out, exec_model); spv_push(&out, fn_main); spv_push_str(&out, "main");
-    for (int i = 0; i < iface_count; i++) spv_push(&out, iface_vars[i]);
+    for (size_t i = 0; i < iface_vars.len; i++) spv_push(&out, iface_vars.words[i]);
     /* 5. ExecutionMode */
     if (is_compute) {
         spv_op(&out, SPV_OP_EXECUTION_MODE, 6);
@@ -1312,11 +1323,13 @@ bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_byt
     for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
     for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
 
-    bool ok = lat_write_output_file(out_path, out.words, out.len * sizeof(uint32_t));
+    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || iface_vars.oom || out.oom) &&
+              lat_write_output_file(out_path, out.words, out.len * sizeof(uint32_t));
 
-    if (out_bytes) *out_bytes = out.len * sizeof(uint32_t);
-    if (out_us) *out_us = gpu_now_us() - t0;
+    if (ok && out_bytes) *out_bytes = out.len * sizeof(uint32_t);
+    if (ok && out_us) *out_us = gpu_now_us() - t0;
 
+    free(iface_vars.words);
     free(out.words); free(g.decos.words); free(g.types.words); free(g.body.words);
     return ok;
 }
@@ -2616,7 +2629,7 @@ bool lat_emit_ptx_rmsnorm(char **out_buf, size_t *out_len) {
         "    .param .u64 p_w,\n"
         "    .param .u32 p_cols,\n"
         "    .param .f32 p_eps\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<4>;\n"
         "    .reg .b32  %%r<12>;\n"
@@ -2716,7 +2729,7 @@ bool lat_emit_ptx_softmax(char **out_buf, size_t *out_len) {
         "    .param .u64 p_out,\n"
         "    .param .u64 p_in,\n"
         "    .param .u32 p_cols\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<4>;\n"
         "    .reg .b32  %%r<12>;\n"
@@ -2971,7 +2984,7 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         ".visible .entry lat_rmsnorm_bwd_f32(\n"
         "    .param .u64 p_dx, .param .u64 p_dw, .param .u64 p_dy,\n"
         "    .param .u64 p_in, .param .u64 p_w, .param .u32 p_cols, .param .f32 p_eps\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 s_sq[8];\n"
         "    .shared .align 4 .f32 s_dot[8];\n"
         "    .reg .pred %%p<4>;\n"
@@ -3146,7 +3159,7 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "L_SC_RET: ret;\n}\n\n"
 
         /* 13. Sum of squares reduction: atomicAdd(out[0], sum(x^2)) */
-        ".visible .entry lat_sumsq_f32(.param .u64 p_out, .param .u64 p_x, .param .u32 p_n)\n{\n"
+        ".visible .entry lat_sumsq_f32(.param .u64 p_out, .param .u64 p_x, .param .u32 p_n)\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<4>;\n"
         "    .reg .b32  %%r<8>;\n"
@@ -3271,8 +3284,12 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "    mul.f32 %%f1, %%f1, %%f2; mul.f32 %%f1, %%f1, %%f5;\n"
         "    mul.f32 %%f6, %%f0, %%f14; neg.f32 %%f7, %%f15; fma.rn.f32 %%f6, %%f1, %%f7, %%f6;\n" /* q0*c - q1*s */
         "    mul.f32 %%f8, %%f0, %%f15; fma.rn.f32 %%f8, %%f1, %%f14, %%f8;\n"                      /* q0*s + q1*c */
-        "    mov.b32 %%r16, %%f6; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16;\n"
-        "    mov.b32 %%r16, %%f8; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16;\n"
+        /* NaN-safe RNE FP32->BF16: force canonical BF16 qNaN (0x7FC0) so NaN payloads like 0x7FFFFFFF cannot round to -0.0 */
+        "    mov.b16 %%rs2, 0x7FC0;\n"
+        "    mov.b32 %%r16, %%f6; and.b32 %%r18, %%r16, 0x7FFFFFFF; setp.gt.u32 %%p0, %%r18, 0x7F800000;\n"
+        "    shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16; selp.b16 %%rs0, %%rs2, %%rs0, %%p0;\n"
+        "    mov.b32 %%r16, %%f8; and.b32 %%r18, %%r16, 0x7FFFFFFF; setp.gt.u32 %%p0, %%r18, 0x7F800000;\n"
+        "    shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16; selp.b16 %%rs1, %%rs2, %%rs1, %%p0;\n"
         "    add.u64 %%rd12, %%rd0, %%rd9; st.global.u16 [%%rd12], %%rs0; st.global.u16 [%%rd12 + 64], %%rs1;\n"
         "    /* --- K: RMSNorm + RoPE -> dK_b (replicated across n_rep!) --- */\n"
         "    add.u32 %%r15, %%r1, %%r9; shl.b32 %%r15, %%r15, 6; add.u32 %%r15, %%r15, %%r3;\n"
@@ -3291,14 +3308,18 @@ bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len) {
         "    mul.f32 %%f1, %%f1, %%f2; mul.f32 %%f1, %%f1, %%f5;\n"
         "    mul.f32 %%f6, %%f0, %%f14; neg.f32 %%f7, %%f15; fma.rn.f32 %%f6, %%f1, %%f7, %%f6;\n"
         "    mul.f32 %%f8, %%f0, %%f15; fma.rn.f32 %%f8, %%f1, %%f14, %%f8;\n"
-        "    mov.b32 %%r16, %%f6; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16;\n"
-        "    mov.b32 %%r16, %%f8; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16;\n"
+        "    mov.b32 %%r16, %%f6; and.b32 %%r18, %%r16, 0x7FFFFFFF; setp.gt.u32 %%p0, %%r18, 0x7F800000;\n"
+        "    shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16; selp.b16 %%rs0, %%rs2, %%rs0, %%p0;\n"
+        "    mov.b32 %%r16, %%f8; and.b32 %%r18, %%r16, 0x7FFFFFFF; setp.gt.u32 %%p0, %%r18, 0x7F800000;\n"
+        "    shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16; selp.b16 %%rs1, %%rs2, %%rs1, %%p0;\n"
         "    add.u64 %%rd12, %%rd1, %%rd9; st.global.u16 [%%rd12], %%rs0; st.global.u16 [%%rd12 + 64], %%rs1;\n"
         "    /* --- V: copy -> dV_b (replicated across n_rep!) --- */\n"
         "    add.u32 %%r15, %%r1, %%r2; add.u32 %%r15, %%r15, %%r9; shl.b32 %%r15, %%r15, 6; add.u32 %%r15, %%r15, %%r3;\n"
         "    cvt.u64.u32 %%rd7, %%r15; add.u64 %%rd7, %%rd10, %%rd7; shl.b64 %%rd7, %%rd7, 2; add.u64 %%rd7, %%rd3, %%rd7;\n"
-        "    ld.global.nc.u32 %%r16, [%%rd7]; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16;\n"
-        "    ld.global.nc.u32 %%r16, [%%rd7 + 128]; shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16;\n"
+        "    ld.global.nc.u32 %%r16, [%%rd7]; and.b32 %%r18, %%r16, 0x7FFFFFFF; setp.gt.u32 %%p0, %%r18, 0x7F800000;\n"
+        "    shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs0, %%r16; selp.b16 %%rs0, %%rs2, %%rs0, %%p0;\n"
+        "    ld.global.nc.u32 %%r16, [%%rd7 + 128]; and.b32 %%r18, %%r16, 0x7FFFFFFF; setp.gt.u32 %%p0, %%r18, 0x7F800000;\n"
+        "    shr.u32 %%r17, %%r16, 16; and.b32 %%r17, %%r17, 1; add.u32 %%r17, %%r17, 0x7FFF; add.u32 %%r16, %%r16, %%r17; shr.u32 %%r16, %%r16, 16; cvt.u16.u32 %%rs1, %%r16; selp.b16 %%rs1, %%rs2, %%rs1, %%p0;\n"
         "    add.u64 %%rd12, %%rd2, %%rd9; st.global.u16 [%%rd12], %%rs0; st.global.u16 [%%rd12 + 64], %%rs1;\n"
         "    ret;\n}\n\n"
 
@@ -3637,7 +3658,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         /* 1. Coalesced rowwise f32 -> fp8 e4m3 (1 block of 256 threads per row) */
         ".visible .entry lat_f32_to_fp8_rowwise(\n"
         "    .param .u64 p_dst, .param .u64 p_scales, .param .u64 p_src, .param .u32 p_cols\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<4>;\n"
         "    .reg .b16  %%rs0;\n"
@@ -3697,7 +3718,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         /* 2. Transpose [rows, cols] f32 -> [cols, rows] fp8 e4m3 with per-output-row scaling */
         ".visible .entry lat_transpose_f32_to_fp8_rowwise(\n"
         "    .param .u64 p_dst, .param .u64 p_scales, .param .u64 p_src, .param .u32 p_rows, .param .u32 p_cols\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<4>;\n"
         "    .reg .b16  %%rs0;\n"
@@ -3896,7 +3917,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         ".visible .entry lat_rmsnorm_fp8(\n"
         "    .param .u64 p_out_f32, .param .u64 p_out_fp8, .param .u64 p_scales,\n"
         "    .param .u64 p_in, .param .u64 p_w, .param .u32 p_cols, .param .f32 p_eps\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<5>;\n"
         "    .reg .b16  %%rs0;\n"
@@ -3942,6 +3963,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         "L_RF8_BC1:\n"
         "    bar.sync 0;\n"
         "    ld.shared.f32 %%f5, [%%rd9];\n" /* rstd */
+        "    bar.sync 0;\n" /* prevent warp 0 from overwriting smem[0] with amax before slower warps read rstd */
         /* Pass 2: compute y = in * rstd * w, store f32 (if p4), track rowwise amax */
         "    mov.f32 %%f6, 0f00000000; mov.u32 %%r4, %%r1;\n"
         "L_RF8_P2:\n"
@@ -3995,7 +4017,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
         ".visible .entry lat_relu2_fp8(\n"
         "    .param .u64 p_out_f32, .param .u64 p_out_fp8, .param .u64 p_scales,\n"
         "    .param .u64 p_in, .param .u32 p_cols\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 smem[8];\n"
         "    .reg .pred %%p<5>;\n"
         "    .reg .b16  %%rs0;\n"
@@ -4548,7 +4570,7 @@ bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len) {
         "    .param .u64 p_targets,\n"
         "    .param .u32 p_rows,\n"
         "    .param .u32 p_vocab\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .u32 s_cnt[8];\n"
         "    .reg .pred %%p<4>;\n"
         "    .reg .b32  %%r<10>;\n"
@@ -4589,7 +4611,7 @@ bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len) {
         "    .param .u32 p_vocab,\n"
         "    .param .f32 p_scale,\n"
         "    .param .u64 p_scale_ptr\n"
-        ")\n{\n"
+        ")\n.reqntid 256, 1, 1\n{\n"
         "    .shared .align 4 .f32 s_red[8];\n"
         "    .reg .pred %%p<6>;\n"
         "    .reg .b32  %%r<10>;\n"
@@ -4640,6 +4662,7 @@ bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len) {
         "L_CE_MAXBC:\n"
         "    bar.sync 0;\n"
         "    ld.shared.f32 %%f4, [%%rd6];\n" /* row_max */
+        "    bar.sync 0;\n" /* prevent warp 0 from overwriting s_red[0] with sum_exp before slower warps read row_max */
         /* Pass 2: sum(exp(x - row_max)) */
         "    mov.f32 %%f1, 0f00000000;\n"
         "    mov.u32 %%r4, %%r1;\n"
@@ -5529,6 +5552,7 @@ typedef struct {
     uint32_t *refs;       /* every id operand, checked against `defined` at the end */
     size_t ref_count, ref_cap;
     int errors;
+    bool oom;
 } SpvValidator;
 
 static void spv_val_error(SpvValidator *v, size_t pos, const char *opname, const char *msg, uint32_t arg) {
@@ -5543,9 +5567,13 @@ static void spv_val_ref(SpvValidator *v, size_t pos, const char *opname, uint32_
         spv_val_error(v, pos, opname, "id %u is outside the bound", id);
         return;
     }
+    if (v->oom) return;
     if (v->ref_count >= v->ref_cap) {
-        v->ref_cap = v->ref_cap ? v->ref_cap * 2 : 256;
-        v->refs = (uint32_t *)realloc(v->refs, v->ref_cap * sizeof(uint32_t));
+        size_t ncap = v->ref_cap ? v->ref_cap * 2 : 256;
+        uint32_t *nr = (uint32_t *)realloc(v->refs, ncap * sizeof(uint32_t));
+        if (!nr) { v->oom = true; return; }
+        v->refs = nr;
+        v->ref_cap = ncap;
     }
     v->refs[v->ref_count++] = id;
 }
@@ -5611,6 +5639,7 @@ int lat_spirv_disassemble_and_validate(const char *spv_path) {
     }
     size_t nwords = (size_t)sz / 4;
     uint32_t *w = (uint32_t *)malloc((size_t)sz);
+    if (!w) { fprintf(stderr, "spirv-val error: out of memory reading '%s'\n", spv_path); fclose(f); return 1; }
     if (fread(w, 4, nwords, f) != nwords) { free(w); fclose(f); return 1; }
     fclose(f);
 
@@ -5634,6 +5663,10 @@ int lat_spirv_disassemble_and_validate(const char *spv_path) {
     memset(&v, 0, sizeof(v));
     v.bound = bound;
     v.defined = (uint8_t *)calloc(bound, 1);
+    if (!v.defined) {
+        fprintf(stderr, "spirv-val error: out of memory allocating id table\n");
+        free(w); return 1;
+    }
 
     int capabilities = 0, memory_models = 0, entry_points = 0;
     SpvSection section = SPV_SEC_CAPABILITY;
@@ -5683,6 +5716,11 @@ int lat_spirv_disassemble_and_validate(const char *spv_path) {
         insts++;
     }
 
+    if (v.oom) {
+        fprintf(stderr, "spirv-val error: out of memory tracking id references\n");
+        free(w); free(v.defined); free(v.refs);
+        return 1;
+    }
     if (in_function) spv_val_error(&v, pos, "module", "missing OpFunctionEnd", 0);
     if (capabilities == 0) spv_val_error(&v, pos, "module", "missing OpCapability", 0);
     if (memory_models != 1) spv_val_error(&v, pos, "module", "expected exactly one OpMemoryModel, found %u", (uint32_t)memory_models);

@@ -485,6 +485,7 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
         ab_emit(&b, a64_cmp_x(4, 5));
         ab_emit(&b, a64_b_cond(0xB, (int32_t)vec_top - (int32_t)b.len)); /* b.lt vec_top */
 
+        if (b.oom) { free(b.words); return false; }
         b.words[skip_vec] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_vec); /* b.ge */
     }
 
@@ -499,6 +500,7 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
     ab_emit(&b, a64_cmp_x(4, 3));
     ab_emit(&b, a64_b_cond(0xB, (int32_t)tail_top - (int32_t)b.len));
 
+    if (b.oom) { free(b.words); return false; }
     b.words[skip_tail] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_tail);
 
     /* ret */
@@ -506,6 +508,7 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
 
     /* Constant pool right after ret (4-byte aligned naturally!) */
     size_t cpool_idx = b.len;
+    if (b.oom) { free(b.words); return false; }
     b.words[adr_idx] = a64_adr(6, (int32_t)((cpool_idx - adr_idx) * 4));
     for (int i = 0; i < b.const_count; i++) ab_emit(&b, b.consts[i]);
 

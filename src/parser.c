@@ -1024,11 +1024,14 @@ static bool parse_plan(Parser *p) {
                 lat_add_diag(p->mod, line, 1, "invalid layout '%s' (expected aos or soa)", val);
                 return false;
             }
-            if (pl->layout_spec_count < LAT_MAX_PARAMS) {
-                copy_name(pl->layout_param_names[pl->layout_spec_count], pname);
-                pl->layout_param_vals[pl->layout_spec_count] = lay;
-                pl->layout_spec_count++;
+            if (pl->layout_spec_count >= LAT_MAX_PARAMS) {
+                lat_add_diag(p->mod, line, 1, "plan '%s' has too many layout directives (max %d)",
+                             pl->name, LAT_MAX_PARAMS);
+                return false;
             }
+            copy_name(pl->layout_param_names[pl->layout_spec_count], pname);
+            pl->layout_param_vals[pl->layout_spec_count] = lay;
+            pl->layout_spec_count++;
         } else if (accept_kw(p, "vectorize")) {
             char val[LAT_MAX_NAME];
             if (!expect_tok(p, TOK_EQ, "'='")) return false;
@@ -1338,6 +1341,45 @@ static bool parse_pipeline(Parser *p) {
             }
         }
 
+        /* Validate stage no_alias contracts and forbid aliasing two written table formals */
+        for (int r = 0; r < sk->require_count; r++) {
+            const LatRequire *req = &sk->requires[r];
+            if (req->kind != LAT_REQ_NO_ALIAS || req->param_a < 0) continue;
+            if (req->param_b >= 0) {
+                if (arg_map[req->param_a] == arg_map[req->param_b]) {
+                    lat_add_diag(p->mod, line, 1,
+                                 "pipeline '%s': stage '%s' aliases '%s' across no_alias formals '%s' and '%s'",
+                                 k->name, sname, k->params[arg_map[req->param_a]].name,
+                                 sk->params[req->param_a].name, sk->params[req->param_b].name);
+                    return false;
+                }
+            } else {
+                for (int o = 0; o < sk->param_count; o++) {
+                    if (o == req->param_a || sk->params[o].kind != LAT_PARAM_TABLE) continue;
+                    if (arg_map[o] == arg_map[req->param_a]) {
+                        lat_add_diag(p->mod, line, 1,
+                                     "pipeline '%s': stage '%s' aliases '%s' with no_alias formal '%s'",
+                                     k->name, sname, k->params[arg_map[req->param_a]].name,
+                                     sk->params[req->param_a].name);
+                        return false;
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < sk->param_count; a++) {
+            if (sk->params[a].kind != LAT_PARAM_TABLE || sk->writes_mask[a] == 0) continue;
+            for (int b = a + 1; b < sk->param_count; b++) {
+                if (sk->params[b].kind != LAT_PARAM_TABLE || sk->writes_mask[b] == 0) continue;
+                if (arg_map[a] == arg_map[b]) {
+                    lat_add_diag(p->mod, line, 1,
+                                 "pipeline '%s': stage '%s' passes '%s' to two written table formals ('%s' and '%s')",
+                                 k->name, sname, k->params[arg_map[a]].name,
+                                 sk->params[a].name, sk->params[b].name);
+                    return false;
+                }
+            }
+        }
+
         if (k->stage_count >= LAT_MAX_STAGES) {
             lat_add_diag(p->mod, line, 1, "pipeline '%s' has too many stages (max %d)", k->name, LAT_MAX_STAGES);
             return false;
@@ -1409,6 +1451,11 @@ static bool parse_pipeline(Parser *p) {
                     }
                 }
                 int rslot = (rp_idx >= 0) ? k->params[rp_idx].reduce_slot : in->arg0;
+                if (k->emitted_reduce_mask & (1u << rslot)) {
+                    lat_add_diag(p->mod, line, 1, "pipeline '%s': reduction '%s' emitted more than once",
+                                 k->name, rp_idx >= 0 ? k->params[rp_idx].name : "?");
+                    return false;
+                }
                 k->emitted_reduce_mask |= (1u << rslot);
                 imap[i] = emit_inst(p, k, LAT_OP_EMIT_REDUCE, rslot, in->arg1, imap[in->arg2], 0.0f, line);
             } else {

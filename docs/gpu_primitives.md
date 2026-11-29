@@ -43,8 +43,8 @@ In `.lat`:
 | Argument | Meaning |
 | :--- | :--- |
 | `kernel_name` | Identifier of a `@gpu fn` |
-| `gx, gy, gz` | Grid dimensions (blocks). Launching with any dimension `0` is a no-op. |
-| `bx, by, bz` | Block dimensions (threads per block). |
+| `gx, gy, gz` | Grid dimensions (blocks). Launching with any grid or block dimension `0` is a no-op. |
+| `bx, by, bz` | Block dimensions (threads per block). Launching with any dimension `0` is a no-op. |
 | `smem_bytes` | Dynamic `.shared` memory size in bytes. If `> 49152`, the runtime automatically calls `cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)` so Ada/Blackwell kernels can request > 48 KB. |
 | `arg0 ...` | `0..16` kernel arguments matching the `@gpu fn` parameter list. |
 
@@ -192,6 +192,8 @@ These are resolved by the generated runtime when declared `(extern ...)`; handle
 | :--- | :--- |
 | `(gpu_alloc bytes)` | Device allocation. `(gpu_alloc 0)` returns `0`, a null handle that every op accepts with size 0 and `gpu_free` ignores. An allocation failure stops the program. |
 | `(gpu_free d)` | Frees `d` (`0` is a no-op). |
+| `(gpu_alloc_pinned bytes)` | Page-locked (pinned) host memory via `cuMemHostAlloc` (required for async DMA). Unlike `gpu_alloc`, `bytes` must be `> 0`; allocation failure stops the program. |
+| `(gpu_free_pinned p)` | Frees pinned host memory `p` (`0` is a no-op). |
 | `(gpu_h2d d host bytes)` / `(gpu_d2h host d bytes)` | Synchronous copies. |
 | `(gpu_h2d_async d host bytes s)` / `(gpu_d2h_async host d bytes s)` | Copies on stream `s` (use `gpu_alloc_pinned` host memory). |
 | `(gpu_stream_create)`, `(gpu_stream_sync s)`, `(gpu_stream_destroy s)` | Streams. |

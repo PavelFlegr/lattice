@@ -236,7 +236,9 @@ static void bench_pool_drain_locked(BenchPool *pool) {
 static void *bench_pool_thread(void *arg) {
     BenchPool *pool = (BenchPool *)arg;
     pthread_mutex_lock(&pool->mu);
-    uint64_t seen = pool->generation;
+    /* Start at 0 so newly spawned workers participate in the in-flight batch even if
+     * pool->generation was already incremented before this thread acquired pool->mu. */
+    uint64_t seen = 0;
     for (;;) {
         while (pool->generation == seen) pthread_cond_wait(&pool->work_ready, &pool->mu);
         seen = pool->generation;
@@ -252,6 +254,7 @@ static void bench_pool_run(WorkerArgs *jobs, int job_count, int threads) {
     pthread_mutex_lock(&pool->mu);
     while (pool->thread_count < threads - 1 && pool->thread_count < BENCH_POOL_MAX) {
         if (pthread_create(&pool->threads[pool->thread_count], NULL, bench_pool_thread, pool) != 0) break;
+        pthread_detach(pool->threads[pool->thread_count]);
         pool->thread_count++;
     }
     pool->jobs = jobs;
@@ -306,17 +309,27 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
 
     if (nthreads > 64) nthreads = 64;
     WorkerArgs wargs[64];
-    float *sliced_streams[64][LAT_MAX_PARAMS * LAT_MAX_TABLE_FIELDS];
+    int stride_streams = low->total_streams > 0 ? low->total_streams : 1;
+    float **sliced_streams = (float **)malloc((size_t)nthreads * (size_t)stride_streams * sizeof(float *));
+    if (!sliced_streams) {
+        comp->fn(streams, scalars, reductions, count);
+        return;
+    }
 
-    /* Align chunk boundaries to 8 elements so AVX2 slices stay aligned */
-    int64_t chunk = ((count + nthreads - 1) / nthreads + 7) & ~(int64_t)7;
+    /* Align chunk boundaries to 8 elements so AVX2 slices stay aligned, without signed overflow */
+    int64_t chunk = count / nthreads + (count % nthreads != 0 ? 1 : 0);
+    int64_t rem = chunk & 7;
+    if (rem != 0) {
+        int64_t pad = 8 - rem;
+        chunk = (chunk <= INT64_MAX - pad) ? (chunk + pad) : chunk;
+    }
     int launched = 0;
 
-    for (int t = 0; t < nthreads; t++) {
-        int64_t start = (int64_t)t * chunk;
-        if (start >= count) break;
+    int64_t start = 0;
+    for (int t = 0; t < nthreads && start < count; t++) {
         int64_t len = count - start;
         if (len > chunk) len = chunk;
+        float **tstreams = sliced_streams + (size_t)t * (size_t)stride_streams;
 
         for (int p = 0; p < k->param_count; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
@@ -326,22 +339,25 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
             if (pl->layouts[p] == LAT_LAYOUT_SOA) {
                 for (int f = 0; f < nf; f++) {
                     size_t esz = field_elem_bytes(tbl->fields[f].type);
-                    sliced_streams[t][sbase + f] = (float *)((uint8_t *)streams[sbase + f] + (size_t)start * esz);
+                    tstreams[sbase + f] = (float *)((uint8_t *)streams[sbase + f] + (size_t)start * esz);
                 }
             } else {
                 size_t row_bytes = 0;
                 for (int f = 0; f < nf; f++) row_bytes += field_elem_bytes(tbl->fields[f].type);
-                sliced_streams[t][sbase] = (float *)((uint8_t *)streams[sbase] + (size_t)start * row_bytes);
+                tstreams[sbase] = (float *)((uint8_t *)streams[sbase] + (size_t)start * row_bytes);
             }
         }
 
         wargs[t].fn = comp->fn;
-        wargs[t].streams = sliced_streams[t];
+        wargs[t].streams = tstreams;
         wargs[t].scalars = scalars;
         wargs[t].count = len;
         launched++;
+        if (count - start <= chunk) break;
+        start += chunk;
     }
     bench_pool_run(wargs, launched, nthreads);
+    free(sliced_streams);
 
     /* Combine partial reductions from all worker threads */
     if (reductions && k->reduce_param_count > 0) {
@@ -467,7 +483,7 @@ static void run_block_diff_test(const LatModule *mod, int kernel_idx, int plan_i
     int tparam = 0;
     while (k->params[tparam].kind != LAT_PARAM_TABLE) tparam++;
     int nf = mod->tables[k->params[tparam].table_idx].field_count;
-    double tol = pl->fma ? 1e-5 : 1e-6;
+    double tol = (pl->fma || pl->fast_math) ? 1e-5 : 1e-6;
     LatBlockKernelFn fn = (LatBlockKernelFn)(void *)comp->fn;
 
     uint32_t rng = 0xB10C5EEDu;
@@ -679,7 +695,7 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
         lat_exec_plan(mod, &low, &comp, plan_streams, scalars, plan_red, count);
 
         /* Verify table outputs */
-        double tol = pl->fma ? 1e-5 : 1e-6;
+        double tol = (pl->fma || pl->fast_math) ? 1e-5 : 1e-6;
         int ref_col_off = 0;
         for (int p = 0; p < k->param_count && out->passed; p++) {
             if (k->params[p].kind != LAT_PARAM_TABLE) continue;
@@ -709,7 +725,7 @@ bool lat_run_diff_test(const LatModule *mod, int kernel_idx, int plan_idx,
                     }
                     track_error(out, exp, act);
                     /* Every backend saturates i32 at +-2^31 the same way (see int_field_matches) */
-                    bool ok = (ft != LAT_TYPE_F32) ? int_field_matches(exp, act, pl->fma, tol)
+                    bool ok = (ft != LAT_TYPE_F32) ? int_field_matches(exp, act, pl->fma || pl->fast_math, tol)
                                                    : values_match(exp, act, tol);
                     if (!ok) {
                         out->passed = false;

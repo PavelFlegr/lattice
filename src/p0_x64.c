@@ -172,7 +172,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
                 target = in->aux;
             } else if (in->op == P0_CBR_BITMASK) {
                 target = (in->aux < 0) ? -(in->aux + 1) : in->aux;
-            } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
+            } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32) {
                 target = p0_cbr_label(in->aux);
             }
             if (target >= 0 && target < nl) {
@@ -185,6 +185,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
                     int scan_from = hdr_cond;
                     if (scan_from < i && (fn->insts[scan_from].op == P0_CBR_CMP ||
                                           fn->insts[scan_from].op == P0_CBR_CMP_IMM ||
+                                          fn->insts[scan_from].op == P0_CBR_F32 ||
                                           fn->insts[scan_from].op == P0_CBR_ZERO ||
                                           fn->insts[scan_from].op == P0_CBR_NONZERO)) {
                         scan_from++;
@@ -193,7 +194,8 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
                         const P0Inst *mk = &fn->insts[k];
                         if (mk->dead) continue;
                         if (mk->op == P0_LABEL || mk->op == P0_BR || mk->op == P0_CBR_ZERO ||
-                            mk->op == P0_CBR_NONZERO || mk->op == P0_CBR_CMP || mk->op == P0_CBR_CMP_IMM) {
+                            mk->op == P0_CBR_NONZERO || mk->op == P0_CBR_CMP || mk->op == P0_CBR_CMP_IMM ||
+                            mk->op == P0_CBR_F32 || mk->op == P0_CBR_BITMASK) {
                             first_cf = k;
                             break;
                         }
@@ -226,7 +228,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             target = in->aux;
         } else if (in->op == P0_CBR_BITMASK) {
             target = (in->aux < 0) ? -(in->aux + 1) : in->aux;
-        } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) {
+        } else if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM || in->op == P0_CBR_F32) {
             target = p0_cbr_label(in->aux);
         }
         if (target >= 0 && target < nl) {
@@ -1266,7 +1268,13 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
     size_t *lbl_off = (size_t *)malloc((size_t)nl * sizeof(size_t));
     for (int l = 0; l < nl; l++) lbl_off[l] = SIZE_MAX; /* not placed yet */
     typedef struct { size_t patch_off; int label; } BPatch;
-    BPatch *patches = (BPatch *)malloc((size_t)(fn->inst_count + 16) * sizeof(BPatch));
+    /* Inverted P0_CBR_BITMASK emits 2 branch patches per instruction. */
+    size_t patch_cap = (size_t)fn->inst_count * 2 + 16;
+    BPatch *patches = (BPatch *)malloc(patch_cap * sizeof(BPatch));
+    if (!patches) {
+        free(lbl_off);
+        return false;
+    }
     int patch_cnt = 0;
 
     bool last_was_ret = false;
@@ -1300,7 +1308,9 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
         const P0Inst *in = &fn->insts[i];
         if (in->dead || in->op == P0_NOP || in->op == P0_PARAM) continue;
         last_was_ret = false;
-        if (in->op != P0_CBR_CMP && in->op != P0_CBR_CMP_IMM && in->op != P0_CBR_ZERO && in->op != P0_CBR_NONZERO) {
+        /* Only P0_CBR_CMP_IMM consumes last_zf_vreg (and clears it afterward);
+         * P0_CBR_CMP/ZERO/NONZERO emit cmp/test and clobber ZF. */
+        if (in->op != P0_CBR_CMP_IMM) {
             last_zf_vreg = -1;
         }
         if (in->op != P0_CBR_CMP) { last_cmp_s0 = -1; last_cmp_s1 = -1; }
@@ -1384,13 +1394,24 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                         }
                     }
                 } else if (dx) {
-                    int g = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
-                    emovd_xr(t, vreg_xmm(fn, in->dst), g);
+                    if (in->src0 >= 0 && fn->vreg_reg[in->src0] == -2) {
+                        /* Spilled XMM/VF32X2 vreg: 64-bit vmovsd preserves both f32 lanes. */
+                        load_vf32x2_xmm(t, fn, callee_cnt, in->src0, vreg_xmm(fn, in->dst));
+                    } else {
+                        int g = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
+                        emovd_xr(t, vreg_xmm(fn, in->dst), g);
+                    }
                 } else if (sx) {
-                    int d = dst_reg(fn, in->dst, G_RAX);
-                    if (d == G_RAX) rax_vreg = -1;
-                    emovd_rx(t, d, vreg_xmm(fn, in->src0));
-                    store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
+                    if (in->dst >= 0 && fn->vreg_reg[in->dst] == -2) {
+                        /* Spilled XMM/VF32X2 vreg: 64-bit vmovsd preserves both f32 lanes. */
+                        store_vf32x2_xmm(t, fn, callee_cnt, in->dst, vreg_xmm(fn, in->src0));
+                        if (rax_vreg == in->dst) rax_vreg = -1;
+                    } else {
+                        int d = dst_reg(fn, in->dst, G_RAX);
+                        if (d == G_RAX) rax_vreg = -1;
+                        emovd_rx(t, d, vreg_xmm(fn, in->src0));
+                        store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
+                    }
                 } else {
                     int s = load_vreg_cached(t, fn, callee_cnt, in->src0, G_RAX, &rax_vreg);
                     store_vreg_cached(t, fn, callee_cnt, in->dst, s, &rax_vreg);
@@ -1781,7 +1802,8 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 erex(t, 1, 0, 0, d >> 3);
                 eb(t, 0xC1); eb(t, (uint8_t)(0xC0 | (sub << 3) | (d & 7))); eb(t, (uint8_t)(in->imm & 63));
                 store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
-                if (fn->vreg_reg[in->dst] >= 0) last_zf_vreg = in->dst;
+                /* Shift by 0 (mod 64) leaves ZF unchanged on x86-64. */
+                if ((in->imm & 63) != 0 && fn->vreg_reg[in->dst] >= 0) last_zf_vreg = in->dst;
                 break;
             }
 

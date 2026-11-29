@@ -12,10 +12,12 @@ echo ""
 
 make -j4 >/dev/null
 
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+
 echo "--- Compile + Run Unified .lats Suite ---"
-./lattice compile benchmarks/suite.lats -o /tmp/lattice_bench_suite
-/tmp/lattice_bench_suite
-rm -f /tmp/lattice_bench_suite
+./lattice compile benchmarks/suite.lats -o "$dir/lattice_bench_suite"
+"$dir/lattice_bench_suite"
 
 echo ""
 echo "--- Self-Hosting .lats Bootstrap (3-stage fixed point) ---"

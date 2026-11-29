@@ -44,14 +44,19 @@ static const char *ptx_int_cmp(P0CmpOp cc, bool *is_unsigned) {
 }
 
 static const char *ptx_f32_cmp(P0CmpOp cc) {
+    /* P0_CBR_F32 carries x86 ucomiss unsigned CCs: ULT/ULE branch on NaN, UGT/UGE do not. */
     switch (cc) {
-        case P0_CC_EQ: return "eq";
-        case P0_CC_NE: return "neu";
-        case P0_CC_LT: return "lt";
-        case P0_CC_LE: return "le";
-        case P0_CC_GT: return "gt";
-        case P0_CC_GE: return "ge";
-        default:       return "lt";
+        case P0_CC_EQ:  return "eq";
+        case P0_CC_NE:  return "neu";
+        case P0_CC_LT:  return "lt";
+        case P0_CC_LE:  return "le";
+        case P0_CC_GT:  return "gt";
+        case P0_CC_GE:  return "ge";
+        case P0_CC_ULT: return "ltu";
+        case P0_CC_ULE: return "leu";
+        case P0_CC_UGT: return "gt";
+        case P0_CC_UGE: return "ge";
+        default:        return "lt";
     }
 }
 
@@ -234,11 +239,21 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 int64_t off = loc_off[in->src0] + in->imm;
                 if (!s0l || s1l || s2l || (off & 3) != 0 || off < 0 || off + 4 > loc_bytes)
                     loc_in_regs = false;
-            } else if (in->op == P0_GPU_LDMATRIX || in->op == P0_GPU_V4_LD || in->op == P0_GPU_V4_ST) {
+            } else if (in->op == P0_GPU_LDMATRIX || in->op == P0_GPU_V4_LD) {
+                /* src0 is the local register dest; src1 is the global/shared address and cannot be local. */
                 int64_t need = (in->op == P0_GPU_LDMATRIX && in->aux >= 2) ? 8 : 16;
-                if (s0l && ((loc_off[in->src0] & 3) != 0 || loc_off[in->src0] + need > loc_bytes)) loc_in_regs = false;
-                if (s1l && ((loc_off[in->src1] & 3) != 0 || loc_off[in->src1] + need > loc_bytes)) loc_in_regs = false;
-                if (s2l) loc_in_regs = false;
+                if (s1l || s2l) {
+                    loc_in_regs = false;
+                } else if (s0l && ((loc_off[in->src0] & 3) != 0 || loc_off[in->src0] + need > loc_bytes)) {
+                    loc_in_regs = false;
+                }
+            } else if (in->op == P0_GPU_V4_ST) {
+                /* src1 is the local register source; src0 is the global/shared address and cannot be local. */
+                if (s0l || s2l) {
+                    loc_in_regs = false;
+                } else if (s1l && ((loc_off[in->src1] & 3) != 0 || loc_off[in->src1] + 16 > loc_bytes)) {
+                    loc_in_regs = false;
+                }
             } else {
                 loc_in_regs = false;
             }

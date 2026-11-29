@@ -188,6 +188,13 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
     /* Build Mach-O relocations for __text */
     MachReloc *mrels = NULL;
     uint32_t nreloc = (uint32_t)obj->reloc_count;
+    if (is_arm64 && nreloc > 0) {
+        /* Relocation patching and r_info below use x86-64 encodings; emitting them
+         * into an ARM64 object would corrupt 32-bit AArch64 instructions. */
+        fprintf(stderr, "macho error: ARM64 relocations are not supported (%u relocations)\n", nreloc);
+        free(text_copy); free(strtab); free(syms); free(eh);
+        return false;
+    }
     if (nreloc > 0) {
         mrels = (MachReloc *)calloc(nreloc, sizeof(MachReloc));
         if (!mrels) { free(text_copy); free(strtab); free(syms); free(eh); return false; }
@@ -207,7 +214,8 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
             } else if (r->sym_index >= 0) {
                 symnum = (uint32_t)(extra_syms + r->sym_index);
             }
-            if (r->text_offset + 4 <= obj->text_size && disp != 0) {
+            if (r->text_offset + 4 <= obj->text_size) {
+                /* Always overwrite placeholder bytes even when disp == 0 */
                 memcpy(text_copy + r->text_offset, &disp, 4);
             }
             mrels[i].r_address = (int32_t)r->text_offset;
@@ -328,7 +336,7 @@ bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool
     memcpy(img + pos, &st, sizeof(st));
 
     if (obj->text_size > 0) memcpy(img + text_off, text_copy, obj->text_size);
-    if (has_ro) memcpy(img + ro_off, obj->rodata, obj->rodata_size);
+    if (obj->rodata_size > 0) memcpy(img + ro_off, obj->rodata, obj->rodata_size);
     if (has_eh) memcpy(img + eh_off, eh, eh_size);
     if (nreloc > 0) memcpy(img + rel_off, mrels, (size_t)nreloc * sizeof(MachReloc));
     if (nsyms > 0) memcpy(img + sym_off, syms, (size_t)nsyms * sizeof(Nlist64));

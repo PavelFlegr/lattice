@@ -1029,8 +1029,15 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
             expect_tok(c, STOK_EQ, "expected '='");
             bool neg = false;
             if (c->cur.kind == STOK_MINUS) { neg = true; next_tok(c); }
-            int64_t val = neg ? -c->cur.ival : c->cur.ival;
+            uint64_t uval = (uint64_t)c->cur.ival;
             expect_tok(c, STOK_INT, "expected integer constant");
+            if (c->err) break;
+            /* Negate in unsigned arithmetic so -INT64_MIN is not signed-overflow UB */
+            if (neg && uval > (uint64_t)INT64_MAX + 1ULL) {
+                sys_error(c, "negative integer constant out of 64-bit signed range");
+                break;
+            }
+            int64_t val = neg ? (int64_t)(0ULL - uval) : (int64_t)uval;
             if (c->const_count >= SYS_MAX_CONSTS) { sys_error(c, "too many constants"); break; }
             memcpy(c->consts[c->const_count].name, cname, 64);
             c->consts[c->const_count].val = val;

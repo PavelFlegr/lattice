@@ -8,7 +8,7 @@
 ;   stage0 (lattice)   compiles bootstrap/compiler.lats -> stage1.o -> lats-stage1
 ;   lats-stage1        compiles bootstrap/compiler.lats -> stage2.o -> lats-stage2
 ;   lats-stage2        compiles bootstrap/compiler.lats -> stage3.o
-;   Verify: stage1.o == stage2.o == stage3.o (bit-for-bit identical SHA-256!)
+;   Verify: stage2.o == stage3.o (bit-for-bit identical SHA-256 via 'make bootstrap-lats'!)
 ; =============================================================================
 
 (extern fopen (path mode))
@@ -34,7 +34,7 @@
 (const T_STR    3)
 (const T_ATOM   4)
 
-; Compiler state offsets (200 bytes)
+; Compiler state offsets (224 bytes; allocated as 256 bytes)
 (const C_SRC       0)
 (const C_POS       8)
 (const C_TKIND    16)
@@ -62,6 +62,12 @@
 (const C_ECAP    176)
 (const C_RANGES  184)
 (const C_NRANGES 192)
+(const C_TOKLEN  200)
+(const C_CALLS   208)
+(const C_CALLCNT 216)
+
+; Function table entry size: name[64], offset(8), size(8), is_ext(8), param_cnt(8)
+(const FN_STRIDE  96)
 
 ; Expression nesting limit (as in stage0): deeper input fails with a diagnostic
 ; instead of overflowing the stack in the recursive compile_expr
@@ -89,6 +95,16 @@
     (printf "error: %s (near '%s')\n" msg (load64 (+ c C_TBUF)) 0 0 0)
     (exit 1)
     (return 0))
+
+(fn xmalloc (n)
+    (let p (malloc n))
+    (if (== p 0) (die "out of memory"))
+    (return p))
+
+(fn xcalloc (n sz)
+    (let p (calloc n sz))
+    (if (== p 0) (die "out of memory"))
+    (return p))
 
 ; Every form must be closed by ')'; consuming whatever token happens to be
 ; there instead would silently swallow extra operands or the next form
@@ -188,12 +204,12 @@
     (let n (load64 (+ c C_FCNT)))
     (let i 0)
     (while (< i n)
-        (let e (+ arr (* i 88)))
+        (let e (+ arr (* i FN_STRIDE)))
         (if (== (strcmp e name) 0)
             (return i))
         (set i (+ i 1)))
     (if (>= n 256) (do (printf "error: function table overflow (max 256)\n" 0 0 0 0 0) (exit 1)))
-    (let e (+ arr (* n 88)))
+    (let e (+ arr (* n FN_STRIDE)))
     (let l (strlen name))
     (if (> l 63) (set l 63))
     (memcpy e name l)
@@ -201,13 +217,49 @@
     (store64 (+ e 64) 0)
     (store64 (+ e 72) 0)
     (store64 (+ e 80) is_ext)
+    (store64 (+ e 88) 0)
     (store64 (+ c C_FCNT) (+ n 1))
     (return n))
+
+(fn add_call (c fi argc)
+    (let n (load64 (+ c C_CALLCNT)))
+    (if (< n 4096)
+        (do
+            (let ce (+ (load64 (+ c C_CALLS)) (* n 16)))
+            (store64 ce fi)
+            (store64 (+ ce 8) argc)
+            (store64 (+ c C_CALLCNT) (+ n 1))))
+    (return 0))
+
+(fn check_calls (c)
+    (let calls (load64 (+ c C_CALLS)))
+    (let n (load64 (+ c C_CALLCNT)))
+    (let funcs (load64 (+ c C_FUNCS)))
+    (let i 0)
+    (while (< i n)
+        (let ce (+ calls (* i 16)))
+        (let fi (load64 ce))
+        (let argc (load64 (+ ce 8)))
+        (let fe (+ funcs (* fi FN_STRIDE)))
+        (if (== (load64 (+ fe 80)) 0)
+            (do
+                (let want (load64 (+ fe 88)))
+                (if (!= argc want)
+                    (do
+                        (printf "error: function '%s' takes %ld argument(s), got %ld\n" fe want argc 0 0)
+                        (exit 1)))))
+        (set i (+ i 1)))
+    (return 0))
 
 (fn add_const (c name val)
     (let arr (load64 (+ c C_CONSTS)))
     (let n (load64 (+ c C_CCNT)))
-    (if (>= n 128) (do (printf "error: constant table overflow (max 128)\n" 0 0 0 0 0) (exit 1)))
+    (let i 0)
+    (while (< i n)
+        (if (== (strcmp (+ arr (* i 72)) name) 0)
+            (do (printf "error: duplicate constant '%s'\n" name 0 0 0 0) (exit 1)))
+        (set i (+ i 1)))
+    (if (>= n 256) (do (printf "error: constant table overflow (max 256)\n" 0 0 0 0 0) (exit 1)))
     (let e (+ arr (* n 72)))
     (let l (strlen name))
     (if (> l 63) (set l 63))
@@ -233,18 +285,15 @@
 
 (fn find_loc (c name)
     (let arr (load64 (+ c C_LOCALS)))
-    (let n (load64 (+ c C_LCNT)))
-    (let i 0)
-    (while (< i n)
+    (let i (- (load64 (+ c C_LCNT)) 1))
+    (while (>= i 0)
         (let e (+ arr (* i 72)))
         (if (== (strcmp e name) 0)
             (return (load64 (+ e 64))))
-        (set i (+ i 1)))
+        (set i (- i 1)))
     (return 0))
 
 (fn add_loc (c name)
-    (let existing (find_loc c name))
-    (if (!= existing 0) (return existing))
     (let arr (load64 (+ c C_LOCALS)))
     (let n (load64 (+ c C_LCNT)))
     (if (>= n 128) (do (printf "error: local variable table overflow (max 128)\n" 0 0 0 0 0) (exit 1)))
@@ -364,6 +413,7 @@
             (store8 (+ buf n) 0)
             (store64 (+ c C_POS) pos)
             (store64 (+ c C_TKIND) T_STR)
+            (store64 (+ c C_TOKLEN) n)
             (return n)))
     ; Atom
     (let n 0)
@@ -374,6 +424,7 @@
                 (store8 (+ buf n) 0)
                 (store64 (+ c C_POS) pos)
                 (store64 (+ c C_TKIND) T_ATOM)
+                (store64 (+ c C_TOKLEN) n)
                 (return n)))
         (if (>= n MAX_TOK_LEN) (tok_too_long "atom"))
         (store8 (+ buf n) b)
@@ -445,7 +496,11 @@
             (die_int_overflow s))
         (set v (+ (* v base) dv))
         (set i (+ i 1)))
-    (if neg (return (- 0 v)))
+    (if neg
+        (do
+            ; Reject values below -2^63: magnitude 2^63 has (< v 0) and (- 0 v) == v
+            (if (&& (< v 0) (!= (- 0 v) v)) (die_int_overflow s))
+            (return (- 0 v))))
     (return v))
 
 ; --- x86-64 Codegen Helpers (result always in RAX) ---
@@ -508,7 +563,7 @@
     (let buf (load64 (+ c C_TBUF)))
     (if (== tk T_STR)
         (do
-            (let ro (add_ro c buf (strlen buf)))
+            (let ro (add_ro c buf (load64 (+ c C_TOKLEN))))
             (eb c 72) (eb c 141) (eb c 5) ; lea rax, [rip + disp32]
             (add_rel c (load64 (+ c C_TLEN)) (- 0 1) R_PC32 (- ro 4))
             (e32 c 0)
@@ -521,7 +576,7 @@
             (let loff (find_loc c buf))
             (if (!= loff 0)
                 (do (emit_load_loc c loff) (next_tok c) (return 0)))
-            (let ok_box (malloc 8))
+            (let ok_box (xmalloc 8))
             (let cv (find_const c buf ok_box))
             (let is_c (load64 ok_box))
             (free ok_box)
@@ -534,7 +589,7 @@
     ; Must be '('
     (next_tok c) ; consume '('
     (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected operator or function name after '('"))
-    (let op (malloc 64))
+    (let op (xmalloc 64))
     (copy_tok c op)
     (next_tok c) ; consume head atom
 
@@ -542,15 +597,17 @@
     (if (== (strcmp op "do") 0)
         (do
             (free op)
+            (let saved_lcnt (load64 (+ c C_LCNT)))
             (while (== (at_close c) 0)
                 (compile_expr c))
+            (store64 (+ c C_LCNT) saved_lcnt)
             (next_tok c)
             (return 0)))
     (if (== (strcmp op "let") 0)
         (do
             (free op)
             (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected variable name after 'let'"))
-            (let vn (malloc 64))
+            (let vn (xmalloc 64))
             (copy_tok c vn)
             (next_tok c)
             (compile_expr c)
@@ -563,7 +620,7 @@
         (do
             (free op)
             (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected variable name after 'set'"))
-            (let vn (malloc 64))
+            (let vn (xmalloc 64))
             (copy_tok c vn)
             (next_tok c)
             (compile_expr c)
@@ -593,7 +650,9 @@
             (eb c 15) (eb c 132)            ; je else_lbl
             (let j_else (load64 (+ c C_TLEN)))
             (e32 c 0)
+            (let saved_lcnt (load64 (+ c C_LCNT)))
             (compile_expr c) ; then
+            (store64 (+ c C_LCNT) saved_lcnt)
             (if (== (at_close c) 0)
                 (do
                     (eb c 233) ; jmp end_lbl
@@ -601,6 +660,7 @@
                     (e32 c 0)
                     (p32 c j_else (- (load64 (+ c C_TLEN)) (+ j_else 4)))
                     (compile_expr c) ; else
+                    (store64 (+ c C_LCNT) saved_lcnt)
                     (p32 c j_end (- (load64 (+ c C_TLEN)) (+ j_end 4))))
                 (p32 c j_else (- (load64 (+ c C_TLEN)) (+ j_else 4))))
             (expect_rparen c "if")
@@ -614,8 +674,10 @@
             (eb c 15) (eb c 132)
             (let j_exit (load64 (+ c C_TLEN)))
             (e32 c 0)
+            (let saved_lcnt (load64 (+ c C_LCNT)))
             (while (== (at_close c) 0)
                 (compile_expr c))
+            (store64 (+ c C_LCNT) saved_lcnt)
             (eb c 233)
             (e32 c (- top (+ (load64 (+ c C_TLEN)) 4)))
             (p32 c j_exit (- (load64 (+ c C_TLEN)) (+ j_exit 4)))
@@ -718,6 +780,7 @@
         (eb c 72) (eb c 131) (eb c 196) (eb c 8)     ; add rsp, 8
         (set i (- i 1)))
     (let fi (find_fn c op 1))
+    (add_call c fi argc)
     (free op)
     (eb c 49) (eb c 192) ; xor eax, eax (System V variadic ABI)
     (eb c 232)           ; call rel32
@@ -732,16 +795,21 @@
 ; (extern name (params...)) -- params are only documentation
 (fn parse_extern (c)
     (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected function name after 'extern'"))
-    (let nm (malloc 64))
+    (let nm (xmalloc 64))
     (copy_tok c nm)
     (find_fn c nm 1)
     (free nm)
     (next_tok c)
     (if (== (load64 (+ c C_TKIND)) T_LPAREN)
         (do
+            (let pdepth 1)
             (next_tok c)
-            (while (== (at_close c) 0) (next_tok c))
-            (next_tok c)))
+            (while (> pdepth 0)
+                (let tk (load64 (+ c C_TKIND)))
+                (if (== tk T_EOF) (die "unexpected end of input (missing ')')"))
+                (if (== tk T_LPAREN) (set pdepth (+ pdepth 1)))
+                (if (== tk T_RPAREN) (set pdepth (- pdepth 1)))
+                (next_tok c))))
     ; Bootstrap objects only call libc under its own names
     (if (== (load64 (+ c C_TKIND)) T_LPAREN)
         (die_near c "(link ...) on extern is not supported by the bootstrap compiler"))
@@ -751,7 +819,7 @@
 ; (const name integer)
 (fn parse_const (c)
     (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected constant name after 'const'"))
-    (let nm (malloc 64))
+    (let nm (xmalloc 64))
     (copy_tok c nm)
     (next_tok c)
     (if (|| (!= (load64 (+ c C_TKIND)) T_ATOM) (== (is_int_str (load64 (+ c C_TBUF))) 0))
@@ -782,12 +850,12 @@
 ; (fn name (params...) body...)
 (fn parse_fn (c)
     (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected function name after 'fn'"))
-    (let nm (malloc 64))
+    (let nm (xmalloc 64))
     (copy_tok c nm)
     (next_tok c)
     (while (& (load64 (+ c C_TLEN)) 15) (eb c 144))
     (let fi (find_fn c nm 0))
-    (let fe (+ (load64 (+ c C_FUNCS)) (* fi 88)))
+    (let fe (+ (load64 (+ c C_FUNCS)) (* fi FN_STRIDE)))
     ; A defined function has a nonzero code size; entries made by calls do not
     (if (!= (load64 (+ fe 72)) 0)
         (do (printf "error: duplicate definition of function '%s'\n" nm 0 0 0 0) (exit 1)))
@@ -810,13 +878,16 @@
     (let pi 0)
     (while (== (at_close c) 0)
         (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected parameter name"))
-        (let pn (malloc 64))
+        (let pn (xmalloc 64))
         (copy_tok c pn)
+        (if (!= (find_loc c pn) 0)
+            (do (printf "error: duplicate parameter '%s'\n" pn 0 0 0 0) (exit 1)))
         (let loff (add_loc c pn))
         (free pn)
         (emit_param_spill c pi loff)
         (set pi (+ pi 1))
         (next_tok c))
+    (store64 (+ fe 88) pi)
     (next_tok c) ; ')'
 
     ; Body expressions
@@ -847,7 +918,7 @@
     (while (== (load64 (+ c C_TKIND)) T_LPAREN)
         (next_tok c) ; '('
         (if (!= (load64 (+ c C_TKIND)) T_ATOM) (die_near c "expected 'extern', 'const' or 'fn'"))
-        (let kw (malloc 64))
+        (let kw (xmalloc 64))
         (copy_tok c kw)
         (next_tok c)
         (if (== (strcmp kw "extern") 0)
@@ -964,9 +1035,9 @@
     (let nsyms (+ fcnt 3))
 
     ; Build .strtab
-    (let strtab (calloc 1 32768))
+    (let strtab (xcalloc 1 32768))
     (let slen 1)
-    (let syms (calloc nsyms 24))
+    (let syms (xcalloc nsyms 24))
     ; sym 1 = .rodata section symbol (STT_SECTION=3, shndx=2)
     (store8 (+ syms 28) 3)
     (w16 syms 30 2)
@@ -975,7 +1046,7 @@
     (w16 syms 54 1)
     (let i 0)
     (while (< i fcnt)
-        (let fe (+ (load64 (+ c C_FUNCS)) (* i 88)))
+        (let fe (+ (load64 (+ c C_FUNCS)) (* i FN_STRIDE)))
         (let se (+ syms (* (+ i 3) 24)))
         (let nl (strlen fe))
         (memcpy (+ strtab slen) fe (+ nl 1))
@@ -987,7 +1058,7 @@
         (set i (+ i 1)))
 
     ; Build .rela.text
-    (let relas (calloc (+ rcnt 1) 24))
+    (let relas (xcalloc (+ rcnt 1) 24))
     (set i 0)
     (while (< i rcnt)
         (let re (+ (load64 (+ c C_RELOCS)) (* i 32)))
@@ -1001,7 +1072,7 @@
         (set i (+ i 1)))
 
     ; Build .shstrtab (83 bytes)
-    (let shstr (calloc 1 128))
+    (let shstr (xcalloc 1 128))
     (memcpy (+ shstr 1)  ".text" 6)
     (memcpy (+ shstr 7)  ".rodata" 8)
     (memcpy (+ shstr 15) ".rela.text" 11)
@@ -1015,8 +1086,8 @@
     ; Build .eh_frame and its relocations: CIE 24 bytes, per function at most
     ; 17 header + 9 prologue + 7 padding bytes, per epilogue at most 13 bytes
     (let nranges (load64 (+ c C_NRANGES)))
-    (let eh (calloc 1 (+ (+ 24 (* nranges 33)) (* (load64 (+ c C_ECNT)) 13))))
-    (let rela_eh (calloc (+ nranges 1) 24))
+    (let eh (xcalloc 1 (+ (+ 24 (* nranges 33)) (* (load64 (+ c C_ECNT)) 13))))
+    (let rela_eh (xcalloc (+ nranges 1) 24))
     (let eh_sz (build_eh_frame c eh rela_eh))
     (let rela_eh_sz (* nranges 24))
 
@@ -1034,7 +1105,7 @@
     (let off_shdrs  (align16 (+ off_rela_eh rela_eh_sz)))
     (let total_sz   (+ off_shdrs (* 10 64)))
 
-    (let img (calloc 1 total_sz))
+    (let img (xcalloc 1 total_sz))
     ; ELF64 header
     (store8 (+ img 0) 127) (store8 (+ img 1) 69) (store8 (+ img 2) 76) (store8 (+ img 3) 70)
     (store8 (+ img 4) 2) (store8 (+ img 5) 1) (store8 (+ img 6) 1)
@@ -1084,7 +1155,12 @@
     (if (< argc 4)
         (do (printf "usage: lats-selfhost <in.lats> -o <out.o>\n" 0 0 0 0 0) (return 1)))
     (let in_path (load64 (+ argv 8)))
+    (let opt (load64 (+ argv 16)))
     (let out_path (load64 (+ argv 24)))
+    (if (!= (strcmp opt "-o") 0)
+        (do (printf "usage: lats-selfhost <in.lats> -o <out.o>\n" 0 0 0 0 0) (return 1)))
+    (if (== (strcmp in_path out_path) 0)
+        (die "output path must not overwrite input file"))
     (let f (fopen in_path "rb"))
     (if (== f 0) (do (printf "error: cannot open %s\n" in_path 0 0 0 0) (return 1)))
     ; Pipes cannot seek and directories report a nonsense size: fail rather than
@@ -1099,19 +1175,21 @@
     (if (!= (strlen src) sz) (die "input file contains a NUL byte"))
     (fclose f)
 
-    (let c (calloc 1 256))
+    (let c (xcalloc 1 256))
     (store64 (+ c C_SRC) src)
-    (store64 (+ c C_TBUF) (calloc 1 256))
-    (store64 (+ c C_TEXT) (calloc 1 TEXT_INIT_CAP))
+    (store64 (+ c C_TBUF) (xcalloc 1 256))
+    (store64 (+ c C_TEXT) (xcalloc 1 TEXT_INIT_CAP))
     (store64 (+ c C_TCAP) TEXT_INIT_CAP)
-    (store64 (+ c C_RO) (calloc 1 RO_INIT_CAP))
+    (store64 (+ c C_RO) (xcalloc 1 RO_INIT_CAP))
     (store64 (+ c C_RCAP) RO_INIT_CAP)
-    (store64 (+ c C_FUNCS) (calloc 256 88))
-    (store64 (+ c C_RELOCS) (calloc 4096 32))
-    (store64 (+ c C_CONSTS) (calloc 256 72))
-    (store64 (+ c C_LOCALS) (calloc 128 72))
-    (store64 (+ c C_RANGES) (calloc 256 16))
+    (store64 (+ c C_FUNCS) (xcalloc 256 FN_STRIDE))
+    (store64 (+ c C_RELOCS) (xcalloc 4096 32))
+    (store64 (+ c C_CONSTS) (xcalloc 256 72))
+    (store64 (+ c C_LOCALS) (xcalloc 128 72))
+    (store64 (+ c C_RANGES) (xcalloc 256 16))
+    (store64 (+ c C_CALLS) (xcalloc 4096 16))
 
     (next_tok c)
     (parse_top c)
+    (check_calls c)
     (return (write_elf64 c out_path)))

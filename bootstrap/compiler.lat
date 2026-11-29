@@ -76,13 +76,14 @@ const ST_RODATA      = 80    # pointer to .rodata buffer
 const ST_RODATA_LEN  = 88
 const ST_RODATA_CAP  = 96
 
-# Functions table: each entry = 88 bytes (name[64], offset(8), size(8), is_extern(8))
+# Functions table: each entry = 96 bytes (name[64], offset(8), size(8), is_extern(8), param_count(8))
 const ST_FUNCS       = 104
 const ST_FUNC_COUNT  = 112
-const FUNC_STRIDE    = 88
+const FUNC_STRIDE    = 96
 const FUNC_OFF_OFFSET = 64
 const FUNC_OFF_SIZE   = 72
 const FUNC_OFF_EXTERN = 80
+const FUNC_OFF_PARAMS = 88
 
 # Relocations table: each entry = 32 bytes (text_off(8), sym_idx(8), r_type(8), addend(8))
 const ST_RELOCS      = 120
@@ -115,6 +116,8 @@ const ST_EPILOGUE_COUNT = 208
 const ST_EPILOGUE_CAP   = 216
 const ST_FN_RANGES      = 224   # MAX_FUNCS entries of 16 bytes: start(8), size(8)
 const ST_FN_RANGE_COUNT = 232
+const ST_CALLS          = 240   # MAX_RELOCS entries of 24 bytes: fidx(8), nargs(8), line(8)
+const ST_CALL_COUNT     = 248
 
 # Fixed table capacities (must match SYS_MAX_* in src/sys_compiler.c so that
 # both stage0 and the self-hosted stages reject the same oversized inputs)
@@ -144,6 +147,33 @@ fn fail(st, msg) {
     return 0
 }
 
+fn xmalloc(n) {
+    let p = malloc(n)
+    if p == 0 {
+        printf("self-compile: error: out of memory\n", 0, 0, 0, 0, 0)
+        exit(1)
+    }
+    return p
+}
+
+fn xcalloc(n, sz) {
+    let p = calloc(n, sz)
+    if p == 0 {
+        printf("self-compile: error: out of memory\n", 0, 0, 0, 0, 0)
+        exit(1)
+    }
+    return p
+}
+
+fn xrealloc(p, n) {
+    let np = realloc(p, n)
+    if np == 0 {
+        printf("self-compile: error: out of memory\n", 0, 0, 0, 0, 0)
+        exit(1)
+    }
+    return np
+}
+
 fn emit_b(st, b) {
     let len = load64(st + ST_TEXT_LEN)
     let cap = load64(st + ST_TEXT_CAP)
@@ -151,7 +181,7 @@ fn emit_b(st, b) {
     if len + 1 > cap {
         let ncap = cap * 2
         if ncap == 0 { ncap = 32768 }
-        buf = realloc(buf, ncap)
+        buf = xrealloc(buf, ncap)
         store64(st + ST_TEXT, buf)
         store64(st + ST_TEXT_CAP, ncap)
     }
@@ -192,7 +222,7 @@ fn add_rodata(st, s, slen) {
         let ncap = cap * 2
         if ncap == 0 { ncap = 8192 }
         while ncap < off + need { ncap = ncap * 2 }
-        buf = realloc(buf, ncap)
+        buf = xrealloc(buf, ncap)
         store64(st + ST_RODATA, buf)
         store64(st + ST_RODATA_CAP, ncap)
     }
@@ -240,6 +270,7 @@ fn find_or_add_func(st, name, is_extern) {
     store64(entry + FUNC_OFF_OFFSET, 0)
     store64(entry + FUNC_OFF_SIZE, 0)
     store64(entry + FUNC_OFF_EXTERN, is_extern)
+    store64(entry + FUNC_OFF_PARAMS, 0)
     store64(st + ST_FUNC_COUNT, cnt + 1)
     return cnt
 }
@@ -435,6 +466,7 @@ fn next_tok(st) {
             }
             if overflow { fail(st, "integer literal does not fit in 64 bits") }
         }
+        if is_alnum(load8(src + pos)) { fail(st, "malformed number") }
         store64(st + ST_POS, pos)
         store64(st + ST_TOK_IVAL, val)
         store64(st + ST_TOK_KIND, TOK_INT)
@@ -660,6 +692,14 @@ fn emit_call(st, name, nargs) {
     emit_b(st, 0x31) emit_b(st, 0xC0)
 
     let fidx = find_or_add_func(st, name, 1)
+    let call_cnt = load64(st + ST_CALL_COUNT)
+    if call_cnt < MAX_RELOCS {
+        let cp = load64(st + ST_CALLS) + call_cnt * 24
+        store64(cp + 0, fidx)
+        store64(cp + 8, nargs)
+        store64(cp + 16, load64(st + ST_LINE))
+        store64(st + ST_CALL_COUNT, call_cnt + 1)
+    }
     emit_b(st, 0xE8)
     add_reloc(st, load64(st + ST_TEXT_LEN), fidx, R_X86_64_PLT32, -4)
     emit_u32(st, 0)
@@ -696,7 +736,7 @@ fn parse_primary(st) {
         return 0
     }
     if kind == TOK_IDENT {
-        let name = malloc(64)
+        let name = xmalloc(64)
         copy_name64(name, load64(st + ST_TOK_TEXT))
         next_tok(st)
 
@@ -987,7 +1027,7 @@ fn parse_stmt(st) {
 
 fn parse_stmt_kinds(st) {
     if accept_kw(st, "let") {
-        let name = malloc(64)
+        let name = xmalloc(64)
         copy_name64(name, load64(st + ST_TOK_TEXT))
         expect_tok(st, TOK_IDENT, "expected variable name")
         expect_tok(st, TOK_EQ, "expected '='")
@@ -1087,7 +1127,7 @@ fn parse_stmt_kinds(st) {
         let saved_pos = load64(st + ST_POS)
         let saved_line = load64(st + ST_LINE)
         let saved_ival = load64(st + ST_TOK_IVAL)
-        let name = malloc(64)
+        let name = xmalloc(64)
         copy_name64(name, load64(st + ST_TOK_TEXT))
         next_tok(st)
         if load64(st + ST_TOK_KIND) == TOK_EQ {
@@ -1112,16 +1152,35 @@ fn parse_stmt_kinds(st) {
 
 fn parse_block(st) {
     expect_tok(st, TOK_LBRACE, "expected '{'")
+    let outer_lcnt = load64(st + ST_LOCAL_COUNT)
     while load64(st + ST_TOK_KIND) != TOK_RBRACE && load64(st + ST_TOK_KIND) != TOK_EOF && load64(st + ST_ERR) == 0 {
         parse_stmt(st)
     }
     expect_tok(st, TOK_RBRACE, "expected '}'")
+    # Names end with their block; slots are not reused so frame sizes match stage0
+    let lcnt = load64(st + ST_LOCAL_COUNT)
+    let tab = load64(st + ST_LOCALS)
+    let i = outer_lcnt
+    while i < lcnt {
+        store8(tab + i * LOCAL_STRIDE, 0)
+        i = i + 1
+    }
+    return 0
+}
+
+fn is_sys_intrinsic(name) {
+    if strcmp(name, "load8") == 0 || strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 { return 1 }
+    if strcmp(name, "store8") == 0 || strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0 { return 1 }
     return 0
 }
 
 fn parse_fn(st) {
-    let name = malloc(64)
+    let name = xmalloc(64)
     copy_name64(name, load64(st + ST_TOK_TEXT))
+    if is_sys_intrinsic(name) {
+        free(name)
+        return fail(st, "cannot redefine a memory intrinsic")
+    }
     let fidx = find_or_add_func(st, name, 0)
     free(name)
     let fentry = load64(st + ST_FUNCS) + fidx * FUNC_STRIDE
@@ -1140,12 +1199,16 @@ fn parse_fn(st) {
     let pcnt = 0
     # Stop on error: a rejected param token is never consumed
     while load64(st + ST_TOK_KIND) != TOK_RPAREN && load64(st + ST_TOK_KIND) != TOK_EOF && load64(st + ST_ERR) == 0 {
+        if find_local(st, load64(st + ST_TOK_TEXT)) >= 0 {
+            return fail(st, "duplicate parameter name")
+        }
         add_local(st, load64(st + ST_TOK_TEXT))
         pcnt = pcnt + 1
         expect_tok(st, TOK_IDENT, "expected param name")
         if load64(st + ST_TOK_KIND) == TOK_COMMA { next_tok(st) }
     }
     expect_tok(st, TOK_RPAREN, "expected ')'")
+    store64(fentry + FUNC_OFF_PARAMS, pcnt)
 
     # Prologue
     emit_b(st, 0x55)
@@ -1313,7 +1376,7 @@ fn write_elf64(st, out_path) {
 
     # Build .shstrtab (161 bytes matching stage0's unwind layout byte-for-byte, including
     # the names of sections only other objects have)
-    let shstr = calloc(1, 161)
+    let shstr = xcalloc(1, 161)
     memcpy(shstr + 1,  ".text", 6)
     memcpy(shstr + 7,  ".rodata", 8)
     memcpy(shstr + 15, ".rela.text", 11)
@@ -1333,17 +1396,17 @@ fn write_elf64(st, out_path) {
     # Build .eh_frame and its relocations: CIE 24 bytes, per function at most
     # 17 header + 9 prologue + 7 padding bytes, per epilogue at most 13 bytes
     let fn_ranges = load64(st + ST_FN_RANGE_COUNT)
-    let ehframe = calloc(1, 24 + fn_ranges * 33 + load64(st + ST_EPILOGUE_COUNT) * 13)
-    let rela_eh = calloc(fn_ranges + 1, 24)
+    let ehframe = xcalloc(1, 24 + fn_ranges * 33 + load64(st + ST_EPILOGUE_COUNT) * 13)
+    let rela_eh = xcalloc(fn_ranges + 1, 24)
     let ehframe_sz = build_eh_frame(st, ehframe, rela_eh)
     let rela_eh_sz = fn_ranges * 24
 
     # Build .strtab & .symtab
-    let strtab = calloc(1, 65536)
+    let strtab = xcalloc(1, 65536)
     let str_len = 1
     let num_syms = 3 + fcnt
     let symtab_sz = num_syms * 24
-    let syms = calloc(num_syms, 24)
+    let syms = xcalloc(num_syms, 24)
 
     # sym[1] = .rodata section symbol (STB_LOCAL=0, STT_SECTION=3, shndx=2)
     store8(syms + 24 + 4, 3)
@@ -1376,7 +1439,7 @@ fn write_elf64(st, out_path) {
 
     # Build .rela.text
     let rela_sz = rcnt * 24
-    let relas = calloc(rcnt + 1, 24)
+    let relas = xcalloc(rcnt + 1, 24)
     i = 0
     while i < rcnt {
         let rp = relocs + i * RELOC_STRIDE
@@ -1403,7 +1466,7 @@ fn write_elf64(st, out_path) {
     let shdr_off     = align_up(rela_eh_off + rela_eh_sz, 8)
     let total_sz     = shdr_off + 10 * 64
 
-    let out = calloc(1, total_sz)
+    let out = xcalloc(1, total_sz)
 
     # ELF64 Header (64 bytes)
     store8(out + 0, 0x7F) store8(out + 1, 'E') store8(out + 2, 'L') store8(out + 3, 'F')
@@ -1482,13 +1545,43 @@ fn write_elf64(st, out_path) {
 # Main Entrypoint
 # =============================================================================
 
+fn check_call_arity(st) {
+    let calls = load64(st + ST_CALLS)
+    let cnt = load64(st + ST_CALL_COUNT)
+    let funcs = load64(st + ST_FUNCS)
+    let i = 0
+    while i < cnt && load64(st + ST_ERR) == 0 {
+        let cp = calls + i * 24
+        let fidx = load64(cp + 0)
+        let nargs = load64(cp + 8)
+        let line = load64(cp + 16)
+        let fe = funcs + fidx * FUNC_STRIDE
+        if load64(fe + FUNC_OFF_EXTERN) == 0 && nargs != load64(fe + FUNC_OFF_PARAMS) {
+            printf("self-compile:%lld: error: function '%s' takes %lld argument(s), got %lld\n",
+                   line, fe, load64(fe + FUNC_OFF_PARAMS), nargs, 0)
+            store64(st + ST_ERR, 1)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
 fn main(argc, argv) {
     if argc < 4 {
         printf("Usage: lattice-self <in.lat> -o <out.o>\n", 0, 0, 0, 0, 0)
         return 1
     }
     let in_path = load64(argv + 8)
+    let opt = load64(argv + 16)
     let out_path = load64(argv + 24)
+    if strcmp(opt, "-o") != 0 {
+        printf("Usage: lattice-self <in.lat> -o <out.o>\n", 0, 0, 0, 0, 0)
+        return 1
+    }
+    if strcmp(in_path, out_path) == 0 {
+        printf("error: output path must not overwrite input '%s'\n", in_path, 0, 0, 0, 0)
+        return 1
+    }
 
     let f = fopen(in_path, "rb")
     if f == 0 {
@@ -1523,22 +1616,23 @@ fn main(argc, argv) {
     }
     fclose(f)
 
-    let st = calloc(1, 256)
+    let st = xcalloc(1, 320)
     store64(st + ST_SRC, src)
     store64(st + ST_LINE, 1)
-    store64(st + ST_TOK_TEXT, calloc(1, 256))
-    store64(st + ST_FUNCS, calloc(MAX_FUNCS, FUNC_STRIDE))
-    store64(st + ST_RELOCS, calloc(MAX_RELOCS, RELOC_STRIDE))
-    store64(st + ST_CONSTS, calloc(MAX_CONSTS, CONST_STRIDE))
-    store64(st + ST_LOCALS, calloc(MAX_LOCALS, LOCAL_STRIDE))
-    store64(st + ST_LOOPS, calloc(MAX_LOOPS, LOOP_STRIDE))
-    store64(st + ST_FN_RANGES, calloc(MAX_FUNCS + 1, 16))   # + a duplicate that failed
+    store64(st + ST_TOK_TEXT, xcalloc(1, 256))
+    store64(st + ST_FUNCS, xcalloc(MAX_FUNCS, FUNC_STRIDE))
+    store64(st + ST_RELOCS, xcalloc(MAX_RELOCS, RELOC_STRIDE))
+    store64(st + ST_CONSTS, xcalloc(MAX_CONSTS, CONST_STRIDE))
+    store64(st + ST_LOCALS, xcalloc(MAX_LOCALS, LOCAL_STRIDE))
+    store64(st + ST_LOOPS, xcalloc(MAX_LOOPS, LOOP_STRIDE))
+    store64(st + ST_FN_RANGES, xcalloc(MAX_FUNCS + 1, 16))   # + a duplicate that failed
+    store64(st + ST_CALLS, xcalloc(MAX_RELOCS, 24))
 
     next_tok(st)
 
     while load64(st + ST_TOK_KIND) != TOK_EOF && load64(st + ST_ERR) == 0 {
         if accept_kw(st, "const") {
-            let cname = malloc(64)
+            let cname = xmalloc(64)
             copy_name64(cname, load64(st + ST_TOK_TEXT))
             expect_tok(st, TOK_IDENT, "expected const name")
             expect_tok(st, TOK_EQ, "expected '='")
@@ -1548,10 +1642,21 @@ fn main(argc, argv) {
                 next_tok(st)
             }
             let val = load64(st + ST_TOK_IVAL)
-            if neg { val = 0 - val }
+            if neg {
+                if val < 0 && (0 - val) != val {
+                    fail(st, "negative integer constant does not fit in 64 bits")
+                }
+                val = 0 - val
+            }
             expect_tok(st, TOK_INT, "expected int constant")
+            if find_const(st, cname) >= 0 {
+                free(cname)
+                fail(st, "duplicate constant definition")
+                break
+            }
             let ccnt = load64(st + ST_CONST_COUNT)
             if ccnt >= MAX_CONSTS {
+                free(cname)
                 fail(st, "too many constants")
                 break
             }
@@ -1583,6 +1688,10 @@ fn main(argc, argv) {
             fail(st, "expected 'const', 'extern fn', or 'fn'")
             break
         }
+    }
+
+    if load64(st + ST_ERR) == 0 {
+        check_call_arity(st)
     }
 
     if load64(st + ST_ERR) != 0 {

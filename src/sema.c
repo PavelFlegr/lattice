@@ -1,6 +1,7 @@
 #include "lattice.h"
 
 #include <float.h>
+#include <math.h>
 #include <string.h>
 
 /* 64-bit FNV-1a content hash for semantic graph nodes */
@@ -193,6 +194,16 @@ static void verify_target_support(LatModule *mod, const LatPlan *pl, const LatKe
         }
     }
     if (target_is_cpu(pl->target)) return;
+    if (pl->block_size > 0) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': block = %dx%d is only supported on CPU targets",
+                     pl->name, pl->block_size, pl->block_size);
+    }
+    if (pl->transpose) {
+        lat_add_diag(mod, pl->line, 1,
+                     "plan '%s': transpose is only supported on CPU targets",
+                     pl->name);
+    }
     for (int p = 0; p < k->param_count; p++) {
         if (k->params[p].kind == LAT_PARAM_TABLE && pl->layouts[p] == LAT_LAYOUT_AOS) {
             lat_add_diag(mod, pl->line, 1,
@@ -593,20 +604,26 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
             bool lhs_must_be_greater = in.arg2 == LAT_CMP_GT || in.arg2 == LAT_CMP_GE;
             if (lhs->op == LAT_OP_SQRT && rhs->op == LAT_OP_CONST_F32 && lhs_must_be_greater &&
                 rhs->imm_f32 >= 0.0f && rw_cnt + 2 <= LAT_MAX_INSTS) {
-                int32_t c2 = rw_cnt++;
-                memset(&rw[c2], 0, sizeof(LatInst));
-                rw[c2].op = LAT_OP_CONST_F32;
-                rw[c2].imm_f32 = rhs->imm_f32 * rhs->imm_f32;
-                in.arg0 = lhs->arg0;
-                in.arg1 = c2;
+                float sq = rhs->imm_f32 * rhs->imm_f32;
+                if (isfinite(sq)) {
+                    int32_t c2 = rw_cnt++;
+                    memset(&rw[c2], 0, sizeof(LatInst));
+                    rw[c2].op = LAT_OP_CONST_F32;
+                    rw[c2].imm_f32 = sq;
+                    in.arg0 = lhs->arg0;
+                    in.arg1 = c2;
+                }
             } else if (rhs->op == LAT_OP_SQRT && lhs->op == LAT_OP_CONST_F32 && !lhs_must_be_greater &&
                        lhs->imm_f32 >= 0.0f && rw_cnt + 2 <= LAT_MAX_INSTS) {
-                int32_t c2 = rw_cnt++;
-                memset(&rw[c2], 0, sizeof(LatInst));
-                rw[c2].op = LAT_OP_CONST_F32;
-                rw[c2].imm_f32 = lhs->imm_f32 * lhs->imm_f32;
-                in.arg0 = c2;
-                in.arg1 = rhs->arg0;
+                float sq = lhs->imm_f32 * lhs->imm_f32;
+                if (isfinite(sq)) {
+                    int32_t c2 = rw_cnt++;
+                    memset(&rw[c2], 0, sizeof(LatInst));
+                    rw[c2].op = LAT_OP_CONST_F32;
+                    rw[c2].imm_f32 = sq;
+                    in.arg0 = c2;
+                    in.arg1 = rhs->arg0;
+                }
             }
         } else if (in.op == LAT_OP_ADD) {
             LatInst *l = &rw[in.arg0], *r = &rw[in.arg1];
@@ -644,12 +661,16 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                 rw_map[i] = in.arg0; continue;
             } else if (pl->fast_math && r->op == LAT_OP_CONST_F32 && r->imm_f32 != 0.0f &&
                        rw_cnt + 2 <= LAT_MAX_INSTS) {
-                int32_t rc = rw_cnt++;
-                memset(&rw[rc], 0, sizeof(LatInst));
-                rw[rc].op = LAT_OP_CONST_F32;
-                rw[rc].imm_f32 = 1.0f / r->imm_f32;
-                in.op = LAT_OP_MUL;
-                in.arg1 = rc;
+                /* Skip reciprocal when 1/c overflows or underflows to a subnormal/zero */
+                float inv = 1.0f / r->imm_f32;
+                if (isfinite(inv) && fabsf(inv) >= FLT_MIN) {
+                    int32_t rc = rw_cnt++;
+                    memset(&rw[rc], 0, sizeof(LatInst));
+                    rw[rc].op = LAT_OP_CONST_F32;
+                    rw[rc].imm_f32 = inv;
+                    in.op = LAT_OP_MUL;
+                    in.arg1 = rc;
+                }
             }
         }
         if (rw_cnt >= LAT_MAX_INSTS) return false;

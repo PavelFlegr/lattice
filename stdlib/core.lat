@@ -1,7 +1,8 @@
 # =============================================================================
 # Lattice Freestanding Core Standard Library (zero libc dependencies!)
 # Works on Linux, Windows Win64, --direct-elf, and Ring-0 KVM unikernels.
-# Functions that dereference raw pointers are @trusted, so --safe-default accepts them.
+# Functions that dereference raw pointers are @system (callable from @trusted/@system,
+# not directly from @safe).
 # =============================================================================
 
 struct Arena {
@@ -31,7 +32,7 @@ fn arena_reset(a: Arena) {
     return 0
 }
 
-@trusted fn mem_zero(dst, n) {
+@system fn mem_zero(dst, n) {
     let i = 0
     while i < n {
         store8(dst + i, 0)
@@ -40,7 +41,7 @@ fn arena_reset(a: Arena) {
     return 0
 }
 
-@trusted fn mem_copy(dst, src, n) {
+@system fn mem_copy(dst, src, n) {
     let i = 0
     while i < n {
         store8(dst + i, load8(src + i))
@@ -49,7 +50,7 @@ fn arena_reset(a: Arena) {
     return 0
 }
 
-@trusted fn str_len(s) {
+@system fn str_len(s) {
     let n = 0
     while load8(s + n) != 0 {
         n = n + 1
@@ -57,7 +58,7 @@ fn arena_reset(a: Arena) {
     return n
 }
 
-@trusted fn str_eq(a, b) {
+@system fn str_eq(a, b) {
     let i = 0
     while 1 {
         let ca = load8(a + i)
@@ -69,7 +70,7 @@ fn arena_reset(a: Arena) {
     return 0
 }
 
-@trusted fn hash_fnv64(data, len) {
+@system fn hash_fnv64(data, len) {
     let h = 0xCBF29CE484222325
     let i = 0
     while i < len {

@@ -197,8 +197,8 @@ def run_workload(w: dict, runs: int, tmp_dir: Path, verbose_profile: bool) -> di
         "clang_s": round(c_times["clang"]["min"], 4),
         "clang_median_s": round(c_times["clang"]["median"], 4),
         "gcc_s": round(c_times["gcc"]["min"], 4),
-        "ratio_clang": round(lat_t["min"] / c_times["clang"]["min"], 3),
-        "ratio_gcc": round(lat_t["min"] / c_times["gcc"]["min"], 3),
+        "ratio_clang": round(safe_ratio(lat_t["min"], c_times["clang"]["min"]), 3),
+        "ratio_gcc": round(safe_ratio(lat_t["min"], c_times["gcc"]["min"]), 3),
         "lat_text": lat_text,
         "clang_text": c_text["clang"],
         "hot_insts": prof["insts"],
@@ -224,8 +224,17 @@ def run_suite(runs: int, only: str | None) -> tuple[dict, list[str]]:
     return results, failures
 
 
+def safe_ratio(num: float, den: float) -> float:
+    if den <= 0.0:
+        return 1.0 if num <= 0.0 else num / 1e-6
+    return num / den
+
+
 def geomean(values: list[float]) -> float:
-    return math.exp(sum(math.log(v) for v in values) / len(values))
+    positive = [v for v in values if v > 0.0]
+    if not positive:
+        return 0.0
+    return math.exp(sum(math.log(v) for v in positive) / len(positive))
 
 
 def print_table(results: dict, baseline: dict | None) -> None:
@@ -236,7 +245,8 @@ def print_table(results: dict, baseline: dict | None) -> None:
     for name, r in results.items():
         vb = "-"
         if baseline and name in baseline.get("workloads", {}):
-            vb = f"{r['lat_s'] / baseline['workloads'][name]['lat_s']:.2f}x"
+            base_s = baseline["workloads"][name]["lat_s"]
+            vb = f"{r['lat_s'] / base_s:.2f}x" if base_s > 0.0 else "-"
         print(f"{r['desc']:<25} {r['lat_s']:>7.3f} {r['lat_median_s']:>7.3f} {r['clang_s']:>7.3f} "
               f"{r['gcc_s']:>7.3f} {r['ratio_clang']:>7.2f}x {vb:>8} {r['hot_spills']:>5} "
               f"{r['hot_ud2s']:>4} {r['hot_avxs']:>4} {r['lat_text']:>6}B")
@@ -279,6 +289,9 @@ def main() -> int:
     ap.add_argument("--profile", type=str, default=None, help="Disassemble & profile a single workload")
     args = ap.parse_args()
 
+    if args.runs < 1:
+        print("error: --runs must be >= 1", file=sys.stderr)
+        return 1
     if not LATTICE_BIN.exists():
         print(f"error: {LATTICE_BIN} not found; run make first", file=sys.stderr)
         return 1
@@ -323,7 +336,15 @@ def main() -> int:
             "geomean_vs_clang": round(geomean([r["ratio_clang"] for r in results.values()]), 4),
             "workloads": results,
         }
-        BASELINE_PATH.write_text(json.dumps(snap, indent=2) + "\n")
+        fd, tmp_path = tempfile.mkstemp(prefix=".baseline_", suffix=".tmp", dir=BASELINE_PATH.parent)
+        try:
+            with os.fdopen(fd, "w") as bf:
+                bf.write(json.dumps(snap, indent=2) + "\n")
+            os.replace(tmp_path, BASELINE_PATH)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
         with HISTORY_PATH.open("a") as hf:
             hf.write(json.dumps(snap) + "\n")
         print(f"\nLocked baseline -> {BASELINE_PATH} (head={snap['git_head'][:12]}"

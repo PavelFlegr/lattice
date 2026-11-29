@@ -100,8 +100,14 @@ static bool build_unwind_info(uint8_t *xdata, size_t *xdata_len, const char *fn_
     for (int i = 0; i < prologue_len; i++) {
         const LatUnwindOp *op = &ops[i];
         if (op->kind == LAT_UNWIND_PUSH) depth += 8;
-        else if (op->kind == LAT_UNWIND_ALLOC) depth += op->value;
-        else if (op->kind == LAT_UNWIND_SET_FRAME && base_depth < 0) base_depth = depth;
+        else if (op->kind == LAT_UNWIND_ALLOC) {
+            if (op->value < 0) {
+                fprintf(stderr, "coff error: function '%s' has negative stack allocation %d in prologue\n",
+                        fn_name, op->value);
+                return false;
+            }
+            depth += op->value;
+        } else if (op->kind == LAT_UNWIND_SET_FRAME && base_depth < 0) base_depth = depth;
     }
     const bool has_frame_reg = base_depth >= 0;
     if (!has_frame_reg) base_depth = depth;
@@ -116,9 +122,15 @@ static bool build_unwind_info(uint8_t *xdata, size_t *xdata_len, const char *fn_
     UnwindCodeGroup groups[WIN64_MAX_CODES];
     int ngroups = 0;
     uint8_t frame_offset = 0, prologue_size = 0;
+    size_t prev_offset = fn_start;
     depth = 8;
     for (int i = 0; i < prologue_len; i++) {
         const LatUnwindOp *op = &ops[i];
+        if (op->text_offset < prev_offset) {
+            fprintf(stderr, "coff error: function '%s' has non-monotonic prologue unwind offsets\n", fn_name);
+            return false;
+        }
+        prev_offset = op->text_offset;
         size_t code_offset = op->text_offset - fn_start;
         if (code_offset > 255) {
             fprintf(stderr, "coff error: function '%s' has a prologue too long for Win64 unwind data\n", fn_name);
