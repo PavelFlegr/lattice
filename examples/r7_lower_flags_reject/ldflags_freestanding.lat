@@ -1,0 +1,3 @@
+# expect-error: -l, -L, -Wl, and --ldflags only apply to hosted Linux executables
+# flags: --freestanding -lm
+fn main() { return 0 }

@@ -1,10 +1,11 @@
-# Regression tests for the r7-lower-flags fixes (B5 @safe, C5 rodata, C6 f32 builtins, ...).
+# Regression tests for the r7-lower-flags fixes: B5 (@safe) and C5 (rodata) run here; the reject/
+# programs cover B5, C4, C5, C6 (--no-sse) and D6 (linker options, --target output names).
 # Run: ./lattice compile examples/r7_lower_flags_test.lat -o /tmp/r7_lower_flags && /tmp/r7_lower_flags
 # Programs the compiler must reject, each naming the expected error (and any extra
 # compile flags) in its first lines:
 #   for f in examples/r7_lower_flags_reject/*.lat; do
 #     exp=$(sed -n 's/^# expect-error: //p' "$f"); flags=$(sed -n 's/^# flags: //p' "$f")
-#     ./lattice compile "$f" -o /tmp/r7_reject.o $flags 2>&1 | grep -qF "$exp" || { echo "FAIL $f"; exit 1; }
+#     ./lattice compile "$f" -o /tmp/r7_reject $flags 2>&1 | grep -qF -e "$exp" || { echo "FAIL $f"; exit 1; }
 #   done
 # Other files: r7_lower_flags_{nosse,thunk,sanitize,f32}_test.lat (commands in their headers).
 
