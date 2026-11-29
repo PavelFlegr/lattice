@@ -34,7 +34,7 @@
 (const T_STR    3)
 (const T_ATOM   4)
 
-; Compiler state offsets (152 bytes)
+; Compiler state offsets (160 bytes)
 (const C_SRC       0)
 (const C_POS       8)
 (const C_TKIND    16)
@@ -54,6 +54,11 @@
 (const C_FRAME   128)
 (const C_TCAP    136)
 (const C_RCAP    144)
+(const C_DEPTH   152)
+
+; Expression nesting limit (as in stage0): deeper input fails with a diagnostic
+; instead of overflowing the stack in the recursive compile_expr
+(const MAX_NEST 256)
 
 ; Initial .text/.rodata capacities; both buffers grow on demand
 (const TEXT_INIT_CAP 262144)
@@ -415,6 +420,14 @@
     (return 0))
 
 (fn compile_expr (c)
+    (let depth (load64 (+ c C_DEPTH)))
+    (if (>= depth MAX_NEST) (die_near c "nesting depth limit exceeded (256)"))
+    (store64 (+ c C_DEPTH) (+ depth 1))
+    (compile_expr_inner c)
+    (store64 (+ c C_DEPTH) depth)
+    (return 0))
+
+(fn compile_expr_inner (c)
     (let tk (load64 (+ c C_TKIND)))
     (let buf (load64 (+ c C_TBUF)))
     (if (== tk T_STR)
@@ -694,9 +707,12 @@
     (next_tok c)
     (while (& (load64 (+ c C_TLEN)) 15) (eb c 144))
     (let fi (find_fn c nm 0))
+    (let fe (+ (load64 (+ c C_FUNCS)) (* fi 88)))
+    ; A defined function has a nonzero code size; entries made by calls do not
+    (if (!= (load64 (+ fe 72)) 0)
+        (do (printf "error: duplicate definition of function '%s'\n" nm 0 0 0 0) (exit 1)))
     (free nm)
     (let foff (load64 (+ c C_TLEN)))
-    (let fe (+ (load64 (+ c C_FUNCS)) (* fi 88)))
     (store64 (+ fe 64) foff)
     (store64 (+ fe 80) 0)
     (store64 (+ c C_LCNT) 0)
