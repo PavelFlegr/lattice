@@ -81,6 +81,18 @@ typedef enum {
     P0_VF32_SUB,       /* dst(ymm) = vsubps(src0, src1) */
     P0_VF32_MUL,       /* dst(ymm) = vmulps(src0, src1) */
     P0_VF32_DIV,       /* dst(ymm) = vdivps(src0, src1) */
+    P0_VI64_LOAD_IDX,  /* dst(ymm) = vmovdqu [src0 + src1*8 + disp] */
+    P0_VI64_STORE_IDX, /* vmovdqu [src0 + src1*8 + disp] = src2(ymm) */
+    P0_VI64_SPLAT,     /* dst(ymm) = vpbroadcastq(src0) */
+    P0_VI64_ADD,       /* dst(ymm) = vpaddq(src0, src1) */
+    P0_VI64_SUB,       /* dst(ymm) = vpsubq(src0, src1) */
+    P0_VI64_MUL,       /* dst(ymm) = i64x4 mul(src0, src1) via vpmuludq */
+    P0_VI64_AND,       /* dst(ymm) = vpand(src0, src1) */
+    P0_VI64_OR,        /* dst(ymm) = vpor(src0, src1) */
+    P0_VI64_XOR,       /* dst(ymm) = vpxor(src0, src1) */
+    P0_VI64_ASHR_IMM,  /* dst(ymm) = i64x4 ashr(src0, imm) */
+    P0_VI64_CMPGT,     /* dst(ymm) = vpcmpgtq(src0, src1) */
+    P0_VI64_BLENDV,    /* dst(ymm) = vpblendvb(src2, src1, mask=src0) */
     P0_LOAD8,       /* dst = *(uint8_t*)(src0 + imm) */
     P0_LOAD16,      /* dst = *(uint16_t*)(src0 + imm) */
     P0_LOAD32,      /* dst = *(uint32_t*)(src0 + imm) */

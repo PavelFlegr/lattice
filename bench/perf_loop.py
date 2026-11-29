@@ -48,22 +48,20 @@ def git_sha() -> str:
 
 
 def time_exec(exe: Path, runs: int) -> tuple[float, int]:
-    """Return (median_user_seconds, exit_code)."""
+    """Return (median_user_seconds, exit_code) with microsecond precision via os.wait4."""
     times = []
     rc = 0
     for _ in range(runs):
-        # Measure child user CPU time via /usr/bin/time -f "%U" (immune to host load)
-        proc = subprocess.run(
-            ["/usr/bin/time", "-f", "%U", str(exe)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        rc = proc.returncode
-        # /usr/bin/time prints non-zero exit notice before %U line; last non-empty line is %U
-        lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
-        t_val = float(lines[-1])
-        times.append(t_val)
+        pid = os.fork()
+        if pid == 0:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.close(devnull)
+            os.execv(str(exe), [str(exe)])
+        _, status, rusage = os.wait4(pid, 0)
+        rc = os.waitstatus_to_exitcode(status)
+        times.append(rusage.ru_utime)
     return statistics.median(times), rc
 
 
@@ -115,7 +113,7 @@ def profile_function(exe: Path, fn_name: str) -> dict:
     spills = sum(1 for ln in fn_lines if "(%rbp)" in ln)
     ud2s = sum(1 for ln in fn_lines if "\tud2" in ln or " ud2" in ln)
     movds = sum(1 for ln in fn_lines if "\tmovd" in ln or " movd " in ln)
-    avxs = sum(1 for ln in fn_lines if re.search(r"\tv(movups|addps|subps|mulps|divps|broadcastss)", ln))
+    avxs = sum(1 for ln in fn_lines if re.search(r"\tv(movups|movdqu|addps|subps|mulps|divps|broadcastss|pbroadcastq|paddq|psubq|pmuludq|pxor|pand|por|pblend|pcmpgtq|psrlq|psllq|psrad)", ln))
     return {"insts": insts, "spills": spills, "ud2s": ud2s, "movds": movds, "avxs": avxs, "lines": fn_lines}
 
 

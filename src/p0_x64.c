@@ -283,6 +283,36 @@ void p0_regalloc(P0Func *fn) {
                 if (in->src0 >= 0) has_f32[in->src0] = true;
                 if (in->src1 >= 0) has_f32[in->src1] = true;
                 break;
+            case P0_VI64_LOAD_IDX:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->src1 >= 0) non_f32[in->src1] = true;
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                break;
+            case P0_VI64_STORE_IDX:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->src1 >= 0) non_f32[in->src1] = true;
+                if (in->src2 >= 0) has_f32[in->src2] = true;
+                break;
+            case P0_VI64_SPLAT:
+                if (in->src0 >= 0) non_f32[in->src0] = true;
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                break;
+            case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
+            case P0_VI64_AND: case P0_VI64_OR: case P0_VI64_XOR: case P0_VI64_CMPGT:
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                if (in->src0 >= 0) has_f32[in->src0] = true;
+                if (in->src1 >= 0) has_f32[in->src1] = true;
+                break;
+            case P0_VI64_ASHR_IMM:
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                if (in->src0 >= 0) has_f32[in->src0] = true;
+                break;
+            case P0_VI64_BLENDV:
+                if (in->dst >= 0) has_f32[in->dst] = true;
+                if (in->src0 >= 0) has_f32[in->src0] = true;
+                if (in->src1 >= 0) has_f32[in->src1] = true;
+                if (in->src2 >= 0) has_f32[in->src2] = true;
+                break;
             case P0_MOV:
                 break;
             case P0_LOAD32:
@@ -1443,6 +1473,114 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 0);
                 eb(t, fop);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                break;
+            }
+
+            case P0_VI64_LOAD_IDX: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                evex3(t, yd >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 1, 2);
+                eb(t, 0x6F);
+                emodrm_sib_disp(t, yd, s0, s1, 3, (int32_t)in->imm);
+                break;
+            }
+
+            case P0_VI64_STORE_IDX: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                int ys = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
+                evex3(t, ys >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 1, 2);
+                eb(t, 0x7F);
+                emodrm_sib_disp(t, ys, s0, s1, 3, (int32_t)in->imm);
+                break;
+            }
+
+            case P0_VI64_SPLAT: {
+                used_avx2 = true;
+                int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vmovq xmm0, s0; vpbroadcastq yd, xmm0 */
+                evex3(t, 0, 0, s0 >> 3, 1, 1, 0, 0, 1);
+                eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | (s0 & 7)));
+                evex3(t, yd >> 3, 0, 0, 2, 0, 0, 1, 1);
+                eb(t, 0x59); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3)));
+                break;
+            }
+
+            case P0_VI64_ADD:
+            case P0_VI64_SUB:
+            case P0_VI64_AND:
+            case P0_VI64_OR:
+            case P0_VI64_XOR: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                uint8_t op = (in->op == P0_VI64_ADD) ? 0xD4 : (in->op == P0_VI64_SUB) ? 0xFB :
+                             (in->op == P0_VI64_AND) ? 0xDB : (in->op == P0_VI64_OR) ? 0xEB : 0xEF;
+                evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 1);
+                eb(t, op);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                break;
+            }
+
+            case P0_VI64_MUL: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vpsrlq ymm0, y1, 32; vpmuludq ymm0, y0, ymm0 */
+                evex3(t, 0, 0, y1 >> 3, 1, 0, 0, 1, 1); eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y1 & 7))); eb(t, 32);
+                evex3(t, 0, 0, 0, 1, 0, y0, 1, 1); eb(t, 0xF4); eb(t, 0xC0);
+                /* vpsrlq ymm1, y0, 32; vpmuludq ymm1, ymm1, y1 */
+                evex3(t, 0, 0, y0 >> 3, 1, 0, 1, 1, 1); eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y0 & 7))); eb(t, 32);
+                evex3(t, 0, 0, y1 >> 3, 1, 0, 1, 1, 1); eb(t, 0xF4); eb(t, (uint8_t)(0xC8 | (y1 & 7)));
+                /* vpaddq ymm0, ymm0, ymm1; vpsllq ymm0, ymm0, 32 */
+                evex3(t, 0, 0, 0, 1, 0, 0, 1, 1); eb(t, 0xD4); eb(t, 0xC1);
+                evex3(t, 0, 0, 0, 1, 0, 0, 1, 1); eb(t, 0x73); eb(t, 0xF0); eb(t, 32);
+                /* vpmuludq yd, y0, y1; vpaddq yd, yd, ymm0 */
+                evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 1); eb(t, 0xF4); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                evex3(t, yd >> 3, 0, 0, 1, 0, yd, 1, 1); eb(t, 0xD4); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0));
+                break;
+            }
+
+            case P0_VI64_ASHR_IMM: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                uint8_t sh = (uint8_t)(in->imm & 31);
+                /* vpsrad ymm0, y0, sh; vpsrlq yd, y0, sh; vpblendd yd, yd, ymm0, 0xAA */
+                evex3(t, 0, 0, y0 >> 3, 1, 0, 0, 1, 1); eb(t, 0x72); eb(t, (uint8_t)(0xE0 | (y0 & 7))); eb(t, sh);
+                evex3(t, 0, 0, y0 >> 3, 1, 0, yd, 1, 1); eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y0 & 7))); eb(t, sh);
+                evex3(t, yd >> 3, 0, 0, 3, 0, yd, 1, 1); eb(t, 0x02); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0)); eb(t, 0xAA);
+                break;
+            }
+
+            case P0_VI64_CMPGT: {
+                used_avx2 = true;
+                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                evex3(t, yd >> 3, 0, y1 >> 3, 2, 0, y0, 1, 1);
+                eb(t, 0x37);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                break;
+            }
+
+            case P0_VI64_BLENDV: {
+                used_avx2 = true;
+                int ym = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
+                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
+                int y2 = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
+                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                /* vpblendvb yd, y2, y1, ym */
+                evex3(t, yd >> 3, 0, y1 >> 3, 3, 0, y2, 1, 1);
+                eb(t, 0x4C);
+                eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                eb(t, (uint8_t)(ym << 4));
                 break;
             }
 
