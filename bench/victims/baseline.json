@@ -1,0 +1,31 @@
+{
+  "timestamp": "2026-11-29T22:35:14+0100",
+  "runs": 3,
+  "timing": "min over runs of the program's own wall-clock timer, per frame",
+  "victims": {
+    "01_lz4": {
+      "lat_us": 131321.0,
+      "c_us": 107561.0
+    },
+    "02_qoi": {
+      "lat_us": 123105.0,
+      "c_us": 128978.0
+    },
+    "03_json": {
+      "lat_us": 60966.0,
+      "c_us": 62210.0
+    },
+    "04_duckdb_tpch": {
+      "lat_us": 124982.0,
+      "c_us": 208079.0
+    },
+    "05_redis_kv": {
+      "lat_us": 106794.0,
+      "c_us": 118279.0
+    },
+    "06_ripgrep": {
+      "lat_us": 55641.0,
+      "c_us": 55603.0
+    }
+  }
+}

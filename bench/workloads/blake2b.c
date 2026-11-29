@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 
 static const uint64_t IV[8] = {
     0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
@@ -46,8 +47,11 @@ int main(void) {
     ctx.h[0] ^= 0x01010000ULL ^ 64ULL;
     for (int i = 0; i < 128; i++) ctx.block[i] = (uint8_t)i;
     ctx.block_len = 128; ctx.out_len = 64;
-    for (int n = 0; n < 262144; n++) { compress(&ctx, 0); }
+    for (int n = 0; n < 2097152; n++) { compress(&ctx, 0); }
     ctx.total_len += ctx.block_len;
     compress(&ctx, 1);
-    return (int)(ctx.h[0] & 255);
+    printf("blake2b digest=");
+    for (int i = 0; i < 64; i++) printf("%02x", (unsigned)((ctx.h[i / 8] >> (8 * (i % 8))) & 255));
+    printf("\n");
+    return 0;
 }

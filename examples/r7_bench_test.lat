@@ -1,0 +1,13 @@
+# cmd: python3 bench/selftest.py && $LATTICE compile examples/r7_bench_test.lat -o "$R7_TMP/r7_bench_test" && "$R7_TMP/r7_bench_test"
+# Review 7 bench/gate regression checks (G1, G2, G5, G8) live in bench/selftest.py, which the
+# header command runs. This program checks the r7 test convention itself: the Makefile must run
+# the header command (with $LATTICE and a private $R7_TMP), not just compile and run this file.
+
+extern fn getenv(name: ptr) -> ptr
+
+fn main() {
+    if getenv("R7_TMP") == 0 {
+        return 1
+    }
+    return 0
+}

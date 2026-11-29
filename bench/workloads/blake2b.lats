@@ -1,4 +1,6 @@
-(import "/home/pavel/Projects/dkernel/lattice/lib/blake2b_argon2.lats")
+; Output: the full 64-byte digest (every compression feeds the chained state h).
+(import "vendor/blake2b_argon2.lats")
+(extern printf (fmt))
 
 (fn main ()
   (let ctx (struct Blake2bCtx))
@@ -8,8 +10,12 @@
   (while (< i 128) (set (idx (arrow ctx block) i) (& i 255)) (set i (+ i 1)))
   (set (arrow ctx block_len) 128)
   (let n 0)
-  (while (< n 262144)
+  (while (< n 2097152)
     (blake2b_compress ctx 0)
     (set n (+ n 1)))
   (blake2b_final ctx out)
-  (return (idx (arrow out bytes) 0)))
+  (printf "blake2b digest=")
+  (set i 0)
+  (while (< i 64) (printf "%02x" (idx (arrow out bytes) i)) (set i (+ i 1)))
+  (printf "\n")
+  (return 0))

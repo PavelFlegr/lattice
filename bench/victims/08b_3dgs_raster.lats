@@ -4,11 +4,30 @@
 ;   - 16x16 CTA tiles collaboratively batch-load 64 Gaussians into .shared memory
 ;     with bar_sync, evaluate anisotropic 2D Gaussian via f32_ex2_approx,
 ;     front-to-back alpha blending with early transmittance exit (T < 0.004)
+;   - 08b_3dgs_raster.c is a single-threaded scalar CPU reference with the same formula (fma,
+;     exp2 of -log2(e)*d2); it uses exp2f where the GPU uses ex2.approx, so run_victims.py
+;     compares every pixel with a tolerance of 1 level per channel. Both print time per frame.
 ; =============================================================================
 (extern calloc (n sz))
 (extern free (p))
 (extern printf (fmt))
 (extern clock_gettime (clk tp))
+(extern getenv (name))
+(extern fopen (path mode))
+(extern fwrite (p sz n f))
+(extern fclose (f))
+
+; Writes `bytes` bytes of buf to the file named by environment variable env_name, if it is set.
+; run_victims.py uses this to compare the full output with the C reference.
+(fn dump_output (env_name buf bytes)
+    (let path (getenv env_name))
+    (if (!= path 0)
+        (do
+            (let f (fopen path "wb"))
+            (if (== f 0) (do (printf "FAIL: cannot open dump file\n") (return 1)))
+            (fwrite buf 1 bytes f)
+            (fclose f)))
+    (return 0))
 (extern gpu_alloc (bytes))
 (extern gpu_free (p))
 (extern gpu_h2d (dst src bytes))
@@ -124,13 +143,14 @@
     (let elapsed_us (/ (- t1 t0) 1000))
 
     (gpu_d2h h_fb d_fb (* npix 4))
+    (dump_output "VICTIM_DUMP" h_fb (* npix 4))
     (let chk 0)
     (let i 0)
     (while (< i npix)
         (let px (load32 (+ h_fb (* i 4))))
         (set chk (+ chk (+ (& px 255) (+ (& (>> px 8) 255) (& (>> px 16) 255)))))
         (set i (+ i 1)))
-    (printf "RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=%lld\n" elapsed_us chk iters)
+    (printf "RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=%lld\n" (/ elapsed_us iters) chk iters)
     (gpu_free d_g) (gpu_free d_fb)
     (free h_g) (free h_fb)
     (return 0))

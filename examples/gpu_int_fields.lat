@@ -2,7 +2,7 @@
 # Loads widen to f32; stores do NaN -> 0, saturate to the field range, round half to even
 # (the same values as the CPU backends and the PTX cvt.rni.sat stores).
 #
-#   lattice diff-test examples/gpu_int_fields.lat mix_cpu
+#   lattice diff-test examples/gpu_int_fields.lat mix_int
 #   lattice build examples/gpu_int_fields.lat mix_spv -o /tmp/mix.spv && lattice spirv-dis /tmp/mix.spv
 #   lattice build examples/gpu_int_fields.lat mix_wgsl -o /tmp/mix.wgsl
 #

@@ -3,16 +3,40 @@
 ;   - M=256 tokens, D=256 hidden, 100% user-space @gpu fn (zero hardcoded ML ops)
 ;   - Uses shfl_bfly_f32, .shared, bar_sync, rsqrt_approx, cvt_f32_to_bf16,
 ;     cp_async_cg_16, ldmatrix_x4/x2, mma_m16n8k16_bf16_f32
+;   - 08a_llm_layer.c is a single-threaded scalar CPU reference that rounds the normalised
+;     activations and W to bf16 the same way, so the outputs agree up to the GPU's rsqrt.approx
+;     and tensor-core summation order; run_victims.py compares all M*D outputs with a tolerance.
+;     Inputs are hashed (not periodic) so indexing bugs change the result.
 ; =============================================================================
 (extern calloc (n sz))
 (extern free (p))
 (extern printf (fmt))
 (extern clock_gettime (clk tp))
+(extern getenv (name))
+(extern fopen (path mode))
+(extern fwrite (p sz n f))
+(extern fclose (f))
+
+; Writes `bytes` bytes of buf to the file named by environment variable env_name, if it is set.
+; run_victims.py uses this to compare the full output with the C reference.
+(fn dump_output (env_name buf bytes)
+    (let path (getenv env_name))
+    (if (!= path 0)
+        (do
+            (let f (fopen path "wb"))
+            (if (== f 0) (do (printf "FAIL: cannot open dump file\n") (return 1)))
+            (fwrite buf 1 bytes f)
+            (fclose f)))
+    (return 0))
 (extern gpu_alloc (bytes))
 (extern gpu_free (p))
 (extern gpu_h2d (dst src bytes))
 (extern gpu_d2h (dst src bytes))
 (extern gpu_sync ())
+
+; Pseudo-random 10-bit value for element i (same formula in 08a_llm_layer.c).
+(fn mix10 (i)
+    (return (& (>>> (* i 2654435761) 13) 1023)))
 
 (fn now_ns ()
     (let ts (array 2 i64))
@@ -110,16 +134,19 @@
     (let h_W (calloc (* D D) 2))
     (let h_out (calloc total 4))
 
+    ; All values are small integers times a power of two, so they are exact in f32 (and W in bf16).
     (let i 0)
-    (while (< i D) (store32 (+ h_w (* i 4)) 1.0) (set i (+ i 1)))
+    (while (< i D)
+        (store32 (+ h_w (* i 4)) (f32_mul (f32_from_int (+ 64 (& (mix10 (+ i 31)) 63))) 0.015625))
+        (set i (+ i 1)))
     (set i 0)
     (while (< i total)
-        (store32 (+ h_x (* i 4)) (f32_mul (f32_from_int (+ (% i 7) 1)) 0.25))
+        (store32 (+ h_x (* i 4)) (f32_mul (f32_from_int (- (mix10 i) 512)) 0.00390625))
         (set i (+ i 1)))
     (set i 0)
     (while (< i (* D D))
-        ; BF16 0.0625 = 0x3D80, 0.125 = 0x3E00
-        (store16 (+ h_W (* i 2)) (select (== (& i 1) 0) 0x3D80 0x3E00))
+        (let wv (f32_mul (f32_from_int (- (& (mix10 (+ i 7777)) 255) 128)) 0.0009765625))
+        (store16 (+ h_W (* i 2)) (>>> wv 16))
         (set i (+ i 1)))
 
     (let d_x (gpu_alloc (* total 4)))
@@ -153,6 +180,7 @@
     (while (< i total)
         (set sum (f32_add sum (load32 (+ h_out (* i 4)))))
         (set i (+ i 1)))
+    (dump_output "VICTIM_DUMP" h_out (* total 4))
     (printf "RESULT name=08a_llm_layer us=%lld checksum=%lld iters=%lld\n" elapsed_us (f32_to_int sum) iters)
     (gpu_free d_x) (gpu_free d_w) (gpu_free d_norm) (gpu_free d_W) (gpu_free d_out)
     (free h_x) (free h_w) (free h_W) (free h_out)

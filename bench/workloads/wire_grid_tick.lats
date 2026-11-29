@@ -1,3 +1,6 @@
+; Output: the XOR of every tick's FNV byte plus a 64-bit FNV-1a of the whole final grid.
+(extern printf (fmt))
+
 (struct Grid
   (cur (array 4096 i64))
   (nxt (array 4096 i64)))
@@ -34,7 +37,13 @@
     (set i (+ i 1)))
   (let acc 0)
   (let t 0)
-  (while (< t 4000)
+  (while (< t 40000)
     (set acc (^ acc (step_grid g)))
     (set t (+ t 1)))
-  (return (& acc 255)))
+  (let h 0xcbf29ce484222325)
+  (set i 0)
+  (while (< i 4096)
+    (set h (* (^ h (idx (arrow g cur) i)) 0x100000001b3))
+    (set i (+ i 1)))
+  (printf "wire_grid_tick acc=%lld grid_fnv=%016llx\n" (& acc 255) h)
+  (return 0))

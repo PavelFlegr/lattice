@@ -403,6 +403,8 @@ fn next_tok(st) {
         # Literals past 2^64-1 are errors rather than wrapping (2^63.. are bit patterns)
         if ch == '0' && (load8(src + pos + 1) == 'x' || load8(src + pos + 1) == 'X') {
             pos = pos + 2
+            # `0x` with no digits is not the number 0
+            if is_xdigit(load8(src + pos)) == 0 { fail(st, "malformed hex literal (no digits after 0x)") }
             let digits = 0
             while is_xdigit(load8(src + pos)) {
                 let v = hex_digit_value(load8(src + pos))
@@ -1092,12 +1094,14 @@ fn parse_block(st) {
 fn parse_fn(st) {
     let name = malloc(64)
     copy_name64(name, load64(st + ST_TOK_TEXT))
-    expect_tok(st, TOK_IDENT, "expected function name")
-    expect_tok(st, TOK_LPAREN, "expected '('")
-
     let fidx = find_or_add_func(st, name, 0)
     free(name)
     let fentry = load64(st + ST_FUNCS) + fidx * FUNC_STRIDE
+    # A defined function has a nonzero code size; entries made by calls or externs do not
+    if load64(fentry + FUNC_OFF_SIZE) != 0 { fail(st, "duplicate definition of function") }
+    expect_tok(st, TOK_IDENT, "expected function name")
+    expect_tok(st, TOK_LPAREN, "expected '('")
+
     let start_off = load64(st + ST_TEXT_LEN)
     store64(fentry + FUNC_OFF_EXTERN, 0)
     store64(fentry + FUNC_OFF_OFFSET, start_off)

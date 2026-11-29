@@ -5,6 +5,16 @@
 #include <stdlib.h>
 #include <time.h>
 
+/* Writes the output buffer to the file named by environment variable env_name, if it is set.
+ * run_victims.py uses this to compare the full output with the Lattice build. */
+static void dump_output(const char *env_name, const void *buf, size_t bytes) {
+    const char *path = getenv(env_name);
+    if (!path) return;
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(buf, 1, bytes, f) != bytes) { perror(path); exit(1); }
+    fclose(f);
+}
+
 static int64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -36,13 +46,14 @@ static void raster_cpu(uint32_t *fb, const float *g, int ngauss, int w, int h) {
             for (int k = 0; k < ngauss; k++) {
                 const float *gp = g + k * 8;
                 float dx = fx - gp[0], dy = fy - gp[1];
-                float d2 = dx * dx * gp[2] + dy * dy * gp[3];
+                /* Same operation order as the GPU kernel: fma, and exp(-d2) as exp2(d2 * -log2 e). */
+                float d2 = fmaf(dy * dy, gp[3], (dx * dx) * gp[2]);
                 if (d2 < 9.0f) {
-                    float alpha = gp[7] * expf(-d2);
+                    float alpha = gp[7] * exp2f(d2 * -1.44269504f);
                     if (alpha > 0.004f) {
                         if (alpha > 0.99f) alpha = 0.99f;
                         float wt = alpha * T;
-                        cr += wt * gp[4]; cg += wt * gp[5]; cb += wt * gp[6];
+                        cr = fmaf(wt, gp[4], cr); cg = fmaf(wt, gp[5], cg); cb = fmaf(wt, gp[6], cb);
                         T *= (1.0f - alpha);
                         if (T < 0.004f) break;
                     }
@@ -62,19 +73,22 @@ int main(void) {
     uint32_t *fb = calloc((size_t)npix, 4);
     gen_gaussians(g, ngauss);
 
-    /* Run 1 frame on CPU and scale to 50 frames (CPU takes ~150ms/frame) */
+    /* The CPU takes ~150 ms per frame, so time 2 frames and report time per frame (the
+     * Lattice GPU build also reports per frame, averaged over 50). */
+    int frames = 2;
     int64_t t0 = now_ns();
-    raster_cpu(fb, g, ngauss, w, h);
+    for (int f = 0; f < frames; f++) raster_cpu(fb, g, ngauss, w, h);
     int64_t t1 = now_ns();
-    int64_t us_50 = ((t1 - t0) / 1000) * 50;
+    int64_t us_per_frame = (t1 - t0) / 1000 / frames;
 
     int64_t chk = 0;
     for (int i = 0; i < npix; i++) {
         uint32_t px = fb[i];
         chk += (px & 255u) + ((px >> 8) & 255u) + ((px >> 16) & 255u);
     }
-    printf("RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=50\n",
-           (long long)us_50, (long long)chk);
+    dump_output("VICTIM_DUMP", fb, (size_t)npix * 4);
+    printf("RESULT name=08b_3dgs_raster us=%lld checksum=%lld frames=%d\n",
+           (long long)us_per_frame, (long long)chk, frames);
     free(g); free(fb);
     return 0;
 }

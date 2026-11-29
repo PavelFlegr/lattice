@@ -1,53 +1,83 @@
 #!/usr/bin/env bash
 # Full correctness + regression + performance gate for Lattice optimization iterations.
 # Usage:
-#   bench/gate.sh               # build + all correctness/regression tests + perf check vs baseline
-#   bench/gate.sh --lock        # same, and lock improved numbers into bench/baseline.json + history.jsonl
+#   bench/gate.sh [--no-gpu] [--no-dkernel]          # build, all tests, perf + victim checks
+#   bench/gate.sh --lock [--no-gpu] [--no-dkernel]   # same, then lock bench/baseline.json + history.jsonl
+#
+# Every step that cannot run fails the gate: missing inputs are errors, not skips. The only way
+# to leave a step out is an explicit flag, and the summary then says SKIPPED:
+#   --no-gpu       no CUDA GPU here: skip the GPU PTX suite and the GPU victims (07, 08a, 08b)
+#   --no-dkernel   no dkernel checkout: skip its library test suites (set DKERNEL_LIB to relocate)
+# --lock refuses to overwrite the baseline when the perf check fails (perf_loop.py
+# --accept-regression is the deliberate override).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LOCK=0
-if [[ "${1:-}" == "--lock" ]]; then
-    LOCK=1
-fi
+NO_GPU=0
+NO_DKERNEL=0
+for arg in "$@"; do
+    case "$arg" in
+        --lock) LOCK=1 ;;
+        --no-gpu) NO_GPU=1 ;;
+        --no-dkernel) NO_DKERNEL=1 ;;
+        *) echo "usage: $0 [--lock] [--no-gpu] [--no-dkernel]" >&2; exit 1 ;;
+    esac
+done
+DKERNEL_LIB="${DKERNEL_LIB:-$HOME/Projects/dkernel/lattice/lib}"
+SKIPPED=()
 
-echo "==> [1/6] Build (gcc -Wall -Wextra -Werror)"
-make -j4
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
-echo "==> [2/6] Core test suite (make test)"
-make test >/dev/null
+echo "==> [1/7] Build (gcc -Wall -Wextra -Werror)"
+make -j"$(nproc)"
+
+echo "==> [2/7] Core test suite (make test, includes examples/p0_opt_bugs_test.lat)"
+make test >"$tmp/make_test.log" 2>&1 || { tail -40 "$tmp/make_test.log"; echo "make test FAILED" >&2; exit 1; }
 echo "    PASS"
 
-echo "==> [3/6] 3-stage self-hosting bootstrap (make bootstrap + make bootstrap-lats)"
+echo "==> [3/7] 3-stage self-hosting bootstrap (make bootstrap + make bootstrap-lats)"
 make bootstrap >/dev/null
 make bootstrap-lats >/dev/null
 echo "    PASS"
 
-echo "==> [4/6] Plane-0 optimizer regression suite (examples/p0_opt_bugs_test.lat)"
-if [[ -f examples/p0_opt_bugs_test.lat ]]; then
-    ./lattice compile examples/p0_opt_bugs_test.lat -o /tmp/lat_gate_p0_reg >/dev/null
-    /tmp/lat_gate_p0_reg
-    rm -f /tmp/lat_gate_p0_reg
-fi
-
-echo "==> [5/6] GPU PTX + dkernel RFC crypto/lib suites"
-if command -v nvidia-smi >/dev/null 2>&1 && [[ -f examples/llm_gpu_ptx.lats ]]; then
-    ./lattice compile examples/llm_gpu_ptx.lats -o /tmp/lat_gate_gpu >/dev/null
-    timeout 30 /tmp/lat_gate_gpu >/dev/null
-    rm -f /tmp/lat_gate_gpu
-    echo "    PASS llm_gpu_ptx.lats"
-fi
-if [[ -d /home/pavel/Projects/dkernel/lattice/lib ]]; then
-    for f in waveA_crypto_test.lats crypto_net_test.lats waveA_sec_test.lats waveB_lib_test.lats waveC_lib_test.lats; do
-        ./lattice compile "/home/pavel/Projects/dkernel/lattice/lib/$f" -o "/tmp/lat_gate_${f%.lats}" >/dev/null
-        "/tmp/lat_gate_${f%.lats}"
-        rm -f "/tmp/lat_gate_${f%.lats}"
-    done
-fi
-
-echo "==> [6/6] Performance benchmark & regression check vs Clang/GCC -O3"
-if [[ "$LOCK" -eq 1 ]]; then
-    python3 bench/perf_loop.py --runs 5 --update-baseline
+echo "==> [4/7] GPU examples (make test-gpu: PTX, @gpu primitives, codec, pinned DMA, triad)"
+if [[ "$NO_GPU" -eq 1 ]]; then
+    SKIPPED+=("GPU examples")
 else
-    python3 bench/perf_loop.py --runs 3 --check
+    command -v nvidia-smi >/dev/null 2>&1 || { echo "no nvidia-smi: pass --no-gpu to skip GPU steps" >&2; exit 1; }
+    make test-gpu >"$tmp/make_test_gpu.log" 2>&1 || { tail -40 "$tmp/make_test_gpu.log"; echo "make test-gpu FAILED" >&2; exit 1; }
+    echo "    PASS"
+fi
+
+echo "==> [5/7] dkernel RFC crypto/lib suites ($DKERNEL_LIB)"
+if [[ "$NO_DKERNEL" -eq 1 ]]; then
+    SKIPPED+=("dkernel suites")
+else
+    for f in waveA_crypto_test.lats crypto_net_test.lats waveA_sec_test.lats waveB_lib_test.lats waveC_lib_test.lats; do
+        [[ -f "$DKERNEL_LIB/$f" ]] || { echo "missing $DKERNEL_LIB/$f (set DKERNEL_LIB or pass --no-dkernel)" >&2; exit 1; }
+        ./lattice compile "$DKERNEL_LIB/$f" -o "$tmp/${f%.lats}" >/dev/null
+        "$tmp/${f%.lats}"
+    done
+    echo "    PASS"
+fi
+
+echo "==> [6/7] Victim suite (outputs vs C reference; CPU timings vs bench/victims/baseline.json)"
+victim_flags=(--check)
+[[ "$LOCK" -eq 1 ]] && victim_flags+=(--update-baseline)
+[[ "$NO_GPU" -eq 1 ]] && victim_flags+=(--no-gpu) && SKIPPED+=("GPU victims")
+python3 bench/victims/run_victims.py "${victim_flags[@]}"
+
+echo "==> [7/7] Performance benchmark (outputs exact + regression vs bench/baseline.json)"
+if [[ "$LOCK" -eq 1 ]]; then
+    python3 bench/perf_loop.py --check --update-baseline
+else
+    python3 bench/perf_loop.py --check
+fi
+
+if [[ ${#SKIPPED[@]} -gt 0 ]]; then
+    echo "GATE: PASS with SKIPPED steps: ${SKIPPED[*]}"
+else
+    echo "GATE: PASS"
 fi

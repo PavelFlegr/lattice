@@ -188,10 +188,84 @@ typedef struct {
     int64_t count;
 } WorkerArgs;
 
-static void *worker_entry(void *arg) {
-    WorkerArgs *w = (WorkerArgs *)arg;
+static void run_worker_job(WorkerArgs *w) {
     w->fn(w->streams, w->scalars, w->local_red, w->count);
+}
+
+/*
+ * Persistent worker pool for parallel plans run by `lattice bench` / `diff-test`, so a timed
+ * loop of N calls does not create and join threads N times. Threads are started on first use
+ * (up to BENCH_POOL_MAX) and then wait on a condition variable for the next batch of jobs. The
+ * calling thread also takes jobs, so a batch completes even if no thread could be started.
+ * This is the compiler's own pool, not the futex pool that compiled programs use.
+ */
+#define BENCH_POOL_MAX 63
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t work_ready;  /* a new batch was published (generation changed) */
+    pthread_cond_t work_done;   /* jobs_left reached 0 */
+    pthread_t threads[BENCH_POOL_MAX];
+    int thread_count;
+    WorkerArgs *jobs;
+    int job_count;
+    int next_job;               /* index of the next unclaimed job */
+    int jobs_left;              /* jobs not yet finished */
+    uint64_t generation;
+} BenchPool;
+
+static BenchPool bench_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_ready = PTHREAD_COND_INITIALIZER,
+    .work_done = PTHREAD_COND_INITIALIZER,
+};
+/* lat_exec_plan calls are serialised: the pool runs one batch at a time */
+static pthread_mutex_t bench_pool_batch_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* With bench_pool.mu held: claim and run jobs until none are left unclaimed */
+static void bench_pool_drain_locked(BenchPool *pool) {
+    while (pool->next_job < pool->job_count) {
+        WorkerArgs *job = &pool->jobs[pool->next_job++];
+        pthread_mutex_unlock(&pool->mu);
+        run_worker_job(job);
+        pthread_mutex_lock(&pool->mu);
+        if (--pool->jobs_left == 0) pthread_cond_signal(&pool->work_done);
+    }
+}
+
+static void *bench_pool_thread(void *arg) {
+    BenchPool *pool = (BenchPool *)arg;
+    pthread_mutex_lock(&pool->mu);
+    uint64_t seen = pool->generation;
+    for (;;) {
+        while (pool->generation == seen) pthread_cond_wait(&pool->work_ready, &pool->mu);
+        seen = pool->generation;
+        bench_pool_drain_locked(pool);
+    }
     return NULL;
+}
+
+/* Run jobs[0..job_count) on the pool (at most `threads` threads busy, caller included) */
+static void bench_pool_run(WorkerArgs *jobs, int job_count, int threads) {
+    BenchPool *pool = &bench_pool;
+    pthread_mutex_lock(&bench_pool_batch_mu);
+    pthread_mutex_lock(&pool->mu);
+    while (pool->thread_count < threads - 1 && pool->thread_count < BENCH_POOL_MAX) {
+        if (pthread_create(&pool->threads[pool->thread_count], NULL, bench_pool_thread, pool) != 0) break;
+        pool->thread_count++;
+    }
+    pool->jobs = jobs;
+    pool->job_count = job_count;
+    pool->next_job = 0;
+    pool->jobs_left = job_count;
+    pool->generation++;
+    pthread_cond_broadcast(&pool->work_ready);
+    bench_pool_drain_locked(pool);
+    while (pool->jobs_left > 0) pthread_cond_wait(&pool->work_done, &pool->mu);
+    pool->jobs = NULL;
+    pool->job_count = 0;
+    pthread_mutex_unlock(&pool->mu);
+    pthread_mutex_unlock(&bench_pool_batch_mu);
 }
 
 static size_t field_elem_bytes(LatScalarType t) {
@@ -218,7 +292,7 @@ static void *alloc_aligned_bytes(size_t nbytes) {
     return p;
 }
 
-/* Execute a compiled plan, automatically fanning out across pthreads when plan.parallel > 1 */
+/* Execute a compiled plan, fanning out over the persistent bench pool when plan.parallel > 1 */
 void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompiled *comp,
                    float **streams, const float *scalars, float *reductions, int64_t count) {
     const LatKernel *k = &mod->kernels[low->kernel_idx];
@@ -231,7 +305,6 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
     }
 
     if (nthreads > 64) nthreads = 64;
-    pthread_t tids[64];
     WorkerArgs wargs[64];
     float *sliced_streams[64][LAT_MAX_PARAMS * LAT_MAX_TABLE_FIELDS];
 
@@ -266,17 +339,9 @@ void lat_exec_plan(const LatModule *mod, const LatLowered *low, const LatCompile
         wargs[t].streams = sliced_streams[t];
         wargs[t].scalars = scalars;
         wargs[t].count = len;
-        if (pthread_create(&tids[t], NULL, worker_entry, &wargs[t]) != 0) {
-            /* Fall back to executing this chunk synchronously on the caller thread */
-            worker_entry(&wargs[t]);
-            tids[t] = (pthread_t)0;
-        }
         launched++;
     }
-
-    for (int t = 0; t < launched; t++) {
-        if (tids[t] != (pthread_t)0) pthread_join(tids[t], NULL);
-    }
+    bench_pool_run(wargs, launched, nthreads);
 
     /* Combine partial reductions from all worker threads */
     if (reductions && k->reduce_param_count > 0) {
