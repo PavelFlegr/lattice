@@ -237,6 +237,11 @@ typedef struct {
     int reloc_count;
     int reloc_cap;
 
+    /* Prologue/epilogue stack effects, sorted by text offset (see LatUnwindOp) */
+    LatUnwindOp *unwind_ops;
+    int unwind_op_count;
+    int unwind_op_cap;
+
     UConst *consts;
     int const_count;
     int const_cap;
@@ -377,16 +382,43 @@ static void emit_mov_rr(UComp *c, int dst, int src) {
     emit_b(c, (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7)));
 }
 
+/* Record the stack-frame effect of the instruction just emitted; returns its index so
+ * a later-known value (the frame size) can be patched in */
+static int note_unwind(UComp *c, LatUnwindKind kind, int reg, int32_t value) {
+    if (c->unwind_op_count >= c->unwind_op_cap) {
+        c->unwind_op_cap = c->unwind_op_cap ? c->unwind_op_cap * 2 : 1024;
+        c->unwind_ops = (LatUnwindOp *)realloc(c->unwind_ops, (size_t)c->unwind_op_cap * sizeof(LatUnwindOp));
+    }
+    LatUnwindOp *op = &c->unwind_ops[c->unwind_op_count];
+    op->text_offset = c->text_len;
+    op->kind = (uint8_t)kind;
+    op->reg = (uint8_t)reg;
+    op->value = value;
+    return c->unwind_op_count++;
+}
+
+/* Drop speculatively emitted code, with the unwind ops that described it */
+static void rewind_text(UComp *c, size_t text_len) {
+    c->text_len = text_len;
+    while (c->unwind_op_count > 0 && c->unwind_ops[c->unwind_op_count - 1].text_offset > text_len) {
+        c->unwind_op_count--;
+    }
+}
+
+/* Expression temporaries. Only a frameless function locates its CFA through rsp, so
+ * only there do they change what the unwinder must know. */
 static void emit_push_reg(UComp *c, int reg) {
     if (reg >= 8) emit_b(c, 0x41);
     emit_b(c, (uint8_t)(0x50 + (reg & 7)));
     c->push_depth++;
+    if (c->fn_no_frame) note_unwind(c, LAT_UNWIND_PUSH, LAT_UNWIND_NO_REG, 0);
 }
 
 static void emit_pop_reg(UComp *c, int reg) {
     if (reg >= 8) emit_b(c, 0x41);
     emit_b(c, (uint8_t)(0x58 + (reg & 7)));
     c->push_depth--;
+    if (c->fn_no_frame) note_unwind(c, LAT_UNWIND_POP, LAT_UNWIND_NO_REG, 0);
 }
 
 static size_t add_rodata_str(UComp *c, const char *s, size_t len) {
@@ -477,7 +509,6 @@ static void emit_global_addr_rax(UComp *c, int gidx) {
     add_reloc(c, c->text_len, g->is_rodata ? -1 : -2, R_X86_64_PC32, (int64_t)g->offset - 4);
     emit_u32(c, 0);
 }
-
 
 static void add_const_entry(UComp *c, const char *name, int64_t val, bool is_bit_pattern) {
     if (find_const(c, name) >= 0) { u_errf(c, "duplicate definition of constant '%s'", name); return; }
@@ -801,24 +832,48 @@ static void emit_ret_or_thunk(UComp *c) {
     }
 }
 
+/* Win64 epilogue in the form the Windows unwinder recognises (lea rsp, [rbp+0]; pop
+ * rbp; ret): the callee-saved registers were stored with movs, so they are reloaded
+ * with movs before it. */
+static void emit_win64_epilogue_tail(UComp *c) {
+    for (int i = c->fn_callee_saved - 1; i >= 0; i--) {
+        int r = PINNED_LOCAL_REGS[i];
+        int32_t off = -8 * (i + 1);
+        emit_rex(c, 1, r >> 3, 0, 0);                             /* mov r, [rbp + off] */
+        emit_b(c, 0x8B); emit_b(c, (uint8_t)(0x45 | ((r & 7) << 3))); emit_b(c, (uint8_t)(int8_t)off);
+        note_unwind(c, LAT_UNWIND_RESTORE_REG, r, off);
+    }
+    emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x65); emit_b(c, 0x00); /* lea rsp, [rbp+0] */
+    note_unwind(c, LAT_UNWIND_SP_FROM_FRAME, GPR_RSP, 0);
+}
+
 static void emit_epilogue(UComp *c) {
     if (c->fn_no_frame) {
         emit_ret_or_thunk(c);
         return;
     }
-    int saved_bytes = c->fn_callee_saved * 8;
-    if (saved_bytes == 0) {
-        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xEC); /* mov rsp, rbp */
+    note_unwind(c, LAT_UNWIND_EPILOGUE_BEGIN, LAT_UNWIND_NO_REG, 0);
+    if (c->win64) {
+        emit_win64_epilogue_tail(c);
     } else {
-        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x65); emit_b(c, (uint8_t)(int8_t)-saved_bytes);
-    }
-    for (int i = c->fn_callee_saved - 1; i >= 0; i--) {
-        int r = PINNED_LOCAL_REGS[i];
-        if (r >= 8) emit_b(c, 0x41);
-        emit_b(c, (uint8_t)(0x58 + (r & 7)));
+        int saved_bytes = c->fn_callee_saved * 8;
+        if (saved_bytes == 0) {
+            emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xEC); /* mov rsp, rbp */
+        } else {
+            emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x65); emit_b(c, (uint8_t)(int8_t)-saved_bytes);
+        }
+        note_unwind(c, LAT_UNWIND_SP_FROM_FRAME, GPR_RSP, -saved_bytes);
+        for (int i = c->fn_callee_saved - 1; i >= 0; i--) {
+            int r = PINNED_LOCAL_REGS[i];
+            if (r >= 8) emit_b(c, 0x41);
+            emit_b(c, (uint8_t)(0x58 + (r & 7)));
+            note_unwind(c, LAT_UNWIND_POP, r, 0);
+        }
     }
     emit_b(c, 0x5D); /* pop rbp */
+    note_unwind(c, LAT_UNWIND_POP, GPR_RBP, 0);
     emit_ret_or_thunk(c);
+    note_unwind(c, LAT_UNWIND_EPILOGUE_END, LAT_UNWIND_NO_REG, 0);
 }
 
 static void record_plane12_segment(UComp *c, int src_line) {
@@ -1705,7 +1760,7 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
                     }
                     fast_idx = true;
                 } else {
-                    c->text_len = saved_tlen;
+                    rewind_text(c, saved_tlen);
                     c->pos = sp; c->line = sl; c->cur = st;
                 }
             }
@@ -2865,7 +2920,7 @@ static bool try_eval_rhs_into_rcx(UComp *c, int prec_level) {
     size_t saved_tlen = c->text_len;
     if (try_eval_simple_into_rcx(c)) {
         if (!next_is_higher_prec(c->cur.kind, prec_level)) return true;
-        c->text_len = saved_tlen;
+        rewind_text(c, saved_tlen);
         c->pos = sp; c->line = sl; c->cur = st;
     }
     return false;
@@ -3168,7 +3223,7 @@ static size_t emit_cond_jump_false(UComp *c) {
                     size_t patch = c->text_len; emit_u32(c, 0);
                     return patch;
                 }
-                c->text_len = saved_tlen;
+                rewind_text(c, saved_tlen);
             }
         }
         c->pos = sp; c->line = sl; c->cur = st;
@@ -3625,7 +3680,7 @@ static void parse_stmt(UComp *c) {
                     return;
                 }
                 /* Not an assignment: rewind and parse as expression */
-                c->text_len = saved_tlen;
+                rewind_text(c, saved_tlen);
                 c->reloc_count = saved_reloc_count;
                 c->line_count = saved_line_count;
             }
@@ -5224,6 +5279,23 @@ static void p0_line_cb(void *ctx, size_t text_off, int line, int file) {
     append_line_entry((UComp *)ctx, text_off, line, file);
 }
 
+static void p0_unwind_cb(void *ctx, size_t text_off, LatUnwindKind kind, int reg, int32_t value) {
+    UComp *c = (UComp *)ctx;
+    note_unwind(c, kind, reg, value);
+    c->unwind_ops[c->unwind_op_count - 1].text_offset = text_off;
+}
+
+/* Append a Plane 1/2 kernel's code at the current text offset, with its unwind ops */
+static void emit_compiled_kernel(UComp *c, const LatCompiled *comp) {
+    size_t base = c->text_len;
+    for (size_t b = 0; b < comp->code_size; b++) emit_b(c, comp->code[b]);
+    for (int i = 0; i < comp->unwind_op_count; i++) {
+        const LatUnwindOp *op = &comp->unwind_ops[i];
+        note_unwind(c, (LatUnwindKind)op->kind, op->reg, op->value);
+        c->unwind_ops[c->unwind_op_count - 1].text_offset = base + op->text_offset;
+    }
+}
+
 /* Windows commits stack memory one guard page at a time, so a frame larger than a page must
  * be allocated page by page, touching each, or the first access past the guard page faults.
  * This is __chkstk inlined (freestanding images have no CRT to provide it). It runs before
@@ -5246,6 +5318,39 @@ static size_t emit_win64_probed_frame_alloc(UComp *c) {
         0x48, 0x85, 0x04, 0x24,                         /* test [rsp], rax */
     };
     for (size_t i = 0; i < sizeof(probe); i++) emit_b(c, probe[i]);
+    return frame_patch;
+}
+
+/* Win64 prologue in the shape its unwind codes can describe: the callee-saved registers
+ * are stored with movs before rbp is set, because the Windows unwinder reads pushes made
+ * after the frame register relative to rsp, which the body moves. The layout matches the
+ * SysV prologue (rbp = entry rsp - 8, saved registers just below rbp), so locals and stack
+ * parameters keep their rbp offsets:
+ *     push rbp; [sub rsp, S; mov [rsp + S-8], rbx; ...]; lea rbp, [rsp + S]; <probed alloc>
+ * Returns the frame-size patch offset; *alloc_op receives the unwind op to patch with it. */
+static size_t emit_win64_prologue(UComp *c, int *alloc_op) {
+    int32_t saved_area = (c->fn_callee_saved * 8 + 15) & ~15;
+    emit_b(c, 0x55);                                              /* push rbp */
+    note_unwind(c, LAT_UNWIND_PUSH, GPR_RBP, 0);
+    if (saved_area > 0) {
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, (uint8_t)saved_area); /* sub rsp, S */
+        note_unwind(c, LAT_UNWIND_ALLOC, GPR_RSP, saved_area);
+        for (int i = 0; i < c->fn_callee_saved; i++) {
+            int r = PINNED_LOCAL_REGS[i];
+            int32_t off = saved_area - 8 * (i + 1);
+            emit_rex(c, 1, r >> 3, 0, 0);                         /* mov [rsp + off], r */
+            emit_b(c, 0x89); emit_b(c, (uint8_t)(0x44 | ((r & 7) << 3))); emit_b(c, 0x24);
+            emit_b(c, (uint8_t)off);
+            note_unwind(c, LAT_UNWIND_SAVE_REG, r, off);
+        }
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x6C); emit_b(c, 0x24); /* lea rbp, [rsp + S] */
+        emit_b(c, (uint8_t)saved_area);
+    } else {
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xE5);        /* mov rbp, rsp */
+    }
+    note_unwind(c, LAT_UNWIND_SET_FRAME, GPR_RBP, saved_area);
+    size_t frame_patch = emit_win64_probed_frame_alloc(c);
+    *alloc_op = note_unwind(c, LAT_UNWIND_ALLOC, GPR_RSP, 0);
     return frame_patch;
 }
 
@@ -5343,21 +5448,26 @@ static void parse_fn(UComp *c) {
 
     /* Emit minimal prologue: pure leaf with <=6 locals gets ZERO prologue instructions! */
     size_t frame_patch = 0;
-    if (!c->fn_no_frame) {
+    int frame_alloc_op = -1;
+    if (c->fn_no_frame) {
+        /* nothing: rsp stays at the return address */
+    } else if (c->win64) {
+        frame_patch = emit_win64_prologue(c, &frame_alloc_op);
+    } else {
         emit_b(c, 0x55);                                  /* push rbp */
+        note_unwind(c, LAT_UNWIND_PUSH, GPR_RBP, 0);
         emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xE5);/* mov rbp, rsp */
+        note_unwind(c, LAT_UNWIND_SET_FRAME, GPR_RBP, 0);
         for (int i = 0; i < c->fn_callee_saved; i++) {
             int r = PINNED_LOCAL_REGS[i];
             if (r >= 8) emit_b(c, 0x41);
             emit_b(c, (uint8_t)(0x50 + (r & 7)));
+            note_unwind(c, LAT_UNWIND_PUSH, r, 0);
         }
-        if (c->win64) {
-            frame_patch = emit_win64_probed_frame_alloc(c);
-        } else {
-            emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xEC);/* sub rsp, frame_size */
-            frame_patch = c->text_len;
-            emit_u32(c, 0);
-        }
+        emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xEC);/* sub rsp, frame_size */
+        frame_patch = c->text_len;
+        emit_u32(c, 0);
+        frame_alloc_op = note_unwind(c, LAT_UNWIND_ALLOC, GPR_RSP, 0);
     }
 
     /* Move incoming parameters into their assigned regs or stack slots
@@ -5401,10 +5511,13 @@ static void parse_fn(UComp *c) {
 
     if (!c->fn_no_frame) {
         int32_t raw_bytes = c->stack_local_count * 8;
-        int32_t need_mod = (c->fn_callee_saved & 1) ? 8 : 0;
         int32_t frame_sz = (raw_bytes + 15) & ~15;
+        /* SysV pushed the callee-saved registers, so an odd count needs 8 bytes of padding
+         * to keep rsp 16-byte aligned; the Win64 prologue reserves them 16-byte rounded. */
+        int32_t need_mod = (!c->win64 && (c->fn_callee_saved & 1)) ? 8 : 0;
         if ((frame_sz & 15) != need_mod) frame_sz += 8;
         patch_i32(c, frame_patch, frame_sz);
+        c->unwind_ops[frame_alloc_op].value = frame_sz;
     }
 
     c->funcs[fidx].size = c->text_len - c->funcs[fidx].offset;
@@ -6500,6 +6613,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         tgt.add_reloc = p0_reloc_cb;
         tgt.line_ctx = c;
         tgt.add_line = p0_line_cb;
+        tgt.unwind_ctx = c;
+        tgt.add_unwind = p0_unwind_cb;
         tgt.return_thunk = c->return_thunk;
         c->p0_mod.rodata = c->rodata;
         c->p0_mod.rodata_len = c->rodata_len;
@@ -6652,6 +6767,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 /* rdi=streams, rsi=scalars, rdx=reds_or_flags, rcx=count
                  * -> __lat_cuda_launch(rdi=ptx, rsi=entry, rdx=&meta, rcx=streams, r8=scalars, r9=count, [rsp]=reds_or_flags) */
                 emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 24); /* sub rsp, 24 (16B aligned) */
+                note_unwind(c, LAT_UNWIND_ALLOC, GPR_RSP, 24);
                 emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x14); emit_b(c, 0x24); /* mov [rsp], rdx */
                 emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xC9); /* mov r9, rcx */
                 emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xF0); /* mov r8, rsi */
@@ -6669,6 +6785,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 add_reloc(c, c->text_len, fn_cuda, R_X86_64_PLT32, -4);
                 emit_u32(c, 0);
                 emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 24); /* add rsp, 24 */
+                note_unwind(c, LAT_UNWIND_FREE, GPR_RSP, 24);
                 emit_b(c, 0xC3);                                   /* ret */
                 c->funcs[fidx].size = c->text_len - stub_off;
                 has_cuda_plans = true;
@@ -6701,7 +6818,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[fidx].is_extern = false;
                 c->funcs[fidx].offset = c->text_len;
                 c->funcs[fidx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_kernel(c, &comp);
             } else if (k->is_2d) {
                 /* Persistent futex thread-pool 2D dispatcher (25-byte tail-call stub!) */
                 int nthreads = pl->parallel > 64 ? 64 : pl->parallel;
@@ -6711,7 +6828,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[widx].is_extern = false;
                 c->funcs[widx].offset = c->text_len;
                 c->funcs[widx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_kernel(c, &comp);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);
@@ -6742,7 +6859,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[widx].is_extern = false;
                 c->funcs[widx].offset = c->text_len;
                 c->funcs[widx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_kernel(c, &comp);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);
@@ -6799,6 +6916,9 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     obj.func_count = c->func_count;
     obj.relocs = c->relocs;
     obj.reloc_count = c->reloc_count;
+    obj.unwind_tables = true;
+    obj.unwind_ops = c->unwind_ops;
+    obj.unwind_op_count = c->unwind_op_count;
     obj.source_file = in_path;
     obj.lines = c->lines;
     const char *file_names[256];
@@ -7292,6 +7412,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     free(c->funcs);
     free(c->func_sigs);
     free(c->relocs);
+    free(c->unwind_ops);
     free(c->consts);
     free(c->structs);
     free(c->globals);

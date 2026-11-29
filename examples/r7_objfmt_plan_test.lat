@@ -1,0 +1,24 @@
+# Review-7 E2: a Plane 1/2 plan gets an FDE too. r7_objfmt_unwind.c runs it on a NULL
+# stream so it faults inside the AVX2 kernel and unwinds from the signal handler.
+# Commands: see the header of examples/r7_objfmt_test.lat.
+
+table ObjfmtRow {
+    x: f32
+    y: f32
+}
+
+kernel objfmt_scale(r: table ObjfmtRow, k: f32) {
+    r.y = r.x * k
+}
+
+plan objfmt_scale_avx2 for objfmt_scale {
+    layout r = soa
+    vectorize = avx2
+}
+
+# Plane-0 caller, so the unwinder has to step from the plan into a Lattice frame
+extern fn objfmt_cb(x)
+fn objfmt_run_plan(streams, scalars, n) {
+    objfmt_scale_avx2(streams, scalars, 0, n)
+    return objfmt_cb(n)
+}

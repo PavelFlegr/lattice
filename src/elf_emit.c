@@ -255,6 +255,286 @@ static Elf64_Rela make_rela(size_t offset, uint32_t sym_idx, uint32_t r_type) {
     return r;
 }
 
+/* ---- .eh_frame: DWARF call frame information for every function ---- */
+
+typedef struct {
+    uint8_t *buf;
+    size_t len, cap;
+    bool oom;
+} ByteBuf;
+
+static void bb_reserve(ByteBuf *b, size_t extra) {
+    if (b->oom || b->len + extra <= b->cap) return;
+    size_t ncap = b->cap ? b->cap * 2 : 1024;
+    while (ncap < b->len + extra) ncap *= 2;
+    uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+    if (!nb) { b->oom = true; return; }
+    b->buf = nb;
+    b->cap = ncap;
+}
+
+static void bb_bytes(ByteBuf *b, const void *data, size_t n) {
+    bb_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->buf + b->len, data, n);
+    b->len += n;
+}
+
+static void bb_u8(ByteBuf *b, uint8_t v) { bb_bytes(b, &v, 1); }
+static void bb_u16(ByteBuf *b, uint16_t v) { bb_bytes(b, &v, 2); }
+static void bb_u32(ByteBuf *b, uint32_t v) { bb_bytes(b, &v, 4); }
+
+static void bb_uleb(ByteBuf *b, uint64_t v) {
+    uint8_t tmp[10];
+    bb_bytes(b, tmp, put_uleb128(tmp, v));
+}
+
+static void bb_sleb(ByteBuf *b, int64_t v) {
+    uint8_t tmp[10];
+    bb_bytes(b, tmp, put_sleb128(tmp, v));
+}
+
+static void bb_patch_u32(ByteBuf *b, size_t off, uint32_t v) {
+    if (!b->oom) memcpy(b->buf + off, &v, 4);
+}
+
+enum {
+    DW_CFA_advance_loc     = 0x40,
+    DW_CFA_offset          = 0x80,
+    DW_CFA_restore         = 0xC0,
+    DW_CFA_nop             = 0x00,
+    DW_CFA_advance_loc1    = 0x02,
+    DW_CFA_advance_loc2    = 0x03,
+    DW_CFA_advance_loc4    = 0x04,
+    DW_CFA_remember_state  = 0x0A,
+    DW_CFA_restore_state   = 0x0B,
+    DW_CFA_def_cfa         = 0x0C,
+    DW_CFA_def_cfa_offset  = 0x0E,
+    DW_EH_PE_absptr        = 0x00,
+    DW_EH_PE_pcrel         = 0x10,
+    DW_EH_PE_sdata4        = 0x0B,
+    DWARF_REG_RBP          = 6,
+    DWARF_REG_RSP          = 7,
+    DWARF_REG_RA           = 16,
+    CFI_MAX_EPILOGUE_NEST  = 8,
+};
+
+/* DWARF register number of each x86-64 hardware register encoding */
+static const uint8_t DWARF_REG_OF_HW[16] = { 0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+static bool is_callee_saved_hw(int reg) {
+    return reg == 3 || reg == 5 || (reg >= 12 && reg <= 15); /* rbx, rbp, r12-r15 */
+}
+
+/* Where the CFA (the caller's rsp before its call) is, relative to rsp or rbp */
+typedef struct {
+    bool on_rbp;
+    int32_t sp_depth; /* CFA - rsp */
+    int32_t fp_depth; /* CFA - rbp, once a frame pointer is set */
+} CfaState;
+
+static void cfi_advance(ByteBuf *b, size_t delta) {
+    if (delta == 0) return;
+    if (delta < 64) {
+        bb_u8(b, (uint8_t)(DW_CFA_advance_loc | delta));
+    } else if (delta <= 0xFF) {
+        bb_u8(b, DW_CFA_advance_loc1); bb_u8(b, (uint8_t)delta);
+    } else if (delta <= 0xFFFF) {
+        bb_u8(b, DW_CFA_advance_loc2); bb_u16(b, (uint16_t)delta);
+    } else {
+        bb_u8(b, DW_CFA_advance_loc4); bb_u32(b, (uint32_t)delta);
+    }
+}
+
+static void cfi_def_cfa(ByteBuf *b, int dwarf_reg, int32_t offset) {
+    bb_u8(b, DW_CFA_def_cfa); bb_uleb(b, (uint64_t)dwarf_reg); bb_uleb(b, (uint64_t)offset);
+}
+
+/* Register saved at CFA - cfa_distance (data alignment factor is -8) */
+static void cfi_saved_at(ByteBuf *b, int hw_reg, int32_t cfa_distance) {
+    bb_u8(b, (uint8_t)(DW_CFA_offset | DWARF_REG_OF_HW[hw_reg])); bb_uleb(b, (uint64_t)(cfa_distance / 8));
+}
+
+/* rsp moved while it locates the CFA */
+static void cfi_sp_moved(ByteBuf *b, const CfaState *st) {
+    if (!st->on_rbp) { bb_u8(b, DW_CFA_def_cfa_offset); bb_uleb(b, (uint64_t)st->sp_depth); }
+}
+
+/* Translate one function's unwind ops into CFA instructions. False on ops that do not
+ * form a well-nested frame (an internal error in a code generator). */
+static bool build_fde_program(ByteBuf *out, size_t fn_start, const LatUnwindOp *ops, int count) {
+    CfaState st = { false, 8, 0 };
+    CfaState saved[CFI_MAX_EPILOGUE_NEST];
+    int saved_count = 0;
+    size_t loc = fn_start;
+    ByteBuf insn = { NULL, 0, 0, false }; /* CFA instructions for the current op */
+    ByteBuf *b = &insn;
+    bool ok = true;
+    for (int i = 0; i < count && ok; i++) {
+        const LatUnwindOp *op = &ops[i];
+        bool saved_reg = op->reg < 16 && is_callee_saved_hw(op->reg);
+        insn.len = 0;
+        switch ((LatUnwindKind)op->kind) {
+        case LAT_UNWIND_PUSH:
+            st.sp_depth += 8;
+            cfi_sp_moved(b, &st);
+            if (saved_reg) cfi_saved_at(b, op->reg, st.sp_depth);
+            break;
+        case LAT_UNWIND_POP:
+            st.sp_depth -= 8;
+            if (op->reg == 5 && st.on_rbp) {
+                st.on_rbp = false; /* pop rbp: the frame pointer is gone */
+                cfi_def_cfa(b, DWARF_REG_RSP, st.sp_depth);
+            } else {
+                cfi_sp_moved(b, &st);
+            }
+            if (saved_reg) bb_u8(b, (uint8_t)(DW_CFA_restore | DWARF_REG_OF_HW[op->reg]));
+            break;
+        case LAT_UNWIND_ALLOC:
+            st.sp_depth += op->value;
+            cfi_sp_moved(b, &st);
+            break;
+        case LAT_UNWIND_FREE:
+            st.sp_depth -= op->value;
+            cfi_sp_moved(b, &st);
+            break;
+        case LAT_UNWIND_SET_FRAME:
+            st.on_rbp = true;
+            st.fp_depth = st.sp_depth - op->value;
+            cfi_def_cfa(b, DWARF_REG_RBP, st.fp_depth);
+            break;
+        case LAT_UNWIND_SP_FROM_FRAME:
+            ok = st.on_rbp;
+            st.sp_depth = st.fp_depth - op->value;
+            break;
+        case LAT_UNWIND_SAVE_REG:
+            ok = saved_reg;
+            if (ok) cfi_saved_at(b, op->reg, st.sp_depth - op->value);
+            break;
+        case LAT_UNWIND_RESTORE_REG:
+            ok = saved_reg;
+            if (ok) bb_u8(b, (uint8_t)(DW_CFA_restore | DWARF_REG_OF_HW[op->reg]));
+            break;
+        case LAT_UNWIND_EPILOGUE_BEGIN:
+            ok = saved_count < CFI_MAX_EPILOGUE_NEST;
+            if (ok) saved[saved_count++] = st;
+            bb_u8(b, DW_CFA_remember_state);
+            break;
+        case LAT_UNWIND_EPILOGUE_END:
+            ok = saved_count > 0;
+            if (ok) st = saved[--saved_count];
+            bb_u8(b, DW_CFA_restore_state);
+            break;
+        default:
+            ok = false;
+            break;
+        }
+        if (st.sp_depth < 8) ok = false;
+        /* Ops that leave the rule table unchanged (e.g. rsp moves under an rbp-based CFA)
+         * need no location advance either */
+        if (insn.len > 0) {
+            cfi_advance(out, op->text_offset - loc);
+            loc = op->text_offset;
+            bb_bytes(out, insn.buf, insn.len);
+        }
+    }
+    if (insn.oom) out->oom = true;
+    free(insn.buf);
+    return ok;
+}
+
+static void bb_pad_entry(ByteBuf *b, size_t entry_start, size_t align) {
+    while ((b->len - entry_start) % align != 0) bb_u8(b, DW_CFA_nop);
+}
+
+int *lat_defined_funcs_by_offset(const LatElfObject *obj, int *out_count) {
+    int *order = (int *)malloc((size_t)(obj->func_count > 0 ? obj->func_count : 1) * sizeof(int));
+    if (!order) return NULL;
+    int n = 0;
+    for (int i = 0; i < obj->func_count; i++) {
+        if (!obj->funcs[i].is_extern && obj->funcs[i].size > 0) order[n++] = i;
+    }
+    /* Insertion sort: functions are nearly always emitted in address order already */
+    for (int i = 1; i < n; i++) {
+        int f = order[i];
+        int j = i;
+        while (j > 0 && obj->funcs[order[j - 1]].offset > obj->funcs[f].offset) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = f;
+    }
+    *out_count = n;
+    return order;
+}
+
+uint8_t *lat_build_eh_frame(const LatElfObject *obj, int ptr_size, size_t *out_len,
+                            LatEhFramePcRef **out_refs, int *out_ref_count) {
+    *out_len = 0;
+    *out_refs = NULL;
+    *out_ref_count = 0;
+    int nfuncs = 0;
+    int *order = lat_defined_funcs_by_offset(obj, &nfuncs);
+    LatEhFramePcRef *refs = (LatEhFramePcRef *)calloc((size_t)(nfuncs > 0 ? nfuncs : 1), sizeof(*refs));
+    if (!order || !refs) { free(order); free(refs); return NULL; }
+
+    ByteBuf b = { NULL, 0, 0, false };
+    /* CIE: augmentation "zR" (FDE address encoding), code alignment 1, data alignment -8,
+     * return address in DWARF column 16; at entry CFA = rsp + 8 and the return address
+     * is at CFA - 8. */
+    const uint8_t ptr_encoding = DW_EH_PE_pcrel | (ptr_size == 4 ? DW_EH_PE_sdata4 : DW_EH_PE_absptr);
+    bb_u32(&b, 0);                    /* length, patched */
+    bb_u32(&b, 0);                    /* CIE id */
+    bb_u8(&b, 1);                     /* version */
+    bb_bytes(&b, "zR", 3);
+    bb_uleb(&b, 1);
+    bb_sleb(&b, -8);
+    bb_uleb(&b, DWARF_REG_RA);
+    bb_uleb(&b, 1);                   /* augmentation data length */
+    bb_u8(&b, ptr_encoding);
+    cfi_def_cfa(&b, DWARF_REG_RSP, 8);
+    bb_u8(&b, (uint8_t)(DW_CFA_offset | DWARF_REG_RA)); bb_uleb(&b, 1);
+    bb_pad_entry(&b, 0, 8);
+    bb_patch_u32(&b, 0, (uint32_t)(b.len - 4));
+
+    bool ok = true;
+    int op_cursor = 0;
+    const int op_count = obj->unwind_ops ? obj->unwind_op_count : 0;
+    for (int k = 0; k < nfuncs && ok; k++) {
+        const LatElfFunc *fn = &obj->funcs[order[k]];
+        size_t start = fn->offset, end = fn->offset + fn->size;
+        if (op_cursor < op_count && obj->unwind_ops[op_cursor].text_offset <= start) ok = false;
+        int first_op = op_cursor;
+        while (op_cursor < op_count && obj->unwind_ops[op_cursor].text_offset <= end) op_cursor++;
+
+        size_t fde_start = b.len;
+        bb_u32(&b, 0);                              /* length, patched */
+        bb_u32(&b, (uint32_t)(b.len));              /* CIE pointer: back to offset 0 */
+        refs[k].field_off = b.len;
+        refs[k].text_off = start;
+        if (ptr_size == 4) { bb_u32(&b, 0); bb_u32(&b, (uint32_t)fn->size); }
+        else { uint64_t zero = 0, size = fn->size; bb_bytes(&b, &zero, 8); bb_bytes(&b, &size, 8); }
+        bb_uleb(&b, 0);                             /* augmentation data length */
+        if (!build_fde_program(&b, start, obj->unwind_ops + first_op, op_cursor - first_op)) {
+            fprintf(stderr, "internal error: malformed frame description for function '%s'\n", fn->name);
+            ok = false;
+        }
+        bb_pad_entry(&b, fde_start, 8);
+        bb_patch_u32(&b, fde_start, (uint32_t)(b.len - fde_start - 4));
+    }
+    if (ok && op_cursor != op_count) {
+        fprintf(stderr, "internal error: unwind op at .text+0x%zx lies outside every function\n",
+                obj->unwind_ops[op_cursor].text_offset);
+        ok = false;
+    }
+    free(order);
+    if (!ok || b.oom) { free(b.buf); free(refs); return NULL; }
+    *out_len = b.len;
+    *out_refs = refs;
+    *out_ref_count = nfuncs;
+    return b.buf;
+}
+
 bool lat_obj_references_section(const LatElfObject *obj, int section_sym_index) {
     for (int i = 0; i < obj->reloc_count; i++) {
         if (obj->relocs[i].sym_index == section_sym_index) return true;
@@ -272,6 +552,9 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     const bool has_bss = obj->bss_size > 0 || lat_obj_references_section(obj, -2);
     const bool has_dbg = (obj->line_count > 0 && obj->lines != NULL);
     const bool extended = has_bss || has_dbg;
+    /* .eh_frame/.rela.eh_frame are appended after the sections above, so objects
+     * without unwind tables keep their layout */
+    const bool has_unwind = obj->unwind_tables && obj->e_machine != EM_AARCH64;
 
     static const char shstrtab_base[] =
         "\0"
@@ -298,8 +581,18 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         ".rela.debug_info\0"
         ".debug_abbrev\0";
 
-    const char *shstrtab = extended ? shstrtab_ext : shstrtab_base;
-    const size_t shstrtab_sz = extended ? sizeof(shstrtab_ext) : sizeof(shstrtab_base);
+    /* With unwind tables: the extended names plus ".rela.eh_frame", whose tail also
+     * names .eh_frame */
+    static const char rela_eh_frame_name[] = ".rela.eh_frame";
+    char shstrtab_unwind[sizeof(shstrtab_ext) + sizeof(rela_eh_frame_name)];
+    memcpy(shstrtab_unwind, shstrtab_ext, sizeof(shstrtab_ext));
+    memcpy(shstrtab_unwind + sizeof(shstrtab_ext), rela_eh_frame_name, sizeof(rela_eh_frame_name));
+    const uint32_t sh_relaehframe_off = (uint32_t)sizeof(shstrtab_ext);
+    const uint32_t sh_ehframe_off = sh_relaehframe_off + 5; /* skip ".rela" */
+
+    const char *shstrtab = has_unwind ? shstrtab_unwind : extended ? shstrtab_ext : shstrtab_base;
+    const size_t shstrtab_sz = has_unwind ? sizeof(shstrtab_unwind)
+                             : extended ? sizeof(shstrtab_ext) : sizeof(shstrtab_base);
 
     const uint32_t sh_text_off     = 1;
     const uint32_t sh_rodata_off   = 7;
@@ -329,9 +622,12 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         SEC_DBGINFO  = 11,
         SEC_RELA_DBGINFO = 12,
         SEC_DBGABBREV = 13,
-        SEC_MAX_COUNT = 14,
+        SEC_MAX_COUNT = 16, /* + .eh_frame, .rela.eh_frame */
     };
-    const int num_sections = has_dbg ? SEC_MAX_COUNT : (has_bss ? 9 : 8);
+    const int num_base_sections = has_dbg ? 14 : (has_bss ? 9 : 8);
+    const int sec_ehframe = num_base_sections;
+    const int sec_rela_ehframe = num_base_sections + 1;
+    const int num_sections = num_base_sections + (has_unwind ? 2 : 0);
 
     /* Local section symbols; all locals must precede the global symbols */
     enum {
@@ -341,7 +637,10 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         SYM_DBGLINE = 4,
         SYM_DBGABBREV = 5,
     };
-    const int first_global_sym = has_dbg ? 6 : (extended ? 3 : 2);
+    int first_global_sym = has_dbg ? 6 : (extended ? 3 : 2);
+    /* .eh_frame relocates against the .text section symbol; add one if needed */
+    int sym_text = has_dbg ? SYM_TEXT : -1;
+    if (has_unwind && !has_dbg) sym_text = first_global_sym++;
 
     /* DWARF relocation types differ per machine */
     const bool is_arm64 = obj->e_machine == EM_AARCH64;
@@ -370,17 +669,37 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     const size_t rela_dbgline_sz = has_dbg ? sizeof(dbgline_relas) : 0;
     const size_t rela_dbginfo_sz = has_dbg ? sizeof(dbginfo_relas) : 0;
 
+    uint8_t *ehframe_buf = NULL;
+    size_t ehframe_sz = 0;
+    Elf64_Rela *ehframe_relas = NULL;
+    int ehframe_rela_count = 0;
+    if (has_unwind) {
+        LatEhFramePcRef *refs = NULL;
+        ehframe_buf = lat_build_eh_frame(obj, 4, &ehframe_sz, &refs, &ehframe_rela_count);
+        ehframe_relas = ehframe_buf ? (Elf64_Rela *)calloc((size_t)ehframe_rela_count + 1, sizeof(Elf64_Rela)) : NULL;
+        if (!ehframe_relas) {
+            free(refs); free(ehframe_buf); free(dbgline_buf); free(dbginfo_buf);
+            return false;
+        }
+        for (int i = 0; i < ehframe_rela_count; i++) {
+            ehframe_relas[i] = make_rela(refs[i].field_off, (uint32_t)sym_text, R_X86_64_PC32);
+            ehframe_relas[i].r_addend = (Elf64_Sxword)refs[i].text_off;
+        }
+        free(refs);
+    }
+    const size_t rela_ehframe_sz = (size_t)ehframe_rela_count * sizeof(Elf64_Rela);
+
     size_t strtab_cap = 256;
     for (int i = 0; i < obj->func_count; i++) {
         strtab_cap += strlen(obj->funcs[i].name) + 1;
     }
     char *strtab = (char *)calloc(1, strtab_cap);
-    if (!strtab) { free(dbgline_buf); free(dbginfo_buf); return false; }
+    if (!strtab) { free(dbgline_buf); free(dbginfo_buf); free(ehframe_buf); free(ehframe_relas); return false; }
     size_t strtab_len = 1;
 
     int num_syms = first_global_sym + obj->func_count;
     Elf64_Sym *syms = (Elf64_Sym *)calloc((size_t)num_syms, sizeof(Elf64_Sym));
-    if (!syms) { free(strtab); free(dbgline_buf); free(dbginfo_buf); return false; }
+    if (!syms) { free(strtab); free(dbgline_buf); free(dbginfo_buf); free(ehframe_buf); free(ehframe_relas); return false; }
 
     syms[SYM_RODATA].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
     syms[SYM_RODATA].st_shndx = SEC_RODATA;
@@ -388,9 +707,11 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         syms[SYM_BSS].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
         syms[SYM_BSS].st_shndx = SEC_BSS;
     }
+    if (sym_text >= 0) {
+        syms[sym_text].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
+        syms[sym_text].st_shndx = SEC_TEXT;
+    }
     if (has_dbg) {
-        syms[SYM_TEXT].st_info      = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
-        syms[SYM_TEXT].st_shndx     = SEC_TEXT;
         syms[SYM_DBGLINE].st_info   = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
         syms[SYM_DBGLINE].st_shndx  = SEC_DBGLINE;
         syms[SYM_DBGABBREV].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
@@ -422,7 +743,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     Elf64_Rela *relas = NULL;
     if (obj->reloc_count > 0) {
         relas = (Elf64_Rela *)calloc((size_t)obj->reloc_count, sizeof(Elf64_Rela));
-        if (!relas) { free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf); return false; }
+        if (!relas) { free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf); free(ehframe_buf); free(ehframe_relas); return false; }
         for (int i = 0; i < obj->reloc_count; i++) {
             const LatElfReloc *r = &obj->relocs[i];
             uint32_t sym_idx;
@@ -449,7 +770,9 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     size_t dbginfo_off  = rela_dbgline_off + rela_dbgline_sz;
     size_t rela_dbginfo_off = align_up(dbginfo_off + dbginfo_sz, 8);
     size_t dbgabbrev_off = rela_dbginfo_off + rela_dbginfo_sz;
-    size_t shdr_off     = align_up(dbgabbrev_off + dbgabbrev_sz, 8);
+    size_t ehframe_off  = align_up(dbgabbrev_off + dbgabbrev_sz, 8);
+    size_t rela_ehframe_off = align_up(ehframe_off + ehframe_sz, 8);
+    size_t shdr_off     = align_up(rela_ehframe_off + rela_ehframe_sz, 8);
 
     Elf64_Ehdr ehdr;
     memset(&ehdr, 0, sizeof(ehdr));
@@ -566,12 +889,30 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         shdrs[SEC_DBGABBREV].sh_size      = (Elf64_Xword)dbgabbrev_sz;
         shdrs[SEC_DBGABBREV].sh_addralign = 1;
     }
+    if (has_unwind) {
+        shdrs[sec_ehframe].sh_name      = sh_ehframe_off;
+        shdrs[sec_ehframe].sh_type      = SHT_X86_64_UNWIND;
+        shdrs[sec_ehframe].sh_flags     = SHF_ALLOC;
+        shdrs[sec_ehframe].sh_offset    = (Elf64_Off)ehframe_off;
+        shdrs[sec_ehframe].sh_size      = (Elf64_Xword)ehframe_sz;
+        shdrs[sec_ehframe].sh_addralign = 8;
+
+        shdrs[sec_rela_ehframe].sh_name      = sh_relaehframe_off;
+        shdrs[sec_rela_ehframe].sh_type      = SHT_RELA;
+        shdrs[sec_rela_ehframe].sh_flags     = SHF_INFO_LINK;
+        shdrs[sec_rela_ehframe].sh_offset    = (Elf64_Off)rela_ehframe_off;
+        shdrs[sec_rela_ehframe].sh_size      = (Elf64_Xword)rela_ehframe_sz;
+        shdrs[sec_rela_ehframe].sh_link      = SEC_SYMTAB;
+        shdrs[sec_rela_ehframe].sh_info      = (Elf64_Word)sec_ehframe;
+        shdrs[sec_rela_ehframe].sh_addralign = 8;
+        shdrs[sec_rela_ehframe].sh_entsize   = sizeof(Elf64_Rela);
+    }
 
     size_t shdrs_bytes = (size_t)num_sections * sizeof(Elf64_Shdr);
     size_t total_size = shdr_off + shdrs_bytes;
     uint8_t *filebuf = (uint8_t *)calloc(1, total_size);
     if (!filebuf) {
-        free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf);
+        free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf); free(ehframe_buf); free(ehframe_relas);
         return false;
     }
 
@@ -589,11 +930,15 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         memcpy(filebuf + rela_dbginfo_off, dbginfo_relas, rela_dbginfo_sz);
         memcpy(filebuf + dbgabbrev_off, dwarf_debug_abbrev, dbgabbrev_sz);
     }
+    if (has_unwind) {
+        memcpy(filebuf + ehframe_off, ehframe_buf, ehframe_sz);
+        if (rela_ehframe_sz > 0) memcpy(filebuf + rela_ehframe_off, ehframe_relas, rela_ehframe_sz);
+    }
     memcpy(filebuf + shdr_off, shdrs, shdrs_bytes);
 
     bool ok = lat_write_output_file(out_path, filebuf, total_size);
 
-    free(filebuf); free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf);
+    free(filebuf); free(relas); free(syms); free(strtab); free(dbgline_buf); free(dbginfo_buf); free(ehframe_buf); free(ehframe_relas);
     return ok;
 }
 
@@ -720,23 +1065,25 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
     return ok;
 }
 
-bool lat_write_elf64_object(const char *out_path, const char *symbol_name,
-                            const uint8_t *code, size_t code_size) {
+bool lat_write_elf64_object(const char *out_path, const char *symbol_name, const LatCompiled *kernel) {
     LatElfFunc fn;
     memset(&fn, 0, sizeof(fn));
     size_t len = strlen(symbol_name);
     if (len >= sizeof(fn.name)) len = sizeof(fn.name) - 1;
     memcpy(fn.name, symbol_name, len);
     fn.offset = 0;
-    fn.size = code_size;
+    fn.size = kernel->code_size;
     fn.is_extern = false;
 
     LatElfObject obj;
     memset(&obj, 0, sizeof(obj));
-    obj.text = code;
-    obj.text_size = code_size;
+    obj.text = kernel->code;
+    obj.text_size = kernel->code_size;
     obj.funcs = &fn;
     obj.func_count = 1;
+    obj.unwind_tables = true;
+    obj.unwind_ops = kernel->unwind_ops;
+    obj.unwind_op_count = kernel->unwind_op_count;
     return lat_write_elf64_multi(out_path, &obj);
 }
 
