@@ -55,6 +55,25 @@ static const char *ptx_f32_cmp(P0CmpOp cc) {
     }
 }
 
+/* Rotates, with the x86 count rule (count & 31 for 32-bit, & 63 for 64-bit). A 32-bit rotate
+ * zero-extends its result, like `rol r32` does. src1 < 0 means the count is in imm. */
+static void emit_ptx_rotate(FILE *f, const P0Inst *in) {
+    bool is64 = (in->op == P0_ROL64 || in->op == P0_ROR64);
+    bool left = (in->op == P0_ROL32 || in->op == P0_ROL64);
+    if (in->src1 >= 0) fprintf(f, "    cvt.u32.u64 %%rt1, %%v%d;\n", in->src1);
+    else fprintf(f, "    mov.u32 %%rt1, %u;\n", (unsigned)(in->imm & 63));
+    if (!is64) {
+        /* shf.wrap uses the count mod 32 */
+        fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; shf.%s.wrap.b32 %%rt0, %%rt0, %%rt0, %%rt1; cvt.u64.u32 %%v%d, %%rt0;\n",
+                in->src0, left ? "l" : "r", in->dst);
+        return;
+    }
+    /* x << n | x >> (64 - n), both counts masked: n == 0 gives x | x */
+    fprintf(f, "    and.b32 %%rt1, %%rt1, 63; sub.u32 %%rt2, 64, %%rt1; and.b32 %%rt2, %%rt2, 63;\n"
+               "    %s.b64 %%rdt1, %%v%d, %%rt1; %s.b64 %%rdt2, %%v%d, %%rt2; or.b64 %%v%d, %%rdt1, %%rdt2;\n",
+            left ? "shl" : "shr", in->src0, left ? "shr" : "shl", in->src0, in->dst);
+}
+
 /* LOAD_IDX/STORE_IDX aux encoding (shared with p0_x64.c and p0_opt.c): the element size, negated
  * for a sign-extending load; aux >= 256 means the index is already a byte offset (stride 1) and
  * the size is in the low byte. */
@@ -329,17 +348,25 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
             case P0_XOR:
                 fprintf(f, "    xor.b64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
                 break;
+            /* PTX clamps shift counts >= 64 (shl gives 0); the CPU backends use the x86 rule of
+             * count & 63, so mask the count to give the same result on both */
             case P0_SHL:
-                fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; shl.b64 %%v%d, %%v%d, %%rt0;\n",
+                fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; and.b32 %%rt0, %%rt0, 63; shl.b64 %%v%d, %%v%d, %%rt0;\n",
                         in->src1, in->dst, in->src0);
                 break;
             case P0_ASHR:
-                fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; shr.s64 %%v%d, %%v%d, %%rt0;\n",
+                fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; and.b32 %%rt0, %%rt0, 63; shr.s64 %%v%d, %%v%d, %%rt0;\n",
                         in->src1, in->dst, in->src0);
                 break;
             case P0_LSHR:
-                fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; shr.u64 %%v%d, %%v%d, %%rt0;\n",
+                fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; and.b32 %%rt0, %%rt0, 63; shr.u64 %%v%d, %%v%d, %%rt0;\n",
                         in->src1, in->dst, in->src0);
+                break;
+            case P0_ROL32:
+            case P0_ROR32:
+            case P0_ROL64:
+            case P0_ROR64:
+                emit_ptx_rotate(f, in);
                 break;
 
             case P0_ADD_IMM:
