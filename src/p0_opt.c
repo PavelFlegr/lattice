@@ -1413,6 +1413,8 @@ static void p0_pass_licm(P0Func *fn) {
             if (!bi->dead && bi->dst >= 0 && bi->dst < nv) written_in_loop[bi->dst] = true;
         }
         int extra_hoisted = 0;
+        int hoisted_idx[32];
+        int nhoisted = 0;
         for (int k = hdr + 1; k < i; k++) {
             P0Inst *in = &fn->insts[k];
             if (in->dead || hoist_to[k] >= 0) continue;
@@ -1426,9 +1428,36 @@ static void p0_pass_licm(P0Func *fn) {
                             in->src0 >= 0 && in->src0 < nv && !written_in_loop[in->src0] &&
                             in->src1 >= 0 && in->src1 < nv && !written_in_loop[in->src1]);
             if (base_hoist || ((inv_addr || inv_f32) && extra_hoisted < 4)) {
+                /* Deduplicate identical hoisted instructions within the same loop */
+                int32_t dup_dst = -1;
+                for (int h = 0; h < nhoisted; h++) {
+                    const P0Inst *hi = &fn->insts[hoisted_idx[h]];
+                    if (hi->op == in->op && hi->src0 == in->src0 && hi->src1 == in->src1 &&
+                        hi->imm == in->imm && hi->aux == in->aux) {
+                        dup_dst = hi->dst;
+                        break;
+                    }
+                }
+                if (dup_dst >= 0) {
+                    int32_t old_dst = in->dst;
+                    in->dead = true;
+                    for (int m = hdr + 1; m < fn->inst_count; m++) {
+                        P0Inst *mi = &fn->insts[m];
+                        if (mi->dead) continue;
+                        if (mi->src0 == old_dst) mi->src0 = dup_dst;
+                        if (mi->src1 == old_dst) mi->src1 = dup_dst;
+                        if (mi->src2 == old_dst) mi->src2 = dup_dst;
+                        if (mi->op == P0_CALL) {
+                            for (int a = 0; a < (int)mi->imm && a < 8; a++)
+                                if (mi->call_args[a] == old_dst) mi->call_args[a] = dup_dst;
+                        }
+                    }
+                    continue;
+                }
                 hoist_to[k] = hdr;
                 loop_end[hdr] = i;
                 any = true;
+                if (nhoisted < 32) hoisted_idx[nhoisted++] = k;
                 if (!base_hoist) extra_hoisted++;
             }
         }
@@ -2050,6 +2079,7 @@ typedef struct {
     P0Op op;
     int32_t src0, src1;
     int64_t imm;
+    int32_t aux;
     int32_t dst;
     int pos;
 } P0CseEntry;
@@ -2152,15 +2182,16 @@ static bool p0_pass_bb_cse(P0Func *fn) {
             has_st = false;
         }
 
-        /* Pure-expression CSE within a short 16-instruction window */
+        /* Pure-expression CSE within a short 16-instruction window (unbounded for LEA_SYM/LEA_FRAME) */
         if (p0_cse_eligible(in->op) && in->dst >= 0) {
             int32_t s0 = in->src0, s1 = in->src1;
             if (p0_cse_commutative(in->op) && s0 > s1) { int32_t t = s0; s0 = s1; s1 = t; }
             int hit = -1;
+            bool is_lea = (in->op == P0_LEA_SYM);
             for (int e = ntbl - 1; e >= 0; e--) {
-                if (i - tbl[e].pos > 16) continue;
+                if (!is_lea && i - tbl[e].pos > 16) continue;
                 if (tbl[e].op == in->op && tbl[e].src0 == s0 && tbl[e].src1 == s1 &&
-                    tbl[e].imm == in->imm) {
+                    tbl[e].imm == in->imm && tbl[e].aux == in->aux) {
                     hit = e;
                     break;
                 }
@@ -2172,6 +2203,7 @@ static bool p0_pass_bb_cse(P0Func *fn) {
                 in->src1 = -1;
                 in->src2 = -1;
                 in->imm = 0;
+                in->aux = 0;
                 changed = true;
             }
         }
@@ -2204,7 +2236,7 @@ static bool p0_pass_bb_cse(P0Func *fn) {
                     memmove(&tbl[0], &tbl[1], 63 * sizeof(P0CseEntry));
                     ntbl = 63;
                 }
-                tbl[ntbl++] = (P0CseEntry){ in->op, s0, s1, in->imm, in->dst, i };
+                tbl[ntbl++] = (P0CseEntry){ in->op, s0, s1, in->imm, in->aux, in->dst, i };
             }
         }
     }
