@@ -1970,27 +1970,42 @@ static void p0_pass_unroll4(P0Func *fn) {
 
         int32_t tail_lbl = fn->insts[loop.hdr].aux;
         if (!p0_cbr_label_fits(tail_lbl)) return;
-        int32_t u4_lbl = p0_new_label(fn);
 
         P0Inst cond = fn->insts[loop.cond];
-        int32_t lim_m3 = p0_new_vreg(fn, false);
+        int64_t init_v = 0;
+        bool exact_mul4 = false;
+        if (cond.op == P0_CBR_CMP_IMM && p0_iv_init_const(fn, loop.hdr, loop.iv, &init_v) &&
+            cond.imm > init_v && ((cond.imm - init_v) % 4 == 0)) {
+            /* Verify tail_lbl is jumped to ONLY by loop.back */
+            int refs = 0;
+            for (int i = 0; i < fn->inst_count; i++) {
+                if (!fn->insts[i].dead && p0_branch_label(&fn->insts[i]) == tail_lbl) refs++;
+            }
+            if (refs == 1) exact_mul4 = true;
+        }
 
+        int32_t u4_lbl = exact_mul4 ? tail_lbl : p0_new_label(fn);
         P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 260) * sizeof(P0Inst));
         int oc = 0;
 
         for (int i = 0; i < loop.hdr; i++) out[oc++] = fn->insts[i];
 
-        if (cond.op == P0_CBR_CMP_IMM) {
-            out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, lim_m3, -1, -1, cond.imm - 3, 0), &cond);
+        if (exact_mul4) {
+            out[oc++] = fn->insts[loop.hdr];
+            out[oc++] = cond;
+        } else if (cond.op == P0_CBR_CMP_IMM) {
+            out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, u4_lbl), &cond);
+            out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, loop.iv, -1, cond.imm - 3,
+                                                  p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
         } else {
+            int32_t lim_m3 = p0_new_vreg(fn, false);
             out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP_IMM, -1, cond.src1, -1, 3,
                                                   p0_cbr_aux(P0_CC_LT, tail_lbl)), &cond);
             out[oc++] = p0_at_src_of(p0_make_inst(P0_SUB_IMM, lim_m3, cond.src1, -1, 3, 0), &cond);
+            out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, u4_lbl), &cond);
+            out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m3, 0,
+                                                  p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
         }
-
-        out[oc++] = p0_at_src_of(p0_make_inst(P0_LABEL, -1, -1, -1, 0, u4_lbl), &cond);
-        out[oc++] = p0_at_src_of(p0_make_inst(P0_CBR_CMP, -1, loop.iv, lim_m3, 0,
-                                              p0_cbr_aux(P0_CC_GE, tail_lbl)), &cond);
 
         /* Detect trailing iv = ADD_IMM(iv, 1) so we can unroll with IV offsets + single iv += 4 */
         int last_live = -1;
@@ -2059,9 +2074,10 @@ static void p0_pass_unroll4(P0Func *fn) {
         free(vmap);
 
         out[oc++] = p0_at_src_of(p0_make_inst(P0_BR, -1, -1, -1, 0, u4_lbl), &fn->insts[loop.back]);
-        int new_after_tail = oc + (loop.back - loop.hdr) + 1;
+        int new_after_tail = exact_mul4 ? oc : oc + (loop.back - loop.hdr) + 1;
+        int resume_from = exact_mul4 ? (loop.back + 1) : loop.hdr;
 
-        for (int i = loop.hdr; i < fn->inst_count; i++) out[oc++] = fn->insts[i];
+        for (int i = resume_from; i < fn->inst_count; i++) out[oc++] = fn->insts[i];
 
         free(fn->insts);
         fn->insts = out;
