@@ -109,6 +109,12 @@ typedef struct {
     int loop_depth;
 
     int nest_depth; /* current parse_unary/parse_stmt recursion depth */
+
+    /* Prologue/epilogue stack effects for .eh_frame, in text order. bootstrap/compiler.lat
+     * encodes the same frames by hand, so the bootstrap stages stay byte-identical. */
+    LatUnwindOp *unwind_ops;
+    int unwind_op_count;
+    int unwind_op_cap;
 } SysComp;
 
 static void sys_error(SysComp *c, const char *msg) {
@@ -444,11 +450,31 @@ static void emit_store_local(SysComp *c, int slot) {
     emit_u32(c, (uint32_t)off);
 }
 
+/* Record the stack effect of the instruction just emitted */
+static void add_unwind_op(SysComp *c, LatUnwindKind kind, uint8_t reg) {
+    if (c->unwind_op_count >= c->unwind_op_cap) {
+        int ncap = c->unwind_op_cap ? c->unwind_op_cap * 2 : 1024;
+        LatUnwindOp *nops = (LatUnwindOp *)realloc(c->unwind_ops, (size_t)ncap * sizeof(LatUnwindOp));
+        if (!nops) { sys_error(c, "out of memory"); return; }
+        c->unwind_ops = nops;
+        c->unwind_op_cap = ncap;
+    }
+    LatUnwindOp *op = &c->unwind_ops[c->unwind_op_count++];
+    op->text_offset = c->text_len;
+    op->kind = (uint8_t)kind;
+    op->reg = reg;
+    op->value = 0;
+}
+
 static void emit_epilogue(SysComp *c) {
+    add_unwind_op(c, LAT_UNWIND_EPILOGUE_BEGIN, LAT_UNWIND_NO_REG);
     /* mov rsp, rbp; pop rbp; ret */
     emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xEC);
+    add_unwind_op(c, LAT_UNWIND_SP_FROM_FRAME, 4 /* rsp */);
     emit_b(c, 0x5D);
+    add_unwind_op(c, LAT_UNWIND_POP, 5 /* rbp */);
     emit_b(c, 0xC3);
+    add_unwind_op(c, LAT_UNWIND_EPILOGUE_END, LAT_UNWIND_NO_REG);
 }
 
 static void parse_expr(SysComp *c);
@@ -938,7 +964,10 @@ static void parse_fn(SysComp *c) {
 
     /* Prologue: push rbp; mov rbp, rsp; sub rsp, <frame_size> */
     emit_b(c, 0x55);
+    add_unwind_op(c, LAT_UNWIND_PUSH, 5 /* rbp */);
     emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xE5);
+    add_unwind_op(c, LAT_UNWIND_SET_FRAME, 5 /* rbp */);
+    /* sub rsp, frame: no unwind op, the CFA is rbp-based from here on */
     emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xEC);
     size_t frame_patch = c->text_len;
     emit_u32(c, 0);
@@ -1038,6 +1067,9 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
         obj.func_count = c->func_count;
         obj.relocs = c->relocs;
         obj.reloc_count = c->reloc_count;
+        obj.unwind_tables = true;
+        obj.unwind_ops = c->unwind_ops;
+        obj.unwind_op_count = c->unwind_op_count;
         ok = lat_write_elf64_multi(out_obj_path, &obj);
         if (ok) {
             printf("Built ELF64 systems object %s (%d funcs, %zu bytes .text, %zu bytes .rodata, %d relocs)\n",
@@ -1047,6 +1079,7 @@ bool lat_compile_sys_file(const char *in_path, const char *out_obj_path) {
 
     free(c->text);
     free(c->rodata);
+    free(c->unwind_ops);
     free(c);
     free(src);
     return ok;

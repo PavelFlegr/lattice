@@ -63,6 +63,7 @@ See [examples/unified_all.lats](examples/unified_all.lats) for a runnable end-to
 ### 4. Verified Bit-Identical Self-Hosting Bootstrap
 - [bootstrap/compiler.lats](bootstrap/compiler.lats) is a **self-hosting `.lats` → x86-64 ELF64 compiler** written in pure `.lats`.
 - `make bootstrap-lats` compiles it across 3 stages and verifies **bit-for-bit identical SHA-256** (`stage2.o == stage3.o`).
+- Objects from `build-sys` and from both self-hosted compilers carry `.eh_frame` unwind tables (one FDE per function, all with the same `push rbp; mov rbp, rsp` frame), so debuggers and `_Unwind_Backtrace` get through their frames. The self-hosted compilers encode them by hand to the same bytes as stage0.
 
 ---
 

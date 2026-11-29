@@ -559,8 +559,9 @@ bool lat_obj_references_section(const LatElfObject *obj, int section_sym_index) 
 
 bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     /*
-     * Keep exact 8-section layout when there is no .bss and no line info
-     * so stage0/stage1/stage2 bootstrap objects remain bit-for-bit identical.
+     * Keep exact 8-section layout (+ .eh_frame/.rela.eh_frame) when there is no .bss
+     * and no line info: bootstrap/compiler.lat and compiler.lats write that layout by
+     * hand, and `make bootstrap` needs build-sys (stage0) output to match it byte for byte.
      * A zero-size .bss global still has relocations against the .bss section
      * symbol, so the section must exist whenever anything references it.
      */

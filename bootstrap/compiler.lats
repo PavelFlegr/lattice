@@ -34,7 +34,7 @@
 (const T_STR    3)
 (const T_ATOM   4)
 
-; Compiler state offsets (160 bytes)
+; Compiler state offsets (200 bytes)
 (const C_SRC       0)
 (const C_POS       8)
 (const C_TKIND    16)
@@ -55,6 +55,13 @@
 (const C_TCAP    136)
 (const C_RCAP    144)
 (const C_DEPTH   152)
+; Frame layout for .eh_frame: text offsets of every epilogue (growable array) and the
+; (start, size) of every defined function in text order (256 entries of 16 bytes)
+(const C_EPIS    160)
+(const C_ECNT    168)
+(const C_ECAP    176)
+(const C_RANGES  184)
+(const C_NRANGES 192)
 
 ; Expression nesting limit (as in stage0): deeper input fails with a diagnostic
 ; instead of overflowing the stack in the recursive compile_expr
@@ -158,6 +165,21 @@
     (store64 (+ e 16) rtype)
     (store64 (+ e 24) addend)
     (store64 (+ c C_RCNT) (+ n 1))
+    (return 0))
+
+; Note the text offset of an epilogue (mov rsp, rbp; pop rbp; ret) about to be emitted
+(fn record_epilogue (c)
+    (let n (load64 (+ c C_ECNT)))
+    (if (>= n (load64 (+ c C_ECAP)))
+        (do
+            (let ncap (* (load64 (+ c C_ECAP)) 2))
+            (if (== ncap 0) (set ncap 1024))
+            (let grown (realloc (load64 (+ c C_EPIS)) (* ncap 8)))
+            (if (== grown 0) (die "out of memory"))
+            (store64 (+ c C_EPIS) grown)
+            (store64 (+ c C_ECAP) ncap)))
+    (store64 (+ (load64 (+ c C_EPIS)) (* n 8)) (load64 (+ c C_TLEN)))
+    (store64 (+ c C_ECNT) (+ n 1))
     (return 0))
 
 ; --- Symbol, Const, and Local Tables ---
@@ -558,6 +580,7 @@
             (if (== (at_close c) 0)
                 (compile_expr c)
                 (do (eb c 49) (eb c 192))) ; xor eax, eax
+            (record_epilogue c)
             (eb c 72) (eb c 137) (eb c 236) ; mov rsp, rbp
             (eb c 93) (eb c 195)            ; pop rbp; ret
             (expect_rparen c "return")
@@ -800,6 +823,7 @@
 
     ; Epilogue fallback
     (eb c 49) (eb c 192)
+    (record_epilogue c)
     (eb c 72) (eb c 137) (eb c 236)
     (eb c 93) (eb c 195)
 
@@ -808,6 +832,12 @@
     (if (== fr 0) (set fr 16))
     (p32 c sub_off fr)
     (store64 (+ fe 72) (- (load64 (+ c C_TLEN)) foff))
+    ; find_fn caps the defined functions at 256, the size of the range table
+    (let nr (load64 (+ c C_NRANGES)))
+    (let range (+ (load64 (+ c C_RANGES)) (* nr 16)))
+    (store64 range foff)
+    (store64 (+ range 8) (- (load64 (+ c C_TLEN)) foff))
+    (store64 (+ c C_NRANGES) (+ nr 1))
     (return 0))
 
 (fn parse_top (c)
@@ -854,13 +884,81 @@
     (w64 s 56 es)
     (return 0))
 
+; --- .eh_frame: DWARF call frame information (the encoding src/elf_emit.c uses) ---
+
+; DW_CFA_advance_loc* by delta bytes; returns the new write position
+(fn cfa_advance (buf pos delta)
+    (if (== delta 0) (return pos))
+    (if (< delta 64)
+        (do (store8 (+ buf pos) (| 64 delta)) (return (+ pos 1))))
+    (if (<= delta 255)
+        (do (store8 (+ buf pos) 2) (store8 (+ buf (+ pos 1)) delta) (return (+ pos 2))))
+    (if (<= delta 65535)
+        (do (store8 (+ buf pos) 3) (w16 buf (+ pos 1) delta) (return (+ pos 3))))
+    (store8 (+ buf pos) 4) (w32 buf (+ pos 1) delta)
+    (return (+ pos 5)))
+
+; One FDE per defined function: `push rbp; mov rbp, rsp; sub rsp, N`, the body, and
+; epilogues `mov rsp, rbp; pop rbp; ret`. Each FDE's pc_begin gets an R_X86_64_PC32
+; against the .text section symbol (ELF symbol 2) in relas. Returns the .eh_frame size.
+(fn build_eh_frame (c buf relas)
+    ; CIE: "zR", code align 1, data align -8, return address r16, pcrel|sdata4 pointers,
+    ; CFA = rsp + 8 with the return address at CFA - 8
+    (w32 buf 0 20)
+    (store8 (+ buf 8) 1)
+    (store8 (+ buf 9) 122) (store8 (+ buf 10) 82)                         ; "zR"
+    (store8 (+ buf 12) 1) (store8 (+ buf 13) 120) (store8 (+ buf 14) 16) (store8 (+ buf 15) 1)
+    (store8 (+ buf 16) 27)
+    (store8 (+ buf 17) 12) (store8 (+ buf 18) 7) (store8 (+ buf 19) 8)    ; def_cfa rsp+8
+    (store8 (+ buf 20) 144) (store8 (+ buf 21) 1)                         ; r16 at cfa-8
+    (let pos 24)
+    (let epis (load64 (+ c C_EPIS)))
+    (let ecnt (load64 (+ c C_ECNT)))
+    (let ranges (load64 (+ c C_RANGES)))
+    (let nranges (load64 (+ c C_NRANGES)))
+    (let ei 0)
+    (let k 0)
+    (while (< k nranges)
+        (let fstart (load64 (+ ranges (* k 16))))
+        (let fend (+ fstart (load64 (+ ranges (+ (* k 16) 8)))))
+        (let fde pos)
+        (w32 buf (+ fde 4) (+ fde 4))                    ; CIE pointer: back to offset 0
+        (w32 buf (+ fde 12) (- fend fstart))             ; pc_begin (+8) is relocated
+        (let rp (+ relas (* k 24)))
+        (w64 rp 0 (+ fde 8))
+        (w64 rp 8 (| (<< 2 32) R_PC32))
+        (w64 rp 16 fstart)
+        (set pos (+ fde 17))                             ; augmentation data length 0
+        ; push rbp: CFA = rsp + 16, rbp at CFA - 16; mov rbp, rsp: CFA = rbp + 16
+        (store8 (+ buf pos) 65) (store8 (+ buf (+ pos 1)) 14) (store8 (+ buf (+ pos 2)) 16)
+        (store8 (+ buf (+ pos 3)) 134) (store8 (+ buf (+ pos 4)) 2)
+        (store8 (+ buf (+ pos 5)) 67) (store8 (+ buf (+ pos 6)) 12) (store8 (+ buf (+ pos 7)) 6)
+        (store8 (+ buf (+ pos 8)) 16)
+        (set pos (+ pos 9))
+        (let loc (+ fstart 4))
+        (while (&& (< ei ecnt) (< (load64 (+ epis (* ei 8))) fend))
+            (let at (load64 (+ epis (* ei 8))))
+            ; remember_state; after pop rbp: CFA = rsp + 8, rbp restored; after ret: restore_state
+            (set pos (cfa_advance buf pos (- at loc)))
+            (store8 (+ buf pos) 10)
+            (store8 (+ buf (+ pos 1)) 68) (store8 (+ buf (+ pos 2)) 12) (store8 (+ buf (+ pos 3)) 7)
+            (store8 (+ buf (+ pos 4)) 8) (store8 (+ buf (+ pos 5)) 198)
+            (store8 (+ buf (+ pos 6)) 65) (store8 (+ buf (+ pos 7)) 11)
+            (set pos (+ pos 8))
+            (set loc (+ at 5))
+            (set ei (+ ei 1)))
+        (set pos (+ fde (& (+ (- pos fde) 7) (- 0 8))))  ; DW_CFA_nop padding (buf is zeroed)
+        (w32 buf fde (- (- pos fde) 4))
+        (set k (+ k 1)))
+    (return pos))
+
 (fn write_elf64 (c out_path)
     (let tlen (load64 (+ c C_TLEN)))
     (let rlen (load64 (+ c C_RLEN)))
     (if (== rlen 0) (set rlen 1))
     (let fcnt (load64 (+ c C_FCNT)))
     (let rcnt (load64 (+ c C_RCNT)))
-    (let nsyms (+ fcnt 2))
+    (let nsyms (+ fcnt 3))
 
     ; Build .strtab
     (let strtab (calloc 1 32768))
@@ -869,10 +967,13 @@
     ; sym 1 = .rodata section symbol (STT_SECTION=3, shndx=2)
     (store8 (+ syms 28) 3)
     (w16 syms 30 2)
+    ; sym 2 = .text section symbol, the target of the .eh_frame relocations
+    (store8 (+ syms 52) 3)
+    (w16 syms 54 1)
     (let i 0)
     (while (< i fcnt)
         (let fe (+ (load64 (+ c C_FUNCS)) (* i 88)))
-        (let se (+ syms (* (+ i 2) 24)))
+        (let se (+ syms (* (+ i 3) 24)))
         (let nl (strlen fe))
         (memcpy (+ strtab slen) fe (+ nl 1))
         (w32 se 0 slen)
@@ -890,13 +991,13 @@
         (let oe (+ relas (* i 24)))
         (let si (load64 (+ re 8)))
         (let elf_sym 1)
-        (if (>= si 0) (set elf_sym (+ si 2)))
+        (if (>= si 0) (set elf_sym (+ si 3)))
         (w64 oe 0 (load64 (+ re 0)))
         (w64 oe 8 (| (<< elf_sym 32) (load64 (+ re 16))))
         (w64 oe 16 (load64 (+ re 24)))
         (set i (+ i 1)))
 
-    ; Build .shstrtab (68 bytes)
+    ; Build .shstrtab (83 bytes)
     (let shstr (calloc 1 128))
     (memcpy (+ shstr 1)  ".text" 6)
     (memcpy (+ shstr 7)  ".rodata" 8)
@@ -905,7 +1006,16 @@
     (memcpy (+ shstr 34) ".strtab" 8)
     (memcpy (+ shstr 42) ".shstrtab" 10)
     (memcpy (+ shstr 52) ".note.GNU-stack" 16)
-    (let shstr_len 68)
+    (memcpy (+ shstr 68) ".rela.eh_frame" 15) ; .eh_frame is its tail, at 73
+    (let shstr_len 83)
+
+    ; Build .eh_frame and its relocations: CIE 24 bytes, per function at most
+    ; 17 header + 9 prologue + 7 padding bytes, per epilogue at most 13 bytes
+    (let nranges (load64 (+ c C_NRANGES)))
+    (let eh (calloc 1 (+ (+ 24 (* nranges 33)) (* (load64 (+ c C_ECNT)) 13))))
+    (let rela_eh (calloc (+ nranges 1) 24))
+    (let eh_sz (build_eh_frame c eh rela_eh))
+    (let rela_eh_sz (* nranges 24))
 
     ; Layout offsets
     (let off_text   64)
@@ -916,8 +1026,10 @@
     (let sym_sz     (* nsyms 24))
     (let off_str    (align16 (+ off_sym sym_sz)))
     (let off_shstr  (align16 (+ off_str slen)))
-    (let off_shdrs  (align16 (+ off_shstr shstr_len)))
-    (let total_sz   (+ off_shdrs (* 8 64)))
+    (let off_eh     (align16 (+ off_shstr shstr_len)))
+    (let off_rela_eh (align16 (+ off_eh eh_sz)))
+    (let off_shdrs  (align16 (+ off_rela_eh rela_eh_sz)))
+    (let total_sz   (+ off_shdrs (* 10 64)))
 
     (let img (calloc 1 total_sz))
     ; ELF64 header
@@ -929,7 +1041,7 @@
     (w64 img 40 off_shdrs)
     (w16 img 52 64)  ; ehsize
     (w16 img 58 64)  ; shentsize
-    (w16 img 60 8)   ; shnum
+    (w16 img 60 10)  ; shnum
     (w16 img 62 6)   ; shstrndx
 
     (memcpy (+ img off_text)  (load64 (+ c C_TEXT)) tlen)
@@ -938,15 +1050,20 @@
     (memcpy (+ img off_sym)   syms sym_sz)
     (memcpy (+ img off_str)   strtab slen)
     (memcpy (+ img off_shstr) shstr shstr_len)
+    (memcpy (+ img off_eh) eh eh_sz)
+    (if (> rela_eh_sz 0) (memcpy (+ img off_rela_eh) rela_eh rela_eh_sz))
 
     (let sh (+ img off_shdrs))
     (write_shdr1 sh 1 1  1 6 off_text)  (write_shdr2 sh 1 tlen      0 0 16)
     (write_shdr1 sh 2 7  1 2 off_ro)    (write_shdr2 sh 2 rlen      0 0 16)
     (write_shdr1 sh 3 15 4 0 off_rela)  (write_shdr2 sh 3 rela_sz   4 1  8) (write_shdr_es sh 3 24)
-    (write_shdr1 sh 4 26 2 0 off_sym)   (write_shdr2 sh 4 sym_sz    5 2  8) (write_shdr_es sh 4 24)
+    (write_shdr1 sh 4 26 2 0 off_sym)   (write_shdr2 sh 4 sym_sz    5 3  8) (write_shdr_es sh 4 24)
     (write_shdr1 sh 5 34 3 0 off_str)   (write_shdr2 sh 5 slen      0 0  1)
     (write_shdr1 sh 6 42 3 0 off_shstr) (write_shdr2 sh 6 shstr_len 0 0  1)
     (write_shdr1 sh 7 52 1 0 off_shdrs) (write_shdr2 sh 7 0         0 0  1)
+    ; .eh_frame: SHT_X86_64_UNWIND, SHF_ALLOC; .rela.eh_frame: SHF_INFO_LINK, info = 8
+    (write_shdr1 sh 8 73 0x70000001 2 off_eh) (write_shdr2 sh 8 eh_sz 0 0 8)
+    (write_shdr1 sh 9 68 4 64 off_rela_eh) (write_shdr2 sh 9 rela_eh_sz 4 8 8) (write_shdr_es sh 9 24)
 
     (let f (fopen out_path "wb"))
     (if (== f 0)
@@ -954,7 +1071,7 @@
     (let nw (fwrite img 1 total_sz f))
     ; a full disk may only show up when fclose flushes
     (let close_rc (fclose f))
-    (free img) (free shstr) (free relas) (free syms) (free strtab)
+    (free img) (free shstr) (free relas) (free syms) (free strtab) (free eh) (free rela_eh)
     (if (|| (!= nw total_sz) (!= close_rc 0))
         (do (printf "error: failed to write '%s'\n" out_path 0 0 0 0) (return 1)))
     (printf "[lats-selfhost] Built %s (%ld funcs, %ld B .text, %ld relocs)\n" out_path fcnt tlen rcnt 0)
@@ -990,6 +1107,7 @@
     (store64 (+ c C_RELOCS) (calloc 4096 32))
     (store64 (+ c C_CONSTS) (calloc 256 72))
     (store64 (+ c C_LOCALS) (calloc 128 72))
+    (store64 (+ c C_RANGES) (calloc 256 16))
 
     (next_tok c)
     (parse_top c)
