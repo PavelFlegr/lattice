@@ -1,0 +1,38 @@
+# Regression tests for Plane-0 optimizer / x64 fixes (review 7, r7-popt-b):
+#   A6  LE32 store idiom must not look through a MOV whose source was reassigned since
+# Run: ./lattice compile examples/r7_popt_b_test.lat -o /tmp/r7b && /tmp/r7b   (traps on failure)
+
+extern fn printf(fmt, a, b)
+
+# A6: y is a copy of the old x; x is reassigned before its bytes are stored.
+fn le32_store_stale_copy(x) {
+    let buf: [8]u8
+    let y = x
+    x = x * 3
+    buf[0] = y & 255
+    buf[1] = (x >> 8) & 255
+    buf[2] = (x >> 16) & 255
+    buf[3] = (x >> 24) & 255
+    return load32(buf)
+}
+
+# A6: the shifts read x before it is reassigned; byte 0 stores the new x.
+fn le32_store_shift_before_reassign(x) {
+    let buf: [8]u8
+    let t1 = x >> 8
+    let t2 = x >> 16
+    let t3 = x >> 24
+    x = x * 3
+    buf[0] = x & 255
+    buf[1] = t1 & 255
+    buf[2] = t2 & 255
+    buf[3] = t3 & 255
+    return load32(buf)
+}
+
+fn main() {
+    assert(le32_store_stale_copy(0x12345678) == 0x369d0378)
+    assert(le32_store_shift_before_reassign(0x12345678) == 0x12345668)
+    printf("r7_popt_b_test: ok\n", 0, 0)
+    return 0
+}

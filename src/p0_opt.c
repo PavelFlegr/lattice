@@ -4711,23 +4711,43 @@ static bool p0_pass_if_convert(P0Func *fn) {
  * Pass 4d: Little-Endian 32-bit / 64-bit Load & Store Idiom Recognition
  * ============================================================================ */
 
-static int p0_strip_mask(const P0Func *fn, const int *def_idx, int32_t v, int64_t mask) {
-    for (int step = 0; step < 3 && v >= 0 && def_idx[v] >= 0; step++) {
-        const P0Inst *di = &fn->insts[def_idx[v]];
-        if (di->op == P0_MOV && di->src0 >= 0) { v = di->src0; continue; }
-        if (di->op == P0_AND_IMM && di->imm == mask && di->src0 >= 0) { v = di->src0; continue; }
-        break;
+/* def_idx[] holds each vreg's latest definition in the current block, so it only
+ * describes the value a use at use_pos read if that definition precedes use_pos.
+ * Returns the defining instruction index, -1 if v is defined outside the block,
+ * or -2 if v was redefined at/after use_pos (its value there is unknown). */
+static int p0_le_def_at(const int *def_idx, int32_t v, int use_pos) {
+    if (v < 0) return -2;
+    int d = def_idx[v];
+    if (d >= use_pos) return -2;
+    return d;
+}
+
+/* Look through MOV / AND_IMM(mask) copies of the value v read at use_pos.
+ * Returns the underlying vreg, or -1 if a source was reassigned after it was copied. */
+static int p0_strip_mask(const P0Func *fn, const int *def_idx, int32_t v, int64_t mask, int use_pos) {
+    for (int step = 0; step < 3; step++) {
+        int d = p0_le_def_at(def_idx, v, use_pos);
+        if (d == -2) return -1;
+        if (d < 0) break;
+        const P0Inst *di = &fn->insts[d];
+        bool is_copy = (di->op == P0_MOV) || (di->op == P0_AND_IMM && di->imm == mask);
+        if (!is_copy || di->src0 < 0) break;
+        v = di->src0;
+        use_pos = d;
     }
+    if (p0_le_def_at(def_idx, v, use_pos) == -2) return -1;
     return v;
 }
 
-static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, int want_sh, int32_t *out_ld_idx) {
-    if (v < 0 || def_idx[v] < 0) return false;
-    int pos = def_idx[v];
+static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, int use_pos,
+                               int want_sh, int32_t *out_ld_idx) {
+    int pos = p0_le_def_at(def_idx, v, use_pos);
+    if (pos < 0) return false;
     if (want_sh > 0) {
         const P0Inst *sh = &fn->insts[pos];
-        if (sh->op != P0_SHL_IMM || sh->imm != want_sh || sh->src0 < 0 || def_idx[sh->src0] < 0) return false;
-        pos = def_idx[sh->src0];
+        if (sh->op != P0_SHL_IMM || sh->imm != want_sh) return false;
+        pos = p0_le_def_at(def_idx, sh->src0, pos);
+        if (pos < 0) return false;
     }
     const P0Inst *ld = &fn->insts[pos];
     if ((ld->op == P0_LOAD8 && ld->aux == 0) || (ld->op == P0_LOAD_IDX && ld->aux == 1)) {
@@ -4737,31 +4757,34 @@ static bool p0_match_le32_byte(const P0Func *fn, const int *def_idx, int32_t v, 
     return false;
 }
 
-static bool p0_match_le32_or(const P0Func *fn, const int *def_idx, int32_t v,
+static bool p0_match_le32_or(const P0Func *fn, const int *def_idx, int32_t v, int use_pos,
                              int32_t *out_ld0, int32_t *out_ld1, int32_t *out_ld2, int32_t *out_ld3) {
-    if (v < 0 || def_idx[v] < 0) return false;
-    const P0Inst *o3 = &fn->insts[def_idx[v]];
+    int p3 = p0_le_def_at(def_idx, v, use_pos);
+    if (p3 < 0) return false;
+    const P0Inst *o3 = &fn->insts[p3];
     if (o3->op != P0_OR || o3->src0 < 0 || o3->src1 < 0) return false;
     int32_t ld3 = -1, rem2 = -1;
-    if (p0_match_le32_byte(fn, def_idx, o3->src1, 24, &ld3)) rem2 = o3->src0;
-    else if (p0_match_le32_byte(fn, def_idx, o3->src0, 24, &ld3)) rem2 = o3->src1;
+    if (p0_match_le32_byte(fn, def_idx, o3->src1, p3, 24, &ld3)) rem2 = o3->src0;
+    else if (p0_match_le32_byte(fn, def_idx, o3->src0, p3, 24, &ld3)) rem2 = o3->src1;
     else return false;
 
-    if (rem2 < 0 || def_idx[rem2] < 0) return false;
-    const P0Inst *o2 = &fn->insts[def_idx[rem2]];
+    int p2 = p0_le_def_at(def_idx, rem2, p3);
+    if (p2 < 0) return false;
+    const P0Inst *o2 = &fn->insts[p2];
     if (o2->op != P0_OR || o2->src0 < 0 || o2->src1 < 0) return false;
     int32_t ld2 = -1, rem1 = -1;
-    if (p0_match_le32_byte(fn, def_idx, o2->src1, 16, &ld2)) rem1 = o2->src0;
-    else if (p0_match_le32_byte(fn, def_idx, o2->src0, 16, &ld2)) rem1 = o2->src1;
+    if (p0_match_le32_byte(fn, def_idx, o2->src1, p2, 16, &ld2)) rem1 = o2->src0;
+    else if (p0_match_le32_byte(fn, def_idx, o2->src0, p2, 16, &ld2)) rem1 = o2->src1;
     else return false;
 
-    if (rem1 < 0 || def_idx[rem1] < 0) return false;
-    const P0Inst *o1 = &fn->insts[def_idx[rem1]];
+    int p1 = p0_le_def_at(def_idx, rem1, p2);
+    if (p1 < 0) return false;
+    const P0Inst *o1 = &fn->insts[p1];
     if (o1->op != P0_OR || o1->src0 < 0 || o1->src1 < 0) return false;
     int32_t ld1 = -1, ld0 = -1;
-    if (p0_match_le32_byte(fn, def_idx, o1->src1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src0, 0, &ld0)) {
+    if (p0_match_le32_byte(fn, def_idx, o1->src1, p1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src0, p1, 0, &ld0)) {
         /* matched */
-    } else if (p0_match_le32_byte(fn, def_idx, o1->src0, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src1, 0, &ld0)) {
+    } else if (p0_match_le32_byte(fn, def_idx, o1->src0, p1, 8, &ld1) && p0_match_le32_byte(fn, def_idx, o1->src1, p1, 0, &ld0)) {
         /* matched */
     } else return false;
 
@@ -4809,20 +4832,27 @@ static bool p0_pass_le_idioms(P0Func *fn) {
         /* 1. LE64 load: OR(SHL_IMM(hi_le32 [& 0xffffffff], 32), lo_le32 [& 0xffffffff]) */
         if (in->op == P0_OR && in->dst >= 0 && in->src0 >= 0 && in->src1 >= 0) {
             int32_t hi_sh = -1, lo_v = -1;
+            int hi_sh_pos = -1; /* position of the SHL_IMM 32, where hi_sh is read */
             if (def_idx[in->src0] >= 0 && fn->insts[def_idx[in->src0]].op == P0_SHL_IMM &&
                 fn->insts[def_idx[in->src0]].imm == 32) {
-                hi_sh = fn->insts[def_idx[in->src0]].src0; lo_v = in->src1;
+                hi_sh_pos = def_idx[in->src0];
+                hi_sh = fn->insts[hi_sh_pos].src0; lo_v = in->src1;
             } else if (def_idx[in->src1] >= 0 && fn->insts[def_idx[in->src1]].op == P0_SHL_IMM &&
                        fn->insts[def_idx[in->src1]].imm == 32) {
-                hi_sh = fn->insts[def_idx[in->src1]].src0; lo_v = in->src0;
+                hi_sh_pos = def_idx[in->src1];
+                hi_sh = fn->insts[hi_sh_pos].src0; lo_v = in->src0;
             }
             if (hi_sh >= 0 && lo_v >= 0) {
-                int32_t hi_base = p0_strip_mask(fn, def_idx, hi_sh, 0xFFFFFFFFLL);
-                int32_t lo_base = p0_strip_mask(fn, def_idx, lo_v, 0xFFFFFFFFLL);
+                int32_t hi_base = p0_strip_mask(fn, def_idx, hi_sh, 0xFFFFFFFFLL, hi_sh_pos);
+                int32_t lo_base = p0_strip_mask(fn, def_idx, lo_v, 0xFFFFFFFFLL, i);
                 int32_t a0, a1, a2, a3, b0, b1, b2, b3;
-                if (p0_match_le32_or(fn, def_idx, lo_base, &a0, &a1, &a2, &a3) &&
-                    p0_match_le32_or(fn, def_idx, hi_base, &b0, &b1, &b2, &b3)) {
-                    int earliest = a0 < b0 ? a0 : b0;
+                if (hi_base >= 0 && lo_base >= 0 &&
+                    p0_match_le32_or(fn, def_idx, lo_base, i, &a0, &a1, &a2, &a3) &&
+                    p0_match_le32_or(fn, def_idx, hi_base, i, &b0, &b1, &b2, &b3)) {
+                    int all_loads[8] = { a0, a1, a2, a3, b0, b1, b2, b3 };
+                    int earliest = a0;
+                    for (int k = 1; k < 8; k++)
+                        if (all_loads[k] < earliest) earliest = all_loads[k];
                     const P0Inst *la = &fn->insts[a0], *lb = &fn->insts[b0];
                     if (earliest > last_mem_mod && la->op == lb->op && la->src0 == lb->src0 &&
                         lb->imm == la->imm + 4 && (la->op == P0_LOAD8 || la->src1 == lb->src1)) {
@@ -4854,7 +4884,7 @@ static bool p0_pass_le_idioms(P0Func *fn) {
             int32_t ld0, ld1, ld2, ld3;
             int prev_d = def_idx[in->dst];
             def_idx[in->dst] = i;
-            if (p0_match_le32_or(fn, def_idx, in->dst, &ld0, &ld1, &ld2, &ld3)) {
+            if (p0_match_le32_or(fn, def_idx, in->dst, i + 1, &ld0, &ld1, &ld2, &ld3)) {
                 int earliest = ld0;
                 if (ld1 < earliest) earliest = ld1;
                 if (ld2 < earliest) earliest = ld2;
@@ -4894,12 +4924,14 @@ static bool p0_pass_le_idioms(P0Func *fn) {
                     s0->src0 == s1->src0 && s0->src0 == s2->src0 && s0->src0 == s3->src0 &&
                     (s0->op == P0_STORE8 || (s0->src1 == s1->src1 && s0->src1 == s2->src1 && s0->src1 == s3->src1)) &&
                     s1->imm == s0->imm + 1 && s2->imm == s0->imm + 2 && s3->imm == s0->imm + 3) {
-                    int32_t v0 = p0_strip_mask(fn, def_idx, (s0->op == P0_STORE8) ? s0->src1 : s0->src2, 255);
-                    int32_t v1 = p0_strip_mask(fn, def_idx, (s1->op == P0_STORE8) ? s1->src1 : s1->src2, 255);
-                    int32_t v2 = p0_strip_mask(fn, def_idx, (s2->op == P0_STORE8) ? s2->src1 : s2->src2, 255);
-                    int32_t v3 = p0_strip_mask(fn, def_idx, (s3->op == P0_STORE8) ? s3->src1 : s3->src2, 255);
+                    int32_t v0 = p0_strip_mask(fn, def_idx, (s0->op == P0_STORE8) ? s0->src1 : s0->src2, 255, st_pos[0]);
+                    int32_t v1 = p0_strip_mask(fn, def_idx, (s1->op == P0_STORE8) ? s1->src1 : s1->src2, 255, st_pos[1]);
+                    int32_t v2 = p0_strip_mask(fn, def_idx, (s2->op == P0_STORE8) ? s2->src1 : s2->src2, 255, st_pos[2]);
+                    int32_t v3 = p0_strip_mask(fn, def_idx, (s3->op == P0_STORE8) ? s3->src1 : s3->src2, 255, st_pos[3]);
+                    /* The shifts must read the same v0 that byte 0 stores: v0 not reassigned after them. */
                     bool v_ok = (v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0 &&
-                                 def_idx[v1] >= 0 && def_idx[v2] >= 0 && def_idx[v3] >= 0);
+                                 def_idx[v1] >= 0 && def_idx[v2] >= 0 && def_idx[v3] >= 0 &&
+                                 def_idx[v0] < def_idx[v1] && def_idx[v0] < def_idx[v2] && def_idx[v0] < def_idx[v3]);
                     if (v_ok) {
                         const P0Inst *d1 = &fn->insts[def_idx[v1]];
                         const P0Inst *d2 = &fn->insts[def_idx[v2]];
