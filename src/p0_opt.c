@@ -2212,6 +2212,108 @@ static bool p0_pass_bb_cse(P0Func *fn) {
 }
 
 /* ============================================================================
+ * Pass 4c: If-Conversion (1-sided pure conditional update -> P0_SELECT / cmov)
+ * ============================================================================ */
+
+static bool p0_pass_if_convert(P0Func *fn) {
+    int nl = fn->label_count;
+    if (nl <= 0 || fn->inst_count < 4) return false;
+
+    int *lbl_refs = (int *)calloc((size_t)nl, sizeof(int));
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        int32_t lbl = p0_branch_label(in);
+        if (lbl >= 0 && lbl < nl) lbl_refs[lbl]++;
+    }
+
+    bool any = false;
+    P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 64) * sizeof(P0Inst));
+    int cap = fn->inst_count + 64;
+    int oc = 0;
+
+    for (int i = 0; i < fn->inst_count; i++) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+
+        if ((in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) && in->src0 >= 0) {
+            int32_t skip_lbl = p0_cbr_label(in->aux);
+            if (skip_lbl >= 0 && skip_lbl < nl && lbl_refs[skip_lbl] == 1) {
+                /* Collect live instructions up to LABEL(skip_lbl) (at most 2 pure ALU insts) */
+                int body[3], nb = 0;
+                int lbl_idx = -1;
+                bool ok = true;
+                for (int k = i + 1; k < fn->inst_count; k++) {
+                    const P0Inst *bi = &fn->insts[k];
+                    if (bi->dead) continue;
+                    if (bi->op == P0_LABEL) {
+                        if (bi->aux == skip_lbl) lbl_idx = k;
+                        else ok = false;
+                        break;
+                    }
+                    if (!p0_op_is_pure(bi->op) || bi->op == P0_MOV || bi->dst < 0) {
+                        /* Allow MOV only as second inst copying body[0].dst -> target */
+                        if (bi->op == P0_MOV && nb == 1 && bi->src0 == fn->insts[body[0]].dst &&
+                            bi->dst >= 0 && !fn->vreg_is_local[fn->insts[body[0]].dst]) {
+                            body[nb++] = k;
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if (nb >= 2) { ok = false; break; }
+                    body[nb++] = k;
+                }
+                /* Match either: (1) single pure inst writing `target`, or (2) pure inst -> temp; target = MOV(temp) */
+                if (ok && lbl_idx > i && (nb == 1 || (nb == 2 && fn->insts[body[1]].op == P0_MOV))) {
+                    P0Inst op_inst = fn->insts[body[0]];
+                    int32_t target = (nb == 1) ? op_inst.dst : fn->insts[body[1]].dst;
+                    /* Ensure op_inst doesn't clobber anything else and target is a valid vreg */
+                    if (target >= 0 && target < fn->vreg_count) {
+                        if (oc + 4 >= cap) {
+                            cap *= 2;
+                            out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst));
+                        }
+                        int32_t cond_v = p0_new_vreg(fn, false);
+                        int32_t alt_v  = p0_new_vreg(fn, false);
+                        P0CmpOp true_cc = p0_invert_cc(p0_cbr_cc(in->aux));
+                        if (in->op == P0_CBR_CMP) {
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_CMP, cond_v, in->src0, in->src1, 0, (int32_t)true_cc), in);
+                        } else {
+                            out[oc++] = p0_at_src_of(p0_make_inst(P0_CMP_IMM, cond_v, in->src0, -1, in->imm, (int32_t)true_cc), in);
+                        }
+                        op_inst.dst = alt_v;
+                        out[oc++] = op_inst;
+                        P0Inst sel = p0_make_inst(P0_SELECT, target, cond_v, alt_v, 0, 0);
+                        sel.src2 = target;
+                        out[oc++] = p0_at_src_of(sel, &fn->insts[body[nb - 1]]);
+                        i = lbl_idx; /* skip body and skip_lbl */
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (oc + 1 >= cap) {
+            cap *= 2;
+            out = (P0Inst *)realloc(out, (size_t)cap * sizeof(P0Inst));
+        }
+        out[oc++] = *in;
+    }
+
+    free(lbl_refs);
+    if (any) {
+        free(fn->insts);
+        fn->insts = out;
+        fn->inst_count = oc;
+        fn->inst_cap = cap;
+    } else {
+        free(out);
+    }
+    return any;
+}
+
+/* ============================================================================
  * Pass 7: Dead Code Elimination (DCE)
  * ============================================================================ */
 
@@ -2265,6 +2367,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     }
     /* The loop passes match `LABEL; CBR_CMP` headers, so first drop the CMPs left dead by fusion. */
     p0_pass_dce(fn);
+    p0_pass_if_convert(fn);
     p0_pass_bce(fn);
     p0_pass_licm(fn);
     for (int p = 0; p < 3; p++) {
