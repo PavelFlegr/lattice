@@ -724,7 +724,22 @@ static int run_command(int argc, char **argv) {
         size_t olen = strlen(obj_out);
         bool is_obj = (olen >= 2 && obj_out[olen - 2] == '.' && obj_out[olen - 1] == 'o') ||
                       (olen >= 4 && strcmp(obj_out + olen - 4, ".obj") == 0);
+        /* Win64 and macOS builds are always objects: a name like `prog` would hide that */
+        if ((copts.win64 || copts.macos_x64) && !is_obj) {
+            fprintf(stderr, "error: --target=%s writes an object file; name the output *.o or *.obj\n",
+                    copts.win64 ? "win64" : "macos");
+            free(ldflags);
+            return 1;
+        }
         copts.link_exe = !is_obj && !copts.freestanding && !copts.win64 && !copts.direct_elf;
+        bool links_with_gcc = copts.link_exe && !copts.macos_x64;
+        bool has_ldflags = ldflags[strspn(ldflags, " \t\n")] != '\0';
+        if (has_ldflags && !links_with_gcc) {
+            fprintf(stderr, "error: -l, -L, -Wl, and --ldflags only apply to hosted Linux executables, "
+                    "not to object files, --freestanding, --direct-elf or --target builds\n");
+            free(ldflags);
+            return 1;
+        }
         bool built = lat_compile_unified_opts(file, obj_out, &copts);
         free(ldflags);
         return built ? 0 : 1;

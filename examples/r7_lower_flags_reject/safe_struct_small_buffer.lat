@@ -1,0 +1,4 @@
+# expect-error: @safe fn cannot make 's' a 'S' pointer
+struct S { a: i64  b: i64 }
+@safe fn w() { let buf: [8]u8  let s: S = buf  s->b = 1  return 0 }
+fn main() { return w() }

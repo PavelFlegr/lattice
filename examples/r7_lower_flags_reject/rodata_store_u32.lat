@@ -1,0 +1,3 @@
+# expect-error: cannot assign to read-only rodata array 'T'
+rodata_u32 T = [1, 2]
+fn main() { let i = 1  T[i] = 5  return T[1] }

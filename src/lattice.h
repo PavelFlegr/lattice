@@ -306,12 +306,18 @@ typedef struct {
 typedef void (*LatKernelFn)(float **streams, const float *scalars,
                             float *reductions, int64_t count);
 
+#define LAT_MAX_RETURN_THUNK_JMPS 8
+
 typedef struct {
     uint8_t *code;
     size_t code_size;
     size_t mmap_size;
     LatKernelFn fn;
     double compile_us;
+    /* With return thunks, each return is `jmp __x86_return_thunk` whose rel32 (at these
+     * code offsets) is left 0 for the object writer to relocate */
+    size_t return_thunk_jmps[LAT_MAX_RETURN_THUNK_JMPS];
+    int return_thunk_jmp_count;
 } LatCompiled;
 
 /* Diagnostics */
@@ -334,7 +340,9 @@ int lat_find_plan(const LatModule *mod, const char *name);
 
 /* codegen_x64.c & codegen_arm64.c */
 bool lat_compile_x64(const LatLowered *low, LatCompiled *out);
-bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from_r8);
+/* return_thunk: end the kernel with `jmp __x86_return_thunk` instead of `ret` (object files
+ * only: the jump target is filled in by a relocation, see LatCompiled.return_thunk_jmps) */
+bool lat_compile_x64_ex(const LatLowered *low, LatCompiled *out, bool start_from_r8, bool return_thunk);
 bool lat_compile_arm64(const LatLowered *low, LatCompiled *out);
 
 /* gpu_emit.c (direct zero-dependency SPIR-V, PTX, WGSL, GLSL, MSL, HLSL emitter) */

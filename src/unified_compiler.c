@@ -209,6 +209,21 @@ typedef struct {
     int break_cap;
 } ULoop;
 
+/* Instruction-set extensions beyond baseline x86-64 that the emitted code uses. Hosted
+ * executables check them at startup (see write_cpu_check_runtime) so that a CPU without
+ * them gets an error message instead of SIGILL, or wrong results from lzcnt/tzcnt, which
+ * older CPUs decode as bsr/bsf. */
+enum {
+    CPU_FEAT_SSE42  = 1u << 0,
+    CPU_FEAT_POPCNT = 1u << 1,
+    CPU_FEAT_LZCNT  = 1u << 2,
+    CPU_FEAT_BMI1   = 1u << 3,
+    CPU_FEAT_BMI2   = 1u << 4,
+    CPU_FEAT_AVX    = 1u << 5,
+    CPU_FEAT_AVX2   = 1u << 6,
+    CPU_FEAT_FMA    = 1u << 7,
+};
+
 typedef struct {
     const char *src;
     size_t pos;
@@ -262,6 +277,7 @@ typedef struct {
     bool fn_is_safe;
     bool fn_is_gpu;
     bool fn_is_main;
+    unsigned cpu_features; /* CPU_FEAT_* bits of the instructions emitted so far */
 
     /* DWARF .debug_line table, sorted by text_offset. Direct-path functions append rows
      * while they are parsed; Plane-0 IR functions append theirs when emitted after
@@ -440,6 +456,14 @@ static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
     copy_str64(c->funcs[idx].name, name);
     c->funcs[idx].is_extern = is_extern;
     return idx;
+}
+
+/* Does the program define a function (not just call or declare one) named `name`? */
+static bool defines_function(const UComp *c, const char *name) {
+    for (int i = 0; i < c->func_count; i++) {
+        if (strcmp(c->funcs[i].name, name) == 0) return !c->funcs[i].is_extern;
+    }
+    return false;
 }
 
 static int find_const(const UComp *c, const char *name);
@@ -632,6 +656,59 @@ static bool literal_index_out_of_bounds(UComp *c, bool is_safe, int64_t len) {
     bool whole_index = (c->cur.kind == UTOK_RBRACK);
     c->pos = sp; c->line = sl; c->cur = st;
     return whole_index;
+}
+
+/* @safe fns may only dereference memory the compiler knows the extent of: typed arrays
+ * (bounds-checked) and structs. A struct-typed variable may therefore only receive another
+ * variable of the same struct type or a buffer large enough to hold one, never an
+ * arbitrary integer. */
+static bool token_continues_operand(UTokKind k) {
+    return k == UTOK_LPAREN || k == UTOK_LBRACK || k == UTOK_DOT || k == UTOK_ARROW ||
+           (k >= UTOK_EQEQ && k <= UTOK_USHR); /* binary operators */
+}
+
+/* Can the variable `name` stand for a `sidx` struct: one of that type, or a stack array or
+ * (non-extern, writable) global buffer of at least its size? */
+static bool var_holds_struct(const UComp *c, const char *name, int sidx) {
+    int64_t need = c->structs[sidx].total_size;
+    int lidx = find_local_idx(c, name);
+    if (lidx >= 0) {
+        const ULocal *l = &c->locals[lidx];
+        if (l->arr_len > 0) return l->arr_struct < 0 && l->arr_len * l->arr_elem_sz >= need;
+        return l->struct_idx == sidx;
+    }
+    int gidx = find_global(c, name);
+    if (gidx < 0) return false;
+    const UGlobal *g = &c->globals[gidx];
+    if (g->struct_idx >= 0) return g->struct_idx == sidx;
+    return g->extern_sym < 0 && !g->is_rodata && (int64_t)g->size >= need;
+}
+
+/* At the start of an expression: is it just a variable that can stand for a `sidx` struct? */
+static bool at_lone_struct_var(UComp *c, int sidx) {
+    if (c->cur.kind != UTOK_IDENT || !var_holds_struct(c, c->cur.text, sidx)) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    next_tok(c);
+    bool lone = !token_continues_operand(c->cur.kind);
+    c->pos = sp; c->line = sl; c->cur = st;
+    return lone;
+}
+
+/* @safe: reject storing the expression at the current token into a `sidx`-typed variable
+ * unless at_lone_struct_var accepts it */
+static void require_safe_struct_value(UComp *c, int sidx, const char *var) {
+    if (!c->fn_is_safe || sidx < 0 || at_lone_struct_var(c, sidx)) return;
+    u_errf(c, "@safe fn cannot make '%s' a '%s' pointer from an arbitrary value "
+              "(assign a '%s' variable or a large enough buffer, or mark the function @trusted)",
+           var, c->structs[sidx].name, c->structs[sidx].name);
+}
+
+/* @safe: indexing needs a known length to bounds-check against */
+static void require_safe_index(UComp *c, int64_t arr_len) {
+    if (c->fn_is_safe && arr_len <= 0) {
+        u_err(c, "indexing a pointer of unknown length is not allowed in @safe fn "
+                 "(use a typed array, or mark the function @trusted)");
+    }
 }
 
 /* Negate in unsigned arithmetic: -INT64_MIN is signed-overflow UB, but the literal
@@ -1473,19 +1550,25 @@ static void emit_report_and_exit(UComp *c, const char *what, int line) {
     emit_call(c, "exit", 1, 0);
 }
 
-/* Emit inline null-pointer sanitizer check on rax when --sanitize is active */
-static void emit_null_check(UComp *c) {
+/* --sanitize: trap if the address in `reg` (GPR_RAX or GPR_RCX) lies in the first page.
+ * Checking the whole page rather than just 0 also catches a field or small index off a
+ * null base; callers check the base itself before adding a larger offset. */
+#define SANITIZE_NULL_PAGE_SIZE 4096
+static void emit_null_check_reg(UComp *c, int reg) {
     if (!c->sanitize) return;
-    emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
-    emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jnz ok */
-    size_t jnz_off = c->text_len; emit_u32(c, 0);
+    emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, (uint8_t)(0xF8 | reg)); /* cmp reg, 4096 */
+    emit_u32(c, SANITIZE_NULL_PAGE_SIZE);
+    emit_b(c, 0x0F); emit_b(c, 0x83);                  /* jae ok */
+    size_t jae_off = c->text_len; emit_u32(c, 0);
     if (c->freestanding) {
         emit_b(c, 0x0F); emit_b(c, 0x0B); /* ud2 */
     } else {
         emit_report_and_exit(c, "SANITIZER: NULL POINTER DEREFERENCE", c->line);
     }
-    patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
+    patch_i32(c, jae_off, (int32_t)(c->text_len - (jae_off + 4)));
 }
+
+static void emit_null_check(UComp *c) { emit_null_check_reg(c, GPR_RAX); }
 
 /* Direct x86-64 addressing-mode load into rax: [base], [base+disp32], or [base+idx*1] */
 static void emit_load_sized_mem(UComp *c, int sz, int base, int idx, int32_t disp) {
@@ -1572,6 +1655,7 @@ static void emit_load_sized(UComp *c, int sz) { emit_load_sized_ext(c, sz, false
 
 static void emit_store_sized(UComp *c, int sz) {
     /* addr in rcx, val in rax */
+    emit_null_check_reg(c, GPR_RCX);
     if (sz == 1) { emit_b(c, 0x88); emit_b(c, 0x01); }
     else if (sz == 2) { emit_b(c, 0x66); emit_b(c, 0x89); emit_b(c, 0x01); }
     else if (sz == 4) { emit_b(c, 0x89); emit_b(c, 0x01); }
@@ -1615,6 +1699,7 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
             next_tok(c);
             const UStructField *fld = &c->structs[cur_struct].fields[fidx];
             if (fld->offset > 0) {
+                emit_null_check(c); /* the base, before the offset hides a null pointer */
                 emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
             }
             if (fld->is_array) {
@@ -1632,8 +1717,10 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
             }
         } else if (c->cur.kind == UTOK_LBRACK) {
             next_tok(c);
+            require_safe_index(c, cur_arr_len);
             int stride = (cur_struct >= 0) ? c->structs[cur_struct].total_size
                                            : (cur_elem_sz > 0 ? cur_elem_sz : 8);
+            emit_null_check(c); /* the base, before the index moves it */
             size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
             size_t saved_tlen = c->text_len;
             bool fast_idx = false;
@@ -1808,6 +1895,7 @@ static UValKind builtin_or_extern_result_kind(const UComp *c, const char *name) 
     static const struct { const char *name; UValKind kind; } BUILTINS[] = {
         { "f32_from_int", VK_F32 }, { "f32_from_f64", VK_F32 }, { "f32_neg", VK_F32 },
         { "f32_add", VK_F32 }, { "f32_sub", VK_F32 }, { "f32_mul", VK_F32 }, { "f32_div", VK_F32 },
+        { "f32_min", VK_F32 }, { "f32_max", VK_F32 }, { "f32_sqrt", VK_F32 },
         { "f64_from_int", VK_F64 }, { "f64_from_f32", VK_F64 },
         { "f64_add", VK_F64 }, { "f64_sub", VK_F64 }, { "f64_mul", VK_F64 }, { "f64_div", VK_F64 },
         { "f32_to_int", VK_INT }, { "f64_to_int", VK_INT }, { "f32_lt", VK_INT }, { "f32_gt", VK_INT },
@@ -2205,6 +2293,28 @@ static void parse_primary(UComp *c) {
                 }
                 return;
             }
+            /* f32_min/f32_max(a, b): minss/maxss a, b, so like the IR path a NaN in either operand
+             * (or a pair of zeros) yields b */
+            if (strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0) {
+                require_sse(c, name);
+                parse_expr(c); emit_push_reg(c, GPR_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RCX); /* rcx = a, rax = b */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC1); /* movd xmm0, ecx */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC8); /* movd xmm1, eax */
+                emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, name[5] == 'i' ? 0x5D : 0x5F); emit_b(c, 0xC1); /* minss/maxss xmm0, xmm1 */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
+                return;
+            }
+            if (strcmp(name, "f32_sqrt") == 0) {
+                require_sse(c, name);
+                parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x6E); emit_b(c, 0xC0); /* movd xmm0, eax */
+                emit_b(c, 0xF3); emit_b(c, 0x0F); emit_b(c, 0x51); emit_b(c, 0xC0); /* sqrtss xmm0, xmm0 */
+                emit_b(c, 0x66); emit_b(c, 0x0F); emit_b(c, 0x7E); emit_b(c, 0xC0); /* movd eax, xmm0 */
+                return;
+            }
             /* f64 conversions & arithmetic: f64_from_f32, f32_from_f64, f64_from_int, f64_to_int, f64_add/sub/mul/div */
             if (strcmp(name, "f64_from_f32") == 0) {
                 require_sse(c, name);
@@ -2461,6 +2571,7 @@ static void parse_primary(UComp *c) {
             if (strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 || strcmp(name, "popcnt64") == 0) {
                 parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'");
                 uint8_t op2 = (name[1] == 'l') ? 0xBD : (name[1] == 't') ? 0xBC : 0xB8;
+                c->cpu_features |= (name[1] == 'l') ? CPU_FEAT_LZCNT : (name[1] == 't') ? CPU_FEAT_BMI1 : CPU_FEAT_POPCNT;
                 emit_b(c, 0xF3); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, op2); emit_b(c, 0xC0);
                 return;
             }
@@ -2469,6 +2580,7 @@ static void parse_primary(UComp *c) {
                 expect_tok(c, UTOK_COMMA, "expected ','");
                 parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* mask/idx in rax */
                 emit_pop_reg(c, GPR_RCX); /* src in rcx */
+                c->cpu_features |= CPU_FEAT_BMI2;
                 if (name[0] == 'p') {
                     /* pext rax, rcx, rax (BMI2: VEX.LZ.F3.0F38.W1 F5 /r) */
                     emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0xF2); emit_b(c, 0xF5); emit_b(c, 0xC0);
@@ -2640,6 +2752,7 @@ static void parse_primary(UComp *c) {
                 parse_expr(c); expect_tok(c, UTOK_RPAREN, "expected ')'"); /* val in rax */
                 emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC1); /* mov rcx, rax (val) */
                 emit_pop_reg(c, GPR_RAX);                          /* acc in rax */
+                c->cpu_features |= CPU_FEAT_SSE42;
                 emit_b(c, 0xF2); emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x38); emit_b(c, 0xF1); emit_b(c, 0xC1); /* crc32 rax, rcx */
                 return;
             }
@@ -3272,6 +3385,7 @@ static void parse_stmt(UComp *c) {
             }
         }
         expect_tok(c, UTOK_EQ, "expected '='");
+        require_safe_struct_value(c, struct_idx, name);
         parse_expr(c);
         int lidx = add_local(c, name, struct_idx);
         emit_store_local(c, lidx);
@@ -3450,6 +3564,11 @@ static void parse_stmt(UComp *c) {
             next_tok(c);
             int lidx = find_local_idx(c, name);
             if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
+            if (c->fn_is_safe && c->locals[lidx].arr_len > 0) {
+                u_errf(c, "@safe fn cannot reassign array '%s'", name);
+                return;
+            }
+            require_safe_struct_value(c, c->locals[lidx].struct_idx, name);
             /* Fast-path direct in-place RMW on register local: `x = x <op> imm/reg` (1 instruction!) */
             if (c->locals[lidx].reg >= 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, name) == 0) {
                 size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
@@ -3546,6 +3665,8 @@ static void parse_stmt(UComp *c) {
                 }
                 int store_sz = 8;
                 bool target_is_aggregate = false; /* a whole struct or embedded array */
+                /* Until the walk loads a pointer, the target lies in the global itself */
+                bool target_is_rodata = gidx >= 0 && c->globals[gidx].is_rodata;
                 while (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                     if (c->cur.kind == UTOK_ARROW) {
                         next_tok(c);
@@ -3555,6 +3676,7 @@ static void parse_stmt(UComp *c) {
                         next_tok(c);
                         const UStructField *fld = &c->structs[cur_struct].fields[fidx];
                         if (fld->offset > 0) {
+                            emit_null_check(c); /* the base, before the offset hides a null pointer */
                             emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
                         }
                         target_is_aggregate = fld->is_array;
@@ -3567,6 +3689,7 @@ static void parse_stmt(UComp *c) {
                             store_sz = fld->size;
                             if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
                                 emit_load_sized(c, fld->size);
+                                target_is_rodata = false;
                                 cur_struct = fld->elem_struct;
                                 cur_elem_sz = (cur_struct >= 0) ? c->structs[cur_struct].total_size : 8;
                                 cur_arr_len = 0;
@@ -3574,10 +3697,12 @@ static void parse_stmt(UComp *c) {
                         }
                     } else {
                         next_tok(c);
+                        require_safe_index(c, cur_arr_len);
                         if (literal_index_out_of_bounds(c, c->fn_is_safe, cur_arr_len)) {
                             u_err(c, "compile-time out-of-bounds array index in @safe fn");
                             return;
                         }
+                        emit_null_check(c); /* the base, before the index moves it */
                         emit_push_reg(c, GPR_RAX);
                         parse_expr(c);
                         expect_tok(c, UTOK_RBRACK, "expected ']'");
@@ -3593,6 +3718,7 @@ static void parse_stmt(UComp *c) {
                             cur_elem_sz = 8;
                         } else if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
                             emit_load_sized(c, stride);
+                            target_is_rodata = false;
                             cur_elem_sz = 8;
                         }
                     }
@@ -3600,6 +3726,10 @@ static void parse_stmt(UComp *c) {
                 if (c->cur.kind == UTOK_EQ) {
                     if (target_is_aggregate) {
                         u_err(c, "cannot assign a whole struct or array; assign its members or use memcpy");
+                        return;
+                    }
+                    if (target_is_rodata) {
+                        u_errf(c, "cannot assign to read-only rodata array '%s'", name);
                         return;
                     }
                     next_tok(c);
@@ -3735,6 +3865,7 @@ static bool is_pure_leaf_builtin(const char *name) {
            strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
            strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
            strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0 ||
+           strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0 || strcmp(name, "f32_sqrt") == 0 ||
            strcmp(name, "f64_from_f32") == 0 || strcmp(name, "f32_from_f64") == 0 ||
            strcmp(name, "f64_from_int") == 0 || strcmp(name, "f64_to_int") == 0 ||
            strcmp(name, "f64_add") == 0 || strcmp(name, "f64_sub") == 0 ||
@@ -4472,6 +4603,8 @@ static int32_t p0b_primary(P0Build *b) {
             }
         } else {
             next_tok(c);
+            /* @safe needs a length to check against; the direct path reports the error */
+            if (b->fn->is_safe && cur_alen <= 0) { b->abort = true; break; }
             if (literal_index_out_of_bounds(c, b->fn->is_safe, cur_alen)) { b->abort = true; break; }
             int32_t idx = p0b_expr(b);
             if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
@@ -4873,6 +5006,8 @@ static void p0b_stmt_inner(P0Build *b) {
             }
         }
         if (c->cur.kind != UTOK_EQ) { b->abort = true; b->depth--; return; }
+        /* @safe limits what a struct pointer may be set to; the direct path checks it */
+        if (b->fn->is_safe && sidx >= 0) { b->abort = true; b->depth--; return; }
         next_tok(c);
         int32_t val = p0b_expr(b);
         int lidx = p0b_add_loc(b, name, sidx, 8, 0);
@@ -5022,6 +5157,9 @@ static void p0b_stmt_inner(P0Build *b) {
         if (c->cur.kind == UTOK_EQ) {
             int lidx = p0b_find_loc(b, name);
             if (lidx < 0) { b->abort = true; b->depth--; return; }
+            /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
+            bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
+            if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
             next_tok(c);
             int32_t val = p0b_expr(b);
             p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
@@ -5079,6 +5217,7 @@ static void p0b_stmt_inner(P0Build *b) {
                         }
                     } else {
                         next_tok(c);
+                        if (b->fn->is_safe && alen <= 0) { b->abort = true; break; } /* as in p0b_primary */
                         if (literal_index_out_of_bounds(c, b->fn->is_safe, alen)) { b->abort = true; break; }
                         int32_t idx = p0b_expr(b);
                         if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
@@ -5201,6 +5340,25 @@ static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx, int decl
     return fn;
 }
 
+/* CPU_FEAT_* bits of the instructions p0_emit_x64 will use for this (optimized) function.
+ * Every scalar f32 op is VEX-encoded there, so it needs AVX. */
+static unsigned p0_func_cpu_features(const P0Func *fn) {
+    unsigned feats = 0;
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        P0Op op = in->op;
+        if (op == P0_ANDN || op == P0_CTZ64) feats |= CPU_FEAT_BMI1;
+        else if (op == P0_CLZ64) feats |= CPU_FEAT_LZCNT;
+        else if (op == P0_POPCNT64) feats |= CPU_FEAT_POPCNT;
+        else if (op == P0_CRC32Q) feats |= CPU_FEAT_SSE42;
+        else if (op == P0_VF32_FMADD) feats |= CPU_FEAT_AVX | CPU_FEAT_FMA;
+        else if (op >= P0_VI64_LOAD_IDX && op <= P0_VI64_BLENDV) feats |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        else if ((op >= P0_F32_ADD && op <= P0_VU32_ROL_MASK) || op == P0_CBR_F32) feats |= CPU_FEAT_AVX;
+    }
+    return feats;
+}
+
 static void p0_reloc_cb(void *ctx, size_t text_off, int sym_idx, uint32_t rtype, int64_t addend) {
     add_reloc((UComp *)ctx, text_off, sym_idx, rtype, addend);
 }
@@ -5241,6 +5399,11 @@ static void parse_fn(UComp *c) {
     /* sizeof/offsetof take type names, so a function cannot stand in for them */
     if (strcmp(name, "sizeof") == 0 || strcmp(name, "offsetof") == 0) {
         u_errf(c, "'%s' is reserved and cannot name a function", name);
+        return;
+    }
+    /* The compiler's own symbols (plan workers, runtime entry points) use this prefix */
+    if (strncmp(name, "__lat_", 6) == 0) {
+        u_errf(c, "function names starting with '__lat_' are reserved for the compiler ('%s')", name);
         return;
     }
     expect_tok(c, UTOK_IDENT, "expected function name");
@@ -5761,6 +5924,12 @@ static bool parse_file_into(UComp *c, const char *path) {
                 if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
                 int64_t v = apply_literal_sign(c->cur.ival, neg);
                 expect_tok(c, UTOK_INT, "expected int element in rodata array");
+                int64_t max = is_u32 ? 0xFFFFFFFFLL : 0xFF;
+                if (v < 0 || v > max) {
+                    u_errf(c, "rodata_%s element %lld out of range (0..%lld)", is_u32 ? "u32" : "u8",
+                           (long long)v, (long long)max);
+                    break;
+                }
                 size_t esz = is_u32 ? 4 : 1;
                 if (tlen + esz > tcap) {
                     tcap = tcap ? tcap * 2 : 256;
@@ -5770,7 +5939,7 @@ static bool parse_file_into(UComp *c, const char *path) {
                     uint32_t u = (uint32_t)v;
                     memcpy(tmp + tlen, &u, 4);
                 } else {
-                    tmp[tlen] = (uint8_t)(v & 0xFF);
+                    tmp[tlen] = (uint8_t)v;
                 }
                 tlen += esz;
                 if (c->cur.kind == UTOK_COMMA) next_tok(c);
@@ -5899,6 +6068,17 @@ static void emit_lea_rdi_func(UComp *c, int fidx) {
     emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D);
     add_reloc(c, c->text_len, fidx, R_X86_64_PC32, -4);
     emit_u32(c, 0);
+}
+
+/* Append a compiled CPU plan to .text, relocating its return-thunk jumps */
+static void emit_compiled_plan(UComp *c, const LatCompiled *comp) {
+    size_t base = c->text_len;
+    for (size_t b = 0; b < comp->code_size; b++) emit_b(c, comp->code[b]);
+    if (comp->return_thunk_jmp_count == 0) return;
+    int thunk = find_or_add_func(c, "__x86_return_thunk", true);
+    for (int i = 0; i < comp->return_thunk_jmp_count; i++) {
+        add_reloc(c, base + comp->return_thunk_jmps[i], thunk, R_X86_64_PLT32, -4);
+    }
 }
 
 /* Create a fresh 0600 file "<tmpdir>/<prefix>XXXXXX<suffix>" and open it for writing.
@@ -6408,6 +6588,49 @@ static bool emit_gpu_llm_wrappers(const UComp *c, FILE *rf) {
     return true;
 }
 
+/* A constructor for the generated runtime that exits with a message naming the missing
+ * extensions when the CPU (or, for AVX, the OS) lacks one the program's code uses. */
+static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
+    fprintf(rf, "static const unsigned lat_cpu_needed = 0x%xu;\n", needed);
+    static const char k_cpu_check_rt[] =
+        "#include <cpuid.h>\n"
+        "#include <stdio.h>\n"
+        "#include <unistd.h>\n"
+        "/* Same bit order as CPU_FEAT_* in unified_compiler.c */\n"
+        "static const char *const lat_cpu_feat_names[] = { \"SSE4.2\", \"POPCNT\", \"LZCNT\", \"BMI1\", \"BMI2\", \"AVX\", \"AVX2\", \"FMA\" };\n"
+        "__attribute__((constructor)) static void lat_check_cpu(void) {\n"
+        "    unsigned a, b, c, d, have = 0;\n"
+        "    if (__get_cpuid(1, &a, &b, &c, &d)) {\n"
+        "        if (c & (1u << 20)) have |= 1u << 0;            /* SSE4.2 */\n"
+        "        if (c & (1u << 23)) have |= 1u << 1;            /* POPCNT */\n"
+        "        /* AVX state must also be enabled by the OS (OSXSAVE + XCR0 bits 1-2) */\n"
+        "        int os_avx = 0;\n"
+        "        if ((c & (1u << 27)) && (c & (1u << 28))) {\n"
+        "            unsigned xlo, xhi;\n"
+        "            __asm__ volatile(\"xgetbv\" : \"=a\"(xlo), \"=d\"(xhi) : \"c\"(0));\n"
+        "            os_avx = (xlo & 6u) == 6u;\n"
+        "        }\n"
+        "        if (os_avx) have |= 1u << 5;                    /* AVX */\n"
+        "        if (os_avx && (c & (1u << 12))) have |= 1u << 7; /* FMA */\n"
+        "        if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {\n"
+        "            if (b & (1u << 3)) have |= 1u << 3;          /* BMI1 */\n"
+        "            if (b & (1u << 8)) have |= 1u << 4;          /* BMI2 */\n"
+        "            if (os_avx && (b & (1u << 5))) have |= 1u << 6; /* AVX2 */\n"
+        "        }\n"
+        "    }\n"
+        "    if (__get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 5))) have |= 1u << 2; /* LZCNT (ABM) */\n"
+        "    unsigned missing = lat_cpu_needed & ~have;\n"
+        "    if (!missing) return;\n"
+        "    fputs(\"error: this program was compiled for a CPU with\", stderr);\n"
+        "    for (unsigned i = 0; i < sizeof(lat_cpu_feat_names) / sizeof(lat_cpu_feat_names[0]); i++) {\n"
+        "        if (missing & (1u << i)) fprintf(stderr, \" %s\", lat_cpu_feat_names[i]);\n"
+        "    }\n"
+        "    fputs(\", which this CPU does not support\\n\", stderr);\n"
+        "    _exit(1);\n"
+        "}\n";
+    fwrite(k_cpu_check_rt, 1, sizeof(k_cpu_check_rt) - 1, rf);
+}
+
 /* Link the emitted object (plus the optional generated runtime source) into a
  * hosted executable with gcc. `ldflags` is the space-separated list collected from
  * -l/-L/-Wl,/--ldflags options; each whitespace-separated word becomes one argv entry. */
@@ -6488,6 +6711,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         tgt.return_thunk = c->return_thunk;
         c->p0_mod.rodata = c->rodata;
         c->p0_mod.rodata_len = c->rodata_len;
+        c->p0_mod.no_simd = c->no_sse;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);
@@ -6530,6 +6754,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 has_cuda_plans = true;
                 continue;
             }
+            c->cpu_features |= p0_func_cpu_features(fn);
             p0_regalloc(&c->p0_mod, fn);
             size_t foff = 0, fsz = 0;
             p0_emit_x64(fn, &tgt, &foff, &fsz);
@@ -6556,6 +6781,11 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         for (int i = 0; i < mod->plan_count; i++) {
             const LatPlan *pl = &mod->plans[i];
             const LatKernel *k = &mod->kernels[pl->kernel_idx];
+            if (defines_function(c, pl->name)) {
+                fprintf(stderr, "error: plan '%s' has the same name as a function\n", pl->name);
+                free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+                return false;
+            }
             LatLowered low;
             if (!lat_lower_plan(mod, pl->kernel_idx, i, &low)) {
                 fprintf(stderr, "error: failed to lower plan '%s'\n", pl->name);
@@ -6654,7 +6884,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 add_reloc(c, c->text_len, fn_cuda, R_X86_64_PLT32, -4);
                 emit_u32(c, 0);
                 emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 24); /* add rsp, 24 */
-                emit_b(c, 0xC3);                                   /* ret */
+                emit_ret_or_thunk(c);
                 c->funcs[fidx].size = c->text_len - stub_off;
                 has_cuda_plans = true;
                 plans_compiled++;
@@ -6674,11 +6904,13 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 use_parallel = false;
             }
             LatCompiled comp;
-            if (!lat_compile_x64_ex(&low, &comp, use_parallel)) {
+            if (!lat_compile_x64_ex(&low, &comp, use_parallel, c->return_thunk)) {
                 fprintf(stderr, "error: failed to compile plan '%s'\n", pl->name);
                 free(mod); free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
                 return false;
             }
+            c->cpu_features |= (pl->vec_mode == LAT_VEC_AVX2) ? CPU_FEAT_AVX | CPU_FEAT_AVX2 : CPU_FEAT_AVX;
+            if (pl->fma) c->cpu_features |= CPU_FEAT_FMA;
             /* Align .text to 16 bytes for AVX2 kernel entry */
             while (c->text_len & 15) emit_b(c, 0x90);
             if (!use_parallel) {
@@ -6686,7 +6918,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[fidx].is_extern = false;
                 c->funcs[fidx].offset = c->text_len;
                 c->funcs[fidx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_plan(c, &comp);
             } else if (k->is_2d) {
                 /* Persistent futex thread-pool 2D dispatcher (25-byte tail-call stub!) */
                 int nthreads = pl->parallel > 64 ? 64 : pl->parallel;
@@ -6696,7 +6928,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[widx].is_extern = false;
                 c->funcs[widx].offset = c->text_len;
                 c->funcs[widx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_plan(c, &comp);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);
@@ -6727,7 +6959,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 c->funcs[widx].is_extern = false;
                 c->funcs[widx].offset = c->text_len;
                 c->funcs[widx].size = comp.code_size;
-                for (size_t b = 0; b < comp.code_size; b++) emit_b(c, comp.code[b]);
+                emit_compiled_plan(c, &comp);
 
                 while (c->text_len & 15) emit_b(c, 0x90);
                 int fidx = find_or_add_func(c, pl->name, false);
@@ -6818,10 +7050,11 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
 
     if (ok && link_hosted) {
         char rt_path[PATH_MAX] = "";
-        if (has_cuda_plans || has_par_plans) {
+        if (has_cuda_plans || has_par_plans || c->cpu_features) {
             FILE *rf = open_private_temp_file(rt_path, sizeof(rt_path), "lat_rt_", ".c");
             if (!rf) ok = false;
             if (rf) {
+                if (c->cpu_features) write_cpu_check_runtime(rf, c->cpu_features);
                 if (has_par_plans) {
                     static const char k_par_rt[] =
                         "#define _GNU_SOURCE\n"

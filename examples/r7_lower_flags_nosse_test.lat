@@ -1,0 +1,37 @@
+# B1: --no-sse must not let the Plane-0 vectorizers emit SSE/AVX code.
+# Run: ./lattice compile examples/r7_lower_flags_nosse_test.lat -o /tmp/r7_nosse.o --no-sse &&
+#      ! objdump -d /tmp/r7_nosse.o | grep -E "%[xy]mm" &&
+#      ./lattice compile examples/r7_lower_flags_nosse_test.lat -o /tmp/r7_nosse --no-sse && /tmp/r7_nosse
+# (the object must contain no xmm/ymm instruction; the executable checks the results)
+
+global A[8192]
+global B[8192]
+global C[8192]
+
+# Matches the i64 autovectorizer (vpaddq) without --no-sse
+fn add_arrays(dst, a, b, n) {
+    let i = 0
+    while i < n { store64(dst + i * 8, load64(a + i * 8) + load64(b + i * 8))  i = i + 1 }
+    return 0
+}
+
+# Matches the indexed-global vectorizer (vpxor) without --no-sse
+fn xor_arrays(n) {
+    let i = 0
+    while i < n { C[i] = A[i] ^ B[i]  i = i + 1 }
+    return 0
+}
+
+fn main() {
+    let i = 0
+    while i < 1000 { A[i] = i * 3  B[i] = i + 7  i = i + 1 }
+    add_arrays(C, A, B, 1000)
+    let sum = 0
+    i = 0
+    while i < 1000 { sum = sum + C[i]  i = i + 1 }
+    assert(sum == 4 * 999 * 1000 / 2 + 7000)
+    xor_arrays(1000)
+    assert(C[5] == (15 ^ 12))
+    assert(C[999] == (2997 ^ 1006))
+    return 0
+}

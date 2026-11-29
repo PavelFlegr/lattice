@@ -1,0 +1,30 @@
+# C6: f32_min/f32_max/f32_sqrt must work on the direct path (used under --no-red-zone,
+# --sanitize, --return-thunk, Win64 and kernel builds) exactly as on the optimizing IR path.
+# Run (IR path, then the direct path):
+#   ./lattice compile examples/r7_lower_flags_f32_test.lat -o /tmp/r7_f32 && /tmp/r7_f32 &&
+#   ./lattice compile examples/r7_lower_flags_f32_test.lat -o /tmp/r7_f32_direct --no-red-zone && /tmp/r7_f32_direct
+# The --no-sse errors are in r7_lower_flags_reject/f32_*_nosse.lat.
+
+const QNAN = 0x7FC00000
+
+fn is_nan(x) { return (x & 0x7F800000) == 0x7F800000 && (x & 0x7FFFFF) != 0 }
+
+fn main() {
+    let one = f32_from_int(1)
+    let two = f32_from_int(2)
+    let neg = f32_from_int(-3)
+    assert(f32_min(one, two) == one)
+    assert(f32_min(two, one) == one)
+    assert(f32_max(one, two) == two)
+    assert(f32_max(neg, one) == one)
+    assert(f32_min(neg, one) == neg)
+    # minss/maxss return the second operand when either is NaN
+    assert(f32_min(QNAN, one) == one)
+    assert(is_nan(f32_min(one, QNAN)))
+    assert(f32_max(QNAN, two) == two)
+    assert(is_nan(f32_max(two, QNAN)))
+    assert(f32_sqrt(f32_from_int(16)) == f32_from_int(4))
+    assert(f32_to_int(f32_sqrt(f32_from_int(1000000))) == 1000)
+    assert(is_nan(f32_sqrt(neg)))
+    return 0
+}
