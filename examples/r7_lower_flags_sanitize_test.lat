@@ -1,0 +1,52 @@
+# B4: --sanitize must catch null-based accesses at a field offset or small address, and on stores.
+# Run: ./lattice compile examples/r7_lower_flags_sanitize_test.lat -o /tmp/r7_sanitize --sanitize && /tmp/r7_sanitize
+# Each bad access runs in a forked child, which must exit with status 1 (the sanitizer's).
+
+struct P { a: i64  b: i64 }
+struct Big { pad: [8192]u8  tail: i64 }
+
+fn read_field(p: P) { return p->b }
+fn write_field(p: P) { p->b = 5  return 0 }
+fn read_far_field(q: Big) { return q->tail }
+fn write_far_field(q: Big) { q->tail = 1  return 0 }
+fn read_index(p) { return p[3] }
+fn write_index(p) { p[3] = 1  return 0 }
+
+# Run case `which` in a child; return its exit status (or -1 if it was killed by a signal)
+fn child_status(which) {
+    let pid = syscall0(57)                 # fork
+    if pid == 0 {
+        if which == 0 { read_field(0) }
+        if which == 1 { write_field(0) }
+        if which == 2 { read_far_field(0) }
+        if which == 3 { write_far_field(0) }
+        if which == 4 { read_index(0) }
+        if which == 5 { write_index(0) }
+        if which == 6 { load64(8) }
+        if which == 7 { store64(0, 1) }
+        if which == 8 { store32(16, 1) }
+        syscall1(60, 0)                    # exit(0): the access was not caught
+    }
+    let status: [1]i64
+    status[0] = 0
+    syscall4(61, pid, status, 0, 0)        # wait4
+    let st = status[0] & 0xFFFF
+    if (st & 0x7F) != 0 { return -1 }
+    return (st >> 8) & 0xFF
+}
+
+fn main() {
+    let w = 0
+    while w < 9 {
+        assert(child_status(w) == 1)
+        w = w + 1
+    }
+    # Valid accesses still work
+    let s: P
+    write_field(s)
+    assert(read_field(s) == 5)
+    let arr: [4]i64
+    write_index(arr)
+    assert(read_index(arr) == 1)
+    return 0
+}

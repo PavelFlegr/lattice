@@ -1489,19 +1489,25 @@ static void emit_report_and_exit(UComp *c, const char *what, int line) {
     emit_call(c, "exit", 1, 0);
 }
 
-/* Emit inline null-pointer sanitizer check on rax when --sanitize is active */
-static void emit_null_check(UComp *c) {
+/* --sanitize: trap if the address in `reg` (GPR_RAX or GPR_RCX) lies in the first page.
+ * Checking the whole page rather than just 0 also catches a field or small index off a
+ * null base; callers check the base itself before adding a larger offset. */
+#define SANITIZE_NULL_PAGE_SIZE 4096
+static void emit_null_check_reg(UComp *c, int reg) {
     if (!c->sanitize) return;
-    emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
-    emit_b(c, 0x0F); emit_b(c, 0x85);                  /* jnz ok */
-    size_t jnz_off = c->text_len; emit_u32(c, 0);
+    emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, (uint8_t)(0xF8 | reg)); /* cmp reg, 4096 */
+    emit_u32(c, SANITIZE_NULL_PAGE_SIZE);
+    emit_b(c, 0x0F); emit_b(c, 0x83);                  /* jae ok */
+    size_t jae_off = c->text_len; emit_u32(c, 0);
     if (c->freestanding) {
         emit_b(c, 0x0F); emit_b(c, 0x0B); /* ud2 */
     } else {
         emit_report_and_exit(c, "SANITIZER: NULL POINTER DEREFERENCE", c->line);
     }
-    patch_i32(c, jnz_off, (int32_t)(c->text_len - (jnz_off + 4)));
+    patch_i32(c, jae_off, (int32_t)(c->text_len - (jae_off + 4)));
 }
+
+static void emit_null_check(UComp *c) { emit_null_check_reg(c, GPR_RAX); }
 
 /* Direct x86-64 addressing-mode load into rax: [base], [base+disp32], or [base+idx*1] */
 static void emit_load_sized_mem(UComp *c, int sz, int base, int idx, int32_t disp) {
@@ -1588,6 +1594,7 @@ static void emit_load_sized(UComp *c, int sz) { emit_load_sized_ext(c, sz, false
 
 static void emit_store_sized(UComp *c, int sz) {
     /* addr in rcx, val in rax */
+    emit_null_check_reg(c, GPR_RCX);
     if (sz == 1) { emit_b(c, 0x88); emit_b(c, 0x01); }
     else if (sz == 2) { emit_b(c, 0x66); emit_b(c, 0x89); emit_b(c, 0x01); }
     else if (sz == 4) { emit_b(c, 0x89); emit_b(c, 0x01); }
@@ -1631,6 +1638,7 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
             next_tok(c);
             const UStructField *fld = &c->structs[cur_struct].fields[fidx];
             if (fld->offset > 0) {
+                emit_null_check(c); /* the base, before the offset hides a null pointer */
                 emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
             }
             if (fld->is_array) {
@@ -1650,6 +1658,7 @@ static void parse_postfix_read_len(UComp *c, int cur_struct, int cur_elem_sz, in
             next_tok(c);
             int stride = (cur_struct >= 0) ? c->structs[cur_struct].total_size
                                            : (cur_elem_sz > 0 ? cur_elem_sz : 8);
+            emit_null_check(c); /* the base, before the index moves it */
             size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
             size_t saved_tlen = c->text_len;
             bool fast_idx = false;
@@ -3574,6 +3583,7 @@ static void parse_stmt(UComp *c) {
                         next_tok(c);
                         const UStructField *fld = &c->structs[cur_struct].fields[fidx];
                         if (fld->offset > 0) {
+                            emit_null_check(c); /* the base, before the offset hides a null pointer */
                             emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, 0xC0); emit_u32(c, (uint32_t)fld->offset);
                         }
                         target_is_aggregate = fld->is_array;
@@ -3597,6 +3607,7 @@ static void parse_stmt(UComp *c) {
                             u_err(c, "compile-time out-of-bounds array index in @safe fn");
                             return;
                         }
+                        emit_null_check(c); /* the base, before the index moves it */
                         emit_push_reg(c, GPR_RAX);
                         parse_expr(c);
                         expect_tok(c, UTOK_RBRACK, "expected ']'");
