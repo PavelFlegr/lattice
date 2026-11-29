@@ -55,6 +55,29 @@ static const char *ptx_f32_cmp(P0CmpOp cc) {
     }
 }
 
+/* LOAD_IDX/STORE_IDX aux encoding (shared with p0_x64.c and p0_opt.c): the element size, negated
+ * for a sign-extending load; aux >= 256 means the index is already a byte offset (stride 1) and
+ * the size is in the low byte. */
+typedef struct { int esz, stride; bool is_signed; } P0IdxAccess;
+
+static P0IdxAccess p0_decode_idx_aux(int aux) {
+    P0IdxAccess acc;
+    bool byte_scale = (aux >= 256);
+    int raw = byte_scale ? (aux & 0xFF) : aux;
+    acc.is_signed = (raw < 0);
+    acc.esz = acc.is_signed ? -raw : raw;
+    if (acc.esz != 1 && acc.esz != 2 && acc.esz != 4) acc.esz = 8;
+    acc.stride = byte_scale ? 1 : acc.esz;
+    return acc;
+}
+
+/* PTX type for an integer load of esz (1, 2 or 4) bytes into a 32-bit register */
+static const char *ptx_int_load_type(int esz, bool is_signed) {
+    if (esz == 1) return is_signed ? "s8" : "u8";
+    if (esz == 2) return is_signed ? "s16" : "u16";
+    return is_signed ? "s32" : "u32";
+}
+
 /* Emit loading a 32-bit word from ptr_v + byte_off into reg_name (e.g. "%rt0" or "%mc0"),
  * promoting static __lat_loc offsets to .reg .b32 %locK when loc_in_regs is enabled. */
 static void emit_load_u32_or_f32(FILE *f, const int64_t *loc_off, int32_t ptr_v,
@@ -478,9 +501,11 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
             case P0_LOAD16:
             case P0_LOAD32:
             case P0_LOAD64: {
-                const char *ty = (in->op == P0_LOAD8) ? "u8" :
-                                 (in->op == P0_LOAD16) ? "u16" :
-                                 (in->op == P0_LOAD32) ? "u32" : "u64";
+                /* aux != 0 asks for sign extension (i8/i16/i32), as in the x64 backend */
+                bool is_signed = (in->aux != 0);
+                int esz = (in->op == P0_LOAD8) ? 1 : (in->op == P0_LOAD16) ? 2 : (in->op == P0_LOAD32) ? 4 : 8;
+                const char *ty = ptx_int_load_type(esz, is_signed);
+                const char *widen = is_signed ? "cvt.s64.s32" : "cvt.u64.u32";
                 const char *sp = has_local ? "" : ".global";
                 bool is_loc = (in->src0 >= 0 && loc_off[in->src0] >= 0);
                 int64_t off = is_loc ? (loc_off[in->src0] + in->imm) : in->imm;
@@ -489,10 +514,11 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                     else if (off == 0) fprintf(f, "    ld%s.u64 %%v%d, [%%v%d];\n", sp, in->dst, in->src0);
                     else fprintf(f, "    ld%s.u64 %%v%d, [%%v%d + %" PRId64 "];\n", sp, in->dst, in->src0, off);
                 } else {
-                    if (is_loc && loc_in_regs) fprintf(f, "    cvt.u64.u32 %%v%d, %%loc%" PRId64 ";\n", in->dst, off >> 2);
-                    else if (is_loc) fprintf(f, "    ld.local.%s %%rt0, [__lat_loc + %" PRId64 "]; cvt.u64.u32 %%v%d, %%rt0;\n", ty, off, in->dst);
-                    else if (off == 0) fprintf(f, "    ld%s.%s %%rt0, [%%v%d]; cvt.u64.u32 %%v%d, %%rt0;\n", sp, ty, in->src0, in->dst);
-                    else fprintf(f, "    ld%s.%s %%rt0, [%%v%d + %" PRId64 "]; cvt.u64.u32 %%v%d, %%rt0;\n", sp, ty, in->src0, off, in->dst);
+                    /* only LOAD32 can reach a register-promoted local word */
+                    if (is_loc && loc_in_regs) fprintf(f, "    %s %%v%d, %%loc%" PRId64 ";\n", widen, in->dst, off >> 2);
+                    else if (is_loc) fprintf(f, "    ld.local.%s %%rt0, [__lat_loc + %" PRId64 "]; %s %%v%d, %%rt0;\n", ty, off, widen, in->dst);
+                    else if (off == 0) fprintf(f, "    ld%s.%s %%rt0, [%%v%d]; %s %%v%d, %%rt0;\n", sp, ty, in->src0, widen, in->dst);
+                    else fprintf(f, "    ld%s.%s %%rt0, [%%v%d + %" PRId64 "]; %s %%v%d, %%rt0;\n", sp, ty, in->src0, off, widen, in->dst);
                 }
                 break;
             }
@@ -521,25 +547,27 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 break;
             }
             case P0_LOAD_IDX: {
-                int esz = in->aux > 0 ? in->aux : 8;
-                const char *ty = (esz == 1) ? "u8" : (esz == 2) ? "u16" : (esz == 4) ? "u32" : "u64";
+                P0IdxAccess acc = p0_decode_idx_aux(in->aux);
+                const char *ty = ptx_int_load_type(acc.esz, acc.is_signed);
                 const char *sp = has_local ? "" : ".global";
                 fprintf(f, "    mul.lo.s64 %%rdt0, %%v%d, %d; add.u64 %%rdt0, %%v%d, %%rdt0;\n",
-                        in->src1, esz, in->src0);
+                        in->src1, acc.stride, in->src0);
                 if (in->imm != 0) fprintf(f, "    add.u64 %%rdt0, %%rdt0, %" PRId64 ";\n", in->imm);
-                if (esz == 8) {
+                if (acc.esz == 8) {
                     fprintf(f, "    ld%s.u64 %%v%d, [%%rdt0];\n", sp, in->dst);
                 } else {
-                    fprintf(f, "    ld%s.%s %%rt0, [%%rdt0]; cvt.u64.u32 %%v%d, %%rt0;\n", sp, ty, in->dst);
+                    fprintf(f, "    ld%s.%s %%rt0, [%%rdt0]; %s %%v%d, %%rt0;\n", sp, ty,
+                            acc.is_signed ? "cvt.s64.s32" : "cvt.u64.u32", in->dst);
                 }
                 break;
             }
             case P0_STORE_IDX: {
-                int esz = in->aux > 0 ? in->aux : 8;
+                P0IdxAccess acc = p0_decode_idx_aux(in->aux);
+                int esz = acc.esz;
                 const char *ty = (esz == 1) ? "u8" : (esz == 2) ? "u16" : (esz == 4) ? "u32" : "u64";
                 const char *sp = has_local ? "" : ".global";
                 fprintf(f, "    mul.lo.s64 %%rdt0, %%v%d, %d; add.u64 %%rdt0, %%v%d, %%rdt0;\n",
-                        in->src1, esz, in->src0);
+                        in->src1, acc.stride, in->src0);
                 if (in->imm != 0) fprintf(f, "    add.u64 %%rdt0, %%rdt0, %" PRId64 ";\n", in->imm);
                 if (esz == 8) {
                     fprintf(f, "    st%s.u64 [%%rdt0], %%v%d;\n", sp, in->src2);
