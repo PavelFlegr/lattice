@@ -2994,9 +2994,11 @@ static void p0_pass_autovec_i64(P0Func *fn) {
             int32_t *vmap = (int32_t *)malloc((size_t)old_nv * sizeof(int32_t));
             for (int v = 0; v < old_nv; v++) { splat_v[v] = -1; vmap[v] = v; }
 
-            /* Track splatted immediate constants for ADD_IMM/SUB_IMM/MUL_IMM/CONST on vectors */
-            int64_t imm_vals[16];
-            int32_t imm_splats[16];
+            /* Track splatted immediate constants for ADD_IMM/SUB_IMM/MUL_IMM/CONST on vectors.
+             * Every body instruction contributes at most one, and p0_unrollable_body caps the
+             * body at 36, so the table never fills (a full table would leave operands unset). */
+            int64_t imm_vals[40];
+            int32_t imm_splats[40];
             int nimm = 0;
 
             P0Inst *out = (P0Inst *)malloc((size_t)(fn->inst_count + 400) * sizeof(P0Inst));
@@ -3107,7 +3109,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                            (bi->op == P0_CONST && bi->dst >= 0 && is_const_v[bi->dst])) {
                     bool have = false;
                     for (int m = 0; m < nimm; m++) if (imm_vals[m] == bi->imm) have = true;
-                    if (!have && nimm < 16) {
+                    if (!have && nimm < 40) {
                         int32_t cv = p0_new_vreg(fn, false);
                         int32_t sp = p0_new_vreg(fn, false);
                         out[oc++] = p0_at_src_of(p0_make_inst(P0_CONST, cv, -1, -1, bi->imm, 0), bi);

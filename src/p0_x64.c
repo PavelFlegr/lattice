@@ -42,6 +42,48 @@ static int cmp_live_start(const void *a, const void *b) {
     return la->vreg - lb->vreg;
 }
 
+/*
+ * Vregs holding a 128- or 256-bit vector (VF32/VI64/VU32 values; the 8-byte VF32X2 values
+ * use the f32 slot paths). They live in xmm/ymm registers and need 32-byte spill slots.
+ * Caller frees.
+ */
+static bool *p0_vector_vregs(const P0Func *fn) {
+    int nv = fn->vreg_count;
+    bool *is_vec = (bool *)calloc((size_t)(nv > 0 ? nv : 1), sizeof(bool));
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead || in->dst < 0 || in->dst >= nv) continue;
+        bool vec_op = in->op >= P0_VF32_LOAD_IDX && in->op <= P0_VU32_ROL_MASK &&
+                      !(in->op >= P0_VF32X2_LOAD && in->op <= P0_VF32X2_HADD);
+        if (vec_op) is_vec[in->dst] = true;
+    }
+    /* A MOV of a vector is a vector (the optimizer leaves some in vectorized bodies) */
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < fn->inst_count; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead || in->op != P0_MOV || in->dst < 0 || in->src0 < 0) continue;
+            if (is_vec[in->dst] != is_vec[in->src0]) {
+                is_vec[in->dst] = is_vec[in->src0] = true;
+                changed = true;
+            }
+        }
+    }
+    return is_vec;
+}
+
+/* Registers ymm13..ymm15 are kept free for reloading spilled vector operands
+ * (src0/dst, src1, src2) whenever the allocator spills a vector vreg. */
+enum { VEC_RELOAD_FIRST = 13, VEC_SLOT_WORDS = 4 };
+
+/* Spill an XMM-class vreg: vectors get a 32-byte (4-slot) area, scalars one 8-byte slot.
+ * vreg_spill names the lowest-addressed slot of the area. */
+static void spill_xmm_vreg(P0Func *fn, int32_t v, bool is_vec) {
+    fn->vreg_reg[v] = -2;
+    fn->spill_count += is_vec ? VEC_SLOT_WORDS : 1;
+    fn->vreg_spill[v] = fn->spill_count;
+}
+
 /* All incoming parameter moves are emitted together in the prologue (possibly
  * reordered to resolve register permutations), not at each P0_PARAM's position.
  * So every parameter must be live from entry through the last P0_PARAM: otherwise
@@ -462,11 +504,13 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
     }
 
     bool *is_xmm_class = (bool *)calloc((size_t)nv, sizeof(bool));
+    bool *is_vec = p0_vector_vregs(fn);
     LiveInt *xivs = (LiveInt *)malloc((size_t)nv * sizeof(LiveInt));
     int xiv_cnt = 0;
     for (int i = 0; i < iv_cnt; i++) {
         int v = ivs[i].vreg;
-        if (has_f32[v] && !non_f32[v] && !ivs[i].crosses_call) {
+        /* Vectors always live in xmm/ymm or a vector spill slot, even across calls */
+        if (is_vec[v] || (has_f32[v] && !non_f32[v] && !ivs[i].crosses_call)) {
             is_xmm_class[v] = true;
             xivs[xiv_cnt++] = ivs[i];
         }
@@ -492,9 +536,14 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             }
         }
         int x_min_start = need_xmm1_scratch ? 2 : 1;
-        for (int xatt = 0; xatt < 2; xatt++) {
+        /* Attempt 0: xmm1..15 (only kept without spills); 1: xmm2..15; 2: xmm2..12, taken
+         * when attempt 1 spilled a vector, so ymm13..15 are free for reloading it. */
+        bool vec_spilled = false;
+        for (int xatt = 0; xatt < 3; xatt++) {
             int xmin = (xatt == 0) ? x_min_start : 2;
+            int xmax = (xatt == 2) ? VEC_RELOAD_FIRST : 16;
             if (xatt == 0 && xmin == 2) continue;
+            vec_spilled = false;
             for (int i = 0; i < xiv_cnt; i++) { fn->vreg_reg[xivs[i].vreg] = -1; fn->vreg_spill[xivs[i].vreg] = 0; }
             fn->spill_count = 0;
             LiveInt xact[16];
@@ -513,16 +562,22 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
                     }
                 }
                 xact_cnt = w;
+                if (cur.crosses_call) {
+                    /* Only vectors get here; every ymm register is caller-saved */
+                    spill_xmm_vreg(fn, cur.vreg, true);
+                    vec_spilled = true;
+                    continue;
+                }
                 int chosen = -1;
                 if (cur.start >= 0 && cur.start < fn->inst_count) {
                     const P0Inst *di = &fn->insts[cur.start];
                     if (di->dst == cur.vreg && di->src0 >= 0 && di->src0 < nv) {
                         int hr = fn->vreg_reg[di->src0];
-                        if (hr >= 16 + xmin && hr < 32 && !xused[hr - 16]) chosen = hr - 16;
+                        if (hr >= 16 + xmin && hr < 16 + xmax && !xused[hr - 16]) chosen = hr - 16;
                     }
                 }
                 if (chosen < 0) {
-                    for (int xr = xmin; xr < 16; xr++) {
+                    for (int xr = xmin; xr < xmax; xr++) {
                         if (!xused[xr]) { chosen = xr; break; }
                     }
                 }
@@ -544,22 +599,21 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
                             }
                         }
                     }
+                    int32_t spilled = (victim >= 0) ? xact[victim].vreg : cur.vreg;
                     if (victim >= 0) {
-                        int xr = fn->vreg_reg[xact[victim].vreg];
-                        fn->vreg_reg[xact[victim].vreg] = -2;
-                        fn->vreg_spill[xact[victim].vreg] = ++fn->spill_count;
-                        fn->vreg_reg[cur.vreg] = xr;
+                        fn->vreg_reg[cur.vreg] = fn->vreg_reg[spilled];
                         xact[victim] = cur;
-                    } else {
-                        fn->vreg_reg[cur.vreg] = -2;
-                        fn->vreg_spill[cur.vreg] = ++fn->spill_count;
                     }
+                    spill_xmm_vreg(fn, spilled, is_vec[spilled]);
+                    if (is_vec[spilled]) vec_spilled = true;
                 }
             }
             if (xatt == 0 && fn->spill_count == 0) break;
+            if (xatt == 1 && !vec_spilled) break;
         }
     }
     int xmm_spills = fn->spill_count;
+    free(is_vec);
     free(xivs);
     free(has_f32);
     free(non_f32);
@@ -936,6 +990,44 @@ static void store_vf32x2_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, 
     }
 }
 
+/* Operand roles for vector reloads: each gets its own reserved register, and the
+ * destination shares src0's (every vector sequence reads its sources before the final write). */
+enum { VEC_SRC0 = 0, VEC_SRC1 = 1, VEC_SRC2 = 2, VEC_DST = 0 };
+
+static void vec_spill_mov(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int y, bool store) {
+    int32_t off = spill_off(callee_cnt, fn->vreg_spill[v]);
+    /* vmovdqu ymm, [rbp+off] / vmovdqu [rbp+off], ymm (spill areas are only 8-byte aligned) */
+    evex3(t, y >> 3, 0, 0, 1, 0, 0, 1, 2);
+    eb(t, store ? 0x7F : 0x6F);
+    emodrm_base_disp(t, y, G_RBP, off);
+}
+
+static void vec_not_allocated(const P0Func *fn, int32_t v) {
+    fprintf(stderr, "internal error: %s: vector vreg %d has neither a ymm register nor a spill slot\n",
+            fn->name, v);
+    abort();
+}
+
+/* ymm register holding vector operand v, reloading it from its spill slot if needed. */
+static int load_vec(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int role) {
+    if (vreg_is_xmm(fn, v)) return vreg_xmm(fn, v);
+    if (v < 0 || fn->vreg_reg[v] != -2 || fn->vreg_spill[v] <= 0) vec_not_allocated(fn, v);
+    int y = VEC_RELOAD_FIRST + role;
+    vec_spill_mov(t, fn, callee_cnt, v, y, false);
+    return y;
+}
+
+/* ymm register to compute vector result v into; pair with store_vec afterwards. */
+static int vec_dst(const P0Func *fn, int32_t v) {
+    if (vreg_is_xmm(fn, v)) return vreg_xmm(fn, v);
+    if (v < 0 || fn->vreg_reg[v] != -2 || fn->vreg_spill[v] <= 0) vec_not_allocated(fn, v);
+    return VEC_RELOAD_FIRST + VEC_DST;
+}
+
+static void store_vec(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int y) {
+    if (!vreg_is_xmm(fn, v)) vec_spill_mov(t, fn, callee_cnt, v, y, true);
+}
+
 static void store_f32_xmm(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int src_x) {
     if (v < 0) return;
     if (vreg_is_xmm(fn, v)) {
@@ -1167,6 +1259,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
 
     /* Mark loop-header labels (targets of backward branches) for 16-byte alignment */
     bool *is_loop_hdr = nl > 0 ? (bool *)calloc((size_t)nl, sizeof(bool)) : NULL;
+    bool *is_vec = p0_vector_vregs(fn);
     if (is_loop_hdr) {
         int *lpos = (int *)malloc((size_t)nl * sizeof(int));
         for (int l = 0; l < nl; l++) lpos[l] = -1;
@@ -1246,6 +1339,18 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             }
 
             case P0_MOV: {
+                if (in->dst >= 0 && in->src0 >= 0 && is_vec[in->dst]) {
+                    int ys = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                    int yd = vec_dst(fn, in->dst);
+                    if (yd != ys) {
+                        /* vmovdqa yd, ys */
+                        evex3(t, yd >> 3, 0, ys >> 3, 1, 0, 0, 1, 1);
+                        eb(t, 0x6F);
+                        eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (ys & 7)));
+                    }
+                    store_vec(t, fn, callee_cnt, in->dst, yd);
+                    break;
+                }
                 bool dx = vreg_is_xmm(fn, in->dst);
                 bool sx = vreg_is_xmm(fn, in->src0);
                 if (dx && sx) {
@@ -1902,10 +2007,11 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 evex3(t, yd >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 1, 0);
                 eb(t, 0x10);
                 emodrm_sib_disp(t, yd, s0, s1, 2, (int32_t)in->imm);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -1913,7 +2019,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                int ys = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
+                int ys = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
                 evex3(t, ys >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 1, 0);
                 eb(t, 0x11);
                 emodrm_sib_disp(t, ys, s0, s1, 2, (int32_t)in->imm);
@@ -1923,11 +2029,12 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_VF32_SPLAT: {
                 used_avx2 = true;
                 int xs = load_f32_xmm(t, fn, callee_cnt, in->src0, 0);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 /* vbroadcastss yd, xs */
                 evex3(t, yd >> 3, 0, xs >> 3, 2, 0, 0, 1, 1);
                 eb(t, 0x18);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (xs & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -1936,14 +2043,15 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_VF32_MUL:
             case P0_VF32_DIV: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int yd = vec_dst(fn, in->dst);
                 uint8_t fop = (in->op == P0_VF32_ADD) ? 0x58 : (in->op == P0_VF32_SUB) ? 0x5C :
                               (in->op == P0_VF32_MUL) ? 0x59 : 0x5E;
                 evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 0);
                 eb(t, fop);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -2027,21 +2135,22 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                int ys = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int ys = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
+                int yd = vec_dst(fn, in->dst);
                 uint8_t op = (in->op == P0_VF32_ADD_MEM) ? 0x58 : 0x59;
                 evex3(t, yd >> 3, s1 >> 3, s0 >> 3, 1, 0, ys, 1, 0);
                 eb(t, op);
                 emodrm_sib_disp(t, yd, s0, s1, 2, (int32_t)in->imm);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VF32_FMADD: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int y2 = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int y2 = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
+                int yd = vec_dst(fn, in->dst);
                 /* yd = y0 + y1 * y2 via vfmadd231ps yd, y1, y2 */
                 if (yd == y1 && yd != y0) {
                     evex3(t, 0, 0, y1 >> 3, 1, 0, 0, 1, 0); eb(t, 0x28); eb(t, (uint8_t)(0xC0 | (y1 & 7)));
@@ -2059,13 +2168,14 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 evex3(t, yd >> 3, 0, y2 >> 3, 2, 0, y1, 1, 1);
                 eb(t, 0xB8);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y2 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_LOAD_IDX: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 if (in->src1 < 0) {
                     evex3(t, yd >> 3, 0, s0 >> 3, 1, 0, 0, 1, 2);
                     eb(t, 0x6F);
@@ -2076,13 +2186,14 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     eb(t, 0x6F);
                     emodrm_sib_disp(t, yd, s0, s1, 3, (int32_t)in->imm);
                 }
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_STORE_IDX: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int ys = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
+                int ys = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
                 if (in->src1 < 0) {
                     evex3(t, ys >> 3, 0, s0 >> 3, 1, 0, 0, 1, 2);
                     eb(t, 0x7F);
@@ -2099,19 +2210,20 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_VI64_SPLAT: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 /* vmovq xmm0, s0; vpbroadcastq yd, xmm0 */
                 evex3(t, 0, 0, s0 >> 3, 1, 1, 0, 0, 1);
                 eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | (s0 & 7)));
                 evex3(t, yd >> 3, 0, 0, 2, 0, 0, 1, 1);
                 eb(t, 0x59); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_BROADCAST_IDX: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 if (in->src1 < 0) {
                     evex3(t, yd >> 3, 0, s0 >> 3, 2, 0, 0, 1, 1);
                     eb(t, 0x59);
@@ -2122,14 +2234,15 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     eb(t, 0x59);
                     emodrm_sib_disp(t, yd, s0, s1, 3, (int32_t)in->imm);
                 }
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_ADD_MEM: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int ys = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int ys = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
+                int yd = vec_dst(fn, in->dst);
                 if (in->src1 < 0) {
                     evex3(t, yd >> 3, 0, s0 >> 3, 1, 0, ys, 1, 1);
                     eb(t, 0xD4);
@@ -2140,6 +2253,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     eb(t, 0xD4);
                     emodrm_sib_disp(t, yd, s0, s1, 3, (int32_t)in->imm);
                 }
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -2150,35 +2264,37 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_VI64_XOR:
             case P0_VI64_PMULUDQ: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int yd = vec_dst(fn, in->dst);
                 uint8_t op = (in->op == P0_VI64_ADD) ? 0xD4 : (in->op == P0_VI64_SUB) ? 0xFB :
                              (in->op == P0_VI64_AND) ? 0xDB : (in->op == P0_VI64_OR) ? 0xEB :
                              (in->op == P0_VI64_PMULUDQ) ? 0xF4 : 0xEF;
                 evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 1);
                 eb(t, op);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_LSHR_IMM:
             case P0_VI64_SHL_IMM: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int yd = vec_dst(fn, in->dst);
                 uint8_t reg_ext = (in->op == P0_VI64_LSHR_IMM) ? 2 : 6; /* /2 = vpsrlq, /6 = vpsllq */
                 evex3(t, 0, 0, y0 >> 3, 1, 0, yd, 1, 1);
                 eb(t, 0x73);
                 eb(t, (uint8_t)(0xC0 | (reg_ext << 3) | (y0 & 7)));
                 eb(t, (uint8_t)(in->imm & 63));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_ROR_IMM: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int yd = vec_dst(fn, in->dst);
                 uint8_t sh = (uint8_t)(in->imm & 63);
                 if (sh == 32) {
                     /* vpshufd yd, y0, 0xB1 (1-cycle 32-bit swap within each 64-bit lane!) */
@@ -2203,24 +2319,26 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     evex3(t, yd >> 3, 0, 0, 1, 0, yd, 1, 1);
                     eb(t, 0xEB); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0));
                 }
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_PSHUFB: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int yd = vec_dst(fn, in->dst);
                 /* vpshufb yd, y0, y1 */
                 evex3(t, yd >> 3, 0, y1 >> 3, 2, 0, y0, 1, 1);
                 eb(t, 0x00);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_ROR_MASK: {
                 used_avx2 = true;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 uint64_t lo = (in->imm == 16) ? 0x0100070605040302ULL : 0x0201000706050403ULL;
                 uint64_t hi = lo + 0x0808080808080808ULL;
                 emov_ri64(t, G_RAX, lo);
@@ -2232,18 +2350,20 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | G_RCX)); eb(t, 1);
                 evex3(t, yd >> 3, 0, yd >> 3, 3, 0, yd, 1, 1);
                 eb(t, 0x38); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (yd & 7))); eb(t, 1);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_PERMQ: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int yd = vec_dst(fn, in->dst);
                 /* vpermq yd, y0, imm8 */
                 evex3(t, yd >> 3, 0, y0 >> 3, 3, 1, 0, 1, 1);
                 eb(t, 0x00);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y0 & 7)));
                 eb(t, (uint8_t)(in->imm & 0xFF));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -2251,12 +2371,13 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 /* vmovq xd, s0; vpinsrq xd, xd, s1, 1 */
                 evex3(t, yd >> 3, 0, s0 >> 3, 1, 1, 0, 0, 1);
                 eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (s0 & 7)));
                 evex3(t, yd >> 3, 0, s1 >> 3, 3, 1, yd, 0, 1);
                 eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (s1 & 7))); eb(t, 1);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -2265,7 +2386,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 if (s0 == G_RCX) { emov_rr(t, G_RAX, G_RCX); s0 = G_RAX; }
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int yd = vec_dst(fn, in->dst);
                 /* vmovq xd, [s0 + s1*8] */
                 evex3(t, yd >> 3, s1 >> 3, s0 >> 3, 1, 0, 0, 0, 2);
                 eb(t, 0x7E);
@@ -2276,36 +2397,39 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 eb(t, 0x22);
                 emodrm_sib_disp(t, yd, s0, s2, 3, (int32_t)in->imm);
                 eb(t, 1);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_COMBINE2: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int yd = vec_dst(fn, in->dst);
                 /* vinserti128 yd, y0, x1, 1 */
                 evex3(t, yd >> 3, 0, y1 >> 3, 3, 0, y0, 1, 1);
                 eb(t, 0x38);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
                 eb(t, 1);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VU32_LOAD: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int xd = vec_dst(fn, in->dst);
                 evex3(t, xd >> 3, 0, s0 >> 3, 1, 0, 0, 0, 2);
                 eb(t, 0x6F);
                 emodrm_base_disp(t, xd, s0, (int32_t)in->imm);
+                store_vec(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VU32_STORE: {
                 used_avx2 = true;
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
-                int xs = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
+                int xs = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
                 evex3(t, xs >> 3, 0, s0 >> 3, 1, 0, 0, 0, 2);
                 eb(t, 0x7F);
                 emodrm_base_disp(t, xs, s0, (int32_t)in->imm);
@@ -2318,21 +2442,22 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             case P0_VU32_AND:
             case P0_VU32_OR: {
                 used_avx2 = true;
-                int x0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int x1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int x0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int x1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int xd = vec_dst(fn, in->dst);
                 uint8_t op = (in->op == P0_VU32_ADD) ? 0xFE : (in->op == P0_VU32_SUB) ? 0xFA :
                              (in->op == P0_VU32_AND) ? 0xDB : (in->op == P0_VU32_OR) ? 0xEB : 0xEF;
                 evex3(t, xd >> 3, 0, x1 >> 3, 1, 0, x0, 0, 1);
                 eb(t, op);
                 eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x1 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VU32_ROL_IMM: {
                 used_avx2 = true;
-                int x0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int x0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int xd = vec_dst(fn, in->dst);
                 uint8_t sh = (uint8_t)(in->imm & 31);
                 if (sh > 0) {
                     /* vpslld xmm0, x0, sh; vpsrld xd, x0, 32-sh; vpor xd, xd, xmm0 */
@@ -2343,34 +2468,37 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     evex3(t, xd >> 3, 0, 0, 1, 0, xd, 0, 1);
                     eb(t, 0xEB); eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | 0));
                 }
+                store_vec(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VU32_SHUFD: {
                 used_avx2 = true;
-                int x0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int x0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int xd = vec_dst(fn, in->dst);
                 evex3(t, xd >> 3, 0, x0 >> 3, 1, 0, 0, 0, 1);
                 eb(t, 0x70);
                 eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x0 & 7)));
                 eb(t, (uint8_t)(in->imm & 0xFF));
+                store_vec(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VU32_PSHUFB: {
                 used_avx2 = true;
-                int x0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int x1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int x0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int x1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int xd = vec_dst(fn, in->dst);
                 evex3(t, xd >> 3, 0, x1 >> 3, 2, 0, x0, 0, 1);
                 eb(t, 0x00);
                 eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x1 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VU32_ROL_MASK: {
                 used_avx2 = true;
-                int xd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int xd = vec_dst(fn, in->dst);
                 uint64_t lo = (in->imm == 16) ? 0x0504070601000302ULL : 0x0605040702010003ULL;
                 uint64_t hi = lo + 0x0808080808080808ULL;
                 emov_ri64(t, G_RAX, lo);
@@ -2379,14 +2507,15 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 eb(t, 0x6E); eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | G_RAX));
                 evex3(t, xd >> 3, 0, 0, 3, 1, xd, 0, 1);
                 eb(t, 0x22); eb(t, (uint8_t)(0xC0 | ((xd & 7) << 3) | G_RCX)); eb(t, 1);
+                store_vec(t, fn, callee_cnt, in->dst, xd);
                 break;
             }
 
             case P0_VI64_MUL: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int yd = vec_dst(fn, in->dst);
                 /* vpsrlq ymm0, y1, 32; vpmuludq ymm0, y0, ymm0 */
                 evex3(t, 0, 0, y1 >> 3, 1, 0, 0, 1, 1); eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y1 & 7))); eb(t, 32);
                 evex3(t, 0, 0, 0, 1, 0, y0, 1, 1); eb(t, 0xF4); eb(t, 0xC0);
@@ -2399,43 +2528,47 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 /* vpmuludq yd, y0, y1; vpaddq yd, yd, ymm0 */
                 evex3(t, yd >> 3, 0, y1 >> 3, 1, 0, y0, 1, 1); eb(t, 0xF4); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
                 evex3(t, yd >> 3, 0, 0, 1, 0, yd, 1, 1); eb(t, 0xD4); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_ASHR_IMM: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int yd = vec_dst(fn, in->dst);
                 uint8_t sh = (uint8_t)(in->imm & 31);
                 /* vpsrad ymm0, y0, sh; vpsrlq yd, y0, sh; vpblendd yd, yd, ymm0, 0xAA */
                 evex3(t, 0, 0, y0 >> 3, 1, 0, 0, 1, 1); eb(t, 0x72); eb(t, (uint8_t)(0xE0 | (y0 & 7))); eb(t, sh);
                 evex3(t, 0, 0, y0 >> 3, 1, 0, yd, 1, 1); eb(t, 0x73); eb(t, (uint8_t)(0xD0 | (y0 & 7))); eb(t, sh);
                 evex3(t, yd >> 3, 0, 0, 3, 0, yd, 1, 1); eb(t, 0x02); eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | 0)); eb(t, 0xAA);
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_CMPGT: {
                 used_avx2 = true;
-                int y0 = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int y0 = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int yd = vec_dst(fn, in->dst);
                 evex3(t, yd >> 3, 0, y1 >> 3, 2, 0, y0, 1, 1);
                 eb(t, 0x37);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
             case P0_VI64_BLENDV: {
                 used_avx2 = true;
-                int ym = vreg_is_xmm(fn, in->src0) ? vreg_xmm(fn, in->src0) : 0;
-                int y1 = vreg_is_xmm(fn, in->src1) ? vreg_xmm(fn, in->src1) : 1;
-                int y2 = vreg_is_xmm(fn, in->src2) ? vreg_xmm(fn, in->src2) : 0;
-                int yd = vreg_is_xmm(fn, in->dst) ? vreg_xmm(fn, in->dst) : 0;
+                int ym = load_vec(t, fn, callee_cnt, in->src0, VEC_SRC0);
+                int y1 = load_vec(t, fn, callee_cnt, in->src1, VEC_SRC1);
+                int y2 = load_vec(t, fn, callee_cnt, in->src2, VEC_SRC2);
+                int yd = vec_dst(fn, in->dst);
                 /* vpblendvb yd, y2, y1, ym */
                 evex3(t, yd >> 3, 0, y1 >> 3, 3, 0, y2, 1, 1);
                 eb(t, 0x4C);
                 eb(t, (uint8_t)(0xC0 | ((yd & 7) << 3) | (y1 & 7)));
                 eb(t, (uint8_t)(ym << 4));
+                store_vec(t, fn, callee_cnt, in->dst, yd);
                 break;
             }
 
@@ -2820,6 +2953,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
         p32(t, patches[p].patch_off, rel);
     }
 
+    free(is_vec);
     free(is_loop_hdr);
     free(lbl_off);
     free(patches);
