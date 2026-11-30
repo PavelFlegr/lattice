@@ -1160,14 +1160,9 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
     } else if (strcmp(hd, "contract") == 0 && (top->count == 4 || top->count == 5) &&
                top->items[2]->kind == SX_LIST && top->items[2]->count == 3 &&
                top->items[3]->kind == SX_LIST && top->items[3]->count == 2) {
-        const char *tgt = "";
-        if (top->count == 5) {
-            if (sx_is_atom(top->items[4], "ptx")) tgt = " @ptx";
-            else if (sx_is_atom(top->items[4], "spirv")) tgt = " @spirv";
-            else if (sx_is_atom(top->items[4], "wgsl")) tgt = " @wgsl";
-            else if (sx_is_atom(top->items[4], "metal")) tgt = " @metal";
-            else if (sx_is_atom(top->items[4], "arm64")) tgt = " @arm64";
-            else if (sx_is_atom(top->items[4], "ptx_tc")) tgt = " @ptx_tc";
+        char tgt[64] = "";
+        if (top->count == 5 && top->items[4]->kind == SX_ATOM) {
+            snprintf(tgt, sizeof(tgt), " @%s", sx_txt(top->items[4]));
         }
         fprintf(o->out, "contract %s(%s, %s, %s) : (%s, %s)%s",
                 sx_txt(top->items[1]),
@@ -1175,14 +1170,9 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
                 sx_txt(top->items[3]->items[0]), sx_txt(top->items[3]->items[1]), tgt);
     } else if (strcmp(hd, "scan") == 0 && (top->count == 4 || top->count == 5) &&
                top->items[2]->kind == SX_LIST && top->items[2]->count == 2) {
-        const char *tgt = "";
-        if (top->count == 5) {
-            if (sx_is_atom(top->items[4], "ptx")) tgt = " @ptx";
-            else if (sx_is_atom(top->items[4], "spirv")) tgt = " @spirv";
-            else if (sx_is_atom(top->items[4], "wgsl")) tgt = " @wgsl";
-            else if (sx_is_atom(top->items[4], "metal")) tgt = " @metal";
-            else if (sx_is_atom(top->items[4], "arm64")) tgt = " @arm64";
-            else if (sx_is_atom(top->items[4], "ptx_tc")) tgt = " @ptx_tc";
+        char tgt[64] = "";
+        if (top->count == 5 && top->items[4]->kind == SX_ATOM) {
+            snprintf(tgt, sizeof(tgt), " @%s", sx_txt(top->items[4]));
         }
         fprintf(o->out, "scan %s(%s, %s) : %s%s",
                 sx_txt(top->items[1]),

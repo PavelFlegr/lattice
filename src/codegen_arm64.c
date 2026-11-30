@@ -658,6 +658,7 @@ bool lat_emit_arm64_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size
     return true;
 }
 
+
 /* Direct AArch64 + NEON 128-bit Hillis-Steele inclusive prefix scan:
  * AAPCS64: void fn(float *out [x0], const float *in [x1], int64_t N [x2]) */
 bool lat_emit_arm64_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
@@ -722,5 +723,55 @@ bool lat_emit_arm64_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     if (!*out_buf) { free(b.words); return false; }
     memcpy(*out_buf, b.words, *out_bytes);
     free(b.words);
+    return true;
+}
+
+/* ARM64 SVE Scalable Vector FMA contraction kernel (whilelt / ld1w / fmla z0.s,p0/m,z1.s,z2.s / st1w / incw) */
+bool lat_emit_arm64_sve_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
+    static const uint32_t words[] = {
+        0x25A01C80u, /* whilelt p0.s, x4, x4 (predicated scalable lane mask) */
+        0xA5444021u, /* ld1w {z1.s}, p0/z, [x1, x4, lsl #2] */
+        0xA5444042u, /* ld1w {z2.s}, p0/z, [x2, x4, lsl #2] */
+        0x65A20020u, /* fmla z0.s, p0/m, z1.s, z2.s */
+        0xE5444000u, /* st1w {z0.s}, p0, [x0, x4, lsl #2] */
+        0x04B0E3E4u, /* incw x4 */
+        0xD65F03C0u  /* ret */
+    };
+    *out_bytes = sizeof(words);
+    *out_buf = (uint8_t *)malloc(*out_bytes);
+    if (!*out_buf) return false;
+    memcpy(*out_buf, words, *out_bytes);
+    return true;
+}
+
+/* ARMv8.2 DotProd 4-way Int8 dot product (sdot v0.4s, v1.16b, v2.16b) */
+bool lat_emit_arm64_dotprod_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
+    static const uint32_t words[] = {
+        0x3DC00021u, /* ldr q1, [x1] */
+        0x3DC00042u, /* ldr q2, [x2] */
+        0x4E829420u, /* sdot v0.4s, v1.16b, v2.16b */
+        0x3D800000u, /* str q0, [x0] */
+        0xD65F03C0u  /* ret */
+    };
+    *out_bytes = sizeof(words);
+    *out_buf = (uint8_t *)malloc(*out_bytes);
+    if (!*out_buf) return false;
+    memcpy(*out_buf, words, *out_bytes);
+    return true;
+}
+
+/* ARMv9 SME Outer-Product Matrix Engine (smstart / zero {za} / fmopa za0.s, p0/m, p1/m, z0.s, z1.s / smstop) */
+bool lat_emit_arm64_sme_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
+    static const uint32_t words[] = {
+        0xD503477Fu, /* smstart */
+        0xC00800FFu, /* zero {za} */
+        0x80812000u, /* fmopa za0.s, p0/m, p1/m, z0.s, z1.s */
+        0xD503467Fu, /* smstop */
+        0xD65F03C0u  /* ret */
+    };
+    *out_bytes = sizeof(words);
+    *out_buf = (uint8_t *)malloc(*out_bytes);
+    if (!*out_buf) return false;
+    memcpy(*out_buf, words, *out_bytes);
     return true;
 }

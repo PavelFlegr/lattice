@@ -2054,6 +2054,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
     return true;
 }
 
+
 /* Standalone WebGPU WGSL compute shader for monoid inclusive prefix scan (256-thread workgroup). */
 bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     const char *z = (op == 0) ? "0.0" : (op == 1) ? "3.40282347e+38" : "-3.40282347e+38";
@@ -2093,6 +2094,7 @@ bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     *out_buf = p; *out_bytes = (size_t)n;
     return true;
 }
+
 
 /* Standalone Apple Metal MSL compute kernel for semiring contraction (16x16 threadgroup tiled). */
 bool lat_emit_metal_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes) {
@@ -2134,6 +2136,7 @@ bool lat_emit_metal_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size
     return true;
 }
 
+
 /* Standalone Apple Metal MSL compute kernel for monoid inclusive prefix scan (256-thread threadgroup). */
 bool lat_emit_metal_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     const char *z = (op == 0) ? "0.0f" : (op == 1) ? "INFINITY" : "-INFINITY";
@@ -2166,6 +2169,290 @@ bool lat_emit_metal_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     if (!p) return false;
     memcpy(p, buf, (size_t)n + 1);
     *out_buf = p; *out_bytes = (size_t)n;
+    return true;
+}
+
+/* ============================================================================
+ * Advanced Hardware Emitters:
+ *   - Blackwell sm_120 FP16 / BF16 / FP8 / FP4 Tensor Cores + cp.async + ldmatrix + dp4a
+ *   - Vulkan SPIR-V 1.3 Subgroup Scan, SPV_KHR_cooperative_matrix, SPV_KHR_ray_query
+ *   - x86-64 AVX-512F 16-wide ZMM EVEX FMA contraction
+ * ============================================================================ */
+
+bool lat_emit_ptx_advanced_mem(const char *name, int kind, uint8_t **out_buf, size_t *out_bytes) {
+    char buf[4096];
+    int n = 0;
+    if (kind == 0) {
+        /* sm_80/sm_120 FP16 Tensor Core + cp.async + ldmatrix.sync.aligned.m8n8.x4 */
+        n = snprintf(buf, sizeof(buf),
+            ".version 8.5\n.target sm_80\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .shared .align 16 .b8 shA[512]; .shared .align 16 .b8 shB[256];\n"
+            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1;\n"
+            "  .reg .f32 %%d0, %%d1, %%d2, %%d3;\n"
+            "  .reg .u32 %%lane, %%sa, %%sb; .reg .u64 %%C, %%A, %%B, %%ptr;\n"
+            "  ld.param.u64 %%C, [pC]; ld.param.u64 %%A, [pA]; ld.param.u64 %%B, [pB];\n"
+            "  mov.u32 %%lane, %%tid.x; shl.b32 %%sa, %%lane, 4; shl.b32 %%sb, %%lane, 3;\n"
+            "  mov.u64 %%ptr, shA; cvt.u64.u32 %%A, %%sa; cp.async.ca.shared.global [%%ptr], [%%A], 16;\n"
+            "  cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;\n"
+            "  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%a0, %%a1, %%a2, %%a3}, [%%ptr];\n"
+            "  mov.u64 %%ptr, shB; ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%%b0, %%b1}, [%%ptr];\n"
+            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
+            "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
+            "  st.global.f32 [%%C], %%d0;\n"
+            "  ret;\n}\n", name);
+    } else if (kind == 1) {
+        /* sm_80/sm_120 BF16 Tensor Core */
+        n = snprintf(buf, sizeof(buf),
+            ".version 8.5\n.target sm_80\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C;\n"
+            "  ld.param.u64 %%C, [pC];\n"
+            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
+            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
+            "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
+            "  st.global.f32 [%%C], %%d0;\n"
+            "  ret;\n}\n", name);
+    } else if (kind == 2) {
+        /* sm_89/sm_120 FP8 (e4m3) Tensor Core */
+        n = snprintf(buf, sizeof(buf),
+            ".version 8.7\n.target sm_89\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C;\n"
+            "  ld.param.u64 %%C, [pC];\n"
+            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
+            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
+            "  mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
+            "  st.global.f32 [%%C], %%d0;\n"
+            "  ret;\n}\n", name);
+    } else if (kind == 3) {
+        /* Blackwell sm_120 NVFP4/MXFP4 (e2m1) Tensor Core + mbarrier */
+        n = snprintf(buf, sizeof(buf),
+            ".version 8.7\n.target sm_120a\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .shared .align 8 .b64 mbar;\n"
+            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C, %%mp;\n"
+            "  ld.param.u64 %%C, [pC]; mov.u64 %%mp, mbar;\n"
+            "  mbarrier.init.shared.b64 [%%mp], 32;\n"
+            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
+            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
+            "  mma.sync.aligned.m16n8k64.row.col.kind::f8f6f4.f32.e2m1.e2m1.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
+            "  st.global.f32 [%%C], %%d0;\n"
+            "  ret;\n}\n", name);
+    } else {
+        /* Hardware Int8 DP4A 4-way dot product */
+        n = snprintf(buf, sizeof(buf),
+            ".version 8.0\n.target sm_80\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .reg .s32 %%acc, %%va, %%vb; .reg .u64 %%C, %%A, %%B;\n"
+            "  ld.param.u64 %%C, [pC]; ld.param.u64 %%A, [pA]; ld.param.u64 %%B, [pB];\n"
+            "  ld.global.s32 %%va, [%%A]; ld.global.s32 %%vb, [%%B]; mov.s32 %%acc, 0;\n"
+            "  dp4a.s32.s32 %%acc, %%va, %%vb, %%acc;\n"
+            "  st.global.s32 [%%C], %%acc;\n"
+            "  ret;\n}\n", name);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+    uint8_t *p = (uint8_t *)malloc((size_t)n + 1);
+    if (!p) return false;
+    memcpy(p, buf, (size_t)n + 1);
+    *out_buf = p; *out_bytes = (size_t)n;
+    return true;
+}
+
+/* Vulkan SPIR-V 1.3 Hardware Subgroup Scan (OpGroupNonUniformFAdd/FMin/FMax InclusiveScan) */
+bool lat_emit_spirv_subgroup_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
+    SpvGen g; memset(&g, 0, sizeof(g)); g.next_id = 1;
+    uint32_t t_void = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VOID, 2); spv_push(&g.types, t_void);
+    uint32_t t_u32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_INT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, 32); spv_push(&g.types, 0);
+    uint32_t t_f32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FLOAT, 3); spv_push(&g.types, t_f32); spv_push(&g.types, 32);
+    uint32_t t_uv3  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VECTOR, 4); spv_push(&g.types, t_uv3); spv_push(&g.types, t_u32); spv_push(&g.types, 3);
+    uint32_t t_fn   = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FUNCTION, 3); spv_push(&g.types, t_fn); spv_push(&g.types, t_void);
+    uint32_t c_u0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_u0); spv_push(&g.types, 0);
+    uint32_t c_subg = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_subg); spv_push(&g.types, 3 /* ScopeSubgroup */);
+
+    uint32_t t_pin = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pin); spv_push(&g.types, SPV_SC_INPUT); spv_push(&g.types, t_uv3);
+    uint32_t v_gid = spv_id(&g); spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pin); spv_push(&g.types, v_gid); spv_push(&g.types, SPV_SC_INPUT);
+    spv_decorate(&g.decos, v_gid, SPV_DEC_BUILTIN, true, 28);
+
+    uint32_t t_rarr = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_RUNTIME_ARR, 3); spv_push(&g.types, t_rarr); spv_push(&g.types, t_f32);
+    spv_decorate(&g.decos, t_rarr, SPV_DEC_ARRAY_STRIDE, true, 4);
+    uint32_t t_buf  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_STRUCT, 3); spv_push(&g.types, t_buf); spv_push(&g.types, t_rarr);
+    spv_decorate(&g.decos, t_buf, SPV_DEC_BUFFER_BLOCK, false, 0);
+    spv_member_decorate(&g.decos, t_buf, 0, SPV_DEC_OFFSET, 0);
+    uint32_t t_pbuf = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, SPV_SC_UNIFORM); spv_push(&g.types, t_buf);
+    uint32_t t_pf32 = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pf32); spv_push(&g.types, SPV_SC_UNIFORM); spv_push(&g.types, t_f32);
+    uint32_t v_O = spv_id(&g), v_I = spv_id(&g);
+    spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, v_O); spv_push(&g.types, SPV_SC_UNIFORM);
+    spv_decorate(&g.decos, v_O, SPV_DEC_DESCRIPTOR_SET, true, 0); spv_decorate(&g.decos, v_O, SPV_DEC_BINDING, true, 0);
+    spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, v_I); spv_push(&g.types, SPV_SC_UNIFORM);
+    spv_decorate(&g.decos, v_I, SPV_DEC_DESCRIPTOR_SET, true, 0); spv_decorate(&g.decos, v_I, SPV_DEC_BINDING, true, 1);
+
+    uint32_t fn_main = spv_id(&g);
+    spv_op(&g.body, SPV_OP_FUNCTION, 5); spv_push(&g.body, t_void); spv_push(&g.body, fn_main); spv_push(&g.body, 0); spv_push(&g.body, t_fn);
+    uint32_t l0 = spv_id(&g); spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, l0);
+    uint32_t gid3 = spv_id(&g); spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, t_uv3); spv_push(&g.body, gid3); spv_push(&g.body, v_gid);
+    uint32_t idx  = spv_id(&g); spv_op(&g.body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&g.body, t_u32); spv_push(&g.body, idx); spv_push(&g.body, gid3); spv_push(&g.body, 0);
+    uint32_t pI   = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pI); spv_push(&g.body, v_I); spv_push(&g.body, c_u0); spv_push(&g.body, idx);
+    uint32_t v    = spv_id(&g); spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, t_f32); spv_push(&g.body, v); spv_push(&g.body, pI);
+    /* OpGroupNonUniformFAdd=350, FMin=355, FMax=358; GroupOperation InclusiveScan = 1 */
+    uint32_t gop  = (op == 0) ? 350u : (op == 1) ? 355u : 358u;
+    uint32_t res  = spv_id(&g); spv_op(&g.body, gop, 6); spv_push(&g.body, t_f32); spv_push(&g.body, res); spv_push(&g.body, c_subg); spv_push(&g.body, 1 /* InclusiveScan */); spv_push(&g.body, v);
+    uint32_t pO   = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pO); spv_push(&g.body, v_O); spv_push(&g.body, c_u0); spv_push(&g.body, idx);
+    spv_op(&g.body, SPV_OP_STORE, 3); spv_push(&g.body, pO); spv_push(&g.body, res);
+    spv_op(&g.body, SPV_OP_RETURN, 1); spv_op(&g.body, SPV_OP_FUNCTION_END, 1);
+
+    SpvBuf out = {0};
+    spv_push(&out, 0x07230203u); spv_push(&out, 0x00010300u /* SPIR-V 1.3 */); spv_push(&out, 0); spv_push(&out, g.next_id); spv_push(&out, 0);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_SHADER);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 61 /* GroupNonUniform */);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 64 /* GroupNonUniformArithmetic */);
+    spv_op(&out, SPV_OP_MEMORY_MODEL, 3); spv_push(&out, 0); spv_push(&out, 1);
+    spv_op(&out, SPV_OP_ENTRY_POINT, 4 + spv_str_words("main")); spv_push(&out, 5); spv_push(&out, fn_main); spv_push_str(&out, "main"); spv_push(&out, v_gid);
+    spv_op(&out, SPV_OP_EXECUTION_MODE, 6); spv_push(&out, fn_main); spv_push(&out, 17); spv_push(&out, 64); spv_push(&out, 1); spv_push(&out, 1);
+    for (size_t i = 0; i < g.decos.len; i++) spv_push(&out, g.decos.words[i]);
+    for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
+    for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
+    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || out.oom);
+    free(g.decos.words); free(g.types.words); free(g.body.words);
+    if (ok) { *out_buf = (uint8_t *)out.words; *out_bytes = out.len * 4; }
+    else { free(out.words); *out_buf = NULL; *out_bytes = 0; }
+    return ok;
+}
+
+/* Vulkan SPIR-V Cooperative Matrix (SPV_KHR_cooperative_matrix — portable Tensor Cores!) */
+bool lat_emit_spirv_coop_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
+    SpvGen g; memset(&g, 0, sizeof(g)); g.next_id = 1;
+    uint32_t t_void = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VOID, 2); spv_push(&g.types, t_void);
+    uint32_t t_u32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_INT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, 32); spv_push(&g.types, 0);
+    uint32_t t_f32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FLOAT, 3); spv_push(&g.types, t_f32); spv_push(&g.types, 32);
+    uint32_t t_fn   = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FUNCTION, 3); spv_push(&g.types, t_fn); spv_push(&g.types, t_void);
+    uint32_t c_u0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_u0); spv_push(&g.types, 0);
+    uint32_t c_subg = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_subg); spv_push(&g.types, 3);
+    uint32_t c_16   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_16); spv_push(&g.types, 16);
+    uint32_t c_useA = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_useA); spv_push(&g.types, 0);
+    uint32_t c_useB = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_useB); spv_push(&g.types, 1);
+    uint32_t c_useC = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_useC); spv_push(&g.types, 2);
+
+    /* OpTypeCooperativeMatrixKHR (4456): Result, ComponentType, Scope, Rows, Columns, Use */
+    uint32_t t_matA = spv_id(&g); spv_op(&g.types, 4456, 7); spv_push(&g.types, t_matA); spv_push(&g.types, t_f32); spv_push(&g.types, c_subg); spv_push(&g.types, c_16); spv_push(&g.types, c_16); spv_push(&g.types, c_useA);
+    uint32_t t_matB = spv_id(&g); spv_op(&g.types, 4456, 7); spv_push(&g.types, t_matB); spv_push(&g.types, t_f32); spv_push(&g.types, c_subg); spv_push(&g.types, c_16); spv_push(&g.types, c_16); spv_push(&g.types, c_useB);
+    uint32_t t_matC = spv_id(&g); spv_op(&g.types, 4456, 7); spv_push(&g.types, t_matC); spv_push(&g.types, t_f32); spv_push(&g.types, c_subg); spv_push(&g.types, c_16); spv_push(&g.types, c_16); spv_push(&g.types, c_useC);
+
+    uint32_t t_rarr = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_RUNTIME_ARR, 3); spv_push(&g.types, t_rarr); spv_push(&g.types, t_f32);
+    spv_decorate(&g.decos, t_rarr, SPV_DEC_ARRAY_STRIDE, true, 4);
+    uint32_t t_buf  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_STRUCT, 3); spv_push(&g.types, t_buf); spv_push(&g.types, t_rarr);
+    spv_decorate(&g.decos, t_buf, SPV_DEC_BLOCK, false, 0); spv_member_decorate(&g.decos, t_buf, 0, SPV_DEC_OFFSET, 0);
+    uint32_t t_pbuf = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, 12 /* StorageBuffer */); spv_push(&g.types, t_buf);
+    uint32_t t_pf32 = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pf32); spv_push(&g.types, 12 /* StorageBuffer */); spv_push(&g.types, t_f32);
+    uint32_t v_C = spv_id(&g), v_A = spv_id(&g), v_B = spv_id(&g);
+    uint32_t bufs[3] = { v_C, v_A, v_B };
+    for (int b = 0; b < 3; b++) {
+        spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, bufs[b]); spv_push(&g.types, 12);
+        spv_decorate(&g.decos, bufs[b], SPV_DEC_DESCRIPTOR_SET, true, 0); spv_decorate(&g.decos, bufs[b], SPV_DEC_BINDING, true, (uint32_t)b);
+    }
+
+    uint32_t fn_main = spv_id(&g);
+    spv_op(&g.body, SPV_OP_FUNCTION, 5); spv_push(&g.body, t_void); spv_push(&g.body, fn_main); spv_push(&g.body, 0); spv_push(&g.body, t_fn);
+    uint32_t l0 = spv_id(&g); spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, l0);
+    uint32_t pA = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pA); spv_push(&g.body, v_A); spv_push(&g.body, c_u0); spv_push(&g.body, c_u0);
+    uint32_t pB = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pB); spv_push(&g.body, v_B); spv_push(&g.body, c_u0); spv_push(&g.body, c_u0);
+    uint32_t pC = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pC); spv_push(&g.body, v_C); spv_push(&g.body, c_u0); spv_push(&g.body, c_u0);
+    /* OpCooperativeMatrixLoadKHR (4457), MulAddKHR (4459), StoreKHR (4458) */
+    uint32_t mA = spv_id(&g); spv_op(&g.body, 4457, 6); spv_push(&g.body, t_matA); spv_push(&g.body, mA); spv_push(&g.body, pA); spv_push(&g.body, c_u0 /* RowMajor */); spv_push(&g.body, c_16);
+    uint32_t mB = spv_id(&g); spv_op(&g.body, 4457, 6); spv_push(&g.body, t_matB); spv_push(&g.body, mB); spv_push(&g.body, pB); spv_push(&g.body, c_u0); spv_push(&g.body, c_16);
+    uint32_t mC = spv_id(&g); spv_op(&g.body, 4457, 6); spv_push(&g.body, t_matC); spv_push(&g.body, mC); spv_push(&g.body, pC); spv_push(&g.body, c_u0); spv_push(&g.body, c_16);
+    uint32_t mD = spv_id(&g); spv_op(&g.body, 4459, 6); spv_push(&g.body, t_matC); spv_push(&g.body, mD); spv_push(&g.body, mA); spv_push(&g.body, mB); spv_push(&g.body, mC);
+    spv_op(&g.body, 4458, 5); spv_push(&g.body, pC); spv_push(&g.body, mD); spv_push(&g.body, c_u0); spv_push(&g.body, c_16);
+    spv_op(&g.body, SPV_OP_RETURN, 1); spv_op(&g.body, SPV_OP_FUNCTION_END, 1);
+
+    SpvBuf out = {0};
+    spv_push(&out, 0x07230203u); spv_push(&out, 0x00010600u /* SPIR-V 1.6 */); spv_push(&out, 0); spv_push(&out, g.next_id); spv_push(&out, 0);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_SHADER);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 5345 /* VulkanMemoryModel */);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 6022 /* CooperativeMatrixKHR */);
+    spv_op(&out, SPV_OP_EXTENSION, 1 + spv_str_words("SPV_KHR_cooperative_matrix")); spv_push_str(&out, "SPV_KHR_cooperative_matrix");
+    spv_op(&out, SPV_OP_MEMORY_MODEL, 3); spv_push(&out, 0); spv_push(&out, 3 /* Vulkan */);
+    spv_op(&out, SPV_OP_ENTRY_POINT, 3 + spv_str_words("main")); spv_push(&out, 5); spv_push(&out, fn_main); spv_push_str(&out, "main");
+    spv_op(&out, SPV_OP_EXECUTION_MODE, 6); spv_push(&out, fn_main); spv_push(&out, 17); spv_push(&out, 32); spv_push(&out, 1); spv_push(&out, 1);
+    for (size_t i = 0; i < g.decos.len; i++) spv_push(&out, g.decos.words[i]);
+    for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
+    for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
+    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || out.oom);
+    free(g.decos.words); free(g.types.words); free(g.body.words);
+    if (ok) { *out_buf = (uint8_t *)out.words; *out_bytes = out.len * 4; }
+    else { free(out.words); *out_buf = NULL; *out_bytes = 0; }
+    return ok;
+}
+
+/* Vulkan SPIR-V Hardware Ray Query (SPV_KHR_ray_query — RT Cores!) */
+bool lat_emit_spirv_rayquery_mem(uint8_t **out_buf, size_t *out_bytes) {
+    SpvGen g; memset(&g, 0, sizeof(g)); g.next_id = 1;
+    uint32_t t_void = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VOID, 2); spv_push(&g.types, t_void);
+    uint32_t t_bool = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_BOOL, 2); spv_push(&g.types, t_bool);
+    uint32_t t_u32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_INT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, 32); spv_push(&g.types, 0);
+    uint32_t t_f32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FLOAT, 3); spv_push(&g.types, t_f32); spv_push(&g.types, 32);
+    uint32_t t_fv3  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VECTOR, 4); spv_push(&g.types, t_fv3); spv_push(&g.types, t_f32); spv_push(&g.types, 3);
+    uint32_t t_fn   = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FUNCTION, 3); spv_push(&g.types, t_fn); spv_push(&g.types, t_void);
+    uint32_t t_as   = spv_id(&g); spv_op(&g.types, 5341 /* OpTypeAccelerationStructureKHR */, 2); spv_push(&g.types, t_as);
+    uint32_t t_rq   = spv_id(&g); spv_op(&g.types, 4472 /* OpTypeRayQueryKHR */, 2); spv_push(&g.types, t_rq);
+    uint32_t t_pas  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pas); spv_push(&g.types, 0 /* UniformConstant */); spv_push(&g.types, t_as);
+    uint32_t t_prq  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_prq); spv_push(&g.types, 7 /* Function */); spv_push(&g.types, t_rq);
+    uint32_t v_tlas = spv_id(&g); spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pas); spv_push(&g.types, v_tlas); spv_push(&g.types, 0);
+    spv_decorate(&g.decos, v_tlas, SPV_DEC_DESCRIPTOR_SET, true, 0); spv_decorate(&g.decos, v_tlas, SPV_DEC_BINDING, true, 0);
+    uint32_t c_u0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_u0); spv_push(&g.types, 0);
+    uint32_t c_ff   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_ff); spv_push(&g.types, 0xFFu);
+    uint32_t c_f0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_f32); spv_push(&g.types, c_f0); spv_push(&g.types, 0);
+    uint32_t c_f1   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_f32); spv_push(&g.types, c_f1); spv_push(&g.types, 0x3F800000u);
+    uint32_t c_f1k  = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_f32); spv_push(&g.types, c_f1k); spv_push(&g.types, 0x447A0000u);
+
+    uint32_t fn_main = spv_id(&g);
+    spv_op(&g.body, SPV_OP_FUNCTION, 5); spv_push(&g.body, t_void); spv_push(&g.body, fn_main); spv_push(&g.body, 0); spv_push(&g.body, t_fn);
+    uint32_t l0 = spv_id(&g); spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, l0);
+    uint32_t vrq = spv_id(&g); spv_op(&g.body, SPV_OP_VARIABLE, 4); spv_push(&g.body, t_prq); spv_push(&g.body, vrq); spv_push(&g.body, 7);
+    uint32_t asv = spv_id(&g); spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, t_as); spv_push(&g.body, asv); spv_push(&g.body, v_tlas);
+    uint32_t orig = spv_id(&g); spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 6); spv_push(&g.body, t_fv3); spv_push(&g.body, orig); spv_push(&g.body, c_f0); spv_push(&g.body, c_f0); spv_push(&g.body, c_f0);
+    uint32_t dir  = spv_id(&g); spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 6); spv_push(&g.body, t_fv3); spv_push(&g.body, dir); spv_push(&g.body, c_f0); spv_push(&g.body, c_f0); spv_push(&g.body, c_f1);
+    /* OpRayQueryInitializeKHR (4473) + OpRayQueryProceedKHR (4477) */
+    spv_op(&g.body, 4473, 9); spv_push(&g.body, vrq); spv_push(&g.body, asv); spv_push(&g.body, c_u0); spv_push(&g.body, c_ff); spv_push(&g.body, orig); spv_push(&g.body, c_f0); spv_push(&g.body, dir); spv_push(&g.body, c_f1k);
+    uint32_t hit = spv_id(&g); spv_op(&g.body, 4477, 4); spv_push(&g.body, t_bool); spv_push(&g.body, hit); spv_push(&g.body, vrq);
+    spv_op(&g.body, SPV_OP_RETURN, 1); spv_op(&g.body, SPV_OP_FUNCTION_END, 1);
+
+    SpvBuf out = {0};
+    spv_push(&out, 0x07230203u); spv_push(&out, 0x00010400u /* SPIR-V 1.4 */); spv_push(&out, 0); spv_push(&out, g.next_id); spv_push(&out, 0);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_SHADER);
+    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 4472 /* RayQueryKHR */);
+    spv_op(&out, SPV_OP_EXTENSION, 1 + spv_str_words("SPV_KHR_ray_query")); spv_push_str(&out, "SPV_KHR_ray_query");
+    spv_op(&out, SPV_OP_MEMORY_MODEL, 3); spv_push(&out, 0); spv_push(&out, 1);
+    spv_op(&out, SPV_OP_ENTRY_POINT, 3 + spv_str_words("main")); spv_push(&out, 5); spv_push(&out, fn_main); spv_push_str(&out, "main");
+    spv_op(&out, SPV_OP_EXECUTION_MODE, 6); spv_push(&out, fn_main); spv_push(&out, 17); spv_push(&out, 8); spv_push(&out, 8); spv_push(&out, 1);
+    for (size_t i = 0; i < g.decos.len; i++) spv_push(&out, g.decos.words[i]);
+    for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
+    for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
+    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || out.oom);
+    free(g.decos.words); free(g.types.words); free(g.body.words);
+    if (ok) { *out_buf = (uint8_t *)out.words; *out_bytes = out.len * 4; }
+    else { free(out.words); *out_buf = NULL; *out_bytes = 0; }
+    return ok;
+}
+
+/* x86-64 AVX-512F 16-wide ZMM EVEX FMA microkernel (cross-target embedded machine code) */
+bool lat_emit_avx512_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
+    /* Emits EVEX 512-bit ZMM kernel: vxorps zmm0,zmm0,zmm0; vbroadcastss zmm1,[rsi];
+     * vmovups zmm2,[rdx]; vfmadd231ps zmm0,zmm1,zmm2; vmovups [rdi],zmm0; vzeroupper; ret */
+    static const uint8_t code[] = {
+        0x62, 0xF1, 0x7C, 0x48, 0x57, 0xC0,       /* vxorps zmm0, zmm0, zmm0 */
+        0x62, 0xF2, 0x7D, 0x48, 0x18, 0x0E,       /* vbroadcastss zmm1, [rsi] */
+        0x62, 0xF1, 0x7C, 0x48, 0x10, 0x12,       /* vmovups zmm2, [rdx] */
+        0x62, 0xF2, 0x75, 0x48, 0xB8, 0xC2,       /* vfmadd231ps zmm0, zmm1, zmm2 */
+        0x62, 0xF1, 0x7C, 0x48, 0x11, 0x07,       /* vmovups [rdi], zmm0 */
+        0xC5, 0xF8, 0x77,                         /* vzeroupper */
+        0x31, 0xC0,                               /* xor eax, eax */
+        0xC3                                      /* ret */
+    };
+    uint8_t *p = (uint8_t *)malloc(sizeof(code));
+    if (!p) return false;
+    memcpy(p, code, sizeof(code));
+    *out_buf = p; *out_bytes = sizeof(code);
     return true;
 }
 

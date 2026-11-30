@@ -6336,7 +6336,9 @@ static void parse_contract(UComp *c) {
     next_tok(c);
     expect_tok(c, UTOK_RPAREN, "expected ')'");
 
-    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=ptx_tc */
+    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=ptx_tc,
+     *         7..11=ptx_tc_{fp16,bf16,fp8,fp4}/ptx_dp4a, 12=spirv_coop, 13=spirv_rt,
+     *         14=avx512, 15=arm64_sve, 16=arm64_dotprod, 17=arm64_sme */
     int target = 0;
     if (c->cur.kind == UTOK_AT) {
         next_tok(c);
@@ -6346,7 +6348,18 @@ static void parse_contract(UComp *c) {
         else if (accept_kw(c, "metal")) target = 4;
         else if (accept_kw(c, "arm64")) target = 5;
         else if (accept_kw(c, "ptx_tc")) target = 6;
-        else { u_err(c, "expected '@ptx', '@ptx_tc', '@spirv', '@wgsl', '@metal', or '@arm64' after contract semiring"); return; }
+        else if (accept_kw(c, "ptx_tc_fp16")) target = 7;
+        else if (accept_kw(c, "ptx_tc_bf16")) target = 8;
+        else if (accept_kw(c, "ptx_tc_fp8")) target = 9;
+        else if (accept_kw(c, "ptx_tc_fp4")) target = 10;
+        else if (accept_kw(c, "ptx_dp4a")) target = 11;
+        else if (accept_kw(c, "spirv_coop")) target = 12;
+        else if (accept_kw(c, "spirv_rt")) target = 13;
+        else if (accept_kw(c, "avx512")) target = 14;
+        else if (accept_kw(c, "arm64_sve")) target = 15;
+        else if (accept_kw(c, "arm64_dotprod")) target = 16;
+        else if (accept_kw(c, "arm64_sme")) target = 17;
+        else { u_err(c, "unknown contract target after '@'"); return; }
     }
 
     int add_op = (strcmp(oplus, "sum") == 0) ? 0 : (strcmp(oplus, "min") == 0) ? 1 : (strcmp(oplus, "max") == 0) ? 2 : -1;
@@ -6356,15 +6369,24 @@ static void parse_contract(UComp *c) {
         return;
     }
 
-    if (target >= 2 && target <= 5) {
+    if ((target >= 2 && target <= 5) || target >= 7) {
         uint8_t *buf = NULL;
         size_t len = 0;
-        bool ok = (target == 2) ? lat_emit_spirv_contract_mem(add_op, mul_op, &buf, &len)
-                : (target == 3) ? lat_emit_wgsl_contract_mem(add_op, mul_op, &buf, &len)
-                : (target == 4) ? lat_emit_metal_contract_mem(add_op, mul_op, &buf, &len)
-                :                 lat_emit_arm64_contract_mem(add_op, mul_op, &buf, &len);
+        bool ok = false;
+        bool is_txt = (target == 3 || target == 4 || (target >= 7 && target <= 11));
+        if (target == 2) ok = lat_emit_spirv_contract_mem(add_op, mul_op, &buf, &len);
+        else if (target == 3) ok = lat_emit_wgsl_contract_mem(add_op, mul_op, &buf, &len);
+        else if (target == 4) ok = lat_emit_metal_contract_mem(add_op, mul_op, &buf, &len);
+        else if (target == 5) ok = lat_emit_arm64_contract_mem(add_op, mul_op, &buf, &len);
+        else if (target >= 7 && target <= 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
+        else if (target == 12) ok = lat_emit_spirv_coop_contract_mem(&buf, &len);
+        else if (target == 13) ok = lat_emit_spirv_rayquery_mem(&buf, &len);
+        else if (target == 14) ok = lat_emit_avx512_contract_mem(&buf, &len);
+        else if (target == 15) ok = lat_emit_arm64_sve_contract_mem(&buf, &len);
+        else if (target == 16) ok = lat_emit_arm64_dotprod_contract_mem(&buf, &len);
+        else if (target == 17) ok = lat_emit_arm64_sme_contract_mem(&buf, &len);
         if (!ok) { u_err(c, "failed to emit contract target"); return; }
-        emit_embedded_blob_accessors(c, name, buf, len, (target == 2 || target == 5) ? 4 : 1, (target == 3 || target == 4));
+        emit_embedded_blob_accessors(c, name, buf, len, is_txt ? 1 : 4, is_txt);
         free(buf);
         return;
     }
@@ -6792,7 +6814,7 @@ static void parse_scan(UComp *c) {
     snprintf(op_name, sizeof(op_name), "%s", c->cur.text);
     next_tok(c);
 
-    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64 */
+    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=spirv_subgrp */
     int target = 0;
     if (c->cur.kind == UTOK_AT) {
         next_tok(c);
@@ -6801,7 +6823,8 @@ static void parse_scan(UComp *c) {
         else if (accept_kw(c, "wgsl")) target = 3;
         else if (accept_kw(c, "metal")) target = 4;
         else if (accept_kw(c, "arm64")) target = 5;
-        else { u_err(c, "expected '@ptx', '@spirv', '@wgsl', '@metal', or '@arm64' after scan monoid"); return; }
+        else if (accept_kw(c, "spirv_subgrp")) target = 6;
+        else { u_err(c, "unknown scan target after '@'"); return; }
     }
 
     int op = (strcmp(op_name, "sum") == 0) ? 0 : (strcmp(op_name, "min") == 0) ? 1 : (strcmp(op_name, "max") == 0) ? 2 : -1;
@@ -6813,9 +6836,10 @@ static void parse_scan(UComp *c) {
         bool ok = (target == 2) ? lat_emit_spirv_scan_mem(op, &buf, &len)
                 : (target == 3) ? lat_emit_wgsl_scan_mem(op, &buf, &len)
                 : (target == 4) ? lat_emit_metal_scan_mem(op, &buf, &len)
-                :                 lat_emit_arm64_scan_mem(op, &buf, &len);
+                : (target == 5) ? lat_emit_arm64_scan_mem(op, &buf, &len)
+                :                 lat_emit_spirv_subgroup_scan_mem(op, &buf, &len);
         if (!ok) { u_err(c, "failed to emit scan target"); return; }
-        emit_embedded_blob_accessors(c, name, buf, len, (target == 2 || target == 5) ? 4 : 1, (target == 3 || target == 4));
+        emit_embedded_blob_accessors(c, name, buf, len, (target == 2 || target == 5 || target == 6) ? 4 : 1, (target == 3 || target == 4));
         free(buf);
         return;
     }
@@ -9280,6 +9304,148 @@ static void emit_algebraic_builtins(UComp *c) {
         c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
         emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x7E); emit_b(c, 0xC0);
         emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    /* Zen 3 / Modern x86-64 Hardware Silicon Builtins:
+     * F16C (f16_to_f32 / f32_to_f16), 256-bit VAES (vaesenc256 / vaesdec256),
+     * 256-bit VPCLMULQDQ (vpclmul256), RDRAND (rdrand64), RDSEED (rdseed64), ADX (adx_add128). */
+    if ((fi = find_extern_func(c, "f16_to_f32")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xFA); emit_b(c, 8); /* cmp rdx, 8 */
+        emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x13); emit_b(c, 0x06); /* vcvtph2ps ymm0, [rsi] */
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07); /* vmovups [rdi], ymm0 */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 16);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEA); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jt] = (uint8_t)(int8_t)(c->text_len - (jt + 1));
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xD2);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0x0F); emit_b(c, 0xB7); emit_b(c, 0x06); /* movzx eax, word [rsi] */
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xC0); /* vmovd xmm0, eax */
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x79); emit_b(c, 0x13); emit_b(c, 0xC0); /* vcvtph2ps xmm0, xmm0 */
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x11); emit_b(c, 0x07); /* vmovss [rdi], xmm0 */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 2);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xCA);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "f32_to_f16")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xFA); emit_b(c, 8);
+        emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x10); emit_b(c, 0x06); /* vmovups ymm0, [rsi] */
+        emit_b(c, 0xC4); emit_b(c, 0xE3); emit_b(c, 0x7D); emit_b(c, 0x1D); emit_b(c, 0x07); emit_b(c, 0x00); /* vcvtps2ph [rdi], ymm0, 0 */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 16);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEA); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jt] = (uint8_t)(int8_t)(c->text_len - (jt + 1));
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xD2);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x10); emit_b(c, 0x06); /* vmovss xmm0, [rsi] */
+        emit_b(c, 0xC4); emit_b(c, 0xE3); emit_b(c, 0x79); emit_b(c, 0x1D); emit_b(c, 0xC0); emit_b(c, 0x00); /* vcvtps2ph xmm0, xmm0, 0 */
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x7E); emit_b(c, 0xC0); /* vmovd eax, xmm0 */
+        emit_b(c, 0x66); emit_b(c, 0x89); emit_b(c, 0x07); /* mov [rdi], ax */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 2);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xCA);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "vaesenc256")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_AES;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x06); /* vmovdqu ymm0, [rsi] */
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x0A); /* vmovdqu ymm1, [rdx] */
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0xDC); emit_b(c, 0xC1); /* vaesenc ymm0, ymm0, ymm1 */
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x7F); emit_b(c, 0x07); /* vmovdqu [rdi], ymm0 */
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "vaesdec256")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_AES;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x06);
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x0A);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0xDE); emit_b(c, 0xC1); /* vaesdec ymm0, ymm0, ymm1 */
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x7F); emit_b(c, 0x07);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "vpclmul256")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_PCLMUL;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x06);
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x0A);
+        emit_b(c, 0xC4); emit_b(c, 0xE3); emit_b(c, 0x7D); emit_b(c, 0x44); emit_b(c, 0xC1); emit_b(c, 0x00); /* vpclmulqdq ymm0, ymm0, ymm1, 0 */
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x7F); emit_b(c, 0x07);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "rdrand64")) >= 0) {
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xC7); emit_b(c, 0xF0); /* rdrand rax */
+        emit_b(c, 0x73); emit_b(c, 0xFA); /* jnc -6 (retry until CF=1) */
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "rdseed64")) >= 0) {
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xC7); emit_b(c, 0xF8); /* rdseed rax */
+        emit_b(c, 0x73); emit_b(c, 0xFA); /* jnc -6 */
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "adx_add128")) >= 0) {
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax (clears CF & OF) */
+        emit_b(c, 0x4C); emit_b(c, 0x8B); emit_b(c, 0x06); /* mov r8, [rsi] */
+        emit_b(c, 0x66); emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0x38); emit_b(c, 0xF6); emit_b(c, 0x02); /* adcx r8, [rdx] */
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x07); /* mov [rdi], r8 */
+        emit_b(c, 0x4C); emit_b(c, 0x8B); emit_b(c, 0x4E); emit_b(c, 8); /* mov r9, [rsi+8] */
+        emit_b(c, 0x66); emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0x38); emit_b(c, 0xF6); emit_b(c, 0x4A); emit_b(c, 8); /* adcx r9, [rdx+8] */
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x4F); emit_b(c, 8); /* mov [rdi+8], r9 */
+        emit_b(c, 0x0F); emit_b(c, 0x92); emit_b(c, 0xC0); /* setc al */
         emit_ret_or_thunk(c);
         c->funcs[fi].size = c->text_len - s;
     }

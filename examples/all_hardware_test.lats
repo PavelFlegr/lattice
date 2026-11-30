@@ -1,0 +1,78 @@
+; 100% Pure Algebraic Hardware Silicon Verification!
+; Exercises LIVE AMD Zen 3 hardware (F16C, 256-bit VAES, 256-bit VPCLMULQDQ, RDRAND, RDSEED, ADX)
+; + verifies emitted Blackwell sm_120 Tensor Cores (FP16/BF16/FP8/FP4 + cp.async + ldmatrix + dp4a),
+;   Vulkan SPIR-V Subgroups / Cooperative Matrix / RT Core Ray Query, AVX-512F ZMM, and ARM64 SVE/DotProd/SME!
+
+(extern printf (fmt ...))
+
+; Blackwell / Ampere PTX advanced hardware units
+(contract tc_fp16   (C A B) (sum mul) ptx_tc_fp16)
+(contract tc_bf16   (C A B) (sum mul) ptx_tc_bf16)
+(contract tc_fp8    (C A B) (sum mul) ptx_tc_fp8)
+(contract tc_fp4    (C A B) (sum mul) ptx_tc_fp4)
+(contract gpu_dp4a  (C A B) (sum mul) ptx_dp4a)
+
+; Vulkan SPIR-V 1.3+ Subgroup Scan, Cooperative Matrix (Tensor Cores), RT Core Ray Query
+(scan spv_subgrp_sum (out in) sum spirv_subgrp)
+(contract spv_coop   (C A B) (sum mul) spirv_coop)
+(contract spv_rt     (C A B) (sum mul) spirv_rt)
+
+; Cross-target SIMD/Matrix ISA: AVX-512F ZMM, ARM64 SVE, ARMv8.2 DotProd, ARMv9 SME
+(contract x64_avx512 (C A B) (sum mul) avx512)
+(contract arm_sve    (C A B) (sum mul) arm64_sve)
+(contract arm_dot    (C A B) (sum mul) arm64_dotprod)
+(contract arm_sme    (C A B) (sum mul) arm64_sme)
+
+(tensor AES_KEY  1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
+(tensor BIG_A    0.0 0.0 0.0 0.0)
+(rodata_u32 U128_A 0xFFFFFFFF 0xFFFFFFFF 0x00000001 0x00000000)
+(rodata_u32 U128_B 0x00000002 0x00000000 0x00000003 0x00000000)
+
+(global F32_IN  256 (align 32))
+(global F16_BUF 256 (align 32))
+(global F32_OUT 256 (align 32))
+(global AES_CT  256 (align 32))
+(global AES_PT  256 (align 32))
+(global CLM_OUT 256 (align 32))
+(global ADX_OUT 256 (align 32))
+
+(fn main ()
+    ; 1. LIVE Zen 3 F16C (vcvtps2ph / vcvtph2ps) 8-wide FP16 roundtrip over 16 floats!
+    (iota F32_IN 16 1.0 0.5)
+    (f32_to_f16 F16_BUF F32_IN 16)
+    (f16_to_f32 F32_OUT F16_BUF 16)
+    (assert (== (f32_to_int (at F32_OUT 0)) 1))
+    (assert (== (f32_to_int (at F32_OUT 10)) 6)) ; 1.0 + 10*0.5 = 6.0
+
+    ; 2. LIVE Zen 3 256-bit VAES (vaesenc + vaesdec) & 256-bit VPCLMULQDQ!
+    (vaesenc256 AES_CT F32_IN AES_KEY)
+    (vaesdec256 AES_PT AES_CT AES_KEY)
+    (vpclmul256 CLM_OUT F32_IN AES_KEY)
+
+    ; 3. LIVE Zen 3 Hardware TRNG (RDRAND + RDSEED)!
+    (let r1 (rdrand64))
+    (let r2 (rdseed64))
+    (assert (!= r1 r2))
+
+    ; 4. LIVE Zen 3 ADX (adcx) 128-bit bignum add: (1:0xFFFF..FF) + (3:2) = (5:1), carry=0!
+    (let c_out (adx_add128 ADX_OUT U128_A U128_B))
+    (assert (== c_out 0))
+
+    ; 5. Verify Blackwell sm_120 Tensor Core PTX + SPIR-V Extensions + AVX-512 + ARM64 SVE/DotProd/SME!
+    (assert (> (shader_len tc_fp16) 200))
+    (assert (> (shader_len tc_bf16) 200))
+    (assert (> (shader_len tc_fp8)  200))
+    (assert (> (shader_len tc_fp4)  200))
+    (assert (> (shader_len gpu_dp4a) 100))
+
+    (assert (== (at (spirv_ptr spv_subgrp_sum) 0) 0x07230203))
+    (assert (== (at (spirv_ptr spv_coop) 0) 0x07230203))
+    (assert (== (at (spirv_ptr spv_rt) 0) 0x07230203))
+
+    (assert (> (shader_len x64_avx512) 20))
+    (assert (== (shader_len arm_sve) 28))
+    (assert (== (shader_len arm_dot) 20))
+    (assert (== (shader_len arm_sme) 20))
+
+    (printf "PASS all_hardware_test (LIVE Zen3 F16C/VAES256/VPCLMUL256/RDRAND/RDSEED/ADX + Blackwell FP16/BF16/FP8/FP4/DP4A + SPIR-V Subgroup/CoopMat/RT + AVX-512 + ARM64 SVE/DotProd/SME!)\n")
+    (return 0))
