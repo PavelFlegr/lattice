@@ -1,0 +1,12 @@
+; while / break / continue / set on locals: sum of odd i below 10, stopping once i reaches 10
+(fn main ()
+    (let i 0)
+    (let sum 0)
+    (while 1
+        (set i (+ i 1))
+        (if (>= i 10) (break))
+        (if (== (& i 1) 0) (continue))
+        (set sum (+ sum i)))
+    (if (!= sum 25) (return 1))
+    (if (!= i 10) (return 2))
+    (return 0))

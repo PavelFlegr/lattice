@@ -1,0 +1,11 @@
+; `next` is the fold step only inside a fold before '('; elsewhere it is an ordinary local
+(fn step (n)
+    (let next (+ n 1))
+    (set next (* next 2))
+    (return next))
+(fn main ()
+    (if (!= (step 3) 8) (return 1))
+    (fold (i 4) ((acc 0))
+        (next (+ acc i)))
+    (if (!= acc 6) (return 2))
+    (return 0))
