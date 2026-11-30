@@ -1,0 +1,3 @@
+; expect-error: enum member 'B' would be past the largest i64 value
+(enum E (A 9223372036854775807) B)
+(fn main () (return B))

@@ -1,0 +1,24 @@
+; =============================================================================
+; Logical Plane: Pure relational schema + invariants + dataflow kernel
+; =============================================================================
+(table Particle (px f32) (py f32) (vx f32) (vy f32) (ax f32) (ay f32) (mass f32) (drag f32))
+(kernel integrate_step ((p table Particle) (dt f32) (damping f32))
+    (require (no_alias p))
+    (require (finite dt))
+    (require (finite damping))
+    (require (>= (count p) 0))
+    (let vx1 (* (+ (field p vx) (* (field p ax) dt)) damping))
+    (let vy1 (* (+ (field p vy) (* (field p ay) dt)) damping))
+    (set (field p vx) vx1)
+    (set (field p vy) vy1)
+    (set (field p px) (+ (field p px) (* vx1 dt)))
+    (set (field p py) (+ (field p py) (* vy1 dt))))
+; =============================================================================
+; Physical Plane: Competing hardware realizations of the EXACT SAME kernel
+; =============================================================================
+(plan scalar_aos integrate_step (layout p aos) (vectorize scalar) (unroll 1) (fma off))
+(plan scalar_soa integrate_step (layout p soa) (vectorize scalar) (unroll 1) (fma off))
+(plan avx2_soa integrate_step (layout p soa) (vectorize avx2) (unroll 1) (fma on))
+(plan avx2_soa_u2 integrate_step (layout p soa) (vectorize avx2) (unroll 2) (fma on))
+(plan avx2_soa_par4 integrate_step (layout p soa) (vectorize avx2) (unroll 2) (fma on) (parallel 4))
+(plan avx2_soa_par8 integrate_step (layout p soa) (vectorize avx2) (unroll 2) (fma on) (parallel 8))

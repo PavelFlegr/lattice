@@ -1,0 +1,37 @@
+; Game-ABI basics, from the deleted examples/game_abi_test.lat: XMM C ABI calls to libm
+; (f32 and f64), and enum + switch dispatch. The by-value struct calls need the C helper
+; library (examples/game_abi_c_lib.c), which regress/run.sh cannot link.
+
+(extern sinf ((x f32)) -> f32)
+(extern cosf ((x f32)) -> f32)
+(extern atan2f ((y f32) (x f32)) -> f32)
+(extern sqrt ((x f64)) -> f64)
+
+(enum GameState (STATE_MENU 0) STATE_FIELD STATE_COMBAT STATE_PAUSED)
+
+(fn state_tick_rate (st)
+    (switch st
+        (case STATE_MENU (return 30))
+        (case STATE_FIELD (return 60))
+        (case STATE_COMBAT (return 120))
+        (default (return 15)))
+    (return 0))
+
+(fn main ()
+    (assert (== (state_tick_rate STATE_MENU) 30))
+    (assert (== (state_tick_rate STATE_FIELD) 60))
+    (assert (== (state_tick_rate STATE_COMBAT) 120))
+    (assert (== (state_tick_rate STATE_PAUSED) 15))
+
+    ; sin^2(1) + cos^2(1) == 1
+    (let s (sinf 1.0))
+    (let c (cosf 1.0))
+    (let pyth (f32_to_int (f32_mul (f32_add (f32_mul s s) (f32_mul c c)) 1000.0)))
+    (assert (&& (>= pyth 999) (<= pyth 1000)))
+    (assert (== (f32_to_int (f32_mul s 1000.0)) 841))
+
+    ; atan2f(1, 1) = pi/4
+    (assert (== (f32_to_int (f32_mul (atan2f 1.0 1.0) 10000.0)) 7853))
+
+    (assert (== (f64_to_int (f64_mul (sqrt (f64_from_int 2)) (f64_from_int 1000))) 1414))
+    (return 0))

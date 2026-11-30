@@ -1,0 +1,8 @@
+; expect-error: cannot assign a whole struct or array
+; Review 7 A8 (from the deleted examples/r7_fe_float_test.lat).
+(struct S (a i64))
+(fn main ()
+    (let s (struct S))
+    (let t (struct S))
+    (set t s)
+    (return 0))

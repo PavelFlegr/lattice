@@ -1,0 +1,27 @@
+; A `target = ptx` plan on host buffers (libcuda dispatch with copies), from the deleted
+; examples/codec_gpu_test.lat: c = (a + b) * 2 over 65536 elements, all checked.
+
+(table GpuVec (a f32) (b f32) (c f32))
+(kernel gpu_fma ((v table GpuVec) (scale f32))
+    (set (field v c) (* (+ (field v a) (field v b)) scale)))
+(plan rtx_gpu_fma gpu_fma (layout v soa) (target ptx) (workgroup 256))
+
+(global GPU_A 262144 (align 32))
+(global GPU_B 262144 (align 32))
+(global GPU_C 262144 (align 32))
+
+(fn main ()
+    (let n 65536)
+    (iterate i n
+        (put_f32 GPU_A i (f32_from_int i))
+        (put_f32 GPU_B i 10.0))
+    (let streams (array 3 i64))
+    (set (idx streams 0) GPU_A)
+    (set (idx streams 1) GPU_B)
+    (set (idx streams 2) GPU_C)
+    (let scalars (array 1 f32))
+    (set (idx scalars 0) 2.0)
+    (rtx_gpu_fma streams scalars 0 n)
+    (iterate i n
+        (assert (== (f32_to_int (at_f32 GPU_C i)) (* (+ i 10) 2))))
+    (return 0))

@@ -1,0 +1,47 @@
+; cmd: $LATTICE compile examples/r7_safe_param_test.lats -o "$R7_TMP/t" && "$R7_TMP/t" && $LATTICE compile examples/r7_safe_param_test.lats -o "$R7_TMP/ts" --sanitize && "$R7_TMP/ts" && sh examples/r7_lower_flags_reject/run.sh $LATTICE "$R7_TMP"
+; @safe callers may pass a struct-typed parameter only what `let p: S = ...` accepts there:
+; a variable of that struct type or a large enough buffer (the reject cases are
+; examples/r7_lower_flags_reject/safe_call_*.lat). The second compile takes the direct path.
+(struct P (a i64) (b i64))
+(struct Q (x i64))
+(global g_p (struct P))
+(global g_buf 16)
+(fn set_a ((p P) v)
+    (set (arrow p a) v)
+    (return 0))
+(fn @safe get_sum ((p P))
+    (return (+ (arrow p a) (arrow p b))))
+(fn raw_addr (p)
+    (return p))
+; Passing a parameter on, a stack struct, a let copy, a buffer and globals
+(fn @safe forward ((p P))
+    (return (get_sum p)))
+(fn @safe safe_calls ()
+    (let s (struct P))
+    (set (arrow s a) 2)
+    (set (arrow s b) 3)
+    (let t (struct P) s)
+    (let buf (array 16 u8))
+    (set_a buf 7)
+    (let v (struct P) buf)
+    (set (arrow v b) 1)
+    (set_a g_p 10)
+    (set_a g_buf 20)
+    (set (arrow g_p b) 5)
+    ; untyped parameters still take anything
+    (raw_addr 1)
+    (return (+ (forward t) (get_sum buf) (get_sum v) (get_sum g_p) (late s))))
+; A callee defined after the call is checked the same way
+(fn @safe late ((p P))
+    (return (* (arrow p a) 100)))
+; Outside @safe nothing changed: an integer address is accepted
+(fn trusted_calls ()
+    (let s (struct P))
+    (set (arrow s b) 0)
+    (let addr (raw_addr s))
+    (set_a addr 4)
+    (return (+ (get_sum addr) (arrow s a))))
+(fn main ()
+    (assert (== (safe_calls) (+ 5 8 8 15 200)))
+    (assert (== (trusted_calls) 8))
+    (return 0))

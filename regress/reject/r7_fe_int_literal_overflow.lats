@@ -1,0 +1,2 @@
+; expect-error: integer literal does not fit in 64 bits
+(fn main () (return (+ 9223372036854775807 18446744073709551616)))

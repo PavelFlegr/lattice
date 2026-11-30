@@ -1,0 +1,3 @@
+; expect-error: \x escape needs two hex digits
+(extern puts (s))
+(fn main () (puts "a\x4") (return 0))

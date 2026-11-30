@@ -1,6 +1,0 @@
-# expect-error: plan 'p1' has the same name as a function
-table T { a: f32  b: f32 }
-kernel k(f: table T, g: f32) { f.b = f.a * g }
-plan p1 for k { layout f = soa  vectorize = avx2 }
-fn p1(x) { return 42 }
-fn main() { return p1(1) }

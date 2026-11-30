@@ -1,0 +1,4 @@
+; expect-error: --target=macos writes an object file; name the output *.o or *.obj
+; flags: --target=macos
+(fn main ()
+    (return 0))

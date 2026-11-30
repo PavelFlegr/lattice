@@ -1,0 +1,40 @@
+; cmd: $LATTICE compile examples/r7_lower_flags_nosse_test.lats -o "$R7_TMP/t.o" --no-sse && ! objdump -d "$R7_TMP/t.o" | grep -qE "%[xy]mm" && $LATTICE compile examples/r7_lower_flags_nosse_test.lats -o "$R7_TMP/t" --no-sse && "$R7_TMP/t"
+; B1: --no-sse must not let the Plane-0 vectorizers emit SSE/AVX code.
+; Run: ./lattice compile examples/r7_lower_flags_nosse_test.lats -o /tmp/r7_nosse.o --no-sse &&
+;      ! objdump -d /tmp/r7_nosse.o | grep -E "%[xy]mm" &&
+;      ./lattice compile examples/r7_lower_flags_nosse_test.lats -o /tmp/r7_nosse --no-sse && /tmp/r7_nosse
+; (the object must contain no xmm/ymm instruction; the executable checks the results)
+(global A 8192)
+(global B 8192)
+(global C 8192)
+; Matches the i64 autovectorizer (vpaddq) without --no-sse
+(fn add_arrays (dst a b n)
+    (let i 0)
+    (while (< i n)
+        (store64 (+ dst (* i 8)) (+ (load64 (+ a (* i 8))) (load64 (+ b (* i 8)))))
+        (set i (+ i 1)))
+    (return 0))
+; Matches the indexed-global vectorizer (vpxor) without --no-sse
+(fn xor_arrays (n)
+    (let i 0)
+    (while (< i n)
+        (set (idx C i) (^ (idx A i) (idx B i)))
+        (set i (+ i 1)))
+    (return 0))
+(fn main ()
+    (let i 0)
+    (while (< i 1000)
+        (set (idx A i) (* i 3))
+        (set (idx B i) (+ i 7))
+        (set i (+ i 1)))
+    (add_arrays C A B 1000)
+    (let sum 0)
+    (set i 0)
+    (while (< i 1000)
+        (set sum (+ sum (idx C i)))
+        (set i (+ i 1)))
+    (assert (== sum (+ (/ (* 4 999 1000) 2) 7000)))
+    (xor_arrays 1000)
+    (assert (== (idx C 5) (^ 15 12)))
+    (assert (== (idx C 999) (^ 2997 1006)))
+    (return 0))

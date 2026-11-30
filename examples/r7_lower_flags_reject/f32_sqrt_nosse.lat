@@ -1,4 +1,0 @@
-# expect-error: floating-point/SSE operation 'f32_sqrt' forbidden under --no-sse
-# flags: --no-sse --no-red-zone
-fn f(x) { return f32_sqrt(x) }
-fn main() { return f(0) }

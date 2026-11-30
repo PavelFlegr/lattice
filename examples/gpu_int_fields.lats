@@ -1,0 +1,52 @@
+; Non-f32 table fields (u8 / u16 / i16 / i32) on the SPIR-V and text shader targets.
+; Loads widen to f32; stores do NaN -> 0, saturate to the field range, round half to even
+; (the same values as the CPU backends and the PTX cvt.rni.sat stores).
+;
+;   lattice diff-test examples/gpu_int_fields.lats mix_int
+;   lattice build examples/gpu_int_fields.lats mix_spv -o /tmp/mix.spv && lattice spirv-dis /tmp/mix.spv
+;   lattice build examples/gpu_int_fields.lats mix_wgsl -o /tmp/mix.wgsl
+;
+; See README "Language Notes & Limits" for the per-target buffer layout and device requirements.
+(table Mixed (a8 u8) (b16 u16) (c16 i16) (d32 i32) (o8 u8) (o16 u16) (os16 i16) (o32 i32) (f f32))
+; Every integer field read and written; the reads of o8/os16 and the store to the same field
+; exercise read-modify-write of a packed word on WGSL/HLSL.
+(kernel mix_int ((m table Mixed) (gain f32) (bias f32))
+    (set (field m o8) (+ (* (field m a8) gain) bias (field m o8)))
+    (set (field m o16) (- (* (field m b16) gain) bias))
+    (set (field m os16) (- (+ (* (field m c16) gain) bias) (field m os16)))
+    (set (field m o32) (+ (* (field m d32) gain) bias))
+    (set (field m f) (+ (field m a8) (field m b16) (field m c16) (field m d32))))
+(plan mix_cpu mix_int (layout m soa) (vectorize avx2) (fma off))
+(plan mix_spv mix_int (target spirv_compute) (workgroup 64) (fma off))
+(plan mix_wgsl mix_int (target wgsl_compute) (workgroup 64) (fma off))
+(plan mix_glsl mix_int (target glsl_compute) (workgroup 64) (fma off))
+(plan mix_msl mix_int (target msl_compute) (workgroup 64) (fma off))
+(plan mix_hlsl mix_int (target hlsl_compute) (workgroup 64) (fma off))
+; Graphics stages: integer fields are 32-bit integer vertex attributes / varyings / colour
+; targets (flat-interpolated); fields 0..3 land in gl_Position / colour 0 as floats.
+(table PixIn (r8 u8) (g16 u16) (b16s i16) (id i32))
+(table PixOut (r u8) (g u16) (b i16) (a f32) (tag i32) (lum u8))
+(kernel pix_vert ((i table PixIn) (o table PixOut) (k f32))
+    (set (field o r) (* (field i r8) k))
+    (set (field o g) (field i g16))
+    (set (field o b) (field i b16s))
+    (set (field o a) 1.0)
+    (set (field o tag) (+ (field i id) 1.0))
+    (set (field o lum) (+ (* (field i r8) 0.5) (* (field i g16) 0.25))))
+(kernel pix_frag ((i table PixIn) (o table PixOut) (k f32))
+    (set (field o r) (* (field i r8) k))
+    (set (field o g) (* (field i g16) k))
+    (set (field o b) (field i b16s))
+    (set (field o a) 1.0)
+    (set (field o tag) (field i id))
+    (set (field o lum) (+ (* (field i r8) 0.5) (* (field i g16) 0.25))))
+(plan pix_vert_spv pix_vert (target spirv_vertex))
+(plan pix_vert_wgsl pix_vert (target wgsl_vertex))
+(plan pix_vert_glsl pix_vert (target glsl_vertex))
+(plan pix_vert_msl pix_vert (target msl_vertex))
+(plan pix_vert_hlsl pix_vert (target hlsl_vertex))
+(plan pix_frag_spv pix_frag (target spirv_fragment))
+(plan pix_frag_wgsl pix_frag (target wgsl_fragment))
+(plan pix_frag_glsl pix_frag (target glsl_fragment))
+(plan pix_frag_msl pix_frag (target msl_fragment))
+(plan pix_frag_hlsl pix_frag (target hlsl_fragment))

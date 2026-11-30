@@ -1,0 +1,3 @@
+; expect-error: expected ',' or ')' after parameter
+(fn f ((a i64 z)) (return a))
+(fn main () (return (f 1)))

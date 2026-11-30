@@ -1,0 +1,10 @@
+; expect-error: not allowed in @safe fn
+; KNOWN BUG: @safe fns reject load*/store* and indexing a pointer of unknown length
+; (regress/reject/r7_safe_index_*.lats), but the at_* / put_* builtins that replaced
+; load*/store* (63bc7ef) are not checked: this raw read and write through an untyped
+; parameter compiles. Suspected cause: the @safe raw-memory check (unified_compiler.c,
+; "unsafe operation ... not allowed in @safe fn") does not list at/at_u*/at_f32/put*.
+(fn @safe peek_poke (p)
+    (put_u64 p 0 7)
+    (return (at_u64 p 1)))
+(fn main () (let b (array 4 i64)) (return (peek_poke b)))

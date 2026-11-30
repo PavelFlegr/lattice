@@ -1,0 +1,5 @@
+; expect-error: indexing a pointer of unknown length is not allowed in @safe fn
+(fn @safe r (p)
+    (return (idx p 1)))
+(fn main ()
+    (return (r 0)))

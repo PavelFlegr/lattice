@@ -1,19 +1,26 @@
-; Pure Algebraic Typed Global Memory inside `(fn @gpu ...)` + Real FP16/BF16 Tensor Core GEMMs!
-; Exercises at_u8 / at_u16 / at_u32 / at_u64 / at_f32 and put_u8 / put_u16 / put_u32 / put_u64 / put_f32
-; on BOTH CPU (x86-64) AND GPU (PTX ld.global.* / st.global.*) — zero raw pointer arithmetic!
+; Typed global memory (at_u8/u16/u32/u64 + put_u8/u16/u32/u64) on the CPU and inside a
+; `(fn @gpu ...)` kernel (PTX ld.global.* / st.global.*), and the FP16/BF16 Tensor Core
+; contracts (mma.sync m16n8k16), every output element checked. Needs a CUDA GPU:
+; make test only compiles it, make test-gpu runs it.
 
 (extern printf (fmt ...))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
 
+; C[M,N] = A[M,K] @ B[K,N], row-major f32 in device memory, inputs rounded to fp16/bf16
 (contract tc_fp16 (C A B) (sum mul) ptx_tc_fp16)
 (contract tc_bf16 (C A B) (sum mul) ptx_tc_bf16)
 
-; GPU kernel exercising typed u8/u16/u32/u64 global memory reads & writes (e.g. BF16 logits, doc_id u32, u8 masks)
+; Typed u8/u16/u32/u64 global reads and writes (e.g. BF16 logits, doc_id u32, u8 masks)
 (fn @gpu k_typed_gpu_mem (out16 in16 out32 in32 out64 in64 out8 in8 n)
     (let tid (+ (* (gpu_ctaid_x) (gpu_ntid_x)) (gpu_tid_x)))
     (if (< tid n)
         (do
             (let v16 (at_u16 in16 tid))
-            (put_u16 out16 tid (^ v16 0x8000)) ; flip BF16/FP16 sign bit!
+            (put_u16 out16 tid (^ v16 0x8000)) ; flip the BF16/FP16 sign bit
             (let v32 (at_u32 in32 tid))
             (put_u32 out32 tid (+ v32 1))
             (let v64 (at_u64 in64 tid))
@@ -22,13 +29,34 @@
             (put_u8 out8 tid (^ v8 0xFF))))
     (return 0))
 
+(const N 300)          ; not a multiple of the 128-thread block: the last block is partial
+(const M_ 20)          ; GEMM shape: no dimension a multiple of the 16x8x16 tile
+(const N_ 12)
+(const K_ 24)
+
+; Buffer sizes are literals: N * 2/4/8/1 bytes and M_*K_, K_*N_, M_*N_ f32 values
 (global BUF16 64 (align 32))
 (global BUF32 64 (align 32))
 (global BUF64 64 (align 32))
 (global BUF8  64 (align 32))
 
-(fn main ()
-    ; Verify typed at_u8/u16/u32/u64 + put_u8/u16/u32/u64 live on CPU!
+(global IN16  600 (align 32))
+(global OUT16 600 (align 32))
+(global IN32  1200 (align 32))
+(global OUT32 1200 (align 32))
+(global IN64  2400 (align 32))
+(global OUT64 2400 (align 32))
+(global IN8   300 (align 32))
+(global OUT8  300 (align 32))
+
+(global MA 1920 (align 32))
+(global MB 1152 (align 32))
+(global MC 960 (align 32))
+
+(fn a_val (i k) (return (- (% (+ (* i 3) k) 5) 2)))   ; -2..2, exact in fp16 and bf16
+(fn b_val (k j) (return (- (% (+ k (* j 2)) 4) 1)))   ; -1..2
+
+(fn check_typed_cpu ()
     (put_u8  BUF8  3 0xAB)
     (assert (== (at_u8 BUF8 3) 0xAB))
     (put_u16 BUF16 5 0x3F80) ; BF16 1.0
@@ -37,6 +65,97 @@
     (assert (== (at_u32 BUF32 2) 0xDEADBEEF))
     (put_u64 BUF64 1 0x1122334455667788)
     (assert (== (at_u64 BUF64 1) 0x1122334455667788))
+    (return 0))
 
-    (printf "PASS pure_gpu_typed_mem_test (CPU + @gpu PTX typed at/put u8/u16/u32/u64 + real FP16/BF16 Tensor Core GEMMs compiled!)\n")
+(fn dev_copy_in (host bytes)
+    (let d (gpu_alloc bytes))
+    (gpu_h2d d host bytes)
+    (return d))
+
+(fn check_typed_gpu ()
+    (let i 0)
+    (while (< i N)
+        (put_u16 IN16 i (+ 0x3F80 i))
+        (put_u32 IN32 i (+ 0xFFFFFF00 i))           ; wraps to 0 at i = 255
+        (put_u64 IN64 i (+ 0x100000000 (* i 3)))
+        (put_u8  IN8  i (& (* i 7) 0xFF))
+        (set i (+ i 1)))
+    (let d_in16 (dev_copy_in IN16 (* N 2)))
+    (let d_in32 (dev_copy_in IN32 (* N 4)))
+    (let d_in64 (dev_copy_in IN64 (* N 8)))
+    (let d_in8  (dev_copy_in IN8 N))
+    (let d_out16 (gpu_alloc (* N 2)))
+    (let d_out32 (gpu_alloc (* N 4)))
+    (let d_out64 (gpu_alloc (* N 8)))
+    (let d_out8  (gpu_alloc N))
+    (gpu_launch k_typed_gpu_mem (/ (+ N 127) 128) 1 1 128 1 1 0
+                d_out16 d_in16 d_out32 d_in32 d_out64 d_in64 d_out8 d_in8 N)
+    (gpu_sync)
+    (gpu_d2h OUT16 d_out16 (* N 2))
+    (gpu_d2h OUT32 d_out32 (* N 4))
+    (gpu_d2h OUT64 d_out64 (* N 8))
+    (gpu_d2h OUT8 d_out8 N)
+    (let bad 0)
+    (set i 0)
+    (while (< i N)
+        (if (!= (at_u16 OUT16 i) (^ (+ 0x3F80 i) 0x8000)) (set bad (+ bad 1)))
+        (if (!= (at_u32 OUT32 i) (& (+ 0xFFFFFF01 i) 0xFFFFFFFF)) (set bad (+ bad 1)))
+        (if (!= (at_u64 OUT64 i) (+ 0x100000007 (* i 3))) (set bad (+ bad 1)))
+        (if (!= (at_u8 OUT8 i) (^ (& (* i 7) 0xFF) 0xFF)) (set bad (+ bad 1)))
+        (set i (+ i 1)))
+    (gpu_free d_in16) (gpu_free d_in32) (gpu_free d_in64) (gpu_free d_in8)
+    (gpu_free d_out16) (gpu_free d_out32) (gpu_free d_out64) (gpu_free d_out8)
+    (if (!= bad 0) (printf "FAIL @gpu typed memory: %lld wrong values\n" bad))
+    (return bad))
+
+; Runs one Tensor Core contract on MA/MB and returns the number of wrong C elements
+(fn check_tc_gemm (bf16)
+    (let i 0)
+    (while (< i M_)
+        (let k 0)
+        (while (< k K_)
+            (store32 (+ MA (* (+ (* i K_) k) 4)) (f32_from_int (a_val i k)))
+            (set k (+ k 1)))
+        (set i (+ i 1)))
+    (let k 0)
+    (while (< k K_)
+        (let j 0)
+        (while (< j N_)
+            (store32 (+ MB (* (+ (* k N_) j) 4)) (f32_from_int (b_val k j)))
+            (set j (+ j 1)))
+        (set k (+ k 1)))
+    (let dA (dev_copy_in MA (* (* M_ K_) 4)))
+    (let dB (dev_copy_in MB (* (* K_ N_) 4)))
+    (let dC (gpu_alloc (* (* M_ N_) 4)))
+    (if bf16 (tc_bf16 dC dA dB M_ N_ K_) (tc_fp16 dC dA dB M_ N_ K_))
+    (gpu_sync)
+    (gpu_d2h MC dC (* (* M_ N_) 4))
+    (gpu_free dA) (gpu_free dB) (gpu_free dC)
+    (let bad 0)
+    (set i 0)
+    (while (< i M_)
+        (let j 0)
+        (while (< j N_)
+            (let exp 0)
+            (set k 0)
+            (while (< k K_)
+                (set exp (+ exp (* (a_val i k) (b_val k j))))
+                (set k (+ k 1)))
+            (let got (load32 (+ MC (* (+ (* i N_) j) 4))))
+            (if (!= got (f32_from_int exp))
+                (do
+                    (if (== bad 0)
+                        (printf "FAIL %s C[%lld,%lld] = %d (bits 0x%x), want %lld\n"
+                                (select bf16 "tc_bf16" "tc_fp16") i j (f32_to_int got) got exp))
+                    (set bad (+ bad 1))))
+            (set j (+ j 1)))
+        (set i (+ i 1)))
+    (return bad))
+
+(fn main ()
+    (check_typed_cpu)
+    (assert (== (check_typed_gpu) 0))
+    (assert (== (check_tc_gemm 0) 0))
+    (assert (== (check_tc_gemm 1) 0))
+    (printf "PASS pure_gpu_typed_mem_test (CPU + @gpu typed at/put u8/u16/u32/u64, FP16/BF16 Tensor Core GEMM %lldx%lldx%lld)\n" M_ N_ K_)
     (return 0))

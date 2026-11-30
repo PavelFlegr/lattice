@@ -1,5 +1,5 @@
 #!/bin/sh
-# AArch64 unwind-table checks for examples/r7_arm64_unwind_test.lat.
+# AArch64 unwind-table checks for examples/r7_arm64_unwind_test.lats.
 # Usage: r7_arm64_unwind_run.sh <lattice> <tmpdir>.
 #   1. ELF: .eh_frame parses cleanly, has the AArch64 CIE (return address column 30) and an
 #      FDE for the plan, relocated with R_AARCH64_PREL32.
@@ -10,8 +10,8 @@
 #      compact unwind entry (encoding 0x03xxxxxx) for the plan. Skipped without ld64.lld.
 set -eu
 L=$1; T=$2
-$L build examples/r7_arm64_unwind_test.lat arm64_unwind_neon -o "$T/plan.o" >/dev/null
-$L build examples/r7_arm64_unwind_test.lat arm64_unwind_macos -o "$T/plan_macho.o" >/dev/null
+$L build examples/r7_arm64_unwind_test.lats arm64_unwind_neon -o "$T/plan.o" >/dev/null
+$L build examples/r7_arm64_unwind_test.lats arm64_unwind_macos -o "$T/plan_macho.o" >/dev/null
 
 check_eh_frame() { # <object> <what>
     llvm-dwarfdump --eh-frame "$1" >"$T/eh.txt" 2>"$T/eh.err"

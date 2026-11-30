@@ -1,0 +1,3 @@
+; expect-error: unknown escape sequence
+(extern puts (s))
+(fn main () (puts "a\q") (return 0))

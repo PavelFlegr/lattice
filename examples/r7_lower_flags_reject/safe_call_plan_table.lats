@@ -1,0 +1,10 @@
+; expect-error: @safe fn cannot call plan 'p1': its buffer arguments are raw pointers
+(table T (a f32) (b f32))
+(kernel k ((f table T) (g f32))
+    (set (field f b) (* (field f a) g)))
+(plan p1 k (layout f soa) (vectorize avx2))
+(fn @safe g (n)
+    (p1 16 32 n 2.0)
+    (return 0))
+(fn main ()
+    (return (g 4)))
