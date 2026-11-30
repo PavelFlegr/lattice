@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="studio-token" content="__LATTICE_STUDIO_TOKEN__" />
 <title>Lattice (.lats) Interactive Learning Studio</title>
 <style>
   :root {
@@ -260,6 +261,19 @@
 </div>
 
 <script>
+// server.py fills in a per-process secret; every API call must carry it, so other websites
+// (which cannot read this page) cannot drive the compiler.
+const STUDIO_TOKEN = document.querySelector('meta[name="studio-token"]').content;
+function api(path, body) {
+  const opts = { headers: { "X-Studio-Token": STUDIO_TOKEN } };
+  if (body !== undefined) {
+    opts.method = "POST";
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  return fetch(path, opts);
+}
+
 const state = {
   lessons: [],
   playgroundCode: "",
@@ -346,11 +360,7 @@ function saveCurrentCode() {
   }
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => {
-    fetch("/api/save", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, code: editor.value }),
-    });
+    api("/api/save", { id, code: editor.value });
   }, 400);
 }
 
@@ -430,11 +440,7 @@ async function runCode() {
   el("btnRun").disabled = true;
 
   try {
-    const resp = await fetch("/api/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, code }),
-    });
+    const resp = await api("/api/run", { id, code });
     const res = await resp.json();
     const out = el("consoleOut");
     out.innerHTML = "";
@@ -514,7 +520,7 @@ el("btnHint").onclick = () => {
 el("btnSolution").onclick = async () => {
   const id = state.currentId;
   if (!id || id === "__playground__") return;
-  const resp = await fetch(`/api/solution?id=${encodeURIComponent(id)}`);
+  const resp = await api(`/api/solution?id=${encodeURIComponent(id)}`);
   const data = await resp.json();
   if (data.solution) {
     editor.value = data.solution;
@@ -526,11 +532,7 @@ el("btnSolution").onclick = async () => {
 el("btnReset").onclick = async () => {
   const id = state.currentId;
   if (!id) return;
-  const resp = await fetch("/api/reset", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id }),
-  });
+  const resp = await api("/api/reset", { id });
   const data = await resp.json();
   if (data.code !== undefined) {
     editor.value = data.code;
@@ -539,7 +541,7 @@ el("btnReset").onclick = async () => {
 };
 
 (async function init() {
-  const resp = await fetch("/api/lessons");
+  const resp = await api("/api/lessons");
   const data = await resp.json();
   state.lessons = data.lessons;
   state.playgroundCode = data.playground_code;
