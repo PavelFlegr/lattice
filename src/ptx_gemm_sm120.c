@@ -822,16 +822,19 @@ void lat_sm120_gemm_emit_host_wrapper(FILE *rf, const LatSm120Gemm *gemm, const 
     bool fp8 = gemm->kind == LAT_SM120_GEMM_FP8;
     const EpilogueSpec *epi = gemm->epilogue;
     int epi_args = epi ? lat_epi_param_count(epi) : 0;
-    /* Split-K only without an epilogue: its outputs are plain (or read-modify-write) stores, not
-     * atomic adds, and additive terms (bias, residual) would be applied once per split, so even a
-     * linear (lat_epi_is_linear) epilogue cannot take partial sums. bf16 output cannot either. */
-    bool split_ok = !epi;
+    /* Split-K adds partial sums into the output, so with an epilogue only when every output is an
+     * atomically accumulated f32 value linear in the accumulator (lat_epi_is_linear); a bias or
+     * residual term would otherwise be added once per split. bf16 output cannot take it either. */
+    bool split_ok = !epi || lat_epi_is_linear(epi);
     unsigned allowed = (fp8 ? LAT_SM120_GEMM_SCALAR_SCALE : 0u) |
-                       (epi ? 0u : LAT_SM120_GEMM_BF16_OUT | LAT_SM120_GEMM_ACCUMULATE | (0xFFu << LAT_SM120_GEMM_SPLIT_SHIFT));
+                       (epi ? 0u : LAT_SM120_GEMM_BF16_OUT | LAT_SM120_GEMM_ACCUMULATE) |
+                       (split_ok ? 0xFFu << LAT_SM120_GEMM_SPLIT_SHIFT : 0u);
     char allowed_text[128];
-    snprintf(allowed_text, sizeof(allowed_text), "%s%s%s",
-             epi ? "" : "4 = bf16 output, 8 = accumulate, split-K count << 8",
-             fp8 && !epi ? ", " : "", fp8 ? "16 = per-tensor scales" : "");
+    snprintf(allowed_text, sizeof(allowed_text), "%s%s%s%s",
+             epi ? "" : "4 = bf16 output, 8 = accumulate, ",
+             fp8 ? "16 = per-tensor scales" : "",
+             fp8 && split_ok ? ", " : "",
+             split_ok ? "split-K count << 8" : "");
 
     fprintf(rf, "int64_t %s(%s", gemm->name, epi ? "" : "uint64_t d_C, ");
     if (fp8) fputs("uint64_t d_A, uint64_t d_B, uint64_t d_sA, uint64_t d_sB,\n", rf);
@@ -869,7 +872,7 @@ void lat_sm120_gemm_emit_host_wrapper(FILE *rf, const LatSm120Gemm *gemm, const 
         "    unsigned gx = lat_cu_blocks(n32, %d), gy = lat_cu_blocks(m32, %d);\n"
         "    uint32_t k_tiles = lat_cu_blocks(k32, %d);\n"
         "    uint32_t split = %s;\n"
-        "    if (split > 1u && !(fl & 8u)) lat_cu_zero_f32(op, d_C, (uint64_t)m32 * n32); /* partials are added */\n"
+        "%s"
         "    uint32_t kernel_flags = (fl & 0xFFu) | (split << %d);\n"
         "    /* Persistent: about one CTA per SM (the shared memory allows no more), looping over units */\n"
         "    uint32_t units = gx * gy * split, sms = lat_cu_sm_count();\n"
@@ -879,6 +882,9 @@ void lat_sm120_gemm_emit_host_wrapper(FILE *rf, const LatSm120Gemm *gemm, const 
         fp8 ? "(uint64_t)k32" : "(uint64_t)k32 / 2u", g.row_bytes, g.bn, g.tma_swizzle,
         g.bn, g.bm, g.k_per_stage,
         split_ok ? "(fl & 4u) ? 1u : lat_sm120_split_k(gx * gy, k_tiles, forced_split)" : "1u",
+        /* Plain C is zeroed for the partial sums; accumulating outputs (flag 8, a linear epilogue)
+         * already add into what the caller put there */
+        epi ? "" : "    if (split > 1u && !(fl & 8u)) lat_cu_zero_f32(op, d_C, (uint64_t)m32 * n32);\n",
         LAT_SM120_GEMM_SPLIT_SHIFT);
     if (!split_ok) fputs("    (void)forced_split; (void)k_tiles;\n", rf);
     fprintf(rf, "    void *args[] = { &tmap_a, &tmap_b, &d_C, %s, &m32, &n32, &k32, &kernel_flags",

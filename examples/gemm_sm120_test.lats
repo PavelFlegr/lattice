@@ -40,6 +40,10 @@
         (out y f32 (relu (+ x bias)))
         (out yb bf16 x)
         (rowreduce rs sum x)))
+; A linear epilogue (atomically accumulated f32, linear in x) may take split-K partial sums:
+; gemm_fp8_lin(A, B, sA, sB, M, N, K, flags, y) does y += 2 A.B^T
+(contract gemm_fp8_lin (C A B) (sum mul) ptx_tc_fp8 (epilogue (out y f32 (* x 2) accum)))
+(contract gemm_fp4_lin (C A B) (sum mul) ptx_tc_fp4 (epilogue (out y f32 (* x 2) accum)))
 ; gemm_fp4_epi(Aq, Bq, SA, SB, stA, stB, M, N, K, flags, bias, y, yb, rowsum_partials)
 (contract gemm_fp4_epi (C A B) (sum mul) ptx_tc_fp4
     (epilogue
@@ -180,6 +184,35 @@
     (printf "ok   %s epilogue M=%lld N=%lld K=%lld\n" what m n k)
     (return 0))
 
+; y = 0, then y += 2 C with split-K forced to 3 (checked: 2 C), then again with automatic
+; split-K (checked: 4 C). `run` launches the linear-epilogue GEMM on y with the given flags.
+(fn check_linear (what m n k hc dy is_fp4 ops)
+    (let hy (calloc (* m n) 4))
+    (gpu_h2d dy hy (* (* m n) 4))
+    (run_linear is_fp4 ops m n k dy (split_k 3))
+    (gpu_sync)
+    (gpu_d2h hy dy (* (* m n) 4))
+    (let bad_forced (count_mismatches hy hc n m n 2 10000 0))
+    (run_linear is_fp4 ops m n k dy 0)
+    (gpu_sync)
+    (gpu_d2h hy dy (* (* m n) 4))
+    (let bad_auto (count_mismatches hy hc n m n 4 10000 0))
+    (free hy)
+    (if (!= (+ bad_forced bad_auto) 0)
+        (do (printf "FAIL %s linear epilogue split-K M=%lld N=%lld K=%lld: %lld (forced), %lld (auto) wrong\n"
+                    what m n k bad_forced bad_auto)
+            (return 1)))
+    (printf "ok   %s linear epilogue split-K M=%lld N=%lld K=%lld\n" what m n k)
+    (return 0))
+
+; ops = [A, B, scale A, scale B, tensor scale A, tensor scale B] device pointers
+(fn run_linear (is_fp4 ops m n k dy flags)
+    (if (!= is_fp4 0)
+        (gemm_fp4_lin (at_u64 ops 0) (at_u64 ops 1) (at_u64 ops 2) (at_u64 ops 3) (at_u64 ops 4) (at_u64 ops 5)
+                      m n k flags dy)
+        (gemm_fp8_lin (at_u64 ops 0) (at_u64 ops 1) (at_u64 ops 2) (at_u64 ops 3) m n k flags dy))
+    (return 0))
+
 ; Device buffers for one epilogue run: bias [n] (uploaded from hbias), y, yb, rs
 (fn epi_buffers (m n hbias out)
     (let dbias (upload_f32 hbias n))
@@ -256,10 +289,13 @@
     (epi_buffers m n hbias b)
     (gemm_fp8_epi da8 db8 dsa dsb m n k 0 (at_u64 b 0) (at_u64 b 1) (at_u64 b 2) (at_u64 b 3))
     (let fail (check_epilogue "fp8  " m n k hc hbias (at_u64 b 1) (at_u64 b 2) (at_u64 b 3)))
+    (let ops (array 6 i64))
+    (put_u64 ops 0 da8) (put_u64 ops 1 db8) (put_u64 ops 2 dsa) (put_u64 ops 3 dsb)
+    (let fail_lin (check_linear "fp8  " m n k hc (at_u64 b 1) 0 ops))
     (free_epi_buffers b)
     (free ha) (free hb) (free hbias) (free hc)
     (gpu_free da) (gpu_free db) (gpu_free da8) (gpu_free db8) (gpu_free dsa) (gpu_free dsb) (gpu_free dc)
-    (return fail))
+    (return (+ fail fail_lin)))
 
 ; ---------------------------------------------------------------------------- NVFP4
 
@@ -341,10 +377,14 @@
     (epi_buffers m n hbias b)
     (gemm_fp4_epi qa qb sa sb dscale dscale m n k 0 (at_u64 b 0) (at_u64 b 1) (at_u64 b 2) (at_u64 b 3))
     (let fail (check_epilogue "nvfp4" m n k hc hbias (at_u64 b 1) (at_u64 b 2) (at_u64 b 3)))
+    (let ops (array 6 i64))
+    (put_u64 ops 0 qa) (put_u64 ops 1 qb) (put_u64 ops 2 sa) (put_u64 ops 3 sb)
+    (put_u64 ops 4 dscale) (put_u64 ops 5 dscale)
+    (let fail_lin (check_linear "nvfp4" m n k hc (at_u64 b 1) 1 ops))
     (free_epi_buffers b)
     (free ha) (free hb) (free hbias) (free hs) (free hc)
     (gpu_free dscale) (gpu_free qa) (gpu_free qb) (gpu_free dc)
-    (return fail))
+    (return (+ fail fail_lin)))
 
 (fn main ()
     (let fails
@@ -375,8 +415,10 @@
     (let fails_epi
         (+ (fp8_epi_case 200 136 256 51)                             ; unaligned, two column tiles
         (+ (fp8_epi_case 1100 1030 512 52)                           ; more units than CTAs
+        (+ (fp8_epi_case 130 250 2048 55)                            ; few tiles: automatic split-K
         (+ (fp4_epi_case 77 300 320 53)
-           (fp4_epi_case 1100 1030 512 54)))))
+        (+ (fp4_epi_case 1100 1030 512 54)
+           (fp4_epi_case 130 250 2048 56)))))))
     (let total (+ fails (+ fails4 fails_epi)))
     (if (!= total 0)
         (do (printf "FAIL gemm_sm120_test: %lld failing cases\n" total)

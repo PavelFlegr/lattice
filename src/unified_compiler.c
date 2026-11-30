@@ -6237,7 +6237,7 @@ static bool emit_fused_kernels(const UComp *c, FILE *rf) {
             FILE *pf = open_memstream(&ptx, &len);
             ok = pf != NULL;
             if (pf) {
-                write_ptx_semiring_kernel(pf, fk->name, fk->add_op, fk->mul_op, fk->spec);
+                lat_emit_ptx_semiring_contract(pf, fk->name, fk->add_op, fk->mul_op, fk->spec);
                 ok = fclose(pf) == 0;
             }
         }
@@ -6456,6 +6456,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
      * linked into hosted Linux executables */
     bool link_hosted = opts->link_exe && !opts->win64 && !opts->macos_x64 && !opts->direct_elf;
     bool has_runtime = link_hosted && !c->freestanding;
+    if (c->fused_count > 0 && !has_runtime) {
+        /* Their launchers live in the generated C runtime, which only hosted Linux builds link */
+        fprintf(stderr, "error: '%s' (a fused_rows kernel or a contract epilogue) requires a hosted Linux executable\n",
+                c->fused_kernels[0].name);
+        p0_mod_free(&c->p0_mod);
+        free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+        return false;
+    }
     int plans_compiled = 0;
     bool has_cuda_plans = c->has_gpu_contracts;
     bool has_par_plans = false;

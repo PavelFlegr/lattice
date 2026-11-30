@@ -6,7 +6,7 @@ SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c 
 OBJS = $(SRCS:.c=.o)
 TARGET = lattice
 
-.PHONY: all clean test test-gpu bootstrap-lats perf-bench perf-gate perf-lock
+.PHONY: all clean test test-gpu bootstrap-lats perf-bench perf-gate perf-lock bench-epilogue
 
 all: $(TARGET)
 
@@ -46,13 +46,24 @@ test: $(TARGET)
 	done; \
 	echo "make test: PASS"
 
-# GPU examples (need a CUDA GPU; gemm_sm120_test.sh an RTX 50xx / sm_120).
+# GPU examples (need a CUDA GPU; gemm_sm120_test.sh an RTX 50xx / sm_120). The epilogue-fusion test
+# checks generated kernels against the hand-written ones and a double-precision host reference
+# (examples/gpu_epilogue_ref.c).
 test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	./$(TARGET) compile examples/pure_gpu_typed_mem_test.lats -o "$$dir/gpu_test"; \
 	timeout 120 "$$dir/gpu_test"; \
+	$(CC) -O2 -c examples/gpu_epilogue_ref.c -o "$$dir/epi_ref.o"; \
+	./$(TARGET) compile examples/gpu_epilogue_fusion_test.lats -o "$$dir/epi_fusion" --ldflags "$$dir/epi_ref.o -lm"; \
+	timeout 300 "$$dir/epi_fusion"; \
 	bash examples/gemm_sm120_test.sh; \
 	echo "make test-gpu: PASS"
+
+# Fused epilogue / row kernels vs the kernel sequences they replace (needs a CUDA GPU)
+bench-epilogue: $(TARGET)
+	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	$(CC) $(CFLAGS) -o "$$dir/epi_bench" bench/epilogue_fusion_bench.c $(filter-out src/main.o,$(OBJS)) $(LDFLAGS) -ldl; \
+	"$$dir/epi_bench"
 
 perf-bench: $(TARGET)
 	python3 bench/perf_loop.py --runs 3

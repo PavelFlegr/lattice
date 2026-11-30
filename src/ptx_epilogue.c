@@ -49,6 +49,7 @@ typedef struct {
     int input;     /* NODE_INPUT */
     int reduce;    /* NODE_ROWSTAT */
     bool varying;
+    bool reads_data; /* depends on x or a matrix input (not only on columns and row values) */
     int phase;     /* ROWS: pass in which the value first exists (1 + reductions it depends on) */
 } EpiNode;
 
@@ -109,6 +110,7 @@ typedef struct {
     int n_stash;
     int out_pass[EPI_MAX_OUTPUTS];
     int red_pass[EPI_MAX_REDUCE];
+    bool stores_before[EPI_MAX_PASSES + 1]; /* some output is stored in a pass before p */
     bool any_varying_decl[EPI_MAX_NODES];
 } EpiPlan;
 
@@ -178,7 +180,7 @@ static bool name_taken(const EpilogueSpec *s, const char *name) {
 int lat_epi_acc(EpilogueSpec *s) {
     if (s->ctx != EPI_CTX_GEMM) return epi_fail(s, "the accumulator x only exists in a GEMM epilogue");
     if (s->acc_node < 0) {
-        EpiNode n = { .kind = NODE_ACC, .varying = true };
+        EpiNode n = { .kind = NODE_ACC, .varying = true, .reads_data = true };
         s->acc_node = add_node(s, n);
     }
     return s->acc_node;
@@ -233,7 +235,8 @@ int lat_epi_input(EpilogueSpec *s, const char *name, EpiInputKind kind, EpiDtype
     int index = s->n_inputs++;
     if (dtype == EPI_DT_U32) return index;
     /* i32 rowvecs are column indices for pick, and also usable as (float) values, e.g. (== col tgt) */
-    EpiNode n = { .kind = NODE_INPUT, .input = index, .varying = kind == EPI_IN_COLVEC || kind == EPI_IN_MATRIX };
+    EpiNode n = { .kind = NODE_INPUT, .input = index, .varying = kind == EPI_IN_COLVEC || kind == EPI_IN_MATRIX,
+                  .reads_data = kind == EPI_IN_MATRIX };
     in->node = add_node(s, n);
     if (in->node < 0) return -1;
     return dtype == EPI_DT_I32 ? index : in->node;
@@ -242,7 +245,7 @@ int lat_epi_input(EpilogueSpec *s, const char *name, EpiInputKind kind, EpiDtype
 static int op_arity(EpiOp op) {
     switch (op) {
     case EPI_OP_NEG: case EPI_OP_ABS: case EPI_OP_SQRT: case EPI_OP_RSQRT: case EPI_OP_RCP:
-    case EPI_OP_EXP: case EPI_OP_LOG: case EPI_OP_TANH: case EPI_OP_BF16:
+    case EPI_OP_EXP: case EPI_OP_LOG: case EPI_OP_TANH: case EPI_OP_TANH_APPROX: case EPI_OP_BF16:
         return 1;
     case EPI_OP_FMA:
         return 3;
@@ -262,6 +265,7 @@ int lat_epi_op(EpilogueSpec *s, EpiOp op, int a, int b, int c, int d) {
         if (args[i] < 0 || args[i] >= s->n_nodes) return epi_fail(s, "operation operand %d is not a value", i + 1);
         n.arg[i] = args[i];
         n.varying |= s->nodes[args[i]].varying;
+        n.reads_data |= s->nodes[args[i]].reads_data;
         if (s->nodes[args[i]].phase > n.phase) n.phase = s->nodes[args[i]].phase;
     }
     return add_node(s, n);
@@ -408,43 +412,56 @@ int lat_epi_reduce_count(const EpilogueSpec *spec) { return spec->n_reds; }
 int lat_epi_reduce_floats_per_slot(const EpilogueSpec *spec, int r) { return spec->reds[r].op == EPI_RED_LSE ? 2 : 1; }
 EpiReduceOp lat_epi_reduce_op(const EpilogueSpec *spec, int r) { return spec->reds[r].op; }
 
-/* Linear in x: f32/bf16 outputs (with or without accumulate) of x times uniform factors plus
- * nothing else. Split-K partial sums then add up to the right result; anything that rounds to a
- * narrow format, adds a bias, or reduces is not linear. */
+static bool node_uses_acc(const EpilogueSpec *s, int n) {
+    const EpiNode *nd = &s->nodes[n];
+    if (nd->kind == NODE_ACC) return true;
+    if (nd->kind != NODE_OP) return false;
+    for (int i = 0; i < 4; i++) if (nd->arg[i] >= 0 && node_uses_acc(s, nd->arg[i])) return true;
+    return false;
+}
+
+/* f(x) with f(a + b) = f(a) + f(b): x, sums and differences of such terms, and products with (or
+ * quotients by) factors that do not involve x, such as a column or row scale. */
 static bool node_linear_in_acc(const EpilogueSpec *s, int n) {
     const EpiNode *nd = &s->nodes[n];
     if (nd->kind == NODE_ACC) return true;
     if (nd->kind != NODE_OP) return false;
-    if (nd->op == EPI_OP_MUL) {
-        int a = nd->arg[0], b = nd->arg[1];
-        if (!s->nodes[b].varying) return node_linear_in_acc(s, a);
-        if (!s->nodes[a].varying) return node_linear_in_acc(s, b);
-        return false;
+    int a = nd->arg[0], b = nd->arg[1];
+    switch (nd->op) {
+    case EPI_OP_NEG: return node_linear_in_acc(s, a);
+    case EPI_OP_ADD: case EPI_OP_SUB: return node_linear_in_acc(s, a) && node_linear_in_acc(s, b);
+    case EPI_OP_MUL:
+        return (node_linear_in_acc(s, a) && !node_uses_acc(s, b)) || (node_linear_in_acc(s, b) && !node_uses_acc(s, a));
+    case EPI_OP_DIV: case EPI_OP_DIV_FAST: return node_linear_in_acc(s, a) && !node_uses_acc(s, b);
+    default: return false;
     }
-    if (nd->op == EPI_OP_NEG) return node_linear_in_acc(s, nd->arg[0]);
-    return false;
 }
 
+/* Split-K runs the epilogue once per K slice on partial sums, so every output must add up across
+ * slices: f32 with accumulate (red.global.add, as the existing split-K GEMMs) of a value linear in
+ * x. Plain stores (the last slice wins), narrow formats (rounding is not additive), a bias (added
+ * once per slice) and row reductions are not. */
 bool lat_epi_is_linear(const EpilogueSpec *spec) {
-    if (spec->n_reds > 0) return false;
+    if (spec->n_reds > 0 || spec->n_outs == 0) return false;
     for (int i = 0; i < spec->n_outs; i++) {
         const EpiOutput *o = &spec->outs[i];
-        if (o->fmt != EPI_FMT_F32) return false;
-        if (!node_linear_in_acc(spec, o->node)) return false;
+        if (o->fmt != EPI_FMT_F32 || !o->o.accumulate || !node_linear_in_acc(spec, o->node)) return false;
     }
-    return spec->n_outs > 0;
+    return true;
 }
 
 /* ------------------------------------------------------------------------------------- */
 /* Planning                                                                               */
 /* ------------------------------------------------------------------------------------- */
 
-/* Values a later pass needs are staged in shared memory, except column-vector reads, which are
- * cheaper to repeat. Matrix inputs are staged too: an output may overwrite its own input
- * (AdamW updates w in place), so re-reading it in a later pass would see the new value. */
-static bool stashable(const EpilogueSpec *s, int n) {
-    const EpiNode *nd = &s->nodes[n];
-    return !(nd->kind == NODE_INPUT && s->inputs[nd->input].kind == EPI_IN_COLVEC) && nd->kind != NODE_COL;
+/* Whether pass p reloads a value computed in an earlier pass from shared memory (staged there by
+ * that pass) or recomputes it from the inputs. Values built only from column indices, column
+ * vectors and row values (a one-hot mask, a bias) are always recomputed. Values that read row data
+ * are recomputed only while no output has been stored yet: an output may overwrite its own input
+ * (AdamW updates w in place), and a re-read after that store would see the new value. Recomputing
+ * needs no shared memory, so cross-entropy over a 128K-column vocabulary works. */
+static bool staged_in_pass(const EpilogueSpec *s, const EpiPlan *pl, int n, int pass) {
+    return s->nodes[n].reads_data && pl->stores_before[pass];
 }
 
 static void mark_uniform(const EpilogueSpec *s, EpiPlan *pl, int n) {
@@ -456,7 +473,7 @@ static void mark_uniform(const EpilogueSpec *s, EpiPlan *pl, int n) {
 static void mark_needed(const EpilogueSpec *s, EpiPlan *pl, int n, int pass) {
     const EpiNode *nd = &s->nodes[n];
     if (!nd->varying) { mark_uniform(s, pl, n); return; }
-    if (nd->phase < pass && stashable(s, n)) {
+    if (nd->phase < pass && staged_in_pass(s, pl, n, pass)) {
         pl->from_stash[pass][n] = true;
         if (pl->stash_slot[n] < 0) pl->stash_slot[n] = pl->n_stash++;
         return;
@@ -485,6 +502,9 @@ static void plan_spec(const EpilogueSpec *s, EpiPlan *pl) {
         }
         pl->out_pass[o] = pass;
         if (pass > pl->n_passes) pl->n_passes = pass;
+    }
+    for (int p = 1; p <= pl->n_passes; p++) {
+        for (int o = 0; o < s->n_outs; o++) pl->stores_before[p] |= pl->out_pass[o] < p;
     }
     /* Later passes first: a value they reload from the stash must be computed (and stored) in its
      * own, earlier pass, which is then planned with that extra root. */
@@ -562,7 +582,13 @@ static void emit_op(FILE *f, const EpilogueSpec *s, int n, int k) {
     case EPI_OP_RCP: P("    rcp.approx.ftz.f32 %s, %s;\n", d, a); break;
     case EPI_OP_EXP: P("    mul.f32 %s, %s, 0f3FB8AA3B; ex2.approx.ftz.f32 %s, %s;\n", d, a, d, d); break;
     case EPI_OP_LOG: P("    lg2.approx.ftz.f32 %s, %s; mul.f32 %s, %s, 0f3F317218;\n", d, a, d, d); break;
-    case EPI_OP_TANH: P("    tanh.approx.f32 %s, %s;\n", d, a); break;
+    case EPI_OP_TANH:
+        /* 1 - 2 / (e^2x + 1): ~1e-7 absolute error, where tanh.approx has 2^-11 relative error,
+         * which a softcap of 30 turns into 1e-2 on the logits. e^2x = inf gives 1, 0 gives -1. */
+        P("    mul.f32 %s, %s, 0f4038AA3B; ex2.approx.ftz.f32 %s, %s; add.f32 %s, %s, 0f3F800000;\n"
+          "    rcp.approx.ftz.f32 %s, %s; fma.rn.f32 %s, %s, 0fC0000000, 0f3F800000;\n", d, a, d, d, d, d, d, d, d, d);
+        break;
+    case EPI_OP_TANH_APPROX: P("    tanh.approx.f32 %s, %s;\n", d, a); break;
     case EPI_OP_BF16: P("    { .reg .b16 h; cvt.rn.bf16.f32 h, %s; cvt.f32.bf16 %s, h; }\n", a, d); break;
     case EPI_OP_SEL_LT: case EPI_OP_SEL_LE: case EPI_OP_SEL_GT:
     case EPI_OP_SEL_GE: case EPI_OP_SEL_EQ: case EPI_OP_SEL_NE:
@@ -907,10 +933,9 @@ static void emit_store_f32_bf16(FILE *f, const EpilogueSpec *s, int o, const Fra
     for (int k = 0; k < 4; k++) P("    mov.f32 %%ept%d, %s;\n", k, v[k]);
     emit_vec_branch(f, sl);
     if (!bf) {
-        if (out->o.accumulate)
-            P("    ld.global.v4.f32 {%%ept4, %%ept5, %%ept6, %%ept7}, [%%epa2];\n"
-              "    add.f32 %%ept0, %%ept4, %%ept0; add.f32 %%ept1, %%ept5, %%ept1; add.f32 %%ept2, %%ept6, %%ept2; add.f32 %%ept3, %%ept7, %%ept3;\n");
-        P("    st.global.v4.f32 [%%epa2], {%%ept0, %%ept1, %%ept2, %%ept3};\n");
+        /* f32 accumulate is atomic, so split-K slices (or other kernels) may add concurrently */
+        if (out->o.accumulate) P("    red.global.add.v4.f32 [%%epa2], {%%ept0, %%ept1, %%ept2, %%ept3};\n");
+        else P("    st.global.v4.f32 [%%epa2], {%%ept0, %%ept1, %%ept2, %%ept3};\n");
     } else {
         if (out->o.accumulate)
             P("    ld.global.v2.b32 {%%epb0, %%epb1}, [%%epa2];\n"
@@ -923,8 +948,8 @@ static void emit_store_f32_bf16(FILE *f, const EpilogueSpec *s, int o, const Fra
     P("    bra %s;\n%s:\n", dl, sl);
     for (int k = 0; k < 4; k++) {
         if (!bf) {
-            if (out->o.accumulate) P("    @%%epk%d ld.global.f32 %%ept4, [%%epa2+%d]; add.f32 %%ept%d, %%ept4, %%ept%d;\n", k, 4 * k, k, k);
-            P("    @%%epk%d st.global.f32 [%%epa2+%d], %%ept%d;\n", k, 4 * k, k);
+            if (out->o.accumulate) P("    @%%epk%d red.global.add.f32 [%%epa2+%d], %%ept%d;\n", k, 4 * k, k);
+            else P("    @%%epk%d st.global.f32 [%%epa2+%d], %%ept%d;\n", k, 4 * k, k);
         } else {
             if (out->o.accumulate)
                 P("    @%%epk%d ld.global.b16 %%eph0, [%%epa2+%d]; cvt.f32.bf16 %%ept4, %%eph0; add.f32 %%ept%d, %%ept4, %%ept%d;\n", k, 2 * k, k, k);
@@ -1407,7 +1432,7 @@ bool lat_epi_emit_combine_module(char **out_ptx, size_t *out_len) {
  *   (rowreduce name sum|sumsq|max|absmax|lse expr)
  * Expressions: numbers, x (GEMM accumulator), ncols, col (column index), declared names, and
  *   (+ a b ...) (- a b) (- a) (* a b ...) (/ a b) (div_fast a b) (max a b ...) (min a b ...)
- *   (fma a b c) (neg a) (abs a) (sqrt a) (rsqrt a) (rcp a) (exp a) (log a) (tanh a) (bf16 a)
+ *   (fma a b c) (neg a) (abs a) (sqrt a) (rsqrt a) (rcp a) (exp a) (log a) (tanh a) (tanh_approx a) (bf16 a)
  *   (relu a) (sq a) (softcap c a) (select (< a b) then else) with < <= > >= == != */
 
 typedef struct SNode {
@@ -1589,7 +1614,8 @@ static int parse_expr(Scope *sc, const SNode *n) {
         { "/", EPI_OP_DIV, 2 }, { "div_fast", EPI_OP_DIV_FAST, 2 }, { "fma", EPI_OP_FMA, 3 },
         { "neg", EPI_OP_NEG, 1 }, { "abs", EPI_OP_ABS, 1 }, { "sqrt", EPI_OP_SQRT, 1 },
         { "rsqrt", EPI_OP_RSQRT, 1 }, { "rcp", EPI_OP_RCP, 1 }, { "exp", EPI_OP_EXP, 1 },
-        { "log", EPI_OP_LOG, 1 }, { "tanh", EPI_OP_TANH, 1 }, { "bf16", EPI_OP_BF16, 1 },
+        { "log", EPI_OP_LOG, 1 }, { "tanh", EPI_OP_TANH, 1 }, { "tanh_approx", EPI_OP_TANH_APPROX, 1 },
+        { "bf16", EPI_OP_BF16, 1 },
     };
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
         if (strcmp(op, table[i].name) != 0) continue;

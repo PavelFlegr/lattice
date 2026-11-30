@@ -4,9 +4,14 @@
 ;
 ; Every fused kernel below runs next to the existing kernel sequence on the same
 ; inputs and must produce the same bytes (bf16, fp8 and nvfp4 payloads, block and
-; row scales, f32 optimizer state). Any difference exits non-zero.
+; row scales, f32 optimizer state). Where no kernel computes the same thing in the
+; same order (row reductions split across GEMM tiles, softcapped cross-entropy) the
+; result is compared with a tolerance against another kernel or a double-precision
+; host reference (examples/gpu_epilogue_ref.c). Any failure exits non-zero.
 ;
-;   ./lattice compile examples/gpu_epilogue_fusion_test.lats -o /tmp/epi_fusion && /tmp/epi_fusion
+;   cc -O2 -c examples/gpu_epilogue_ref.c -o /tmp/epi_ref.o
+;   ./lattice compile examples/gpu_epilogue_fusion_test.lats -o /tmp/epi_fusion --ldflags "/tmp/epi_ref.o -lm"
+;   /tmp/epi_fusion
 ; =============================================================================
 
 (extern calloc (n sz))
@@ -25,6 +30,12 @@
 (extern gpu_adamw_update_f32 (w g m v lr_wd b1_b2 ibc n))
 (extern gpu_f32_to_fp8_rowwise (dst scales src rows cols))
 (extern gpu_quant_nvfp4 (dQ dS dScale dIn rows cols sr_seed))
+(extern gpu_f32_to_bf16 (dst src n))
+(extern gpu_relu2_nvfp4 (dOutF32 dOutQ dOutS dScale dIn rows cols))
+(extern gpu_linear_ce_f32 (loss logits targets rows vocab scale_bits))
+(extern gpu_epi_combine_lse (out partials rows n_tiles))
+(extern epi_ref_close_f32 (a b n rel_bits abs_bits))
+(extern epi_ref_softcap_ce (logits tgt rows cols cap_bits gscale_bits loss grad))
 
 ; ---- fused kernels -----------------------------------------------------------
 
@@ -67,6 +78,54 @@
     (out wo f32 w2) (out mo f32 m2) (out vo f32 v2)
     (out w8 fp8 w2 rowwise)
     (out w4 nvfp4 w2 (dscale tensor)))
+
+; A contraction whose 16x16 tiles go through an epilogue before reaching memory: the raw
+; accumulator (f32 and bf16), ReLU^2 as NVFP4, bias + residual, and the softcapped logits'
+; per-tile logsumexp partials plus the target logit, for cross-entropy without writing logits.
+(contract mm_plain (C A B) (sum mul) ptx)
+(contract mm_epi (C A B) (sum mul) ptx
+    (epilogue
+        (colvec bias f32) (matrix res bf16) (scalar cap f32) (rowvec tgt i32)
+        (out c f32 x)
+        (out cb bf16 x)
+        (out act nvfp4 (sq (relu x)) (dscale 0.75))
+        (out y f32 (+ (+ x bias) res))
+        (let z (softcap cap (+ x bias)))
+        (rowreduce lse lse z)
+        (pick zt z tgt)))
+
+; accumulate into the output (atomic f32 add, safe for split-K partial sums): run twice
+(contract mm_acc (C A B) (sum mul) ptx
+    (epilogue (colvec s f32) (out c f32 (* x s) accum)))
+
+; the same softcapped row statistics from whole rows, as the reference for the GEMM partials
+(fused_rows k_lse_rows
+    (in c f32) (colvec bias f32) (scalar cap f32) (rowvec tgt i32)
+    (let z (softcap cap (+ c bias)))
+    (rowreduce l lse z)
+    (rowout lse_o l)
+    (rowreduce zt sum (select (== col tgt) z 0))
+    (rowout zt_o zt))
+
+; cross-entropy forward + backward in one pass over the logits (as gpu_linear_ce_f32, per-row loss)
+(fused_rows k_ce
+    (in z f32) (rowvec tgt i32) (scalar gscale f32)
+    (rowreduce l lse z)
+    (let onehot (select (== col tgt) 1 0))
+    (rowreduce zt sum (* onehot z))
+    (rowout loss (- l zt))
+    (out dz f32 (* (- (exp (- z l)) onehot) gscale)))
+
+; softcap + cross-entropy forward + backward, gradient through the softcap, bf16 gradient
+(fused_rows k_softcap_ce
+    (in logit f32) (rowvec tgt i32) (scalar cap f32) (scalar gscale f32)
+    (let t (tanh (* logit (rcp cap))))
+    (let z (* cap t))
+    (rowreduce l lse z)
+    (let onehot (select (== col tgt) 1 0))
+    (rowreduce zt sum (* onehot z))
+    (rowout loss (- l zt))
+    (out dlogit bf16 (* (* (- (exp (- z l)) onehot) (- 1 (* t t))) gscale)))
 
 ; ---- helpers -----------------------------------------------------------------
 
@@ -268,6 +327,168 @@
     (printf "adamw (in place) + fp8 + nvfp4 refresh %lldx%lld vs adamw + f32_to_fp8_rowwise + quant_nvfp4: %s\n" M D (select (== bad 0) "bit-exact" "MISMATCH") 0)
     (return 0))
 
+(fn fill_targets (p n cols seed)
+    (fold (i n) ((st seed))
+        (let st2 (lcg st))
+        (put_u32 p i (% (>> st2 5) cols))
+        (next st2))
+    (return 0))
+
+(fn expect_close (what da db n)
+    (let ha (calloc n 4))
+    (let hb (calloc n 4))
+    (gpu_d2h ha da (* n 4))
+    (gpu_d2h hb db (* n 4))
+    ; |a - b| <= 2e-5 |b| + 2e-5
+    (let bad (epi_ref_close_f32 ha hb n 0x37A7C5AC 0x37A7C5AC))
+    (if (!= bad 0)
+        (do
+            (printf "  FAIL %s: %lld of %lld values out of tolerance\n" what bad n 0)
+            (put_u64 FAILS 0 (+ (at_u64 FAILS 0) 1))))
+    (free ha)
+    (free hb)
+    (return bad))
+
+(fn test_contract_epilogue (M N K)
+    (let hA (calloc (* M K) 4))
+    (let hB (calloc (* K N) 4))
+    (let hbias (calloc N 4))
+    (let hres (calloc (* M N) 2))
+    (let htgt (calloc M 4))
+    (fill_f32 hA (* M K) 71 0x3F800000)
+    (fill_f32 hB (* K N) 73 0x3E800000)
+    (fill_f32 hbias N 79 0x3F000000)
+    (fill_bf16 hres (* M N) 83 0x3F800000)
+    (fill_targets htgt M N 89)
+    (let dA (upload hA (* M K 4)))
+    (let dB (upload hB (* K N 4)))
+    (let dBias (upload hbias (* N 4)))
+    (let dRes (upload hres (* M N 2)))
+    (let dTgt (upload htgt (* M 4)))
+    (let n (* M N))
+    (let tiles (/ (+ N 15) 16))
+    (let cap 0x41700000)
+    (let e_c (zeroed (* n 4)))
+    (let e_cb (zeroed (* n 2)))
+    (let e_q (zeroed (/ n 2)))
+    (let e_s (zeroed (/ n 16)))
+    (let e_sc (zeroed 4))
+    (let e_y (zeroed (* n 4)))
+    (let e_part (zeroed (* M tiles 8)))
+    (let e_zt (zeroed (* M 4)))
+    (mm_epi dA dB M N K dBias dRes cap dTgt e_c e_cb e_q e_s e_sc e_y e_part e_zt)
+    (let r_c (zeroed (* n 4)))
+    (let r_cb (zeroed (* n 2)))
+    (let r_act (zeroed (* n 4)))
+    (let r_q (zeroed (/ n 2)))
+    (let r_s (zeroed (/ n 16)))
+    (let r_sc (zeroed 4))
+    (mm_plain r_c dA dB M N K)
+    (gpu_f32_to_bf16 r_cb r_c n)
+    (gpu_relu2_nvfp4 r_act r_q r_s r_sc r_c M N)
+    ; the residual output, on the host from the plain GEMM's result: (C + bias) + res
+    (let hc (calloc n 4))
+    (let hy (calloc n 4))
+    (gpu_sync)
+    (gpu_d2h hc r_c (* n 4))
+    (iterate i n
+        (put_u32 hy i (f32_add (f32_add (at_u32 hc i) (at_u32 hbias (% i N))) (<< (at_u16 hres i) 16))))
+    (let r_y (upload hy (* n 4)))
+    (let e_lse (zeroed (* M 4)))
+    (gpu_epi_combine_lse e_lse e_part M tiles)
+    (let r_lse (zeroed (* M 4)))
+    (let r_zt (zeroed (* M 4)))
+    (k_lse_rows r_c dBias cap dTgt r_lse r_zt M N)
+    (gpu_sync)
+    (let bad (+ (expect_same "x f32" e_c r_c (* n 4))
+              (+ (expect_same "x bf16" e_cb r_cb (* n 2))
+              (+ (expect_same "relu2 nvfp4 q" e_q r_q (/ n 2))
+              (+ (expect_same "relu2 nvfp4 s" e_s r_s (/ n 16))
+              (+ (expect_same "nvfp4 d_scale" e_sc r_sc 4)
+              (+ (expect_same "bias + residual" e_y r_y (* n 4))
+              (+ (expect_same "target logit" e_zt r_zt (* M 4)) (expect_close "logsumexp" e_lse r_lse M)))))))))
+    (printf "contract @ptx %lldx%lldx%lld + epilogue vs contract + f32_to_bf16 + relu2_nvfp4 + row kernel: %s\n" M N K (select (== bad 0) "ok" "MISMATCH"))
+    (return 0))
+
+(fn test_contract_accumulate (M N K)
+    (let hA (calloc (* M K) 4))
+    (let hB (calloc (* K N) 4))
+    (let hs (calloc N 4))
+    (fill_f32 hA (* M K) 113 0x3F800000)
+    (fill_f32 hB (* K N) 127 0x3F800000)
+    (fill_f32 hs N 131 0x40000000)
+    (let dA (upload hA (* M K 4)))
+    (let dB (upload hB (* K N 4)))
+    (let dS (upload hs (* N 4)))
+    (let n (* M N))
+    (let dAcc (zeroed (* n 4)))
+    (let dC (zeroed (* n 4)))
+    (mm_acc dA dB M N K dS dAcc)
+    (mm_acc dA dB M N K dS dAcc)
+    (mm_plain dC dA dB M N K)
+    (gpu_sync)
+    ; expected: (0 + C*s) + C*s, exactly as the GPU rounds it
+    (let hc (calloc n 4))
+    (let he (calloc n 4))
+    (gpu_d2h hc dC (* n 4))
+    (iterate i n
+        (let p (f32_mul (at_u32 hc i) (at_u32 hs (% i N))))
+        (put_u32 he i (f32_add p p)))
+    (let dE (upload he (* n 4)))
+    (let bad (expect_same "accumulated x*s" dAcc dE (* n 4)))
+    (printf "contract @ptx %lldx%lldx%lld, epilogue accumulating twice: %s\n" M N K (select (== bad 0) "bit-exact" "MISMATCH"))
+    (return 0))
+
+(fn test_ce (M V)
+    (let n (* M V))
+    (let hz (calloc n 4))
+    (let htgt (calloc M 4))
+    (fill_f32 hz n 97 0x40800000)
+    (fill_targets htgt M V 101)
+    (let dZ (upload hz (* n 4)))
+    (let dZ2 (upload hz (* n 4)))
+    (let dTgt (upload htgt (* M 4)))
+    (let gscale 0x3F800000)
+    (let a_loss (zeroed (* M 4)))
+    (let a_dz (zeroed (* n 4)))
+    (k_ce dZ dTgt gscale a_loss a_dz M V)
+    (let b_loss (zeroed 4))
+    (gpu_linear_ce_f32 b_loss dZ2 dTgt M V gscale)
+    (gpu_sync)
+    ; total loss: sum of the per-row losses on the host
+    (let hl (calloc M 4))
+    (gpu_d2h hl a_loss (* M 4))
+    (fold (i M) ((total 0)) (next (f32_add total (at_u32 hl i))))
+    (let ht (calloc 1 4))
+    (put_u32 ht 0 total)
+    (let a_total (upload ht 4))
+    (let bad (+ (expect_close "dlogits" a_dz dZ2 n) (expect_close "loss" a_total b_loss 1)))
+    (printf "cross-entropy fwd+bwd %lldx%lld vs gpu_linear_ce_f32: %s\n" M V (select (== bad 0) "ok" "MISMATCH") 0)
+    (return 0))
+
+(fn test_softcap_ce (M V)
+    (let n (* M V))
+    (let hz (calloc n 4))
+    (let htgt (calloc M 4))
+    (fill_f32 hz n 103 0x42200000)
+    (fill_targets htgt M V 107)
+    (let dZ (upload hz (* n 4)))
+    (let dTgt (upload htgt (* M 4)))
+    (let cap 0x41F00000)
+    (let gscale 0x3D000000)
+    (let d_loss (zeroed (* M 4)))
+    (let d_grad (zeroed (* n 2)))
+    (k_softcap_ce dZ dTgt cap gscale d_loss d_grad M V)
+    (gpu_sync)
+    (let hl (calloc M 4))
+    (let hg (calloc n 2))
+    (gpu_d2h hl d_loss (* M 4))
+    (gpu_d2h hg d_grad (* n 2))
+    (let bad (epi_ref_softcap_ce hz htgt M V cap gscale hl hg))
+    (if (!= bad 0) (put_u64 FAILS 0 (+ (at_u64 FAILS 0) 1)))
+    (printf "softcap + cross-entropy fwd+bwd %lldx%lld vs double-precision reference: %s (%lld out of tolerance)\n" M V (select (== bad 0) "ok" "MISMATCH") bad)
+    (return 0))
+
 (fn main ()
     (put_u64 FAILS 0 0)
     (test_rmsnorm_nvfp4 64 1024 0)
@@ -278,6 +499,16 @@
     (test_relu2 9 4096 1)
     (test_adamw 32 1024)
     (test_adamw 5 3072)
+    (test_contract_epilogue 64 128 96)
+    (test_contract_epilogue 37 80 50)
+    (test_contract_accumulate 48 64 40)
+    (test_contract_accumulate 21 37 19)
+    (test_ce 16 4096)
+    (test_ce 7 1000)
+    (test_ce 3 131072)
+    (test_softcap_ce 16 4096)
+    (test_softcap_ce 5 1000)
+    (test_softcap_ce 2 131072)
     (if (!= (at_u64 FAILS 0) 0)
         (do
             (printf "gpu_epilogue_fusion_test: %lld FAILURES\n" (at_u64 FAILS 0) 0 0 0)

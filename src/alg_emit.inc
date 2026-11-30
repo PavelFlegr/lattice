@@ -30,7 +30,7 @@ static void emit_embedded_blob_accessors(UComp *c, const char *name, const uint8
 /* The @ptx contraction kernel: 16x16 threads, one C element each, K walked through 16x16 shared
  * tiles. With an epilogue the C parameter goes away: the block stages its 16x16 accumulator tile in
  * shared memory and the epilogue (ptx_epilogue.c) produces every output from it. */
-static void write_ptx_semiring_kernel(FILE *f, const char *name, int add_op, int mul_op, const EpilogueSpec *epi) {
+void lat_emit_ptx_semiring_contract(FILE *f, const char *name, int add_op, int mul_op, const EpilogueSpec *epi) {
     const char *zero_lit = (add_op == 0) ? "0f00000000" :
                            (add_op == 1) ? "0f7F800000" : "0fFF800000";
     const char *combine_ptx =
@@ -187,23 +187,26 @@ static EpilogueSpec *parse_epilogue_clauses(UComp *c, EpiContext ctx) {
     return spec;
 }
 
+/* An error about the declaration starting at `line` (the lexer has moved past its clauses) */
+static void u_err_decl(UComp *c, int line, const char *msg) {
+    if (c->err) return;
+    fprintf(stderr, "%s:%d: error: %s\n", c->cur_file, line, msg);
+    c->err = true;
+}
+
 /* Declares the C launcher the hosted runtime will define for a generated kernel */
-static void register_fused_kernel(UComp *c, const char *name, UFusedKind kind, EpilogueSpec *spec,
+static void register_fused_kernel(UComp *c, int line, const char *name, UFusedKind kind, EpilogueSpec *spec,
                                   int add_op, int mul_op, int nargs) {
-    if (strncmp(name, "gpu_", 4) == 0 || strncmp(name, "lat_", 4) == 0 || strncmp(name, "__", 2) == 0) {
-        u_errf(c, "'%s': generated kernel names may not start with gpu_, lat_ or __ (reserved for the runtime)", name);
-        lat_epi_free(spec);
-        return;
+    char msg[192];
+    msg[0] = '\0';
+    if (strncmp(name, "gpu_", 4) == 0 || strncmp(name, "lat_", 4) == 0 || strncmp(name, "__", 2) == 0)
+        snprintf(msg, sizeof(msg), "'%s': generated kernel names may not start with gpu_, lat_ or __ (reserved for the runtime)", name);
+    for (int i = 0; i < c->fused_count && !msg[0]; i++) {
+        if (strcmp(c->fused_kernels[i].name, name) == 0) snprintf(msg, sizeof(msg), "'%s' is already defined as a generated GPU kernel", name);
     }
-    for (int i = 0; i < c->fused_count; i++) {
-        if (strcmp(c->fused_kernels[i].name, name) == 0) {
-            u_errf(c, "'%s' is already defined as a generated GPU kernel", name);
-            lat_epi_free(spec);
-            return;
-        }
-    }
-    if (defines_function(c, name)) {
-        u_errf(c, "'%s' is already defined as a function", name);
+    if (!msg[0] && defines_function(c, name)) snprintf(msg, sizeof(msg), "'%s' is already defined as a function", name);
+    if (msg[0]) {
+        u_err_decl(c, line, msg);
         lat_epi_free(spec);
         return;
     }
@@ -231,12 +234,13 @@ static void register_fused_kernel(UComp *c, const char *name, UFusedKind kind, E
  * name(<epilogue parameters in declaration order>, rows, cols) */
 static void parse_fused_rows(UComp *c) {
     if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected a kernel name after fused_rows"); return; }
+    int line = c->cur.line;
     char name[64];
     copy_str64(name, c->cur.text);
     next_tok(c);
     EpilogueSpec *spec = parse_epilogue_clauses(c, EPI_CTX_ROWS);
     if (!spec) return;
-    register_fused_kernel(c, name, FUSED_ROWS, spec, 0, 0, lat_epi_param_count(spec) + 2);
+    register_fused_kernel(c, line, name, FUSED_ROWS, spec, 0, 0, lat_epi_param_count(spec) + 2);
 }
 
 /* `(contract name (C A B) (sum mul) ptx_tc_fp8|ptx_tc_fp4)`: a host function `name` (defined by the
@@ -297,7 +301,7 @@ static void emit_sm120_gemm_contract(UComp *c, const char *name, LatSm120GemmKin
 
 /* Where a contract's epilogue meets its GPU code generator. @ptx gets the 16x16 tiled kernel with
  * the epilogue applied to each staged tile, callable as name(A, B, M, N, K, <epilogue params>). */
-static void dispatch_contract_epilogue(UComp *c, const char *name, int target, int add_op, int mul_op, EpilogueSpec *epi) {
+static void dispatch_contract_epilogue(UComp *c, int line, const char *name, int target, int add_op, int mul_op, EpilogueSpec *epi) {
     if (target == 9 || target == 10) {
         /* The sm_120 TMA GEMM (ptx_gemm_sm120.c) runs `epi` through lat_epi_emit_tile on its staged
          * accumulator tile; the record keeps the spec for the runtime launcher */
@@ -310,11 +314,11 @@ static void dispatch_contract_epilogue(UComp *c, const char *name, int target, i
         return;
     }
     if (target != 1) {
-        u_err(c, "an epilogue needs a GPU contract target: @ptx (or @ptx_tc_fp8/@ptx_tc_fp4 with the sm_120 GEMM)");
+        u_err_decl(c, line, "an epilogue needs a GPU contract target: @ptx (or @ptx_tc_fp8/@ptx_tc_fp4 with the sm_120 GEMM)");
         lat_epi_free(epi);
         return;
     }
-    register_fused_kernel(c, name, FUSED_PTX_CONTRACT, epi, add_op, mul_op, 5 + lat_epi_param_count(epi));
+    register_fused_kernel(c, line, name, FUSED_PTX_CONTRACT, epi, add_op, mul_op, 5 + lat_epi_param_count(epi));
 }
 
 /* Native AVX2 / PTX / SPIR-V / WGSL / Metal / ARM64 Semiring Matrix Contraction emitter:
@@ -325,6 +329,7 @@ static void dispatch_contract_epilogue(UComp *c, const char *name, int target, i
 static void parse_contract(UComp *c) {
     char name[64], oplus[32], otimes[32];
     if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected contract name"); return; }
+    int decl_line = c->cur.line;
     copy_str64(name, c->cur.text);
     next_tok(c);
     expect_tok(c, UTOK_LPAREN, "expected '('");
@@ -384,7 +389,7 @@ static void parse_contract(UComp *c) {
         return;
     }
     if (epi) {
-        dispatch_contract_epilogue(c, name, target, add_op, mul_op, epi);
+        dispatch_contract_epilogue(c, decl_line, name, target, add_op, mul_op, epi);
         return;
     }
 
@@ -668,7 +673,7 @@ static void parse_contract(UComp *c) {
         size_t plen = 0;
         FILE *pf = open_memstream(&ptx, &plen);
         if (!pf) { u_err(c, "out of memory"); return; }
-        write_ptx_semiring_kernel(pf, name, add_op, mul_op, NULL);
+        lat_emit_ptx_semiring_contract(pf, name, add_op, mul_op, NULL);
         if (fclose(pf) != 0) { u_err(c, "out of memory"); return; }
         size_t ptx_ro = add_rodata_str(c, ptx, plen);
         free(ptx);
