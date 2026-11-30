@@ -1,0 +1,107 @@
+; ============================================================================
+; Pure ML Semantics Test:
+;   1. Standalone ADTs (`data`) + compile-time exhaustive `match`
+;   2. Monomorphized generics (`generic-fn` + `specialize`) with `slice-at-T`
+;   3. Bounds-checked typed slices (`LatSlice`, `slice-init`, `slice-at-*`,
+;      `slice-put-*`, `slice-sub`, `slice-len`)
+; ============================================================================
+
+(extern printf (fmt ...))
+
+; 1. Standalone Algebraic Data Types (Sum Types)
+(data Result
+    (Ok val)
+    (Err code))
+
+(data Option
+    None
+    (Some val))
+
+; 2. Monomorphized Generic Function over typed slices (uses `slice-at-T` + register `fold`!)
+(generic-fn (T) sum_slice ((s LatSlice))
+    (let n (slice-len s))
+    (fold (i n) ((acc 0))
+        (next (+ acc (slice-at-T s i))))
+    (return acc))
+
+(specialize sum_slice (u32) sum_slice_u32)
+(specialize sum_slice (u64) sum_slice_u64)
+
+(struct Packet
+    (hdr i64)
+    (len i64))
+
+(generic-fn (S) get_hdr ((p S))
+    (return (arrow p hdr)))
+
+(specialize get_hdr (Packet) packet_hdr)
+
+(global BUF32 64 (align 16))
+(global BUF64 64 (align 16))
+
+(fn safe_div (out a b)
+    (if (== b 0)
+        (return (Result_mk_Err out 404))
+        (return (Result_mk_Ok out (/ a b)))))
+
+(fn unwrap_result (r)
+    (match Result r
+        ((Ok v)  (return v))
+        ((Err c) (return (- 0 c))))
+    (return 0))
+
+(fn unwrap_option (o fallback)
+    (match Option o
+        (None     (return fallback))
+        ((Some v) (return v)))
+    (return 0))
+
+(fn main ()
+    ; --- 1. Standalone ADT + exhaustive match ---
+    (let r1 (struct Result))
+    (safe_div r1 84 2)
+    (assert (== (unwrap_result r1) 42))
+
+    (let r2 (struct Result))
+    (safe_div r2 84 0)
+    (assert (== (unwrap_result r2) -404))
+
+    (let o1 (struct Option))
+    (Option_mk_None o1)
+    (assert (== (unwrap_option o1 99) 99))
+
+    (let o2 (struct Option))
+    (Option_mk_Some o2 777)
+    (assert (== (unwrap_option o2 99) 777))
+
+    ; --- 2. Bounds-checked typed slices + sub-slicing ---
+    (let s32 (struct LatSlice))
+    (slice-init s32 BUF32 4)
+    (slice-put-u32 s32 0 10)
+    (slice-put-u32 s32 1 20)
+    (slice-put-u32 s32 2 30)
+    (slice-put-u32 s32 3 40)
+    (assert (== (sum_slice_u32 s32) 100))
+
+    ; Sub-slice [1..3) of u32 (stride = 4 bytes) -> [20, 30] -> sum = 50
+    (let sub32 (struct LatSlice))
+    (slice-sub sub32 s32 1 2 4)
+    (assert (== (slice-len sub32) 2))
+    (assert (== (sum_slice_u32 sub32) 50))
+
+    ; Same generic `sum_slice` monomorphized for u64!
+    (let s64 (struct LatSlice))
+    (slice-init s64 BUF64 3)
+    (slice-put-u64 s64 0 1000)
+    (slice-put-u64 s64 1 2000)
+    (slice-put-u64 s64 2 3000)
+    (assert (== (sum_slice_u64 s64) 6000))
+
+    ; Generic struct accessor monomorphized for Packet
+    (let pkt (struct Packet))
+    (set (arrow pkt hdr) 0xCAFE)
+    (assert (== (packet_hdr pkt) 0xCAFE))
+
+    (printf "PASS pure_adt_generics_slices_test (Result=42/-404, Option=99/777, sum32=%lld, sub32=%lld, sum64=%lld)\n"
+            (sum_slice_u32 s32) (sum_slice_u32 sub32) (sum_slice_u64 s64))
+    (return 0))

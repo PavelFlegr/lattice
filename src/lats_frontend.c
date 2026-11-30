@@ -457,6 +457,25 @@ static bool is_binop(const char *op) {
  * parsers treat newlines as plain whitespace, which is what makes this safe.
  */
 typedef struct {
+    char name[64];
+    int  arity;
+} LatsAdtVar;
+
+typedef struct {
+    char       name[64];
+    LatsAdtVar vars[32];
+    int        var_count;
+    int        max_arity;
+} LatsAdt;
+
+typedef struct {
+    char    name[64];
+    char    tparams[8][64];
+    int     tparam_count;
+    SxNode *form; /* cloned (generic-fn ...) AST owned by LatsOut */
+} LatsGeneric;
+
+typedef struct {
     FILE *out;
     FILE *lifted;      /* side stream for auto-lifted Plane-1/2 tables/kernels/plans */
     int lifted_id;
@@ -465,8 +484,97 @@ typedef struct {
     int depth;         /* current AST recursion depth in emit_expr / emit_stmt */
     bool line_empty;   /* nothing written on `line` yet, so no separator is needed */
     bool in_machine;   /* true only while lowering a hardware (machine ...) transition */
+    bool has_slice;    /* true if any slice-* form was used (emits struct LatSlice) */
+    unsigned slice_mask; /* emitted bounds-checked slice helpers */
+    LatsAdt adts[64];
+    int adt_count;
+    LatsGeneric generics[64];
+    int generic_count;
     bool err;
 } LatsOut;
+
+static SxNode *sx_clone_subst_types(const SxNode *n, char tparams[8][64], const char *const *concrete, int nt) {
+    if (!n) return NULL;
+    SxNode *c = (SxNode *)calloc(1, sizeof(SxNode));
+    if (!c) return NULL;
+    c->kind = n->kind;
+    c->line = n->line;
+    if (n->text) {
+        const char *rep = NULL;
+        char buf[128];
+        if (n->kind == SX_ATOM) {
+            for (int i = 0; i < nt; i++) {
+                if (strcmp(n->text, tparams[i]) == 0) { rep = concrete[i]; break; }
+            }
+            /* Also support typed-op suffix substitution: at_T, put_T, slice-at-T, slice-put-T */
+            if (!rep) {
+                static const char *const pfxs[] = { "at_", "put_", "slice-at-", "slice-put-" };
+                for (int p = 0; p < 4 && !rep; p++) {
+                    size_t pl = strlen(pfxs[p]);
+                    if (strncmp(n->text, pfxs[p], pl) == 0) {
+                        const char *suf = n->text + pl;
+                        for (int i = 0; i < nt; i++) {
+                            if (strcmp(suf, tparams[i]) == 0) {
+                                snprintf(buf, sizeof(buf), "%s%s", pfxs[p], concrete[i]);
+                                rep = buf;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const char *src = rep ? rep : n->text;
+        size_t sl = strlen(src);
+        c->text = (char *)malloc(sl + 1);
+        if (c->text) memcpy(c->text, src, sl + 1);
+    }
+    if (n->count > 0) {
+        c->items = (SxNode **)calloc((size_t)n->count, sizeof(SxNode *));
+        c->count = n->count;
+        c->cap = n->count;
+        for (int i = 0; i < n->count; i++) {
+            c->items[i] = sx_clone_subst_types(n->items[i], tparams, concrete, nt);
+        }
+    }
+    return c;
+}
+
+static const char *const SLICE_TY_NAMES[5] = { "u8", "u16", "u32", "u64", "f32" };
+
+static int slice_ty_index(const char *suf) {
+    for (int i = 0; i < 5; i++) if (strcmp(suf, SLICE_TY_NAMES[i]) == 0) return i;
+    return -1;
+}
+
+static void ensure_slice_helper(LatsOut *o, int kind, int ty_idx) {
+    /* kind: 0=at, 1=put, 2=sub */
+    o->has_slice = true;
+    unsigned bit = (kind == 2) ? (1u << 10) : (1u << (kind * 5 + ty_idx));
+    if (o->slice_mask & bit) return;
+    o->slice_mask |= bit;
+    if (kind == 0) {
+        const char *t = SLICE_TY_NAMES[ty_idx];
+        fprintf(o->lifted,
+                "\nfn _lats_slice_at_%s(s: LatSlice, idx) {\n"
+                "  if idx < 0 || idx >= s->len { assert(0) }\n"
+                "  return at_%s(s->ptr, idx)\n}\n", t, t);
+    } else if (kind == 1) {
+        const char *t = SLICE_TY_NAMES[ty_idx];
+        fprintf(o->lifted,
+                "\nfn _lats_slice_put_%s(s: LatSlice, idx, val) {\n"
+                "  if idx < 0 || idx >= s->len { assert(0) }\n"
+                "  put_%s(s->ptr, idx, val)\n"
+                "  return 0\n}\n", t, t);
+    } else {
+        fprintf(o->lifted,
+                "\nfn _lats_slice_sub(dst: LatSlice, src: LatSlice, start, sublen, stride) {\n"
+                "  if start < 0 || sublen < 0 || start + sublen > src->len { assert(0) }\n"
+                "  dst->ptr = src->ptr + start * stride\n"
+                "  dst->len = sublen\n"
+                "  return 0\n}\n");
+    }
+}
 
 /* Moves forward to `src_line` (never back) and separates from text already on the line */
 static void lats_at(LatsOut *o, int src_line) {
@@ -617,6 +725,45 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         fprintf(o->out, "__lat_mmio_read32(");
         emit_expr(o, n->items[1]); fprintf(o->out, ", ");
         emit_expr(o, n->items[2]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "slice-len") == 0 && n->count == 2) {
+        o->has_slice = true;
+        fprintf(o->out, "("); emit_expr(o, n->items[1]); fprintf(o->out, "->len)");
+        return;
+    }
+    if (strcmp(op, "slice-ptr") == 0 && n->count == 2) {
+        o->has_slice = true;
+        fprintf(o->out, "("); emit_expr(o, n->items[1]); fprintf(o->out, "->ptr)");
+        return;
+    }
+    if (strncmp(op, "slice-at-", 9) == 0 && n->count == 3) {
+        int ti = slice_ty_index(op + 9);
+        if (ti < 0) { lats_error(o, n, "unknown slice element type '%s'", op + 9); return; }
+        ensure_slice_helper(o, 0, ti);
+        fprintf(o->out, "_lats_slice_at_%s(", SLICE_TY_NAMES[ti]);
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ")");
+        return;
+    }
+    if (strncmp(op, "slice-put-", 10) == 0 && n->count == 4) {
+        int ti = slice_ty_index(op + 10);
+        if (ti < 0) { lats_error(o, n, "unknown slice element type '%s'", op + 10); return; }
+        ensure_slice_helper(o, 1, ti);
+        fprintf(o->out, "_lats_slice_put_%s(", SLICE_TY_NAMES[ti]);
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "slice-sub") == 0 && n->count == 6) {
+        ensure_slice_helper(o, 2, 0);
+        fprintf(o->out, "_lats_slice_sub(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[4]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[5]); fprintf(o->out, ")");
         return;
     }
     if (strcmp(op, "mmio-write") == 0 && n->count == 4) {
@@ -884,6 +1031,85 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
             emit_expr(o, n->items[i]);
         }
         fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "slice-init") == 0 && n->count == 4) {
+        o->has_slice = true;
+        emit_expr(o, n->items[1]); fprintf(o->out, "->ptr = "); emit_expr(o, n->items[2]);
+        fprintf(o->out, "; ");
+        emit_expr(o, n->items[1]); fprintf(o->out, "->len = "); emit_expr(o, n->items[3]);
+        return;
+    }
+    if (strcmp(op, "match") == 0 && n->count >= 4 && n->items[1]->kind == SX_ATOM) {
+        /* Exhaustive ADT pattern match:
+         *   (match Type expr
+         *     ((Variant a b) body...)
+         *     (BareVariant body...)
+         *     (_ body...)) */
+        const char *tname = sx_txt(n->items[1]);
+        const LatsAdt *adt = NULL;
+        for (int i = 0; i < o->adt_count; i++) {
+            if (strcmp(o->adts[i].name, tname) == 0) { adt = &o->adts[i]; break; }
+        }
+        if (!adt) { lats_error(o, n->items[1], "unknown ADT '%s' in match", tname); return; }
+        int mid = ++o->lifted_id;
+        fprintf(o->out, "let __lat_m%d: %s = ", mid, tname);
+        emit_expr(o, n->items[2]);
+        fprintf(o->out, "\n");
+
+        bool covered[32];
+        memset(covered, 0, sizeof(covered));
+        for (int a = 3; a < n->count; a++) {
+            const SxNode *arm = n->items[a];
+            if (arm->kind != SX_LIST || arm->count < 2) {
+                lats_error(o, arm, "%s", "match arm must be (Pattern body...)");
+                return;
+            }
+            const SxNode *pat = arm->items[0];
+            bool is_wild = (pat->kind == SX_ATOM && strcmp(sx_txt(pat), "_") == 0);
+            int vi = -1;
+            if (!is_wild) {
+                const char *vn = (pat->kind == SX_ATOM) ? sx_txt(pat) :
+                                 (pat->kind == SX_LIST && pat->count >= 1 && pat->items[0]->kind == SX_ATOM) ? sx_txt(pat->items[0]) : NULL;
+                int pat_arity = (pat->kind == SX_LIST) ? (pat->count - 1) : 0;
+                for (int v = 0; v < adt->var_count; v++) {
+                    if (vn && strcmp(adt->vars[v].name, vn) == 0) { vi = v; break; }
+                }
+                if (vi < 0) {
+                    char eb[160]; snprintf(eb, sizeof(eb), "unknown variant '%s' for ADT %s", vn ? vn : "?", tname);
+                    lats_error(o, pat, "%s", eb); return;
+                }
+                if (pat_arity != adt->vars[vi].arity) {
+                    char eb[160]; snprintf(eb, sizeof(eb), "variant '%s' expects %d field(s), got %d", adt->vars[vi].name, adt->vars[vi].arity, pat_arity);
+                    lats_error(o, pat, "%s", eb); return;
+                }
+                covered[vi] = true;
+            } else {
+                for (int v = 0; v < adt->var_count; v++) covered[v] = true;
+            }
+            if (a > 3) fprintf(o->out, " else ");
+            if (is_wild) fprintf(o->out, "{");
+            else fprintf(o->out, "if __lat_m%d->tag == %s_%s {", mid, tname, adt->vars[vi].name);
+            if (!is_wild && pat->kind == SX_LIST) {
+                for (int f = 1; f < pat->count; f++) {
+                    if (pat->items[f]->kind == SX_ATOM && strcmp(sx_txt(pat->items[f]), "_") != 0) {
+                        fprintf(o->out, "\nlet %s = __lat_m%d->p%d", sx_txt(pat->items[f]), mid, f - 1);
+                    }
+                }
+            }
+            for (int s = 1; s < arm->count; s++) {
+                fprintf(o->out, "\n");
+                emit_stmt(o, arm->items[s]);
+            }
+            fprintf(o->out, "\n}");
+        }
+        for (int v = 0; v < adt->var_count; v++) {
+            if (!covered[v]) {
+                char eb[192]; snprintf(eb, sizeof(eb), "non-exhaustive match on %s: missing variant '%s'", tname, adt->vars[v].name);
+                lats_error(o, n, "%s", eb);
+                return;
+            }
+        }
         return;
     }
     if (strcmp(op, "map") == 0 && n->count == 4 && n->items[1]->kind == SX_LIST && n->items[1]->count >= 2) {
@@ -1155,6 +1381,105 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             }
         }
         emit_block_close(o);
+    } else if (strcmp(hd, "data") == 0 && top->count >= 3 && top->items[1]->kind == SX_ATOM) {
+        /* Standalone Algebraic Data Type (Sum Type):
+         *   (data Result (Ok val) (Err code))
+         * Emits tag constants, zero-overhead tagged struct, and `Name_mk_<Var>` constructors,
+         * enabling compile-time exhaustive `(match Name val ...)`. */
+        if (o->adt_count >= 64) { lats_error(o, top, "%s", "too many data ADT declarations (max 64)"); return false; }
+        LatsAdt *adt = &o->adts[o->adt_count++];
+        memset(adt, 0, sizeof(*adt));
+        snprintf(adt->name, sizeof(adt->name), "%s", sx_txt(top->items[1]));
+        for (int i = 2; i < top->count; i++) {
+            if (adt->var_count >= 32) { lats_error(o, top, "%s", "data ADT supports up to 32 variants"); return false; }
+            const SxNode *v = top->items[i];
+            LatsAdtVar *av = &adt->vars[adt->var_count];
+            if (v->kind == SX_ATOM) {
+                snprintf(av->name, sizeof(av->name), "%s", sx_txt(v));
+                av->arity = 0;
+            } else if (v->kind == SX_LIST && v->count >= 1 && v->items[0]->kind == SX_ATOM) {
+                snprintf(av->name, sizeof(av->name), "%s", sx_txt(v->items[0]));
+                av->arity = v->count - 1;
+                if (av->arity > 4) { lats_error(o, v, "%s", "data variant supports up to 4 payload fields"); return false; }
+                if (av->arity > adt->max_arity) adt->max_arity = av->arity;
+            } else {
+                lats_error(o, v, "%s", "invalid data variant"); return false;
+            }
+            fprintf(o->out, "const %s_%s = %d\n", adt->name, av->name, adt->var_count);
+            adt->var_count++;
+        }
+        int nfields = adt->max_arity > 0 ? adt->max_arity : 1;
+        fprintf(o->out, "struct %s {\n  tag: i64,\n", adt->name);
+        for (int f = 0; f < nfields; f++) fprintf(o->out, "  p%d: i64,\n", f);
+        fprintf(o->out, "}\n");
+        for (int v = 0; v < adt->var_count; v++) {
+            fprintf(o->out, "fn %s_mk_%s(dst: %s", adt->name, adt->vars[v].name, adt->name);
+            for (int f = 0; f < adt->vars[v].arity; f++) fprintf(o->out, ", f%d", f);
+            fprintf(o->out, ") {\n  dst->tag = %s_%s\n", adt->name, adt->vars[v].name);
+            for (int f = 0; f < adt->vars[v].arity; f++) fprintf(o->out, "  dst->p%d = f%d\n", f, f);
+            for (int f = adt->vars[v].arity; f < nfields; f++) fprintf(o->out, "  dst->p%d = 0\n", f);
+            fprintf(o->out, "  return %s_%s\n}\n", adt->name, adt->vars[v].name);
+        }
+    } else if (strcmp(hd, "generic-fn") == 0 && top->count >= 5 &&
+               top->items[1]->kind == SX_LIST && top->items[1]->count >= 1 &&
+               top->items[2]->kind == SX_ATOM && top->items[3]->kind == SX_LIST) {
+        /* Monomorphized generic function template:
+         *   (generic-fn (T ...) name (params...) body...) */
+        if (o->generic_count >= 64) { lats_error(o, top, "%s", "too many generic-fn templates (max 64)"); return false; }
+        if (top->items[1]->count > 8) { lats_error(o, top, "%s", "generic-fn supports up to 8 type parameters"); return false; }
+        LatsGeneric *g = &o->generics[o->generic_count++];
+        memset(g, 0, sizeof(*g));
+        snprintf(g->name, sizeof(g->name), "%s", sx_txt(top->items[2]));
+        for (int i = 0; i < top->items[1]->count; i++) {
+            if (top->items[1]->items[i]->kind != SX_ATOM) { lats_error(o, top, "%s", "generic type parameter must be an identifier"); return false; }
+            snprintf(g->tparams[g->tparam_count++], 64, "%s", sx_txt(top->items[1]->items[i]));
+        }
+        g->form = sx_clone_subst_types(top, g->tparams, NULL, 0);
+    } else if (strcmp(hd, "specialize") == 0 && (top->count == 3 || top->count == 4) &&
+               top->items[1]->kind == SX_ATOM && top->items[2]->kind == SX_LIST) {
+        /* Monomorphize a generic-fn for concrete type arguments:
+         *   (specialize name (ConcreteT0 ...) [AliasName]) */
+        const char *gname = sx_txt(top->items[1]);
+        LatsGeneric *g = NULL;
+        for (int i = 0; i < o->generic_count; i++) {
+            if (strcmp(o->generics[i].name, gname) == 0) { g = &o->generics[i]; break; }
+        }
+        if (!g) { lats_error(o, top->items[1], "unknown generic-fn '%s'", gname); return false; }
+        if (top->items[2]->count != g->tparam_count) {
+            lats_error(o, top->items[2], "wrong number of type arguments for generic-fn '%s'", gname);
+            return false;
+        }
+        const char *concrete[8];
+        for (int i = 0; i < g->tparam_count; i++) {
+            if (top->items[2]->items[i]->kind != SX_ATOM) { lats_error(o, top->items[2], "%s", "type argument must be an identifier"); return false; }
+            concrete[i] = sx_txt(top->items[2]->items[i]);
+        }
+        char alias[128];
+        if (top->count == 4 && top->items[3]->kind == SX_ATOM) {
+            snprintf(alias, sizeof(alias), "%s", sx_txt(top->items[3]));
+        } else {
+            snprintf(alias, sizeof(alias), "%s_%s", gname, concrete[0]);
+        }
+        /* Build a synthetic `(fn <alias> <params> <body...>)` with all type params substituted */
+        SxNode *spec = (SxNode *)calloc(1, sizeof(SxNode));
+        spec->kind = SX_LIST;
+        spec->line = top->line;
+        spec->count = g->form->count - 1;
+        spec->cap = spec->count;
+        spec->items = (SxNode **)calloc((size_t)spec->count, sizeof(SxNode *));
+        spec->items[0] = (SxNode *)calloc(1, sizeof(SxNode));
+        spec->items[0]->kind = SX_ATOM; spec->items[0]->line = top->line;
+        spec->items[0]->text = (char *)malloc(3); memcpy(spec->items[0]->text, "fn", 3);
+        spec->items[1] = (SxNode *)calloc(1, sizeof(SxNode));
+        spec->items[1]->kind = SX_ATOM; spec->items[1]->line = top->line;
+        size_t al = strlen(alias);
+        spec->items[1]->text = (char *)malloc(al + 1); memcpy(spec->items[1]->text, alias, al + 1);
+        for (int i = 3; i < g->form->count; i++) {
+            spec->items[i - 1] = sx_clone_subst_types(g->form->items[i], g->tparams, concrete, g->tparam_count);
+        }
+        bool ok = emit_top_form(o, spec);
+        sx_free(spec);
+        if (!ok) return false;
     } else if (strcmp(hd, "machine") == 0 && top->count >= 4 && top->items[1]->kind == SX_ATOM) {
         /* First-class Hardware State Machine (Coalgebra + Algebraic Data Types):
          *   (machine Name
@@ -1656,6 +1981,7 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     }
 
     for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
+    for (int g = 0; g < o.generic_count; g++) sx_free(o.generics[g].form);
     fclose(lifted_f);
     if (lifted_str && lifted_len > 0) {
         fputc('\n', flat);
@@ -1664,6 +1990,18 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     free(lifted_str);
     fputc('\n', flat);
     fclose(flat);
+    if (!failed && o.has_slice && *out_lat_src) {
+        static const char slice_hdr[] = "struct LatSlice { ptr: i64, len: i64 } ";
+        size_t hlen = sizeof(slice_hdr) - 1;
+        size_t slen = strlen(*out_lat_src);
+        char *with_hdr = (char *)malloc(hlen + slen + 1);
+        if (with_hdr) {
+            memcpy(with_hdr, slice_hdr, hlen);
+            memcpy(with_hdr + hlen, *out_lat_src, slen + 1);
+            free(*out_lat_src);
+            *out_lat_src = with_hdr;
+        }
+    }
     if (failed) {
         free(*out_lat_src);
         *out_lat_src = NULL;

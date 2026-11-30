@@ -38,7 +38,8 @@ test: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	for t in pure_lattice_demo all_hardware_test pure_nn_train pure_pde_heat \
 	         pure_graph_geometry pure_hw_crypto_telemetry pure_coalgebra_test \
-	         pure_gpu_typed_mem_test pure_fold_adt_machine_test; do \
+	         pure_gpu_typed_mem_test pure_fold_adt_machine_test \
+	         pure_adt_generics_slices_test; do \
 	    echo "==> examples/$$t.lats"; \
 	    ./$(TARGET) compile "examples/$$t.lats" -o "$$dir/$$t"; \
 	    "$$dir/$$t"; \
