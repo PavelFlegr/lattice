@@ -2017,9 +2017,18 @@ bool lat_emit_spirv_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     return ok;
 }
 
+/* The identity of sum/min/max (0, +inf, -inf) as a WGSL function, the same value the CPU, Metal
+ * and SPIR-V contract/scan kernels start from. WGSL has no infinity literal and an inf-valued
+ * const-expression is a shader-creation error, so the bits pass through a runtime `let`. */
+static const char *wgsl_semiring_zero_fn(int op) {
+    if (op == 1) return "fn semiring_zero() -> f32 { let bits: u32 = 0x7f800000u; return bitcast<f32>(bits); }\n";
+    if (op == 2) return "fn semiring_zero() -> f32 { let bits: u32 = 0xff800000u; return bitcast<f32>(bits); }\n";
+    return "fn semiring_zero() -> f32 { return 0.0; }\n";
+}
+
 /* Standalone WebGPU WGSL compute shader for semiring contraction (16x16 workgroup tiled). */
 bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes) {
-    const char *z = (add_op == 0) ? "0.0" : (add_op == 1) ? "3.40282347e+38" : "-3.40282347e+38";
+    const char *z = "semiring_zero()";
     const char *comb = (add_op == 0 && mul_op == 0) ? "acc = fma(va, vb, acc);"
                      : (add_op == 0 && mul_op == 1) ? "acc = acc + (va + vb);"
                      : (add_op == 1 && mul_op == 0) ? "acc = min(acc, va * vb);"
@@ -2035,6 +2044,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
         "@group(0) @binding(3) var<uniform> dims: Dims;\n"
         "var<workgroup> shA: array<f32, 256>;\n"
         "var<workgroup> shB: array<f32, 256>;\n"
+        "%s"
         "@compute @workgroup_size(16, 16, 1)\n"
         "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n"
         "  let col = gid.x; let row = gid.y;\n"
@@ -2052,7 +2062,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
         "    workgroupBarrier();\n"
         "  }\n"
         "  if (row < dims.M && col < dims.N) { C[row * dims.N + col] = acc; }\n"
-        "}\n", z, z, z, comb);
+        "}\n", wgsl_semiring_zero_fn(add_op), z, z, z, comb);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
     uint8_t *p = (uint8_t *)malloc((size_t)n + 1);
     if (!p) return false;
@@ -2064,7 +2074,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
 
 /* Standalone WebGPU WGSL compute shader for monoid inclusive prefix scan (256-thread workgroup). */
 bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
-    const char *z = (op == 0) ? "0.0" : (op == 1) ? "3.40282347e+38" : "-3.40282347e+38";
+    const char *z = "semiring_zero()";
     const char *fn = (op == 0) ? "(a + b)" : (op == 1) ? "min(a, b)" : "max(a, b)";
     char buf[2048];
     int n = snprintf(buf, sizeof(buf),
@@ -2074,6 +2084,7 @@ bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
         "@group(0) @binding(2) var<uniform> params: Params;\n"
         "var<workgroup> sh: array<f32, 256>;\n"
         "fn mop(a: f32, b: f32) -> f32 { return %s; }\n"
+        "%s"
         "@compute @workgroup_size(256, 1, 1)\n"
         "fn main(@builtin(local_invocation_id) lid3: vec3<u32>) {\n"
         "  let lid = lid3.x;\n"
@@ -2093,7 +2104,7 @@ bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
         "    carry = mop(carry, sh[255u]);\n"
         "    workgroupBarrier();\n"
         "  }\n"
-        "}\n", fn, z, z);
+        "}\n", fn, wgsl_semiring_zero_fn(op), z, z);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
     uint8_t *p = (uint8_t *)malloc((size_t)n + 1);
     if (!p) return false;
