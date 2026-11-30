@@ -1,7 +1,13 @@
-; 100% Pure Algebraic Hardware Silicon Verification!
-; Exercises LIVE AMD Zen 3 hardware (F16C, 256-bit VAES, 256-bit VPCLMULQDQ, RDRAND, RDSEED, ADX)
-; + verifies emitted Blackwell sm_120 Tensor Cores (FP16/BF16/FP8/FP4 + cp.async + ldmatrix + dp4a),
-;   Vulkan SPIR-V Subgroups, and ARM64 SVE/SME contraction kernels (executed by regress/arm64).
+; Hardware intrinsics checked against known answers on the machine running the test
+; (F16C, 256-bit VAES, 256-bit VPCLMULQDQ, RDRAND, RDSEED, ADX), plus compile checks of the
+; Blackwell sm_120 Tensor Core PTX (FP16/BF16/FP8/FP4, dp4a), SPIR-V subgroup scan and
+; ARM64 SVE/SME contraction kernels. The FP16/BF16 Tensor Core contracts run in
+; pure_gpu_typed_mem_test (make test-gpu); the SVE/SME kernels run under qemu in regress/arm64.
+;
+; Expected values: the AES states and round keys are rounds 1 and 2 of FIPS-197 Appendix B
+; (AESENC of the round's start state with its round key gives the next round's start state).
+; The AESDEC and carry-less products come from a software reference (no CPU crypto
+; instructions) that reproduces those FIPS rounds.
 
 (extern printf (fmt ...))
 
@@ -20,50 +26,85 @@
 (contract arm_sve    (C A B) (sum mul) arm64_sve)
 (contract arm_sme    (C A B) (sum mul) arm64_sme)
 
-(tensor AES_KEY  1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
-(tensor BIG_A    0.0 0.0 0.0 0.0)
-(rodata_u32 U128_A 0xFFFFFFFF 0xFFFFFFFF 0x00000001 0x00000000)
-(rodata_u32 U128_B 0x00000002 0x00000000 0x00000003 0x00000000)
+; Two 128-bit lanes: FIPS-197 round 1 (lane 0) and round 2 (lane 1), little-endian words
+(rodata_u32 AES_IN  0xBEE33D19 0x2BE2F4A0 0x2A8DC69A 0x0848F8E9  0xF27F9CA4 0x2B359F68 0x43EA5B6B 0x49506A02)
+(rodata_u32 AES_RK  0x17FEFAA0 0xB12C5488 0x3939A323 0x05766C2A  0xF295C2F2 0x43B9967A 0x7A803559 0x7FF65973)
+(rodata_u32 AES_ENC 0xF27F9CA4 0x2B359F68 0x43EA5B6B 0x49506A02  0x035F8FAA 0xEFE3DD61 0xD24AD282 0x9A463268)
+(rodata_u32 AES_DEC 0x82CD3E12 0x6A8990BF 0x33D2524C 0x77F119E7  0x9EE70CD7 0x5B252BA0 0x713EA7DA 0x51D5FF38)
+
+; vpclmul256 multiplies the low qwords of each lane (imm 0); the high qwords must be ignored
+; (as little-endian u32 words: rodata_u64 is a known front-end bug, tests/run/lats_rodata_u64)
+(rodata_u32 CLM_A   0x89ABCDEF 0x01234567 0xDEADBEEF 0xDEADBEEF 0xFFFFFFFF 0xFFFFFFFF 0x55555555 0x55555555)
+(rodata_u32 CLM_B   0x76543210 0xFEDCBA98 0xCAFEBABE 0xCAFEBABE 0x00000003 0x00000000 0xAAAAAAAA 0xAAAAAAAA)
+(rodata_u32 CLM_EXP 0x28C810F0 0x40A07898 0x688850B0 0x00E038D8 0x00000001 0x00000000 0x00000001 0x00000000)
+
+(rodata_u32 U128_A   0xFFFFFFFF 0xFFFFFFFF 0x00000001 0x00000000)
+(rodata_u32 U128_B   0x00000002 0x00000000 0x00000003 0x00000000)
+(rodata_u32 U128_MAX 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF)
+(rodata_u32 U128_ONE 0x00000001 0x00000000 0x00000000 0x00000000)
 
 (global F32_IN  256 (align 32))
 (global F16_BUF 256 (align 32))
 (global F32_OUT 256 (align 32))
-(global AES_CT  256 (align 32))
-(global AES_PT  256 (align 32))
-(global CLM_OUT 256 (align 32))
-(global ADX_OUT 256 (align 32))
+(global AES_OUT 64 (align 32))
+(global CLM_OUT 64 (align 32))
+(global ADX_OUT 64 (align 32))
+
+; Number of 32-bit words where a and b differ
+(fn words_differ (a b n)
+    (let bad 0)
+    (let i 0)
+    (while (< i n)
+        (if (!= (load32 (+ a (* i 4))) (load32 (+ b (* i 4))))
+            (set bad (+ bad 1)))
+        (set i (+ i 1)))
+    (return bad))
 
 (fn main ()
-    ; 1. LIVE Zen 3 F16C (vcvtps2ph / vcvtph2ps) 8-wide FP16 roundtrip over 16 floats!
+    ; 1. F16C round trip of 1.0, 1.5, ..., 8.5 (all exact in fp16); 16 = two 8-wide blocks
     (iota F32_IN 16 1.0 0.5)
     (f32_to_f16 F16_BUF F32_IN 16)
+    (assert (== (load16 F16_BUF) 0x3C00))          ; fp16 1.0
+    (assert (== (load16 (+ F16_BUF 30)) 0x4840))   ; fp16 8.5
     (f16_to_f32 F32_OUT F16_BUF 16)
-    (assert (== (f32_to_int (at F32_OUT 0)) 1))
-    (assert (== (f32_to_int (at F32_OUT 10)) 6)) ; 1.0 + 10*0.5 = 6.0
+    (let i 0)
+    (while (< i 16)
+        (assert (== (f32_to_int (f32_mul (load32 (+ F32_OUT (* i 4))) 2.0)) (+ 2 i)))
+        (set i (+ i 1)))
+    ; odd count: 8-wide block + scalar tail
+    (f32_to_f16 F16_BUF F32_IN 11)
+    (assert (== (load16 (+ F16_BUF 20)) 0x4600))   ; element 10 = 6.0
+    (f16_to_f32 F32_OUT F16_BUF 11)
+    (assert (== (f32_to_int (load32 (+ F32_OUT 40))) 6))
 
-    ; 2. LIVE Zen 3 256-bit VAES (vaesenc + vaesdec) & 256-bit VPCLMULQDQ!
-    (vaesenc256 AES_CT F32_IN AES_KEY)
-    (vaesdec256 AES_PT AES_CT AES_KEY)
-    (vpclmul256 CLM_OUT F32_IN AES_KEY)
+    ; 2. 256-bit VAES: one AESENC / AESDEC round per 128-bit lane
+    (vaesenc256 AES_OUT AES_IN AES_RK)
+    (assert (== (words_differ AES_OUT AES_ENC 8) 0))
+    (vaesdec256 AES_OUT AES_IN AES_RK)
+    (assert (== (words_differ AES_OUT AES_DEC 8) 0))
 
-    ; 3. LIVE Zen 3 Hardware TRNG (RDRAND + RDSEED)!
+    ; 3. 256-bit VPCLMULQDQ: 64x64 -> 128-bit carry-less product per lane
+    (vpclmul256 CLM_OUT CLM_A CLM_B)
+    (assert (== (words_differ CLM_OUT CLM_EXP 8) 0))
+
+    ; 4. Hardware TRNG (RDRAND + RDSEED): two 64-bit draws are equal with probability 2^-64
     (let r1 (rdrand64))
     (let r2 (rdseed64))
     (assert (!= r1 r2))
 
-    ; 4. LIVE Zen 3 ADX (adcx) 128-bit bignum add: (1:0xFFFF..FF) + (3:2) = (5:1), carry=0!
-    (let c_out (adx_add128 ADX_OUT U128_A U128_B))
-    (assert (== c_out 0))
+    ; 5. ADX 128-bit add: (1:0xFFFF..FF) + (3:2) = (5:1), carry 0; (2^128-1) + 1 = 0, carry 1
+    (assert (== (adx_add128 ADX_OUT U128_A U128_B) 0))
+    (assert (&& (== (load64 ADX_OUT) 1) (== (load64 (+ ADX_OUT 8)) 5)))
+    (assert (== (adx_add128 ADX_OUT U128_MAX U128_ONE) 1))
+    (assert (&& (== (load64 ADX_OUT) 0) (== (load64 (+ ADX_OUT 8)) 0)))
 
-    ; 5. Verify Blackwell sm_120 Tensor Core PTX + SPIR-V Extensions + AVX-512 + ARM64 SVE/DotProd/SME!
+    ; 6. Emitted, not run here: Blackwell FP8/FP4/dp4a PTX, SPIR-V subgroup scan, ARM64 SVE/SME
     (assert (> (shader_len tc_fp8)  200))
     (assert (> (shader_len tc_fp4)  200))
     (assert (> (shader_len gpu_dp4a) 100))
-
-    (assert (== (at (spirv_ptr spv_subgrp_sum) 0) 0x07230203))
-
+    (assert (== (load32 (spirv_ptr spv_subgrp_sum)) 0x07230203))
     (assert (> (shader_len arm_sve) 28))
     (assert (> (shader_len arm_sme) 20))
 
-    (printf "PASS all_hardware_test (LIVE Zen3 F16C/VAES256/VPCLMUL256/RDRAND/RDSEED/ADX + Blackwell FP16/BF16/FP8/FP4/DP4A + SPIR-V Subgroup + ARM64 SVE/SME)\n")
+    (printf "PASS all_hardware_test (F16C, VAES256, VPCLMUL256, ADX known answers; RDRAND/RDSEED; PTX/SPIR-V/SVE/SME emitted)\n")
     (return 0))

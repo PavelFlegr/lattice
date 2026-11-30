@@ -19,6 +19,17 @@
 (rodata_u32 SEQ_ONE  0x00000001 0x00000000 0x00000000 0x00000000)
 (tensor     AES_RK   1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
 
+; Known answers for this packet, from a software AES round / carry-less multiply (no CPU crypto
+; instructions; the same reference reproduces FIPS-197 rounds and matches AESENC/PCLMULQDQ):
+; each 16-byte block of the fp16 payload goes through one AESENC round with AES_RK's lane key,
+; and the MAC is the carry-less product of the low qwords of CIPHER_BUF's first 32 bytes and AES_RK.
+(rodata_u32 CIPHER_EXP
+    0x374E1550 0xF7A67C85 0xF68E4240 0x08F79CC9 0x64AF3991 0xDBA75044 0xDAEF6E81 0x25B6B008
+    0xB445965B 0x74ADFF8E 0x7585C14B 0x8BFC1FC2 0xCD37EDC7 0xA8873F76 0xEA34378A 0x558AA7ED
+    0x78FF26A3 0x8CB11405 0x8E68615D 0xE4E6A86C 0x88B8A848 0xED087AF9 0xAFBB7205 0x1005E262
+    0x3D70632C 0xC93E518A 0xCBE724D2 0xA169EDE3 0xC73BE7CB 0xA28B357A 0xE0383D86 0x5F86ADE1)
+(rodata_u32 MAC_EXP 0x98000000 0x05381E35 0x595DBEA1 0x3DE99F21 0xBAA00000 0xDF550C1F 0x1C9FC165 0x36B2EE6D)
+
 (global TELEM_F32   256 (align 32)) ; 64 f32 sensor samples (256 B)
 (global WIRE_F16    128 (align 32)) ; 64 fp16 compressed wire payload (128 B = 4x 32B YMM blocks!)
 (global CIPHER_BUF  128 (align 32)) ; 128 B encrypted payload
@@ -26,6 +37,19 @@
 (global DECODED_F32 256 (align 32)) ; Decompressed f32 samples
 (global QUANT_ERR   256 (align 32)) ; |original - decompressed|
 (global SEQ_NEXT     32 (align 32)) ; 128-bit ADX sequence counter
+
+; CRC32C (Castagnoli, reflected 0x82F63B78) of the 8 little-endian bytes of v, bit by bit:
+; what the SSE4.2 crc32 instruction with a 64-bit operand computes (no pre/post inversion)
+(fn crc32c_soft (crc v)
+    (fold (i 64) ((c (& crc 0xFFFFFFFF)) (x v))
+        (let b (& (^ c x) 1))
+        (next (^ (>> c 1) (* b 0x82F63B78)) (>>> x 1)))
+    (return c))
+
+(fn words_differ (a b n)
+    (fold (i n) ((bad 0))
+        (next (+ bad (!= (at_u32 a i) (at_u32 b i)))))
+    (return bad))
 
 (fn main ()
     (let t0 (rdtsc))
@@ -53,9 +77,12 @@
     (iterate blk 4
         (let off (* blk 32))
         (vaesenc256 (+ CIPHER_BUF off) (+ WIRE_F16 off) AES_RK))
+    (assert (== (at_u32 WIRE_F16 0) 0x49204900)) ; fp16 10.25 : 10.0
+    (assert (== (words_differ CIPHER_BUF CIPHER_EXP 32) 0))
 
     ; 6. Hardware 256-bit VPCLMULQDQ: compute GF(2^128) polynomial authentication tag
     (vpclmul256 MAC_TAG CIPHER_BUF AES_RK)
+    (assert (== (words_differ MAC_TAG MAC_EXP 8) 0))
 
     ; 7. Hardware SSE4.2 CRC32Q + BSWAP64 network-order frame header + bit-ops (POPCNT/CLZ/CTZ)
     (let hdr_host  (| (<< 64 32) (& entropy_a 0xFFFFFFFF)))
@@ -65,8 +92,16 @@
     (let frame_crc (crc32q (crc32q 0 hdr_net) (at CIPHER_BUF 0)))
     (let crc_bits  (popcnt64 frame_crc))
     (let crc_lead  (clz64 (| frame_crc 1)))
-    (assert (> crc_bits 0))
-    (assert (< crc_lead 64))
+    (assert (== frame_crc (crc32c_soft (crc32c_soft 0 hdr_net) (at CIPHER_BUF 0))))
+    (assert (== (crc32c_soft 0 0x0123456789ABCDEF) 0xE9986AA9))
+    (assert (== (crc32q 0 0x0123456789ABCDEF) 0xE9986AA9))
+    (assert (== (crc32q 0xFFFFFFFF 0x1122334455667788) 0x50A6AEE9))
+    ; POPCNT / LZCNT against bit-by-bit counts
+    (fold (i 64) ((ones 0) (lead 64))
+        (let bit (& (>>> (| frame_crc 1) i) 1))
+        (next (+ ones (& (>>> frame_crc i) 1)) (select bit (- 63 i) lead)))
+    (assert (== crc_bits ones))
+    (assert (== crc_lead lead))
 
     ; 8. Memory fence + F16C wire decompression + AVX2 quantization error verification!
     (mfence)
