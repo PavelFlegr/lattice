@@ -791,7 +791,7 @@ static const char *const BACKEND_BUILTIN_PREFIXES[] = {
     "at_", "put_", "f32_", "f64_", "f32x8_", "f64x4_", "i32x8_", "i64x4_", "u32x4_", "u8x16_",
     "u8x32_", "simd_", "atomic_", "smem_", "gpu_", "cp_async_", "shfl_", "ld_global_",
     "st_global_", "ldmatrix_", "mma_", "membar_", "cvt_", "sample", "warp_vote_", "read_cr",
-    "write_cr", "sha256", "__lat_", "_lats_",
+    "write_cr", "sha256", "__lat_", "_lats_", "syscall",
 };
 
 static bool is_backend_builtin(const char *name) {
@@ -2463,6 +2463,7 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             lats_error(o, top, "%s", "fused_rows needs a kernel name: (fused_rows name clause...)");
             return false;
         }
+        lats_declare(o, top->items[1]->text); /* its launcher is callable from fn bodies */
         fprintf(o->out, "fused_rows %s", top->items[1]->text);
         emit_epilogue_clauses(o, top, 2, "fused_rows");
     } else if (strcmp(hd, "scan") == 0 && (top->count == 4 || top->count == 5) &&
