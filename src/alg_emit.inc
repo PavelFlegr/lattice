@@ -27,6 +27,21 @@ static void emit_embedded_blob_accessors(UComp *c, const char *name, const uint8
     c->funcs[fl].size = c->text_len - ol_off;
 }
 
+/* Is cur the `@target` suffix of a contract/scan? An `@` that starts the next declaration's
+ * attribute (`@align(32)` of a following global, `@safe fn`, ...) is left alone. */
+static bool at_combinator_target(UComp *c) {
+    if (c->cur.kind != UTOK_AT) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    next_tok(c);
+    static const char *const k_decl_attrs[] = { "align", "safe", "trusted", "system", "gpu" };
+    bool is_decl_attr = false;
+    for (size_t i = 0; i < sizeof(k_decl_attrs) / sizeof(k_decl_attrs[0]); i++) {
+        if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, k_decl_attrs[i]) == 0) is_decl_attr = true;
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    return !is_decl_attr;
+}
+
 /* Native AVX2 / PTX / SPIR-V / WGSL / Metal / ARM64 Semiring Matrix Contraction emitter:
  *   contract name(C, A, B) : (sum|min|max, mul|add) [@ptx|@spirv|@wgsl|@metal|@arm64]
  * Emits a callable x86-64 AVX2 function (or GPU/ARM64 kernel):
@@ -59,7 +74,7 @@ static void parse_contract(UComp *c) {
      *         7..11=ptx_tc_{fp16,bf16,fp8,fp4}/ptx_dp4a, 12=spirv_coop, 13=spirv_rt,
      *         14=avx512, 15=arm64_sve, 16=arm64_dotprod, 17=arm64_sme */
     int target = 0;
-    if (c->cur.kind == UTOK_AT) {
+    if (at_combinator_target(c)) {
         next_tok(c);
         if (accept_kw(c, "ptx")) target = 1;
         else if (accept_kw(c, "spirv")) target = 2;
@@ -88,6 +103,25 @@ static void parse_contract(UComp *c) {
         return;
     }
 
+    /* Targets that only ever emitted a fixed placeholder (ignoring the semiring and M/N/K) and
+     * that cannot be verified here are refused rather than silently miscompiled. */
+    if (target == 12 || target == 13 || target == 14 || target == 16) {
+        static const char *const k_why[] = {
+            [12] = "spirv_coop: not implemented (KHR cooperative matrices have no f32 x f32 "
+                   "inputs on common GPUs); use spirv",
+            [13] = "spirv_rt: ray queries do not compute a contraction; use spirv",
+            [14] = "avx512: not implemented (no AVX-512 hardware or emulator to verify it); use the default x64 target",
+            [16] = "arm64_dotprod: not implemented (sdot is an int8 dot product, contracts are f32); use arm64",
+        };
+        u_errf(c, "contract '%s': target %s", name, k_why[target]);
+        return;
+    }
+    if (target == 17 && (add_op != 0 || mul_op != 0)) {
+        u_errf(c, "contract '%s': arm64_sme (FMOPA outer products) supports only the (sum, mul) semiring; "
+               "use arm64_sve or arm64", name);
+        return;
+    }
+
     if ((target >= 2 && target <= 5) || target >= 9) {
         uint8_t *buf = NULL;
         size_t len = 0;
@@ -98,11 +132,7 @@ static void parse_contract(UComp *c) {
         else if (target == 4) ok = lat_emit_metal_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 5) ok = lat_emit_arm64_contract_mem(add_op, mul_op, &buf, &len);
         else if (target >= 9 && target <= 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
-        else if (target == 12) ok = lat_emit_spirv_coop_contract_mem(&buf, &len);
-        else if (target == 13) ok = lat_emit_spirv_rayquery_mem(&buf, &len);
-        else if (target == 14) ok = lat_emit_avx512_contract_mem(&buf, &len);
-        else if (target == 15) ok = lat_emit_arm64_sve_contract_mem(&buf, &len);
-        else if (target == 16) ok = lat_emit_arm64_dotprod_contract_mem(&buf, &len);
+        else if (target == 15) ok = lat_emit_arm64_sve_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 17) ok = lat_emit_arm64_sme_contract_mem(&buf, &len);
         if (!ok) { u_err(c, "failed to emit contract target"); return; }
         emit_embedded_blob_accessors(c, name, buf, len, is_txt ? 1 : 4, is_txt);
@@ -509,13 +539,12 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x41); emit_b(c, 0x56);
     emit_b(c, 0x41); emit_b(c, 0x57);
 
-    /* Guard: if M <= 0 || N <= 0 || K <= 0 -> done */
+    /* Guard: if M <= 0 || N <= 0 -> done. K <= 0 still writes C: an empty sum/min/max is
+     * the semiring zero, which is what every other contract target stores. */
     emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
     emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_done1 = c->text_len; emit_u32(c, 0);
     emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xC0); /* test r8, r8 */
     emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_done2 = c->text_len; emit_u32(c, 0);
-    emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xC9); /* test r9, r9 */
-    emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_done3 = c->text_len; emit_u32(c, 0);
 
     /* Semiring zero in ymm4 */
     if (add_op == 0) {
@@ -550,6 +579,8 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x49); emit_b(c, 0xC1); emit_b(c, 0xE6); emit_b(c, 2); /* shl r14, 2 */
     emit_b(c, 0x49); emit_b(c, 0x01); emit_b(c, 0xD6); /* add r14, rdx (B_ptr = B + j*4) */
     emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xCB); /* mov r11, r9 (k_rem = K) */
+    emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xDB); /* test r11, r11 */
+    emit_b(c, 0x7E); size_t k_vec_loop_skip = c->text_len; emit_b(c, 0); /* jle past the k loop (K <= 0) */
 
     size_t k_vec_loop = c->text_len;
     emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0x08); /* vbroadcastss ymm1, [rax] */
@@ -564,6 +595,7 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xFE); /* add r14, r15 */
     emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xCB); /* dec r11 */
     emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(k_vec_loop - (c->text_len + 1))); /* jnz k_vec_loop */
+    c->text[k_vec_loop_skip] = (uint8_t)(int8_t)(c->text_len - (k_vec_loop_skip + 1));
 
     emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov rax, r10 */
     emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE0); emit_b(c, 2); /* shl rax, 2 */
@@ -584,6 +616,8 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x49); emit_b(c, 0xC1); emit_b(c, 0xE6); emit_b(c, 2); /* shl r14, 2 */
     emit_b(c, 0x49); emit_b(c, 0x01); emit_b(c, 0xD6); /* add r14, rdx */
     emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xCB); /* mov r11, r9 */
+    emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xDB); /* test r11, r11 */
+    emit_b(c, 0x7E); size_t k_tail_loop_skip = c->text_len; emit_b(c, 0); /* jle past the k loop (K <= 0) */
 
     size_t k_tail_loop = c->text_len;
     emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x10); emit_b(c, 0x08); /* vmovss xmm1, [rax] */
@@ -598,6 +632,7 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xFE);
     emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xCB);
     emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(k_tail_loop - (c->text_len + 1)));
+    c->text[k_tail_loop_skip] = (uint8_t)(int8_t)(c->text_len - (k_tail_loop_skip + 1));
 
     emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xD0);
     emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE0); emit_b(c, 2);
@@ -621,7 +656,6 @@ static void parse_contract(UComp *c) {
     size_t done = c->text_len;
     patch_i32(c, j_done1, (int32_t)(done - (j_done1 + 4)));
     patch_i32(c, j_done2, (int32_t)(done - (j_done2 + 4)));
-    patch_i32(c, j_done3, (int32_t)(done - (j_done3 + 4)));
     emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77); /* vzeroupper */
     emit_b(c, 0x41); emit_b(c, 0x5F);
     emit_b(c, 0x41); emit_b(c, 0x5E);
@@ -658,7 +692,7 @@ static void parse_scan(UComp *c) {
     /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=spirv_subgrp.
      * Both SPIR-V scans run as ONE 256-invocation workgroup with PushConstant { u32 N }. */
     int target = 0;
-    if (c->cur.kind == UTOK_AT) {
+    if (at_combinator_target(c)) {
         next_tok(c);
         if (accept_kw(c, "ptx")) target = 1;
         else if (accept_kw(c, "spirv")) target = 2;
@@ -926,6 +960,15 @@ static void parse_pairwise(UComp *c) {
     }
     int kind = (strcmp(op_kw, "dot") == 0) ? 0 : (strcmp(op_kw, "sqdist") == 0) ? 1 : (strcmp(op_kw, "diff") == 0) ? 2 : -1;
     if (kind < 0) { u_err(c, "unsupported pairwise op (expected dot|sqdist|diff)"); return; }
+    /* Only the upper triangle is computed and mirrored, so the declared symmetry must be the
+     * op's own: dot and sqdist are symmetric, diff (a_i - a_j) is antisymmetric. */
+    bool op_antisym = (kind == 2);
+    if (antisym != op_antisym) {
+        u_errf(c, "pairwise '%s': '%s' is %s, so declare it '%s' (the lower triangle is mirrored "
+               "from the upper one)", name, op_kw, op_antisym ? "antisymmetric" : "symmetric",
+               op_antisym ? "antisym" : "sym");
+        return;
+    }
 
     while (c->text_len & 15) emit_b(c, 0x90);
     int fidx = find_or_add_func(c, name, false);
@@ -1220,6 +1263,10 @@ static void parse_contract_grad(UComp *c) {
         emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(k_loop - (c->text_len + 4)));
         patch_i32(c, j_k_done, (int32_t)(c->text_len - (j_k_done + 4)));
 
+        /* With K <= 0 there is no winning k (and dA/dB have no elements): route nothing */
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xED); /* test rbp, rbp */
+        emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_no_k = c->text_len; emit_u32(c, 0); /* jle */
+
         /* Route dc (xmm0) to dA[i*K + best_k] and dB[best_k*N + j] */
         emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xE0);
         emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
@@ -1237,6 +1284,7 @@ static void parse_contract_grad(UComp *c) {
         emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x8F);
         emit_b(c, 0xC5); emit_b(c, 0xEA); emit_b(c, 0x58); emit_b(c, 0xD0);
         emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x11); emit_b(c, 0x14); emit_b(c, 0x8F);
+        patch_i32(c, j_no_k, (int32_t)(c->text_len - (j_no_k + 4)));
     }
 
     emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC5); /* inc r13 (j++) */
@@ -1421,7 +1469,7 @@ static void emit_algebraic_builtins(UComp *c) {
      * F16C (f16_to_f32 / f32_to_f16), 256-bit VAES (vaesenc256 / vaesdec256),
      * 256-bit VPCLMULQDQ (vpclmul256), RDRAND (rdrand64), RDSEED (rdseed64), ADX (adx_add128). */
     if ((fi = find_extern_func(c, "f16_to_f32")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_F16C;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1453,7 +1501,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "f32_to_f16")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_F16C;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1485,7 +1533,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "vaesenc256")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_AES;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_VAES;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1499,7 +1547,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "vaesdec256")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_AES;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_VAES;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1513,7 +1561,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "vpclmul256")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_PCLMUL;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_VPCLMULQDQ;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1527,6 +1575,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "rdrand64")) >= 0) {
+        c->cpu_features |= CPU_FEAT_RDRAND;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1536,6 +1585,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "rdseed64")) >= 0) {
+        c->cpu_features |= CPU_FEAT_RDSEED;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1545,6 +1595,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "adx_add128")) >= 0) {
+        c->cpu_features |= CPU_FEAT_ADX;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1562,7 +1613,9 @@ static void emit_algebraic_builtins(UComp *c) {
     /* Sparse Algebra Builtins: gather (AVX2 vpgatherdps), scatter, compact (stream compaction)
      * plus Hardware State Machine MMIO (mmio_read32 / mmio_write32 with mfence)! */
     if ((fi = find_extern_func(c, "__lat_alg_gather")) >= 0) {
-        /* gather(float *dst [rdi], const float *src [rsi], const int32_t *idx [rdx], int64_t N [rcx]) */
+        /* gather(float *dst [rdi], const float *src [rsi], const uint32_t *idx [rdx], int64_t N [rcx])
+         * Indices are unsigned 32-bit (rodata_u32): vpgatherdps would sign-extend those >= 2^31
+         * into reads before src, so they are zero-extended to qwords for vgatherqps. */
         c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
@@ -1570,10 +1623,14 @@ static void emit_algebraic_builtins(UComp *c) {
         size_t vl = c->text_len;
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xF9); emit_b(c, 8); /* cmp rcx, 8 */
         emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
-        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x0A); /* vmovdqu ymm1, [rdx] */
-        emit_b(c, 0xC5); emit_b(c, 0xED); emit_b(c, 0x76); emit_b(c, 0xD2); /* vpcmpeqd ymm2, ymm2, ymm2 (all-1s mask) */
-        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x6D); emit_b(c, 0x92); emit_b(c, 0x04); emit_b(c, 0x8E); /* vpgatherdps ymm0, [rsi+ymm1*4], ymm2 */
-        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07); /* vmovups [rdi], ymm0 */
+        for (int half = 0; half < 2; half++) {
+            emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x35);          /* vpmovzxdq ymm1, [rdx + 16*half] */
+            if (half) { emit_b(c, 0x4A); emit_b(c, 16); } else emit_b(c, 0x0A);
+            emit_b(c, 0xC5); emit_b(c, 0xE9); emit_b(c, 0x76); emit_b(c, 0xD2);          /* vpcmpeqd xmm2, xmm2, xmm2 (all-1s mask) */
+            emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x6D); emit_b(c, 0x93); emit_b(c, 0x04); emit_b(c, 0x8E); /* vgatherqps xmm0, [rsi+ymm1*4], xmm2 */
+            emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x11);                            /* vmovups [rdi + 16*half], xmm0 */
+            if (half) { emit_b(c, 0x47); emit_b(c, 16); } else emit_b(c, 0x07);
+        }
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 32);
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xE9); emit_b(c, 8);
@@ -1582,7 +1639,7 @@ static void emit_algebraic_builtins(UComp *c) {
         size_t tl = c->text_len;
         emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
         emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
-        emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x02); /* movsxd rax, dword [rdx] */
+        emit_b(c, 0x8B); emit_b(c, 0x02); /* mov eax, dword [rdx] (zero-extends the u32 index) */
         emit_b(c, 0x8B); emit_b(c, 0x04); emit_b(c, 0x86); /* mov eax, [rsi+rax*4] */
         emit_b(c, 0x89); emit_b(c, 0x07); /* mov [rdi], eax */
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 4);
@@ -1596,14 +1653,14 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "__lat_alg_scatter")) >= 0) {
-        /* scatter(float *dst [rdi], const float *src [rsi], const int32_t *idx [rdx], int64_t N [rcx]) */
+        /* scatter(float *dst [rdi], const float *src [rsi], const uint32_t *idx [rdx], int64_t N [rcx]) */
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
         size_t tl = c->text_len;
         emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9);
         emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
-        emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x02); /* movsxd rax, dword [rdx] */
+        emit_b(c, 0x8B); emit_b(c, 0x02); /* mov eax, dword [rdx] (zero-extends the u32 index) */
         emit_b(c, 0x44); emit_b(c, 0x8B); emit_b(c, 0x06); /* mov r8d, [rsi] */
         emit_b(c, 0x44); emit_b(c, 0x89); emit_b(c, 0x04); emit_b(c, 0x87); /* mov [rdi+rax*4], r8d */
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 4);

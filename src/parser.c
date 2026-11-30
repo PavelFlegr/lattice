@@ -1782,6 +1782,7 @@ static int32_t grad_clone_shifted(Parser *p, LatKernel *gk, int32_t idx,
             if (ni < 0) return -1;
             gk->insts[ni].off_x = (int16_t)(in.off_x + sx);
             gk->insts[ni].off_y = (int16_t)(in.off_y + sy);
+            gk->insts[ni].in_bounds_test = in.in_bounds_test;
             memo[idx] = ni;
             return ni;
         }
@@ -1794,7 +1795,7 @@ static int32_t grad_clone_shifted(Parser *p, LatKernel *gk, int32_t idx,
             a0 = grad_clone_shifted(p, gk, a0, sx, sy, memo, line);
             if (a0 < 0) return -1;
             break;
-        case LAT_OP_FMA:
+        case LAT_OP_FMA: case LAT_OP_SELECT:
             a0 = grad_clone_shifted(p, gk, a0, sx, sy, memo, line);
             a1 = grad_clone_shifted(p, gk, a1, sx, sy, memo, line);
             a2 = grad_clone_shifted(p, gk, a2, sx, sy, memo, line);
@@ -1810,6 +1811,104 @@ static int32_t grad_clone_shifted(Parser *p, LatKernel *gk, int32_t idx,
     if (ni < 0) return -1;
     memo[idx] = ni;
     return ni;
+}
+
+static int32_t grad_shifted_value(Parser *p, LatKernel *gk, int32_t value, int16_t sx, int16_t sy, int line) {
+    int32_t memo[LAT_MAX_INSTS];
+    for (int m = 0; m < LAT_MAX_INSTS; m++) memo[m] = -1;
+    return grad_clone_shifted(p, gk, value, sx, sy, memo, line);
+}
+
+/* 1.0 when the cell at (sx, sy) from the current one is inside the grid, else 0.0. The field
+ * named by (param, field) is only there to make it a well-formed load; no memory is read. */
+static int32_t grad_in_bounds(Parser *p, LatKernel *gk, int param, int field, int16_t sx, int16_t sy, int line) {
+    if (sx == 0 && sy == 0) return emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 1.0f, line);
+    int32_t t = emit_inst(p, gk, LAT_OP_LOAD_FIELD, param, field, 0, 0.0f, line);
+    if (t < 0) return -1;
+    gk->insts[t].off_x = sx;
+    gk->insts[t].off_y = sy;
+    gk->insts[t].in_bounds_test = true;
+    return t;
+}
+
+/* Along one axis, a forward load at offset d from output cell q reads input cell clamp(q + d).
+ * Seen from input cell c, the outputs reading it are q = c + s for the shifts s from -d to 0:
+ * s = -d is the ordinary one (q + d = c) and counts when q is in the grid; every other s counts
+ * only when q is in the grid and c is the edge cell the out-of-grid q + d was clamped to (c is the
+ * first cell for d < 0, the last for d > 0). Returns that 1.0/0.0 weight for shift s. */
+static int32_t grad_axis_weight(Parser *p, LatKernel *gk, int param, int field, int d, int s,
+                                bool x_axis, int line) {
+    int16_t sx = (int16_t)(x_axis ? s : 0), sy = (int16_t)(x_axis ? 0 : s);
+    int32_t q_inside = grad_in_bounds(p, gk, param, field, sx, sy, line);
+    if (s == -d || q_inside < 0) return q_inside;
+    /* c is the first (last) cell exactly when its neighbour before (after) it is outside */
+    int16_t step = (int16_t)(d < 0 ? -1 : 1);
+    int32_t past_edge = grad_in_bounds(p, gk, param, field, x_axis ? step : 0, x_axis ? 0 : step, line);
+    int32_t one = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 1.0f, line);
+    int32_t at_edge = emit_inst(p, gk, LAT_OP_SUB, one, past_edge, 0, 0.0f, line);
+    return emit_inst(p, gk, LAT_OP_MUL, q_inside, at_edge, 0, 0.0f, line);
+}
+
+/*
+ * Adjoint contribution, at input cell c, of a forward load in[clamp(q + (dx, dy))] whose
+ * cotangent (as a function of the output cell q) is `g`: the sum of g(q) over every output cell
+ * q in the grid that read c. Inside the grid that is just g(c - d); near the edges q = c - d may
+ * not exist and several q may have been clamped onto c, so each candidate shift is weighted by
+ * the 0/1 test above. Weights select rather than multiply, so a non-finite g evaluated at a
+ * cell outside the grid cannot leak in as 0 * inf.
+ */
+static int32_t grad_adjoint_of_offset_load(Parser *p, LatKernel *gk, int param, int field,
+                                           int dx, int dy, int32_t g, int line) {
+    int32_t total = -1;
+    int sx_lo = dx < 0 ? 0 : -dx, sx_hi = dx < 0 ? -dx : 0;
+    int sy_lo = dy < 0 ? 0 : -dy, sy_hi = dy < 0 ? -dy : 0;
+    for (int sy = sy_lo; sy <= sy_hi; sy++) {
+        int32_t wy = grad_axis_weight(p, gk, param, field, dy, sy, false, line);
+        if (wy < 0) return -1;
+        for (int sx = sx_lo; sx <= sx_hi; sx++) {
+            int32_t wx = grad_axis_weight(p, gk, param, field, dx, sx, true, line);
+            int32_t gq = grad_shifted_value(p, gk, g, (int16_t)sx, (int16_t)sy, line);
+            if (wx < 0 || gq < 0) return -1;
+            int32_t w = emit_inst(p, gk, LAT_OP_MUL, wx, wy, 0, 0.0f, line);
+            int32_t half = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 0.5f, line);
+            int32_t counts = emit_inst(p, gk, LAT_OP_CMP, w, half, (int32_t)LAT_CMP_GT, 0.0f, line);
+            int32_t zero = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 0.0f, line);
+            int32_t term = emit_inst(p, gk, LAT_OP_SELECT, counts, gq, zero, 0.0f, line);
+            if (!grad_accum(p, gk, &total, term, line)) return -1;
+        }
+    }
+    return total;
+}
+
+/* d min(a, b) / da is 1 where a is the one picked (ties go to a), so the cotangent g goes to
+ * exactly one operand: a when a <= b for min, a >= b for max. */
+static bool grad_min_max(Parser *p, LatKernel *gk, const LatInst *in, const int32_t *fmap,
+                         int32_t *adj, int32_t g, int line) {
+    LatCmpOp picks_a = (in->op == LAT_OP_MIN) ? LAT_CMP_LE : LAT_CMP_GE;
+    int32_t a_wins = emit_inst(p, gk, LAT_OP_CMP, fmap[in->arg0], fmap[in->arg1], (int32_t)picks_a, 0.0f, line);
+    int32_t zero = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 0.0f, line);
+    int32_t da = emit_inst(p, gk, LAT_OP_SELECT, a_wins, g, zero, 0.0f, line);
+    int32_t db = emit_inst(p, gk, LAT_OP_SELECT, a_wins, zero, g, 0.0f, line);
+    return grad_accum(p, gk, &adj[in->arg0], da, line) && grad_accum(p, gk, &adj[in->arg1], db, line);
+}
+
+/* Whether forward value `idx` depends on any table field (as opposed to constants/scalars). */
+static bool grad_depends_on_field(const LatKernel *fwd, int32_t idx, int depth) {
+    if (idx < 0 || idx >= fwd->inst_count || depth > LAT_MAX_INSTS) return false;
+    const LatInst *in = &fwd->insts[idx];
+    switch (in->op) {
+        case LAT_OP_LOAD_FIELD: return true;
+        case LAT_OP_CONST_F32: case LAT_OP_LOAD_SCALAR: case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST:
+            return false;
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_SIN: case LAT_OP_COS:
+        case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
+            return grad_depends_on_field(fwd, in->arg0, depth + 1);
+        case LAT_OP_FMA: case LAT_OP_SELECT:
+            return grad_depends_on_field(fwd, in->arg0, depth + 1) || grad_depends_on_field(fwd, in->arg1, depth + 1) ||
+                   grad_depends_on_field(fwd, in->arg2, depth + 1);
+        default:
+            return grad_depends_on_field(fwd, in->arg0, depth + 1) || grad_depends_on_field(fwd, in->arg1, depth + 1);
+    }
 }
 
 static bool parse_grad(Parser *p) {
@@ -1912,7 +2011,7 @@ static bool parse_grad(Parser *p) {
             case LAT_OP_CMP: case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
                 a0 = fmap[a0]; a1 = fmap[a1];
                 break;
-            case LAT_OP_FMA:
+            case LAT_OP_FMA: case LAT_OP_SELECT:
                 a0 = fmap[a0]; a1 = fmap[a1]; a2 = fmap[a2];
                 break;
             default:
@@ -1958,9 +2057,8 @@ static bool parse_grad(Parser *p) {
             case LAT_OP_LOAD_FIELD: {
                 int32_t contrib = g;
                 if (in->off_x != 0 || in->off_y != 0) {
-                    int32_t memo[LAT_MAX_INSTS];
-                    for (int m = 0; m < LAT_MAX_INSTS; m++) memo[m] = -1;
-                    contrib = grad_clone_shifted(p, gk, g, (int16_t)(-in->off_x), (int16_t)(-in->off_y), memo, line);
+                    contrib = grad_adjoint_of_offset_load(p, gk, pmap[in->arg0], in->arg1,
+                                                          in->off_x, in->off_y, g, line);
                     if (contrib < 0) return false;
                 }
                 if (!grad_accum(p, gk, &field_adj[in->arg0][in->arg1], contrib, line)) return false;
@@ -2040,7 +2138,27 @@ static bool parse_grad(Parser *p) {
                 if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
                 break;
             }
+            case LAT_OP_MIN: case LAT_OP_MAX:
+                if (!grad_min_max(p, gk, in, fmap, adj, g, line)) return false;
+                break;
+            case LAT_OP_FRACT: /* fract(x) = x - floor(x): slope 1 between the jumps */
+                if (!grad_accum(p, gk, &adj[in->arg0], g, line)) return false;
+                break;
+            case LAT_OP_SELECT: {
+                int32_t zero = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 0.0f, line);
+                int32_t dt = emit_inst(p, gk, LAT_OP_SELECT, fmap[in->arg0], g, zero, 0.0f, line);
+                int32_t df = emit_inst(p, gk, LAT_OP_SELECT, fmap[in->arg0], zero, g, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg1], dt, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg2], df, line)) return false;
+                break;
+            }
             case LAT_OP_POW: {
+                /* d/db a^b = a^b ln a needs a log, which kernels do not have */
+                if (grad_depends_on_field(fwd, in->arg1, 0)) {
+                    lat_add_diag(p->mod, line, 1, "grad '%s': pow with an exponent that depends on a table "
+                                 "field is not differentiable (no log op); only the base may vary", gname);
+                    return false;
+                }
                 int32_t one = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 1.0f, line);
                 int32_t bm1 = emit_inst(p, gk, LAT_OP_SUB, fmap[in->arg1], one, 0, 0.0f, line);
                 int32_t pw  = emit_inst(p, gk, LAT_OP_POW, fmap[in->arg0], bm1, 0, 0.0f, line);
@@ -2049,8 +2167,13 @@ static bool parse_grad(Parser *p) {
                 if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
                 break;
             }
+            case LAT_OP_CONST_F32: case LAT_OP_LOAD_SCALAR: case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST:
+            case LAT_OP_FLOOR: case LAT_OP_CMP: case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
+                break; /* constant w.r.t. table fields, or piecewise constant */
             default:
-                break; /* constants / scalars have zero gradient w.r.t. table fields */
+                lat_add_diag(p->mod, line, 1, "grad '%s': no derivative rule for '%s' in forward kernel '%s'",
+                             gname, lat_op_name(in->op), fname);
+                return false;
         }
     }
 
@@ -2123,7 +2246,12 @@ bool lat_parse_file(const char *path, LatModule *out_mod) {
         lat_add_diag(out_mod, 0, 0, "failed to parse .lats file '%s'", path);
         return false;
     }
-    bool ok = lat_parse_source(lowered, path, out_mod);
+    /* The Plane-1/2 parser takes only tables, kernels and plans: skip the frontend's Plane-0
+     * prelude (its LatSlice struct), as the unified compiler does when it splits the planes. */
+    const char *plane12 = lowered;
+    size_t prelude_len = strlen(lat_lats_lowered_prelude);
+    if (strncmp(plane12, lat_lats_lowered_prelude, prelude_len) == 0) plane12 += prelude_len;
+    bool ok = lat_parse_source(plane12, path, out_mod);
     free(lowered);
     free(buf);
     return ok;

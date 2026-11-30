@@ -398,6 +398,18 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
             ab_emit(b, 0x4EA01C00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
             break;
         }
+        case LAT_OP_SELECT: {
+            /* bsl picks bits from its first source where the destination (the mask) is 1. The
+             * mask is copied to scratch v31 first because rd may alias either value register.
+             * 16B forms serve the scalar tail too: lane 0 carries the value. */
+            int rmask = map_vreg(low->reg_of[in->arg0]);
+            int rtrue = map_vreg(low->reg_of[in->arg1]);
+            int rfalse = map_vreg(low->reg_of[in->arg2]);
+            ab_emit(b, a64_mov_v16b(31, rmask));
+            ab_emit(b, 0x6E601C00u | ((uint32_t)rfalse << 16) | ((uint32_t)rtrue << 5) | 31u); /* bsl v31.16b, vt, vf */
+            ab_emit(b, a64_mov_v16b(rd, 31));
+            break;
+        }
         default: break;
     }
 }
@@ -726,48 +738,173 @@ bool lat_emit_arm64_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     return true;
 }
 
-/* ARM64 SVE Scalable Vector FMA contraction kernel (whilelt / ld1w / fmla z0.s,p0/m,z1.s,z2.s / st1w / incw) */
-bool lat_emit_arm64_sve_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
-    static const uint32_t words[] = {
-        0x25A01C80u, /* whilelt p0.s, x4, x4 (predicated scalable lane mask) */
-        0xA5444021u, /* ld1w {z1.s}, p0/z, [x1, x4, lsl #2] */
-        0xA5444042u, /* ld1w {z2.s}, p0/z, [x2, x4, lsl #2] */
-        0x65A20020u, /* fmla z0.s, p0/m, z1.s, z2.s */
-        0xE5444000u, /* st1w {z0.s}, p0, [x0, x4, lsl #2] */
-        0x04B0E3E4u, /* incw x4 */
-        0xD65F03C0u  /* ret */
-    };
-    *out_bytes = sizeof(words);
+/* SVE encodings used by the contraction below (checked against llvm-mc -mattr=+sve) */
+static uint32_t sve_whilelt_s(int pd, int xn, int xm) {        /* whilelt pd.s, xn, xm */
+    return 0x25A01400u | ((uint32_t)xm << 16) | ((uint32_t)xn << 5) | (uint32_t)pd;
+}
+static uint32_t sve_ld1rw(int zt, int pg, int xn) {            /* ld1rw {zt.s}, pg/z, [xn] */
+    return 0x8540C000u | ((uint32_t)pg << 10) | ((uint32_t)xn << 5) | (uint32_t)zt;
+}
+static uint32_t sve_ld1w(int zt, int pg, int xn) {             /* ld1w {zt.s}, pg/z, [xn] */
+    return 0xA540A000u | ((uint32_t)pg << 10) | ((uint32_t)xn << 5) | (uint32_t)zt;
+}
+static uint32_t sve_st1w_lsl2(int zt, int pg, int xn, int xm) { /* st1w {zt.s}, pg, [xn, xm, lsl #2] */
+    return 0xE5404000u | ((uint32_t)xm << 16) | ((uint32_t)pg << 10) | ((uint32_t)xn << 5) | (uint32_t)zt;
+}
+static uint32_t sve_incw(int xd) { return 0x04B0E3E0u | (uint32_t)xd; } /* incw xd */
+
+/* One k step of the SVE contraction: z0 = z0 (+) (z1 (*) z2) on the lanes of p0 */
+static void emit_sve_semiring_step(ArmBuf *b, int add_op, int mul_op) {
+    if (add_op == 0 && mul_op == 0) {
+        ab_emit(b, 0x65A20020u);                                  /* fmla z0.s, p0/m, z1.s, z2.s */
+        return;
+    }
+    ab_emit(b, mul_op == 0 ? 0x65820823u : 0x65820023u);          /* fmul|fadd z3.s, z1.s, z2.s */
+    ab_emit(b, add_op == 0 ? 0x65808060u                          /* fadd z0.s, p0/m, z0.s, z3.s */
+             : add_op == 1 ? 0x65878060u                          /* fmin */
+             :               0x65868060u);                        /* fmax */
+}
+
+/* SVE semiring contraction, vector-length agnostic: whilelt-predicated column blocks, so no
+ * scalar tail. Same ABI and semantics as lat_emit_arm64_contract_mem:
+ * AAPCS64: void fn(float *C [x0], const float *A [x1], const float *B [x2], int64_t M [x3], int64_t N [x4], int64_t K [x5]) */
+bool lat_emit_arm64_sve_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes) {
+    ArmBuf b;
+    ab_init(&b);
+    if (b.oom) return false;
+    uint32_t zbits = (add_op == 0) ? 0x00000000u : (add_op == 1) ? 0x7F800000u : 0xFF800000u;
+    float zf; memcpy(&zf, &zbits, 4);
+    (void)ab_add_f32(&b, zf);
+
+    size_t adr_idx = b.len;
+    ab_emit(&b, 0);                                   /* adr x6, cpool (semiring zero) */
+    ab_emit(&b, 0xD2800007u);                         /* movz x7, #0 (i = 0) */
+    size_t top_i = b.len;
+    ab_emit(&b, a64_cmp_x(7, 3));
+    size_t exit_i = b.len; ab_emit(&b, 0);            /* b.ge done */
+    ab_emit(&b, a64_mul_x(11, 7, 4));
+    ab_emit(&b, a64_add_x_lsl(11, 0, 11, 2));         /* x11 = C + i*N*4 */
+    ab_emit(&b, a64_mul_x(12, 7, 5));
+    ab_emit(&b, a64_add_x_lsl(12, 1, 12, 2));         /* x12 = A + i*K*4 */
+    ab_emit(&b, 0xD2800008u);                         /* movz x8, #0 (j = 0) */
+
+    size_t top_j = b.len;
+    ab_emit(&b, sve_whilelt_s(0, 8, 4));              /* p0 = lanes j .. min(j + VL, N) */
+    size_t exit_j = b.len; ab_emit(&b, 0);            /* b.none next_i */
+    ab_emit(&b, sve_ld1rw(0, 0, 6));                  /* z0 = semiring zero */
+    ab_emit(&b, a64_add_x_lsl(13, 2, 8, 2));          /* x13 = B + j*4 */
+    ab_emit(&b, 0xD2800009u);                         /* movz x9, #0 (k = 0) */
+    size_t top_k = b.len;
+    ab_emit(&b, a64_cmp_x(9, 5));
+    size_t exit_k = b.len; ab_emit(&b, 0);            /* b.ge store */
+    ab_emit(&b, a64_add_x_lsl(15, 12, 9, 2));
+    ab_emit(&b, sve_ld1rw(1, 0, 15));                 /* z1 = broadcast A[i,k] */
+    ab_emit(&b, sve_ld1w(2, 0, 13));                  /* z2 = B[k, j ..] */
+    emit_sve_semiring_step(&b, add_op, mul_op);
+    ab_emit(&b, a64_add_x_lsl(13, 13, 4, 2));         /* x13 += N*4 (next B row) */
+    ab_emit(&b, a64_add_x_imm(9, 9, 1));
+    ab_emit(&b, 0x14000000u | ((uint32_t)((int32_t)top_k - (int32_t)b.len) & 0x3FFFFFFu)); /* b top_k */
+    if (!b.oom) b.words[exit_k] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)exit_k);
+    ab_emit(&b, sve_st1w_lsl2(0, 0, 11, 8));          /* C[i, j ..] = z0 */
+    ab_emit(&b, sve_incw(8));                         /* j += VL */
+    ab_emit(&b, 0x14000000u | ((uint32_t)((int32_t)top_j - (int32_t)b.len) & 0x3FFFFFFu)); /* b top_j */
+    if (!b.oom) b.words[exit_j] = a64_b_cond(0x0, (int32_t)b.len - (int32_t)exit_j); /* b.none = b.eq */
+
+    ab_emit(&b, a64_add_x_imm(7, 7, 1));
+    ab_emit(&b, 0x14000000u | ((uint32_t)((int32_t)top_i - (int32_t)b.len) & 0x3FFFFFFu)); /* b top_i */
+    if (!b.oom) b.words[exit_i] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)exit_i);
+    ab_emit(&b, 0xD65F03C0u);                         /* ret */
+    size_t cpool_idx = b.len;
+    if (!b.oom) b.words[adr_idx] = a64_adr(6, (int32_t)((cpool_idx - adr_idx) * 4));
+    for (int i = 0; i < b.const_count; i++) ab_emit(&b, b.consts[i]);
+
+    if (b.oom) { free(b.words); return false; }
+    *out_bytes = b.len * 4;
     *out_buf = (uint8_t *)malloc(*out_bytes);
-    if (!*out_buf) return false;
-    memcpy(*out_buf, words, *out_bytes);
+    if (!*out_buf) { free(b.words); return false; }
+    memcpy(*out_buf, b.words, *out_bytes);
+    free(b.words);
     return true;
 }
 
-/* ARMv8.2 DotProd 4-way Int8 dot product (sdot v0.4s, v1.16b, v2.16b) */
-bool lat_emit_arm64_dotprod_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
-    static const uint32_t words[] = {
-        0x3DC00021u, /* ldr q1, [x1] */
-        0x3DC00042u, /* ldr q2, [x2] */
-        0x4E829420u, /* sdot v0.4s, v1.16b, v2.16b */
-        0x3D800000u, /* str q0, [x0] */
-        0xD65F03C0u  /* ret */
-    };
-    *out_bytes = sizeof(words);
-    *out_buf = (uint8_t *)malloc(*out_bytes);
-    if (!*out_buf) return false;
-    memcpy(*out_buf, words, *out_bytes);
-    return true;
-}
-
-/* ARMv9 SME Outer-Product Matrix Engine (smstart / zero {za} / fmopa za0.s, p0/m, p1/m, z0.s, z1.s / smstop) */
+/*
+ * ARMv9 SME (sum, mul) contraction: FMOPA outer products into ZA tile za0, one SVL x SVL tile of C
+ * at a time. FMOPA wants a column of A, which is strided, and gathers are not allowed in
+ * streaming mode, so each SVL x SVL block of A is loaded row by row into the horizontal slices
+ * of za1 and read back a column at a time from its vertical slices. Rows/columns past M, N, K are
+ * masked by whilelt predicates (p1 rows, p2 columns of B/C, p3 columns of A); K = 0 stores the
+ * zeroed tile. smstart zeroes the vector registers, so the callee-saved d8-d15 are spilled
+ * around it. Same ABI as lat_emit_arm64_contract_mem:
+ * AAPCS64: void fn(float *C [x0], const float *A [x1], const float *B [x2], int64_t M [x3], int64_t N [x4], int64_t K [x5])
+ * Encoded with llvm-mc -mattr=+sme; verified under qemu-aarch64 -cpu max (regress/arm64).
+ */
 bool lat_emit_arm64_sme_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
     static const uint32_t words[] = {
-        0xD503477Fu, /* smstart */
-        0xC00800FFu, /* zero {za} */
-        0x80812000u, /* fmopa za0.s, p0/m, p1/m, z0.s, z1.s */
-        0xD503467Fu, /* smstop */
-        0xD65F03C0u  /* ret */
+        0x6DBC27E8u, /*   0: stp d8, d9, [sp, #-0x40]! */
+        0x6D012FEAu, /*   4: stp d10, d11, [sp, #0x10] */
+        0x6D0237ECu, /*   8: stp d12, d13, [sp, #0x20] */
+        0x6D033FEEu, /*   c: stp d14, d15, [sp, #0x30] */
+        0xD503477Fu, /*  10: smstart */
+        0x04A0E3E6u, /*  14: cntw x6 */
+        0xD2800007u, /*  18: mov x7, #0x0 */
+        0xEB0300FFu, /*  1c: cmp x7, x3 */
+        0x5400066Au, /*  20: b.ge Ldone */
+        0x25A314E1u, /*  24: whilelt p1.s, x7, x3 */
+        0xCB07006Au, /*  28: sub x10, x3, x7 */
+        0xEB06015Fu, /*  2c: cmp x10, x6 */
+        0x9A86B14Au, /*  30: csel x10, x10, x6, lt */
+        0xD2800008u, /*  34: mov x8, #0x0 */
+        0x25A41502u, /*  38: whilelt p2.s, x8, x4 */
+        0x54000540u, /*  3c: b.eq Lnext_i */
+        0xC0080011u, /*  40: zero {za0.s} */
+        0xD2800009u, /*  44: mov x9, #0x0 */
+        0xEB05013Fu, /*  48: cmp x9, x5 */
+        0x5400036Au, /*  4c: b.ge Lstore */
+        0x25A51523u, /*  50: whilelt p3.s, x9, x5 */
+        0xCB0900ABu, /*  54: sub x11, x5, x9 */
+        0xEB06017Fu, /*  58: cmp x11, x6 */
+        0x9A86B16Bu, /*  5c: csel x11, x11, x6, lt */
+        0x5280000Cu, /*  60: mov w12, #0x0 */
+        0x9B057CEEu, /*  64: mul x14, x7, x5 */
+        0x8B0901CEu, /*  68: add x14, x14, x9 */
+        0x8B0E082Eu, /*  6c: add x14, x1, x14, lsl #2 */
+        0xE09F0DC4u, /*  70: ld1w {za1h.s[w12, 0]}, p3/z, [x14] */
+        0x8B0509CEu, /*  74: add x14, x14, x5, lsl #2 */
+        0x1100058Cu, /*  78: add w12, w12, #0x1 */
+        0xEB0A019Fu, /*  7c: cmp x12, x10 */
+        0x54FFFF8Bu, /*  80: b.lt Lload */
+        0x5280000Du, /*  84: mov w13, #0x0 */
+        0x9B047D2Fu, /*  88: mul x15, x9, x4 */
+        0x8B0801EFu, /*  8c: add x15, x15, x8 */
+        0x8B0F084Fu, /*  90: add x15, x2, x15, lsl #2 */
+        0xC082A480u, /*  94: mov z0.s, p1/m, za1v.s[w13, 0] */
+        0xA540A9E1u, /*  98: ld1w { z1.s }, p2/z, [x15] */
+        0x80814400u, /*  9c: fmopa za0.s, p1/m, p2/m, z0.s, z1.s */
+        0x8B0409EFu, /*  a0: add x15, x15, x4, lsl #2 */
+        0x110005ADu, /*  a4: add w13, w13, #0x1 */
+        0xEB0B01BFu, /*  a8: cmp x13, x11 */
+        0x54FFFF4Bu, /*  ac: b.lt Lkk */
+        0x8B060129u, /*  b0: add x9, x9, x6 */
+        0x17FFFFE5u, /*  b4: b Lk */
+        0x5280000Cu, /*  b8: mov w12, #0x0 */
+        0x9B047CEEu, /*  bc: mul x14, x7, x4 */
+        0x8B0801CEu, /*  c0: add x14, x14, x8 */
+        0x8B0E080Eu, /*  c4: add x14, x0, x14, lsl #2 */
+        0xE0BF09C0u, /*  c8: st1w {za0h.s[w12, 0]}, p2, [x14] */
+        0x8B0409CEu, /*  cc: add x14, x14, x4, lsl #2 */
+        0x1100058Cu, /*  d0: add w12, w12, #0x1 */
+        0xEB0A019Fu, /*  d4: cmp x12, x10 */
+        0x54FFFF8Bu, /*  d8: b.lt Lst */
+        0x8B060108u, /*  dc: add x8, x8, x6 */
+        0x17FFFFD6u, /*  e0: b Lj */
+        0x8B0600E7u, /*  e4: add x7, x7, x6 */
+        0x17FFFFCDu, /*  e8: b Li */
+        0xD503467Fu, /*  ec: smstop */
+        0x6D433FEEu, /*  f0: ldp d14, d15, [sp, #0x30] */
+        0x6D4237ECu, /*  f4: ldp d12, d13, [sp, #0x20] */
+        0x6D412FEAu, /*  f8: ldp d10, d11, [sp, #0x10] */
+        0x6CC427E8u, /*  fc: ldp d8, d9, [sp], #0x40 */
+        0xD65F03C0u, /* 100: ret */
     };
     *out_bytes = sizeof(words);
     *out_buf = (uint8_t *)malloc(*out_bytes);

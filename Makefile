@@ -45,6 +45,7 @@ test: $(TARGET)
 	    "$$dir/$$t"; \
 	done; \
 	sh regress/run.sh ./$(TARGET); \
+	sh regress/arm64.sh ./$(TARGET); \
 	echo "make test: PASS"
 
 # GPU examples (need a CUDA GPU).

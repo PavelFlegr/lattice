@@ -1,0 +1,7 @@
+; A contract/scan followed by a declaration with an @attribute: the @ is not a target suffix
+; (it was parsed as "unknown scan target after @", found while writing the review-9 C9 tests).
+(scan sc (out in) sum)
+(global B 64 (align 32))
+(contract mm (C A B) (sum mul))
+(global D 64 (align 32))
+(fn main () (sc B B 4) (mm D D D 2 2 2) (return 0))

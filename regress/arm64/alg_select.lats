@@ -1,0 +1,10 @@
+; Plane-1/2 select on AArch64, NEON and scalar (review-9 C1: the select was dropped and
+; the true arm stored unconditionally). Driven by alg_select.c.
+(table V (a f32) (b f32))
+(kernel relu ((v table V))
+    (set (field v b) (select (> (field v a) 0.0) (field v a) -1.0)))
+(kernel band ((v table V))
+    (set (field v b) (select (>= (field v a) -2.0) (select (< (field v a) 3.0) (* (field v a) 10.0) (field v a)) (field v a))))
+(plan relu_neon relu (layout v soa) (target arm64) (vectorize neon))
+(plan relu_scalar relu (layout v soa) (target arm64))
+(plan band_neon band (layout v soa) (target arm64) (vectorize neon))

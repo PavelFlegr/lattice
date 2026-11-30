@@ -1,0 +1,39 @@
+; Plane-1/2 select (review-9 C1). The x64 plans are run; the SPIR-V plan's module is
+; scanned for the OpSelect that used to be dropped (it emitted `OpStore %out %0`).
+; (GPU execution of the same kernel: regress/gpu/alg_select_ptx.lats; AArch64: regress/arm64.)
+(table V (a f32) (b f32))
+(kernel relu ((v table V))
+    (set (field v b) (select (> (field v a) 0.0) (field v a) -1.0)))
+(plan relu_avx2 relu (layout v soa) (vectorize avx2))
+(plan relu_scalar relu (layout v soa))
+(plan relu_spv relu (layout v soa) (target spirv))
+(global A 256 (align 32))
+(global B 256 (align 32))
+
+(fn check_cpu_plan (which)
+    (fill B 13 99.0)
+    (let s (array 2 i64)) (set (idx s 0) A) (set (idx s 1) B)
+    (if (== which 0) (relu_avx2 s 0 0 13) (relu_scalar s 0 0 13))
+    (iterate i 13
+        (let x (f32_to_int (at A i)))
+        (if (!= (f32_to_int (at B i)) (select (> x 0) x -1)) (return (+ 1 i))))
+    (return 0))
+
+; 1 when the module has an f32 OpSelect (opcode 169, 6 words) and no OpStore (62) of id 0
+(fn spirv_has_select ()
+    (let words (/ (spirv_len relu_spv) 4))
+    (let p (spirv_ptr relu_spv))
+    (fold (i words) ((pos 5) (found 0) (bad 0)) until (>= pos words)
+        (let word (at_u32 p pos))
+        (let is_null_store (&& (== (& word 0xFFFF) 62) (== (at_u32 p (+ pos 2)) 0)))
+        (next (+ pos (>> word 16)) (select (== word 0x000600A9) 1 found) (select is_null_store 1 bad)))
+    (return (&& (== found 1) (== bad 0))))
+
+(fn main ()
+    (iota A 13 -6.0 1.0)
+    (let r_avx2 (check_cpu_plan 0))
+    (if (!= r_avx2 0) (return r_avx2))
+    (let r_scalar (check_cpu_plan 1))
+    (if (!= r_scalar 0) (return (+ 20 r_scalar)))
+    (if (== (spirv_has_select) 0) (return 40))
+    (return 0))

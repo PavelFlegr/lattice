@@ -1,0 +1,3 @@
+; expect-error: 'diff' is antisymmetric, so declare it 'antisym'
+(pairwise d (M A) sym diff)
+(fn main () (return 0))

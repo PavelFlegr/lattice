@@ -1,0 +1,20 @@
+; WGSL min/max contract and scan start from +-inf like every other target (review-9 C8), not
+; +-FLT_MAX: a min over values that are all +inf (or a max over -inf) must stay infinite.
+(extern strstr (hay needle))
+(contract wg_min (C A B) (min add) wgsl)
+(contract wg_max (C A B) (max mul) wgsl)
+(scan wg_scan_min (out in) min wgsl)
+(scan wg_scan_max (out in) max wgsl)
+
+; 1 when the shader builds its identity from the infinity bits and never uses FLT_MAX
+(fn uses_identity (src bits)
+    (if (!= (strstr src "3.40282347e+38") 0) (return 0))
+    (if (== (strstr src bits) 0) (return 0))
+    (return 1))
+
+(fn main ()
+    (if (== (uses_identity (shader_ptr wg_min) "0x7f800000u") 0) (return 1))
+    (if (== (uses_identity (shader_ptr wg_max) "0xff800000u") 0) (return 2))
+    (if (== (uses_identity (shader_ptr wg_scan_min) "0x7f800000u") 0) (return 3))
+    (if (== (uses_identity (shader_ptr wg_scan_max) "0xff800000u") 0) (return 4))
+    (return 0))

@@ -116,6 +116,8 @@ typedef struct {
 } LatCompileOpts;
 
 /* lats_frontend.c (unified .lats S-expression canonical frontend with defmacro) */
+/* Plane-0 declarations the lowered text always starts with (no newline, so line numbers hold) */
+extern const char lat_lats_lowered_prelude[];
 bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_lat_src);
 bool lat_lower_lats_source_ex(const char *lats_src, const char *path, char **out_lat_src,
                               bool report_undeclared_calls);

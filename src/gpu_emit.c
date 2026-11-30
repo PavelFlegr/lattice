@@ -700,6 +700,13 @@ static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *v
             spv_push(&g->body, g->t_bool); spv_push(&g->body, res);
             spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
             return res;
+        case LAT_OP_SELECT:
+            /* arg0 is a CMP/MASK result, already an OpTypeBool value here. */
+            spv_op(&g->body, SPV_OP_SELECT, 6);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
+            spv_push(&g->body, val_id[ins->arg0]);
+            spv_push(&g->body, val_id[ins->arg1]); spv_push(&g->body, val_id[ins->arg2]);
+            return res;
         default:
             return 0;
     }
@@ -2097,9 +2104,18 @@ bool lat_emit_spirv_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
     return ok;
 }
 
+/* The identity of sum/min/max (0, +inf, -inf) as a WGSL function, the same value the CPU, Metal
+ * and SPIR-V contract/scan kernels start from. WGSL has no infinity literal and an inf-valued
+ * const-expression is a shader-creation error, so the bits pass through a runtime `let`. */
+static const char *wgsl_semiring_zero_fn(int op) {
+    if (op == 1) return "fn semiring_zero() -> f32 { let bits: u32 = 0x7f800000u; return bitcast<f32>(bits); }\n";
+    if (op == 2) return "fn semiring_zero() -> f32 { let bits: u32 = 0xff800000u; return bitcast<f32>(bits); }\n";
+    return "fn semiring_zero() -> f32 { return 0.0; }\n";
+}
+
 /* Standalone WebGPU WGSL compute shader for semiring contraction (16x16 workgroup tiled). */
 bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes) {
-    const char *z = (add_op == 0) ? "0.0" : (add_op == 1) ? "3.40282347e+38" : "-3.40282347e+38";
+    const char *z = "semiring_zero()";
     const char *comb = (add_op == 0 && mul_op == 0) ? "acc = fma(va, vb, acc);"
                      : (add_op == 0 && mul_op == 1) ? "acc = acc + (va + vb);"
                      : (add_op == 1 && mul_op == 0) ? "acc = min(acc, va * vb);"
@@ -2115,6 +2131,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
         "@group(0) @binding(3) var<uniform> dims: Dims;\n"
         "var<workgroup> shA: array<f32, 256>;\n"
         "var<workgroup> shB: array<f32, 256>;\n"
+        "%s"
         "@compute @workgroup_size(16, 16, 1)\n"
         "fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n"
         "  let col = gid.x; let row = gid.y;\n"
@@ -2132,7 +2149,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
         "    workgroupBarrier();\n"
         "  }\n"
         "  if (row < dims.M && col < dims.N) { C[row * dims.N + col] = acc; }\n"
-        "}\n", z, z, z, comb);
+        "}\n", wgsl_semiring_zero_fn(add_op), z, z, z, comb);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
     uint8_t *p = (uint8_t *)malloc((size_t)n + 1);
     if (!p) return false;
@@ -2144,7 +2161,7 @@ bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_
 
 /* Standalone WebGPU WGSL compute shader for monoid inclusive prefix scan (256-thread workgroup). */
 bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
-    const char *z = (op == 0) ? "0.0" : (op == 1) ? "3.40282347e+38" : "-3.40282347e+38";
+    const char *z = "semiring_zero()";
     const char *fn = (op == 0) ? "(a + b)" : (op == 1) ? "min(a, b)" : "max(a, b)";
     char buf[2048];
     int n = snprintf(buf, sizeof(buf),
@@ -2154,6 +2171,7 @@ bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
         "@group(0) @binding(2) var<uniform> params: Params;\n"
         "var<workgroup> sh: array<f32, 256>;\n"
         "fn mop(a: f32, b: f32) -> f32 { return %s; }\n"
+        "%s"
         "@compute @workgroup_size(256, 1, 1)\n"
         "fn main(@builtin(local_invocation_id) lid3: vec3<u32>) {\n"
         "  let lid = lid3.x;\n"
@@ -2173,7 +2191,7 @@ bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
         "    carry = mop(carry, sh[255u]);\n"
         "    workgroupBarrier();\n"
         "  }\n"
-        "}\n", fn, z, z);
+        "}\n", fn, wgsl_semiring_zero_fn(op), z, z);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
     uint8_t *p = (uint8_t *)malloc((size_t)n + 1);
     if (!p) return false;
@@ -2262,8 +2280,7 @@ bool lat_emit_metal_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
 /* ============================================================================
  * Advanced Hardware Emitters:
  *   - Blackwell sm_120 FP16 / BF16 / FP8 / FP4 Tensor Cores + cp.async + ldmatrix + dp4a
- *   - Vulkan SPIR-V 1.3 Subgroup Scan, SPV_KHR_cooperative_matrix, SPV_KHR_ray_query
- *   - x86-64 AVX-512F 16-wide ZMM EVEX FMA contraction
+ *   - Vulkan SPIR-V 1.3 Subgroup Scan
  * ============================================================================ */
 
 bool lat_emit_ptx_advanced_mem(const char *name, int kind, uint8_t **out_buf, size_t *out_bytes) {
@@ -2593,143 +2610,6 @@ bool lat_emit_spirv_subgroup_scan_mem(int op, uint8_t **out_buf, size_t *out_byt
     return ok;
 }
 
-/* Vulkan SPIR-V Cooperative Matrix (SPV_KHR_cooperative_matrix — portable Tensor Cores!) */
-bool lat_emit_spirv_coop_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
-    SpvGen g; memset(&g, 0, sizeof(g)); g.next_id = 1;
-    uint32_t t_void = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VOID, 2); spv_push(&g.types, t_void);
-    uint32_t t_u32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_INT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, 32); spv_push(&g.types, 0);
-    uint32_t t_f32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FLOAT, 3); spv_push(&g.types, t_f32); spv_push(&g.types, 32);
-    uint32_t t_fn   = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FUNCTION, 3); spv_push(&g.types, t_fn); spv_push(&g.types, t_void);
-    uint32_t c_u0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_u0); spv_push(&g.types, 0);
-    uint32_t c_subg = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_subg); spv_push(&g.types, 3);
-    uint32_t c_16   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_16); spv_push(&g.types, 16);
-    uint32_t c_useA = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_useA); spv_push(&g.types, 0);
-    uint32_t c_useB = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_useB); spv_push(&g.types, 1);
-    uint32_t c_useC = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_useC); spv_push(&g.types, 2);
-
-    /* OpTypeCooperativeMatrixKHR (4456): Result, ComponentType, Scope, Rows, Columns, Use */
-    uint32_t t_matA = spv_id(&g); spv_op(&g.types, 4456, 7); spv_push(&g.types, t_matA); spv_push(&g.types, t_f32); spv_push(&g.types, c_subg); spv_push(&g.types, c_16); spv_push(&g.types, c_16); spv_push(&g.types, c_useA);
-    uint32_t t_matB = spv_id(&g); spv_op(&g.types, 4456, 7); spv_push(&g.types, t_matB); spv_push(&g.types, t_f32); spv_push(&g.types, c_subg); spv_push(&g.types, c_16); spv_push(&g.types, c_16); spv_push(&g.types, c_useB);
-    uint32_t t_matC = spv_id(&g); spv_op(&g.types, 4456, 7); spv_push(&g.types, t_matC); spv_push(&g.types, t_f32); spv_push(&g.types, c_subg); spv_push(&g.types, c_16); spv_push(&g.types, c_16); spv_push(&g.types, c_useC);
-
-    uint32_t t_rarr = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_RUNTIME_ARR, 3); spv_push(&g.types, t_rarr); spv_push(&g.types, t_f32);
-    spv_decorate(&g.decos, t_rarr, SPV_DEC_ARRAY_STRIDE, true, 4);
-    uint32_t t_buf  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_STRUCT, 3); spv_push(&g.types, t_buf); spv_push(&g.types, t_rarr);
-    spv_decorate(&g.decos, t_buf, SPV_DEC_BLOCK, false, 0); spv_member_decorate(&g.decos, t_buf, 0, SPV_DEC_OFFSET, 0);
-    uint32_t t_pbuf = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, 12 /* StorageBuffer */); spv_push(&g.types, t_buf);
-    uint32_t t_pf32 = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pf32); spv_push(&g.types, 12 /* StorageBuffer */); spv_push(&g.types, t_f32);
-    uint32_t v_C = spv_id(&g), v_A = spv_id(&g), v_B = spv_id(&g);
-    uint32_t bufs[3] = { v_C, v_A, v_B };
-    for (int b = 0; b < 3; b++) {
-        spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pbuf); spv_push(&g.types, bufs[b]); spv_push(&g.types, 12);
-        spv_decorate(&g.decos, bufs[b], SPV_DEC_DESCRIPTOR_SET, true, 0); spv_decorate(&g.decos, bufs[b], SPV_DEC_BINDING, true, (uint32_t)b);
-    }
-
-    uint32_t fn_main = spv_id(&g);
-    spv_op(&g.body, SPV_OP_FUNCTION, 5); spv_push(&g.body, t_void); spv_push(&g.body, fn_main); spv_push(&g.body, 0); spv_push(&g.body, t_fn);
-    uint32_t l0 = spv_id(&g); spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, l0);
-    uint32_t pA = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pA); spv_push(&g.body, v_A); spv_push(&g.body, c_u0); spv_push(&g.body, c_u0);
-    uint32_t pB = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pB); spv_push(&g.body, v_B); spv_push(&g.body, c_u0); spv_push(&g.body, c_u0);
-    uint32_t pC = spv_id(&g); spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6); spv_push(&g.body, t_pf32); spv_push(&g.body, pC); spv_push(&g.body, v_C); spv_push(&g.body, c_u0); spv_push(&g.body, c_u0);
-    /* OpCooperativeMatrixLoadKHR (4457), MulAddKHR (4459), StoreKHR (4458) */
-    uint32_t mA = spv_id(&g); spv_op(&g.body, 4457, 6); spv_push(&g.body, t_matA); spv_push(&g.body, mA); spv_push(&g.body, pA); spv_push(&g.body, c_u0 /* RowMajor */); spv_push(&g.body, c_16);
-    uint32_t mB = spv_id(&g); spv_op(&g.body, 4457, 6); spv_push(&g.body, t_matB); spv_push(&g.body, mB); spv_push(&g.body, pB); spv_push(&g.body, c_u0); spv_push(&g.body, c_16);
-    uint32_t mC = spv_id(&g); spv_op(&g.body, 4457, 6); spv_push(&g.body, t_matC); spv_push(&g.body, mC); spv_push(&g.body, pC); spv_push(&g.body, c_u0); spv_push(&g.body, c_16);
-    uint32_t mD = spv_id(&g); spv_op(&g.body, 4459, 6); spv_push(&g.body, t_matC); spv_push(&g.body, mD); spv_push(&g.body, mA); spv_push(&g.body, mB); spv_push(&g.body, mC);
-    spv_op(&g.body, 4458, 5); spv_push(&g.body, pC); spv_push(&g.body, mD); spv_push(&g.body, c_u0); spv_push(&g.body, c_16);
-    spv_op(&g.body, SPV_OP_RETURN, 1); spv_op(&g.body, SPV_OP_FUNCTION_END, 1);
-
-    SpvBuf out = {0};
-    spv_push(&out, 0x07230203u); spv_push(&out, 0x00010600u /* SPIR-V 1.6 */); spv_push(&out, 0); spv_push(&out, g.next_id); spv_push(&out, 0);
-    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_SHADER);
-    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 5345 /* VulkanMemoryModel */);
-    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 6022 /* CooperativeMatrixKHR */);
-    spv_op(&out, SPV_OP_EXTENSION, 1 + spv_str_words("SPV_KHR_cooperative_matrix")); spv_push_str(&out, "SPV_KHR_cooperative_matrix");
-    spv_op(&out, SPV_OP_MEMORY_MODEL, 3); spv_push(&out, 0); spv_push(&out, 3 /* Vulkan */);
-    spv_op(&out, SPV_OP_ENTRY_POINT, 3 + spv_str_words("main")); spv_push(&out, 5); spv_push(&out, fn_main); spv_push_str(&out, "main");
-    spv_op(&out, SPV_OP_EXECUTION_MODE, 6); spv_push(&out, fn_main); spv_push(&out, 17); spv_push(&out, 32); spv_push(&out, 1); spv_push(&out, 1);
-    for (size_t i = 0; i < g.decos.len; i++) spv_push(&out, g.decos.words[i]);
-    for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
-    for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
-    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || out.oom);
-    free(g.decos.words); free(g.types.words); free(g.body.words);
-    if (ok) { *out_buf = (uint8_t *)out.words; *out_bytes = out.len * 4; }
-    else { free(out.words); *out_buf = NULL; *out_bytes = 0; }
-    return ok;
-}
-
-/* Vulkan SPIR-V Hardware Ray Query (SPV_KHR_ray_query — RT Cores!) */
-bool lat_emit_spirv_rayquery_mem(uint8_t **out_buf, size_t *out_bytes) {
-    SpvGen g; memset(&g, 0, sizeof(g)); g.next_id = 1;
-    uint32_t t_void = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VOID, 2); spv_push(&g.types, t_void);
-    uint32_t t_bool = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_BOOL, 2); spv_push(&g.types, t_bool);
-    uint32_t t_u32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_INT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, 32); spv_push(&g.types, 0);
-    uint32_t t_f32  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FLOAT, 3); spv_push(&g.types, t_f32); spv_push(&g.types, 32);
-    uint32_t t_fv3  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_VECTOR, 4); spv_push(&g.types, t_fv3); spv_push(&g.types, t_f32); spv_push(&g.types, 3);
-    uint32_t t_fn   = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_FUNCTION, 3); spv_push(&g.types, t_fn); spv_push(&g.types, t_void);
-    uint32_t t_as   = spv_id(&g); spv_op(&g.types, 5341 /* OpTypeAccelerationStructureKHR */, 2); spv_push(&g.types, t_as);
-    uint32_t t_rq   = spv_id(&g); spv_op(&g.types, 4472 /* OpTypeRayQueryKHR */, 2); spv_push(&g.types, t_rq);
-    uint32_t t_pas  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_pas); spv_push(&g.types, 0 /* UniformConstant */); spv_push(&g.types, t_as);
-    uint32_t t_prq  = spv_id(&g); spv_op(&g.types, SPV_OP_TYPE_POINTER, 4); spv_push(&g.types, t_prq); spv_push(&g.types, 7 /* Function */); spv_push(&g.types, t_rq);
-    uint32_t v_tlas = spv_id(&g); spv_op(&g.types, SPV_OP_VARIABLE, 4); spv_push(&g.types, t_pas); spv_push(&g.types, v_tlas); spv_push(&g.types, 0);
-    spv_decorate(&g.decos, v_tlas, SPV_DEC_DESCRIPTOR_SET, true, 0); spv_decorate(&g.decos, v_tlas, SPV_DEC_BINDING, true, 0);
-    uint32_t c_u0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_u0); spv_push(&g.types, 0);
-    uint32_t c_ff   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_u32); spv_push(&g.types, c_ff); spv_push(&g.types, 0xFFu);
-    uint32_t c_f0   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_f32); spv_push(&g.types, c_f0); spv_push(&g.types, 0);
-    uint32_t c_f1   = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_f32); spv_push(&g.types, c_f1); spv_push(&g.types, 0x3F800000u);
-    uint32_t c_f1k  = spv_id(&g); spv_op(&g.types, SPV_OP_CONSTANT, 4); spv_push(&g.types, t_f32); spv_push(&g.types, c_f1k); spv_push(&g.types, 0x447A0000u);
-
-    uint32_t fn_main = spv_id(&g);
-    spv_op(&g.body, SPV_OP_FUNCTION, 5); spv_push(&g.body, t_void); spv_push(&g.body, fn_main); spv_push(&g.body, 0); spv_push(&g.body, t_fn);
-    uint32_t l0 = spv_id(&g); spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, l0);
-    uint32_t vrq = spv_id(&g); spv_op(&g.body, SPV_OP_VARIABLE, 4); spv_push(&g.body, t_prq); spv_push(&g.body, vrq); spv_push(&g.body, 7);
-    uint32_t asv = spv_id(&g); spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, t_as); spv_push(&g.body, asv); spv_push(&g.body, v_tlas);
-    uint32_t orig = spv_id(&g); spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 6); spv_push(&g.body, t_fv3); spv_push(&g.body, orig); spv_push(&g.body, c_f0); spv_push(&g.body, c_f0); spv_push(&g.body, c_f0);
-    uint32_t dir  = spv_id(&g); spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 6); spv_push(&g.body, t_fv3); spv_push(&g.body, dir); spv_push(&g.body, c_f0); spv_push(&g.body, c_f0); spv_push(&g.body, c_f1);
-    /* OpRayQueryInitializeKHR (4473) + OpRayQueryProceedKHR (4477) */
-    spv_op(&g.body, 4473, 9); spv_push(&g.body, vrq); spv_push(&g.body, asv); spv_push(&g.body, c_u0); spv_push(&g.body, c_ff); spv_push(&g.body, orig); spv_push(&g.body, c_f0); spv_push(&g.body, dir); spv_push(&g.body, c_f1k);
-    uint32_t hit = spv_id(&g); spv_op(&g.body, 4477, 4); spv_push(&g.body, t_bool); spv_push(&g.body, hit); spv_push(&g.body, vrq);
-    spv_op(&g.body, SPV_OP_RETURN, 1); spv_op(&g.body, SPV_OP_FUNCTION_END, 1);
-
-    SpvBuf out = {0};
-    spv_push(&out, 0x07230203u); spv_push(&out, 0x00010400u /* SPIR-V 1.4 */); spv_push(&out, 0); spv_push(&out, g.next_id); spv_push(&out, 0);
-    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, SPV_CAP_SHADER);
-    spv_op(&out, SPV_OP_CAPABILITY, 2); spv_push(&out, 4472 /* RayQueryKHR */);
-    spv_op(&out, SPV_OP_EXTENSION, 1 + spv_str_words("SPV_KHR_ray_query")); spv_push_str(&out, "SPV_KHR_ray_query");
-    spv_op(&out, SPV_OP_MEMORY_MODEL, 3); spv_push(&out, 0); spv_push(&out, 1);
-    spv_op(&out, SPV_OP_ENTRY_POINT, 3 + spv_str_words("main")); spv_push(&out, 5); spv_push(&out, fn_main); spv_push_str(&out, "main");
-    spv_op(&out, SPV_OP_EXECUTION_MODE, 6); spv_push(&out, fn_main); spv_push(&out, 17); spv_push(&out, 8); spv_push(&out, 8); spv_push(&out, 1);
-    for (size_t i = 0; i < g.decos.len; i++) spv_push(&out, g.decos.words[i]);
-    for (size_t i = 0; i < g.types.len; i++) spv_push(&out, g.types.words[i]);
-    for (size_t i = 0; i < g.body.len;  i++) spv_push(&out, g.body.words[i]);
-    bool ok = !(g.decos.oom || g.types.oom || g.body.oom || out.oom);
-    free(g.decos.words); free(g.types.words); free(g.body.words);
-    if (ok) { *out_buf = (uint8_t *)out.words; *out_bytes = out.len * 4; }
-    else { free(out.words); *out_buf = NULL; *out_bytes = 0; }
-    return ok;
-}
-
-/* x86-64 AVX-512F 16-wide ZMM EVEX FMA microkernel (cross-target embedded machine code) */
-bool lat_emit_avx512_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
-    /* Emits EVEX 512-bit ZMM kernel: vxorps zmm0,zmm0,zmm0; vbroadcastss zmm1,[rsi];
-     * vmovups zmm2,[rdx]; vfmadd231ps zmm0,zmm1,zmm2; vmovups [rdi],zmm0; vzeroupper; ret */
-    static const uint8_t code[] = {
-        0x62, 0xF1, 0x7C, 0x48, 0x57, 0xC0,       /* vxorps zmm0, zmm0, zmm0 */
-        0x62, 0xF2, 0x7D, 0x48, 0x18, 0x0E,       /* vbroadcastss zmm1, [rsi] */
-        0x62, 0xF1, 0x7C, 0x48, 0x10, 0x12,       /* vmovups zmm2, [rdx] */
-        0x62, 0xF2, 0x75, 0x48, 0xB8, 0xC2,       /* vfmadd231ps zmm0, zmm1, zmm2 */
-        0x62, 0xF1, 0x7C, 0x48, 0x11, 0x07,       /* vmovups [rdi], zmm0 */
-        0xC5, 0xF8, 0x77,                         /* vzeroupper */
-        0x31, 0xC0,                               /* xor eax, eax */
-        0xC3                                      /* ret */
-    };
-    uint8_t *p = (uint8_t *)malloc(sizeof(code));
-    if (!p) return false;
-    memcpy(p, code, sizeof(code));
-    *out_buf = p; *out_bytes = sizeof(code);
-    return true;
-}
-
 /* ============================================================================
  * NVIDIA CUDA PTX 7.0 Compute Emitter (Zero nvcc, Zero LLVM)
  * ============================================================================ */
@@ -2738,6 +2618,23 @@ bool lat_emit_avx512_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
  * explicit rounding modifier, so `fma = off` emits .rn to keep GPU results bit-exact
  * with the CPU reference.
  */
+static const char *ptx_cmp_cc(int cmp) {
+    return (cmp == LAT_CMP_LE) ? "le" : (cmp == LAT_CMP_GT) ? "gt" : (cmp == LAT_CMP_GE) ? "ge" : "lt";
+}
+
+static bool ptx_is_mask_op(LatOp op) {
+    return op == LAT_OP_CMP || op == LAT_OP_MASK_AND || op == LAT_OP_MASK_OR;
+}
+
+/* The predicates ptx_emit_alu_lane writes for mask ops: %q<i> for the scalar tail and
+ * %q<i>_0..3 for the four lanes of the v4 path. */
+static void ptx_declare_mask_preds(FILE *f, const LatLowered *low) {
+    for (int i = 0; i < low->inst_count; i++) {
+        if (low->insts[i].dead || !ptx_is_mask_op(low->insts[i].op)) continue;
+        fprintf(f, "    .reg .pred %%q%d, %%q%d_0, %%q%d_1, %%q%d_2, %%q%d_3;\n", i, i, i, i, i);
+    }
+}
+
 static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, const LatPlan *pl) {
     char sfx[8];
     if (lane < 0) sfx[0] = '\0';
@@ -2755,6 +2652,22 @@ static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, cons
         case LAT_OP_ABS: fprintf(f, "    abs.f32 %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx); break;
         case LAT_OP_SQRT: fprintf(f, "    sqrt.%s.f32 %%f%d%s, %%f%d%s;\n", fast_math ? "approx" : "rn", i, sfx, ins->arg0, sfx); break;
         case LAT_OP_FMA: fprintf(f, "    fma.rn.f32 %%f%d%s, %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx, ins->arg2, sfx); break;
+        /* Mask values live in per-instruction predicates %q<i><sfx> (declared by
+         * ptx_declare_mask_preds). The scalar where/reduce path keeps its own numbered
+         * %p registers and handles these ops itself. */
+        case LAT_OP_CMP:
+            fprintf(f, "    setp.%s.f32 %%q%d%s, %%f%d%s, %%f%d%s;\n", ptx_cmp_cc(ins->arg2), i, sfx,
+                    ins->arg0, sfx, ins->arg1, sfx);
+            break;
+        case LAT_OP_MASK_AND:
+        case LAT_OP_MASK_OR:
+            fprintf(f, "    %s.pred %%q%d%s, %%q%d%s, %%q%d%s;\n", ins->op == LAT_OP_MASK_AND ? "and" : "or",
+                    i, sfx, ins->arg0, sfx, ins->arg1, sfx);
+            break;
+        case LAT_OP_SELECT:
+            fprintf(f, "    selp.f32 %%f%d%s, %%f%d%s, %%f%d%s, %%q%d%s;\n", i, sfx, ins->arg1, sfx,
+                    ins->arg2, sfx, ins->arg0, sfx);
+            break;
         case LAT_OP_ROUND_SAT: {
             /* What a store + reload of the integer field yields (see round_saturate_to_field_type).
              * NaN -> 0 explicitly (min/max would return the bound instead), clamp to the same range
@@ -2883,6 +2796,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
         fprintf(f, "    .reg .f32  %%ft0;\n");
     }
     if (use_v4) {
+        ptx_declare_mask_preds(f, low);
         for (int i = 0; i < low->inst_count; i++) {
             if (low->insts[i].dead || low->insts[i].op == LAT_OP_STORE_FIELD) continue;
             fprintf(f, "    .reg .f32  %%f%d_0, %%f%d_1, %%f%d_2, %%f%d_3;\n", i, i, i, i);
@@ -3055,13 +2969,15 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
                 fprintf(f, "    %s %%fred_%d, %%fred_%d, %%f%d;\n", rop, rslot, rslot, ins->arg2);
                 break;
             }
-            case LAT_OP_CMP: {
-                const char *cc = (ins->arg2 == LAT_CMP_LE) ? "le" : (ins->arg2 == LAT_CMP_GT) ? "gt" :
-                                 (ins->arg2 == LAT_CMP_GE) ? "ge" : "lt";
+            case LAT_OP_CMP:
                 pred_map[i] = next_p++;
-                fprintf(f, "    setp.%s.f32 %%p%d, %%f%d, %%f%d;\n", cc, pred_map[i], ins->arg0, ins->arg1);
+                fprintf(f, "    setp.%s.f32 %%p%d, %%f%d, %%f%d;\n", ptx_cmp_cc(ins->arg2), pred_map[i],
+                        ins->arg0, ins->arg1);
                 break;
-            }
+            case LAT_OP_SELECT:
+                fprintf(f, "    selp.f32 %%f%d, %%f%d, %%f%d, %%p%d;\n", i, ins->arg1, ins->arg2,
+                        pred_map[ins->arg0]);
+                break;
             case LAT_OP_MASK_AND:
                 pred_map[i] = next_p++;
                 fprintf(f, "    and.pred %%p%d, %%p%d, %%p%d;\n", pred_map[i], pred_map[ins->arg0], pred_map[ins->arg1]);
@@ -8180,6 +8096,14 @@ static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, 
         }
         case LAT_OP_MASK_AND: fprintf(f, "%s%s v%d = (v%d && v%d);\n", ind, bdecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MASK_OR:  fprintf(f, "%s%s v%d = (v%d || v%d);\n", ind, bdecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_SELECT:
+            /* arg0 is a CMP/MASK result, which the text languages hold as a bool. WGSL's
+             * select() takes (false_value, true_value, cond); the others use ?: */
+            if (lang == SH_WGSL)
+                fprintf(f, "%slet v%d = select(v%d, v%d, v%d);\n", ind, i, ins->arg2, ins->arg1, ins->arg0);
+            else
+                fprintf(f, "%s%s v%d = v%d ? v%d : v%d;\n", ind, fdecl, i, ins->arg0, ins->arg1, ins->arg2);
+            break;
         case LAT_OP_ROUND_SAT: emit_round_sat_text(f, lang, ins, i, ind); break;
         default: break;
     }

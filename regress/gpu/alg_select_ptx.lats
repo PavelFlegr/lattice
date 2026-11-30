@@ -1,0 +1,27 @@
+; Plane-1/2 select on PTX: the v4 path (all-f32 table), its scalar tail, and the
+; scalar path (an i32 field) must all pick the right arm (review-9 C1).
+(table V (a f32) (b f32))
+(table W (a f32) (n i32))
+(kernel relu ((v table V))
+    (set (field v b) (select (> (field v a) 0.0) (field v a) -1.0)))
+(kernel relu_int ((w table W))
+    (set (field w n) (select (<= (field w a) 0.0) 7.0 (field w a))))
+(plan relu_ptx relu (layout v soa) (target ptx))
+(plan relu_int_ptx relu_int (layout w soa) (target ptx))
+(global A 256 (align 32))
+(global B 256 (align 32))
+(global N 256 (align 32))
+(fn main ()
+    ; 13 elements: three v4 groups plus a one-element tail, values -6 .. 6
+    (iota A 13 -6.0 1.0)
+    (let s (array 2 i64)) (set (idx s 0) A) (set (idx s 1) B)
+    (relu_ptx s 0 0 13)
+    (let t (array 2 i64)) (set (idx t 0) A) (set (idx t 1) N)
+    (relu_int_ptx t 0 0 13)
+    (iterate i 13
+        (let x (f32_to_int (at A i)))
+        (let want_b (select (> x 0) x -1))
+        (let want_n (select (<= x 0) 7 x))
+        (if (!= (f32_to_int (at B i)) want_b) (return (+ 100 i)))
+        (if (!= (at_u32 N i) want_n) (return (+ 200 i))))
+    (return 0))
