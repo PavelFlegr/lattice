@@ -30,7 +30,7 @@ static void emit_embedded_blob_accessors(UComp *c, const char *name, const uint8
 /* The @ptx contraction kernel: 16x16 threads, one C element each, K walked through 16x16 shared
  * tiles. With an epilogue the C parameter goes away: the block stages its 16x16 accumulator tile in
  * shared memory and the epilogue (ptx_epilogue.c) produces every output from it. */
-static void write_ptx_semiring_kernel(FILE *f, const char *name, int add_op, int mul_op, const EpilogueSpec *epi) {
+void lat_emit_ptx_semiring_contract(FILE *f, const char *name, int add_op, int mul_op, const EpilogueSpec *epi) {
     const char *zero_lit = (add_op == 0) ? "0f00000000" :
                            (add_op == 1) ? "0f7F800000" : "0fFF800000";
     const char *combine_ptx =
@@ -603,7 +603,7 @@ static void parse_contract(UComp *c) {
         size_t plen = 0;
         FILE *pf = open_memstream(&ptx, &plen);
         if (!pf) { u_err(c, "out of memory"); return; }
-        write_ptx_semiring_kernel(pf, name, add_op, mul_op, NULL);
+        lat_emit_ptx_semiring_contract(pf, name, add_op, mul_op, NULL);
         if (fclose(pf) != 0) { u_err(c, "out of memory"); return; }
         size_t ptx_ro = add_rodata_str(c, ptx, plen);
         free(ptx);

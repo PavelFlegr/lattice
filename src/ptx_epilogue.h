@@ -48,7 +48,9 @@ void lat_epi_emit_prologue(FILE *f, const EpilogueSpec *spec);
 void lat_epi_emit_tile(FILE *f, const EpilogueSpec *spec, const EpiTileCtx *ctx);
 
 /* A non-linear epilogue cannot run on split-K partial sums: the GEMM must not split K (or must
- * reduce the partials before the epilogue) when this returns false. */
+ * reduce the partials before the epilogue) when this returns false. True only when every output is
+ * an accumulating f32 store (red.global.add) of a value linear in x (x scaled by factors without x,
+ * sums of such terms); see ptx_epilogue.c. */
 bool lat_epi_is_linear(const EpilogueSpec *spec);
 
 /* Number of extra kernel arguments lat_epi_emit_param_decls adds, for the host launch wrapper. */
@@ -119,7 +121,8 @@ typedef enum {
 } EpiScaleMode;
 
 typedef struct {
-    bool accumulate;          /* f32/bf16: out += value (read-modify-write) */
+    bool accumulate;          /* out += value. f32: red.global.add (atomic, split-K safe);
+                               * bf16: read-modify-write, one writer per element */
     EpiScaleMode scale_mode;  /* fp8 and nvfp4 */
     float fixed_scale;        /* fp8 FIXED: stored = value / fixed_scale.
                                * nvfp4 FIXED: the d_scale (= 6 * S_tensor) of the hand-written

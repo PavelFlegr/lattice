@@ -6227,7 +6227,7 @@ static bool emit_fused_kernels(const UComp *c, FILE *rf) {
             FILE *pf = open_memstream(&ptx, &len);
             ok = pf != NULL;
             if (pf) {
-                write_ptx_semiring_kernel(pf, fk->name, fk->add_op, fk->mul_op, fk->spec);
+                lat_emit_ptx_semiring_contract(pf, fk->name, fk->add_op, fk->mul_op, fk->spec);
                 ok = fclose(pf) == 0;
             }
         }

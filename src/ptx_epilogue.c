@@ -110,6 +110,7 @@ typedef struct {
     int n_stash;
     int out_pass[EPI_MAX_OUTPUTS];
     int red_pass[EPI_MAX_REDUCE];
+    bool stores_before[EPI_MAX_PASSES + 1]; /* some output is stored in a pass before p */
     bool any_varying_decl[EPI_MAX_NODES];
 } EpiPlan;
 
@@ -411,42 +412,57 @@ int lat_epi_reduce_count(const EpilogueSpec *spec) { return spec->n_reds; }
 int lat_epi_reduce_floats_per_slot(const EpilogueSpec *spec, int r) { return spec->reds[r].op == EPI_RED_LSE ? 2 : 1; }
 EpiReduceOp lat_epi_reduce_op(const EpilogueSpec *spec, int r) { return spec->reds[r].op; }
 
-/* Linear in x: f32/bf16 outputs (with or without accumulate) of x times uniform factors plus
- * nothing else. Split-K partial sums then add up to the right result; anything that rounds to a
- * narrow format, adds a bias, or reduces is not linear. */
+static bool node_uses_acc(const EpilogueSpec *s, int n) {
+    const EpiNode *nd = &s->nodes[n];
+    if (nd->kind == NODE_ACC) return true;
+    if (nd->kind != NODE_OP) return false;
+    for (int i = 0; i < 4; i++) if (nd->arg[i] >= 0 && node_uses_acc(s, nd->arg[i])) return true;
+    return false;
+}
+
+/* f(x) with f(a + b) = f(a) + f(b): x, sums and differences of such terms, and products with (or
+ * quotients by) factors that do not involve x, such as a column or row scale. */
 static bool node_linear_in_acc(const EpilogueSpec *s, int n) {
     const EpiNode *nd = &s->nodes[n];
     if (nd->kind == NODE_ACC) return true;
     if (nd->kind != NODE_OP) return false;
-    if (nd->op == EPI_OP_MUL) {
-        int a = nd->arg[0], b = nd->arg[1];
-        if (!s->nodes[b].varying) return node_linear_in_acc(s, a);
-        if (!s->nodes[a].varying) return node_linear_in_acc(s, b);
-        return false;
+    int a = nd->arg[0], b = nd->arg[1];
+    switch (nd->op) {
+    case EPI_OP_NEG: return node_linear_in_acc(s, a);
+    case EPI_OP_ADD: case EPI_OP_SUB: return node_linear_in_acc(s, a) && node_linear_in_acc(s, b);
+    case EPI_OP_MUL:
+        return (node_linear_in_acc(s, a) && !node_uses_acc(s, b)) || (node_linear_in_acc(s, b) && !node_uses_acc(s, a));
+    case EPI_OP_DIV: case EPI_OP_DIV_FAST: return node_linear_in_acc(s, a) && !node_uses_acc(s, b);
+    default: return false;
     }
-    if (nd->op == EPI_OP_NEG) return node_linear_in_acc(s, nd->arg[0]);
-    return false;
 }
 
+/* Split-K runs the epilogue once per K slice on partial sums, so every output must add up across
+ * slices: f32 with accumulate (red.global.add, as the existing split-K GEMMs) of a value linear in
+ * x. Plain stores (the last slice wins), narrow formats (rounding is not additive), a bias (added
+ * once per slice) and row reductions are not. */
 bool lat_epi_is_linear(const EpilogueSpec *spec) {
-    if (spec->n_reds > 0) return false;
+    if (spec->n_reds > 0 || spec->n_outs == 0) return false;
     for (int i = 0; i < spec->n_outs; i++) {
         const EpiOutput *o = &spec->outs[i];
-        if (o->fmt != EPI_FMT_F32) return false;
-        if (!node_linear_in_acc(spec, o->node)) return false;
+        if (o->fmt != EPI_FMT_F32 || !o->o.accumulate || !node_linear_in_acc(spec, o->node)) return false;
     }
-    return spec->n_outs > 0;
+    return true;
 }
 
 /* ------------------------------------------------------------------------------------- */
 /* Planning                                                                               */
 /* ------------------------------------------------------------------------------------- */
 
-/* Values a later pass needs are staged in shared memory if they depend on the row data; values
- * built only from column indices, column vectors and row values (a one-hot mask, a bias) are
- * cheaper to recompute. Matrix inputs are staged rather than re-read: an output may overwrite its
- * own input (AdamW updates w in place), so a later pass would see the new value. */
-static bool stashable(const EpilogueSpec *s, int n) { return s->nodes[n].reads_data; }
+/* Whether pass p reloads a value computed in an earlier pass from shared memory (staged there by
+ * that pass) or recomputes it from the inputs. Values built only from column indices, column
+ * vectors and row values (a one-hot mask, a bias) are always recomputed. Values that read row data
+ * are recomputed only while no output has been stored yet: an output may overwrite its own input
+ * (AdamW updates w in place), and a re-read after that store would see the new value. Recomputing
+ * needs no shared memory, so cross-entropy over a 128K-column vocabulary works. */
+static bool staged_in_pass(const EpilogueSpec *s, const EpiPlan *pl, int n, int pass) {
+    return s->nodes[n].reads_data && pl->stores_before[pass];
+}
 
 static void mark_uniform(const EpilogueSpec *s, EpiPlan *pl, int n) {
     if (pl->uniform_needed[n]) return;
@@ -457,7 +473,7 @@ static void mark_uniform(const EpilogueSpec *s, EpiPlan *pl, int n) {
 static void mark_needed(const EpilogueSpec *s, EpiPlan *pl, int n, int pass) {
     const EpiNode *nd = &s->nodes[n];
     if (!nd->varying) { mark_uniform(s, pl, n); return; }
-    if (nd->phase < pass && stashable(s, n)) {
+    if (nd->phase < pass && staged_in_pass(s, pl, n, pass)) {
         pl->from_stash[pass][n] = true;
         if (pl->stash_slot[n] < 0) pl->stash_slot[n] = pl->n_stash++;
         return;
@@ -486,6 +502,9 @@ static void plan_spec(const EpilogueSpec *s, EpiPlan *pl) {
         }
         pl->out_pass[o] = pass;
         if (pass > pl->n_passes) pl->n_passes = pass;
+    }
+    for (int p = 1; p <= pl->n_passes; p++) {
+        for (int o = 0; o < s->n_outs; o++) pl->stores_before[p] |= pl->out_pass[o] < p;
     }
     /* Later passes first: a value they reload from the stash must be computed (and stored) in its
      * own, earlier pass, which is then planned with that extra root. */
@@ -914,10 +933,9 @@ static void emit_store_f32_bf16(FILE *f, const EpilogueSpec *s, int o, const Fra
     for (int k = 0; k < 4; k++) P("    mov.f32 %%ept%d, %s;\n", k, v[k]);
     emit_vec_branch(f, sl);
     if (!bf) {
-        if (out->o.accumulate)
-            P("    ld.global.v4.f32 {%%ept4, %%ept5, %%ept6, %%ept7}, [%%epa2];\n"
-              "    add.f32 %%ept0, %%ept4, %%ept0; add.f32 %%ept1, %%ept5, %%ept1; add.f32 %%ept2, %%ept6, %%ept2; add.f32 %%ept3, %%ept7, %%ept3;\n");
-        P("    st.global.v4.f32 [%%epa2], {%%ept0, %%ept1, %%ept2, %%ept3};\n");
+        /* f32 accumulate is atomic, so split-K slices (or other kernels) may add concurrently */
+        if (out->o.accumulate) P("    red.global.add.v4.f32 [%%epa2], {%%ept0, %%ept1, %%ept2, %%ept3};\n");
+        else P("    st.global.v4.f32 [%%epa2], {%%ept0, %%ept1, %%ept2, %%ept3};\n");
     } else {
         if (out->o.accumulate)
             P("    ld.global.v2.b32 {%%epb0, %%epb1}, [%%epa2];\n"
@@ -930,8 +948,8 @@ static void emit_store_f32_bf16(FILE *f, const EpilogueSpec *s, int o, const Fra
     P("    bra %s;\n%s:\n", dl, sl);
     for (int k = 0; k < 4; k++) {
         if (!bf) {
-            if (out->o.accumulate) P("    @%%epk%d ld.global.f32 %%ept4, [%%epa2+%d]; add.f32 %%ept%d, %%ept4, %%ept%d;\n", k, 4 * k, k, k);
-            P("    @%%epk%d st.global.f32 [%%epa2+%d], %%ept%d;\n", k, 4 * k, k);
+            if (out->o.accumulate) P("    @%%epk%d red.global.add.f32 [%%epa2+%d], %%ept%d;\n", k, 4 * k, k);
+            else P("    @%%epk%d st.global.f32 [%%epa2+%d], %%ept%d;\n", k, 4 * k, k);
         } else {
             if (out->o.accumulate)
                 P("    @%%epk%d ld.global.b16 %%eph0, [%%epa2+%d]; cvt.f32.bf16 %%ept4, %%eph0; add.f32 %%ept%d, %%ept4, %%ept%d;\n", k, 2 * k, k, k);

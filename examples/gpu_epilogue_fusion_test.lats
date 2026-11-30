@@ -94,6 +94,10 @@
         (rowreduce lse lse z)
         (pick zt z tgt)))
 
+; accumulate into the output (atomic f32 add, safe for split-K partial sums): run twice
+(contract mm_acc (C A B) (sum mul) ptx
+    (epilogue (colvec s f32) (out c f32 (* x s) accum)))
+
 ; the same softcapped row statistics from whole rows, as the reference for the GEMM partials
 (fused_rows k_lse_rows
     (in c f32) (colvec bias f32) (scalar cap f32) (rowvec tgt i32)
@@ -406,6 +410,35 @@
     (printf "contract @ptx %lldx%lldx%lld + epilogue vs contract + f32_to_bf16 + relu2_nvfp4 + row kernel: %s\n" M N K (select (== bad 0) "ok" "MISMATCH"))
     (return 0))
 
+(fn test_contract_accumulate (M N K)
+    (let hA (calloc (* M K) 4))
+    (let hB (calloc (* K N) 4))
+    (let hs (calloc N 4))
+    (fill_f32 hA (* M K) 113 0x3F800000)
+    (fill_f32 hB (* K N) 127 0x3F800000)
+    (fill_f32 hs N 131 0x40000000)
+    (let dA (upload hA (* M K 4)))
+    (let dB (upload hB (* K N 4)))
+    (let dS (upload hs (* N 4)))
+    (let n (* M N))
+    (let dAcc (zeroed (* n 4)))
+    (let dC (zeroed (* n 4)))
+    (mm_acc dA dB M N K dS dAcc)
+    (mm_acc dA dB M N K dS dAcc)
+    (mm_plain dC dA dB M N K)
+    (gpu_sync)
+    ; expected: (0 + C*s) + C*s, exactly as the GPU rounds it
+    (let hc (calloc n 4))
+    (let he (calloc n 4))
+    (gpu_d2h hc dC (* n 4))
+    (iterate i n
+        (let p (f32_mul (at_u32 hc i) (at_u32 hs (% i N))))
+        (put_u32 he i (f32_add p p)))
+    (let dE (upload he (* n 4)))
+    (let bad (expect_same "accumulated x*s" dAcc dE (* n 4)))
+    (printf "contract @ptx %lldx%lldx%lld, epilogue accumulating twice: %s\n" M N K (select (== bad 0) "bit-exact" "MISMATCH"))
+    (return 0))
+
 (fn test_ce (M V)
     (let n (* M V))
     (let hz (calloc n 4))
@@ -468,10 +501,14 @@
     (test_adamw 5 3072)
     (test_contract_epilogue 64 128 96)
     (test_contract_epilogue 37 80 50)
+    (test_contract_accumulate 48 64 40)
+    (test_contract_accumulate 21 37 19)
     (test_ce 16 4096)
     (test_ce 7 1000)
+    (test_ce 3 131072)
     (test_softcap_ce 16 4096)
     (test_softcap_ce 5 1000)
+    (test_softcap_ce 2 131072)
     (if (!= (at_u64 FAILS 0) 0)
         (do
             (printf "gpu_epilogue_fusion_test: %lld FAILURES\n" (at_u64 FAILS 0) 0 0 0)
