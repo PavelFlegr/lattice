@@ -2470,6 +2470,13 @@ static void prescan_user_fns(const char *lats_src, LatsNameList *names) {
 }
 
 bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_lat_src) {
+    return lat_lower_lats_source_ex(lats_src, path, out_lat_src, true);
+}
+
+/* report_undeclared_calls is for the program's root file only: an imported file may call
+ * functions and externs that other files of the program define or declare. */
+bool lat_lower_lats_source_ex(const char *lats_src, const char *path, char **out_lat_src,
+                              bool report_undeclared_calls) {
     *out_lat_src = NULL;
 
     SxParser p;
@@ -2588,7 +2595,7 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     }
 
     if (!failed) {
-        check_recorded_calls(&o);
+        if (report_undeclared_calls) check_recorded_calls(&o);
         failed = o.err;
     }
     name_list_free(&o.declared);

@@ -5267,13 +5267,15 @@ static void resolve_import_path(const char *importer, const char *rel, char *out
     else snprintf(out, cap, "%s/%s", dirname(dir_copy), rel);
 }
 
-/* Load and lower a Lattice (.lats) source file. */
-static char *load_lat_source(const char *path) {
+/* Load and lower a Lattice (.lats) source file. Undeclared calls are reported only for the
+ * root file on its main parse: imports may rely on the rest of the program, and each file is
+ * lowered twice (collect_user_fns, then parse_file_into). */
+static char *load_lat_source(const char *path, bool report_undeclared_calls) {
     char *src = lat_read_source_file(path);
     if (!src) return NULL;
 
     char *lowered = NULL;
-    if (!lat_lower_lats_source(src, path, &lowered)) {
+    if (!lat_lower_lats_source_ex(src, path, &lowered, report_undeclared_calls)) {
         free(src);
         return NULL;
     }
@@ -5301,7 +5303,7 @@ static UUserFn *add_user_fn(UComp *c, const char *name, bool is_gpu, bool is_sys
  */
 static bool collect_user_fns(UComp *c, const char *path) {
     if (!remember_import(c, path)) return true;
-    char *src = load_lat_source(path);
+    char *src = load_lat_source(path, false);
     if (!src) return false;
 
     const char *prev_src = c->src;
@@ -5382,9 +5384,9 @@ static bool collect_user_fns(UComp *c, const char *path) {
     return ok;
 }
 
-static bool parse_file_into(UComp *c, const char *path) {
+static bool parse_file_into(UComp *c, const char *path, bool is_root) {
     if (!remember_import(c, path)) return true; /* already imported */
-    char *src = load_lat_source(path);
+    char *src = load_lat_source(path, is_root);
     if (!src) return false;
 
     /* Save outer parser state for nested imports */
@@ -5421,7 +5423,7 @@ static bool parse_file_into(UComp *c, const char *path) {
 
             char full[PATH_MAX];
             resolve_import_path(path, rel, full, sizeof(full));
-            if (!parse_file_into(c, full)) { c->err = true; break; }
+            if (!parse_file_into(c, full, false)) { c->err = true; break; }
         } else if (accept_kw(c, "const")) {
             char cname[64];
             copy_str64(cname, c->cur.text);
@@ -6599,7 +6601,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
 
     bool parsed = collect_user_fns(c, in_path);
     c->import_count = 0; /* the main pass visits the same files again, in the same order */
-    if (parsed) parsed = parse_file_into(c, in_path);
+    if (parsed) parsed = parse_file_into(c, in_path, true);
     free(c->user_fns);
     free(c->vars);
     free(c->visible_vars);
