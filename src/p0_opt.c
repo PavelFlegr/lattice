@@ -6755,6 +6755,84 @@ static void p0_pass_algebraic_and_mulx(P0Func *fn) {
     free(defs); free(uses); free(def_at);
 }
 
+/* Eliminate redundant (x & 0xFFFFFFFF) after 32-bit zero-extending ops and dead intra-BB P0_MOV
+ * writes to local/loop-carried vregs that are unconditionally overwritten before being read. */
+static void p0_pass_dead_local_mov_and_zext32(P0Func *fn) {
+    int nv = fn->vreg_count;
+    int ni = fn->inst_count;
+    if (nv <= 0 || ni <= 0) return;
+
+    /* 1. Redundant P0_AND_IMM(0xFFFFFFFF) -> P0_MOV when src0 is already 32-bit zero-extended */
+    int *def_cnt = (int *)calloc((size_t)nv, sizeof(int));
+    int *def_at  = (int *)malloc((size_t)nv * sizeof(int));
+    if (def_cnt && def_at) {
+        for (int v = 0; v < nv; v++) def_at[v] = -1;
+        for (int i = 0; i < ni; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead || in->dst < 0 || in->dst >= nv) continue;
+            def_cnt[in->dst]++;
+            def_at[in->dst] = i;
+        }
+        bool any_zext = false;
+        for (int i = 0; i < ni; i++) {
+            P0Inst *in = &fn->insts[i];
+            if (in->dead || in->op != P0_AND_IMM || in->imm != 0xFFFFFFFFLL ||
+                in->src0 < 0 || in->src0 >= nv) continue;
+            if (def_cnt[in->src0] != 1 || def_at[in->src0] < 0) continue;
+            const P0Inst *d = &fn->insts[def_at[in->src0]];
+            bool is_zext32 =
+                (d->op == P0_LOAD32 && d->aux == 0) ||
+                (d->op == P0_LOAD16 && d->aux == 0) ||
+                (d->op == P0_LOAD8  && d->aux == 0) ||
+                (d->op == P0_LOAD_IDX && (d->aux == 1 || d->aux == 2 || d->aux == 4)) ||
+                d->op == P0_ADD32 || d->op == P0_SUB32 ||
+                d->op == P0_ROL32 || d->op == P0_ROR32 ||
+                (d->op == P0_CONST && d->imm >= 0 && d->imm <= 0xFFFFFFFFLL) ||
+                (d->op == P0_AND_IMM && d->imm >= 0 && d->imm <= 0xFFFFFFFFLL) ||
+                (d->op == P0_LSHR_IMM && d->imm >= 32);
+            if (is_zext32) {
+                in->op = P0_MOV;
+                in->imm = 0;
+                any_zext = true;
+            }
+        }
+        if (any_zext) p0_pass_copyprop_and_fuse(fn);
+    }
+    free(def_cnt);
+    free(def_at);
+
+    /* 2. Intra-BB dead P0_MOV elimination (backward liveness within each basic block) */
+    bool *overwritten = (bool *)calloc((size_t)nv, sizeof(bool));
+    if (!overwritten) return;
+    for (int i = ni - 1; i >= 0; i--) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->op == P0_LABEL || in->op == P0_BR || in->op == P0_CBR_ZERO ||
+            in->op == P0_CBR_NONZERO || in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM ||
+            in->op == P0_CBR_F32 || in->op == P0_CBR_BITMASK ||
+            in->op == P0_RET || in->op == P0_BOUNDS_CHK) {
+            memset(overwritten, 0, (size_t)nv * sizeof(bool));
+            continue;
+        }
+        if (in->op == P0_MOV && in->dst >= 0 && in->dst < nv && overwritten[in->dst]) {
+            in->dead = true;
+            continue;
+        }
+        if (in->dst >= 0 && in->dst < nv) overwritten[in->dst] = true;
+        if (in->src0 >= 0 && in->src0 < nv) overwritten[in->src0] = false;
+        if (in->src1 >= 0 && in->src1 < nv) overwritten[in->src1] = false;
+        if (in->src2 >= 0 && in->src2 < nv) overwritten[in->src2] = false;
+        if (in->op == P0_CALL) {
+            int na = (int)in->imm;
+            if (na > 8) na = 8;
+            for (int a = 0; a < na; a++) {
+                if (in->call_args[a] >= 0 && in->call_args[a] < nv) overwritten[in->call_args[a]] = false;
+            }
+        }
+    }
+    free(overwritten);
+}
+
 void p0_optimize_func(P0Module *mod, P0Func *fn) {
     if (fn->is_gpu) {
         if (mod) p0_inline_calls(mod, fn);
@@ -6847,6 +6925,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_branch_simplify(fn);
     p0_pass_addr_fold(fn);
     p0_pass_algebraic_and_mulx(fn);
+    p0_pass_dead_local_mov_and_zext32(fn);
     p0_pass_dce(fn);
     p0_pass_cold_outline(fn);
     p0_pass_split_after_cold_calls(fn);
