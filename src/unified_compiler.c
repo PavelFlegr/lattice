@@ -2533,6 +2533,38 @@ static void parse_primary_operand(UComp *c) {
             /* A function the program defines wins over a builtin of the same name */
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
+            /* Typed indexed element read/write: at/at_u8/at_u16/at_u32/at_u64/at_f32 and put* */
+            if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
+                strcmp(name, "at_u8") == 0 || strcmp(name, "at_u16") == 0 || strcmp(name, "at_u64") == 0) {
+                int sz = (strcmp(name, "at_u8") == 0) ? 1 : (strcmp(name, "at_u16") == 0) ? 2 : (strcmp(name, "at_u64") == 0) ? 8 : 4;
+                int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* base */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); /* idx in rax */
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RCX); /* base */
+                if (sh > 0) { emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE0); emit_b(c, (uint8_t)sh); } /* shl rax, sh */
+                emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xC8); /* add rax, rcx */
+                emit_load_sized(c, sz);
+                return;
+            }
+            if (strcmp(name, "put") == 0 || strcmp(name, "put_f32") == 0 || strcmp(name, "put_u32") == 0 ||
+                strcmp(name, "put_u8") == 0 || strcmp(name, "put_u16") == 0 || strcmp(name, "put_u64") == 0) {
+                int sz = (strcmp(name, "put_u8") == 0) ? 1 : (strcmp(name, "put_u16") == 0) ? 2 : (strcmp(name, "put_u64") == 0) ? 8 : 4;
+                int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* base */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); emit_push_reg(c, GPR_RAX); /* idx */
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c); /* val in rax */
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RDX); /* idx */
+                emit_pop_reg(c, GPR_RCX); /* base */
+                if (sh > 0) { emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE2); emit_b(c, (uint8_t)sh); } /* shl rdx, sh */
+                emit_b(c, 0x48); emit_b(c, 0x01); emit_b(c, 0xD1); /* add rcx, rdx */
+                emit_store_sized(c, sz);
+                return;
+            }
             /* Branchless select(cond, if_true, if_false) -> cmovne */
             if (strcmp(name, "select") == 0) {
                 parse_expr(c); emit_push_reg(c, GPR_RAX); /* cond */
@@ -4540,8 +4572,55 @@ static int32_t p0b_primary(P0Build *b) {
             /* A function the program defines wins over a builtin of the same name */
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
-            /* Builtins supported directly in Plane-0 IR */
-            if (strcmp(name, "rol32") == 0 || strcmp(name, "ror32") == 0 ||
+            /* Builtins supported directly in Plane-0 IR (CPU x86-64 AND @gpu PTX!) */
+            if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
+                strcmp(name, "at_u8") == 0 || strcmp(name, "at_u16") == 0 || strcmp(name, "at_u64") == 0) {
+                int sz = (strcmp(name, "at_u8") == 0) ? 1 : (strcmp(name, "at_u16") == 0) ? 2 : (strcmp(name, "at_u64") == 0) ? 8 : 4;
+                int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
+                int32_t base = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t idx = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t off = idx;
+                if (sh > 0) {
+                    int32_t sv = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_CONST, sv, -1, -1, sh, 0));
+                    off = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_SHL, off, idx, sv, 0, 0));
+                }
+                int32_t addr = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_ADD, addr, base, off, 0, 0));
+                P0Op op = (sz == 1) ? P0_LOAD8 : (sz == 2) ? P0_LOAD16 : (sz == 4) ? P0_LOAD32 : P0_LOAD64;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, addr, -1, 0, 0));
+            } else if (strcmp(name, "put") == 0 || strcmp(name, "put_f32") == 0 || strcmp(name, "put_u32") == 0 ||
+                       strcmp(name, "put_u8") == 0 || strcmp(name, "put_u16") == 0 || strcmp(name, "put_u64") == 0) {
+                int sz = (strcmp(name, "put_u8") == 0) ? 1 : (strcmp(name, "put_u16") == 0) ? 2 : (strcmp(name, "put_u64") == 0) ? 8 : 4;
+                int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
+                int32_t base = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t idx = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t val = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t off = idx;
+                if (sh > 0) {
+                    int32_t sv = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_CONST, sv, -1, -1, sh, 0));
+                    off = p0_new_vreg(b->fn, false);
+                    p0_emit(b->fn, p0_mk(P0_SHL, off, idx, sv, 0, 0));
+                }
+                int32_t addr = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_ADD, addr, base, off, 0, 0));
+                P0Op op = (sz == 1) ? P0_STORE8 : (sz == 2) ? P0_STORE16 : (sz == 4) ? P0_STORE32 : P0_STORE64;
+                p0_emit(b->fn, p0_mk(op, -1, addr, val, 0, 0));
+                res = val;
+            } else if (strcmp(name, "rol32") == 0 || strcmp(name, "ror32") == 0 ||
                        strcmp(name, "rol64") == 0 || strcmp(name, "ror64") == 0 ||
                        strcmp(name, "crc32q") == 0) {
                 int32_t a0 = p0b_expr(b);
@@ -6448,16 +6527,16 @@ static void parse_contract(UComp *c) {
         return;
     }
 
-    if ((target >= 2 && target <= 5) || target >= 7) {
+    if ((target >= 2 && target <= 5) || target >= 9) {
         uint8_t *buf = NULL;
         size_t len = 0;
         bool ok = false;
-        bool is_txt = (target == 3 || target == 4 || (target >= 7 && target <= 11));
+        bool is_txt = (target == 3 || target == 4 || (target >= 9 && target <= 11));
         if (target == 2) ok = lat_emit_spirv_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 3) ok = lat_emit_wgsl_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 4) ok = lat_emit_metal_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 5) ok = lat_emit_arm64_contract_mem(add_op, mul_op, &buf, &len);
-        else if (target >= 7 && target <= 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
+        else if (target >= 9 && target <= 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
         else if (target == 12) ok = lat_emit_spirv_coop_contract_mem(&buf, &len);
         else if (target == 13) ok = lat_emit_spirv_rayquery_mem(&buf, &len);
         else if (target == 14) ok = lat_emit_avx512_contract_mem(&buf, &len);
@@ -6467,6 +6546,128 @@ static void parse_contract(UComp *c) {
         if (!ok) { u_err(c, "failed to emit contract target"); return; }
         emit_embedded_blob_accessors(c, name, buf, len, is_txt ? 1 : 4, is_txt);
         free(buf);
+        return;
+    }
+
+    if (target == 7 || target == 8) {
+        if (add_op != 0 || mul_op != 0) {
+            u_err(c, "@ptx_tc_fp16/@ptx_tc_bf16 Tensor Core lowering requires (sum, mul) semiring");
+            return;
+        }
+        /* Real full-grid, bounds-checked FP16/BF16 Tensor Core GEMM:
+         * mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}.{f16,bf16}.f32
+         * 1 warp (32 threads) per 16x8 tile, looping K in steps of 16. */
+        const char *ty  = (target == 7) ? "f16"   : "bf16";
+        const char *cvt = (target == 7) ? "cvt.rn.f16x2.f32" : "cvt.rn.bf16x2.f32";
+        char ptx[8192];
+        int plen = snprintf(ptx, sizeof(ptx),
+            ".version 8.0\n.target sm_80\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .reg .u32 %%lane, %%gid, %%t4, %%bx, %%by, %%r0, %%r1, %%c0, %%c1, %%k0, %%k1, %%t;\n"
+            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1;\n"
+            "  .reg .u64 %%C, %%A, %%B, %%M, %%N, %%K, %%rr, %%cc, %%kk, %%off, %%ptr;\n"
+            "  .reg .f32 %%d0, %%d1, %%d2, %%d3, %%f0, %%f1;\n"
+            "  .reg .pred %%p0, %%p1, %%p2;\n"
+            "  ld.param.u64 %%C, [pC]; ld.param.u64 %%A, [pA]; ld.param.u64 %%B, [pB];\n"
+            "  ld.param.u64 %%M, [pM]; ld.param.u64 %%N, [pN]; ld.param.u64 %%K, [pK];\n"
+            "  mov.u32 %%lane, %%tid.x; shr.u32 %%gid, %%lane, 2; and.b32 %%t4, %%lane, 3;\n"
+            "  mov.u32 %%bx, %%ctaid.x; mov.u32 %%by, %%ctaid.y;\n"
+            "  mad.lo.u32 %%r0, %%by, 16, %%gid; add.u32 %%r1, %%r0, 8;\n"
+            "  shl.b32 %%c0, %%bx, 3; add.u32 %%c1, %%c0, %%gid;\n"
+            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
+            "  mov.u32 %%t, 0;\n"
+            "L_K:\n"
+            "  cvt.u64.u32 %%kk, %%t; setp.ge.u64 %%p0, %%kk, %%K; @%%p0 bra L_STORE;\n"
+            "  mad.lo.u32 %%k0, %%t4, 2, %%t; add.u32 %%k1, %%k0, 8;\n"
+            /* a0 = pack(A[r0,k0+1], A[r0,k0]) */
+            "  cvt.u64.u32 %%rr, %%r0; cvt.u64.u32 %%kk, %%k0; setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f0, 0f00000000; @!%%p2 bra L_A0L; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f0, [%%ptr];\n"
+            "L_A0L: add.u64 %%kk, %%kk, 1; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f1, 0f00000000; @!%%p2 bra L_A0H; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f1, [%%ptr];\n"
+            "L_A0H: %s %%a0, %%f1, %%f0;\n"
+            /* a1 = pack(A[r1,k0+1], A[r1,k0]) */
+            "  cvt.u64.u32 %%rr, %%r1; cvt.u64.u32 %%kk, %%k0; setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f0, 0f00000000; @!%%p2 bra L_A1L; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f0, [%%ptr];\n"
+            "L_A1L: add.u64 %%kk, %%kk, 1; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f1, 0f00000000; @!%%p2 bra L_A1H; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f1, [%%ptr];\n"
+            "L_A1H: %s %%a1, %%f1, %%f0;\n"
+            /* a2 = pack(A[r0,k1+1], A[r0,k1]) */
+            "  cvt.u64.u32 %%rr, %%r0; cvt.u64.u32 %%kk, %%k1; setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f0, 0f00000000; @!%%p2 bra L_A2L; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f0, [%%ptr];\n"
+            "L_A2L: add.u64 %%kk, %%kk, 1; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f1, 0f00000000; @!%%p2 bra L_A2H; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f1, [%%ptr];\n"
+            "L_A2H: %s %%a2, %%f1, %%f0;\n"
+            /* a3 = pack(A[r1,k1+1], A[r1,k1]) */
+            "  cvt.u64.u32 %%rr, %%r1; cvt.u64.u32 %%kk, %%k1; setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f0, 0f00000000; @!%%p2 bra L_A3L; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f0, [%%ptr];\n"
+            "L_A3L: add.u64 %%kk, %%kk, 1; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f1, 0f00000000; @!%%p2 bra L_A3H; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%f1, [%%ptr];\n"
+            "L_A3H: %s %%a3, %%f1, %%f0;\n"
+            /* b0 = pack(B[k0+1,c1], B[k0,c1]), b1 = pack(B[k1+1,c1], B[k1,c1]) */
+            "  cvt.u64.u32 %%cc, %%c1; cvt.u64.u32 %%kk, %%k0; setp.lt.u64 %%p0, %%kk, %%K; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f0, 0f00000000; @!%%p2 bra L_B0L; mul.lo.u64 %%off, %%kk, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%B, %%off; ld.global.f32 %%f0, [%%ptr];\n"
+            "L_B0L: add.u64 %%kk, %%kk, 1; setp.lt.u64 %%p0, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f1, 0f00000000; @!%%p2 bra L_B0H; mul.lo.u64 %%off, %%kk, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%B, %%off; ld.global.f32 %%f1, [%%ptr];\n"
+            "L_B0H: %s %%b0, %%f1, %%f0;\n"
+            "  cvt.u64.u32 %%kk, %%k1; setp.lt.u64 %%p0, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f0, 0f00000000; @!%%p2 bra L_B1L; mul.lo.u64 %%off, %%kk, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%B, %%off; ld.global.f32 %%f0, [%%ptr];\n"
+            "L_B1L: add.u64 %%kk, %%kk, 1; setp.lt.u64 %%p0, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%f1, 0f00000000; @!%%p2 bra L_B1H; mul.lo.u64 %%off, %%kk, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%B, %%off; ld.global.f32 %%f1, [%%ptr];\n"
+            "L_B1H: %s %%b1, %%f1, %%f0;\n"
+            "  mma.sync.aligned.m16n8k16.row.col.f32.%s.%s.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
+            "  add.u32 %%t, %%t, 16; bra L_K;\n"
+            "L_STORE:\n"
+            "  mad.lo.u32 %%c1, %%t4, 2, %%c0;\n"
+            "  cvt.u64.u32 %%rr, %%r0; cvt.u64.u32 %%cc, %%c1; setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_S1; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d0;\n"
+            "L_S1: add.u64 %%cc, %%cc, 1; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_S2; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d1;\n"
+            "L_S2: cvt.u64.u32 %%rr, %%r1; cvt.u64.u32 %%cc, %%c1; setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_S3; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d2;\n"
+            "L_S3: add.u64 %%cc, %%cc, 1; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_RET; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d3;\n"
+            "L_RET: ret;\n}\n", name, cvt, cvt, cvt, cvt, cvt, cvt, ty, ty);
+        size_t ptx_ro = add_rodata_str(c, ptx, (size_t)plen);
+        size_t ent_ro = add_rodata_str(c, name, strlen(name));
+        while (c->text_len & 15) emit_b(c, 0x90);
+        int fidx = find_or_add_func(c, name, false);
+        size_t fstart = c->text_len;
+        c->funcs[fidx].is_extern = false; c->funcs[fidx].offset = fstart;
+        int fn_raw = find_or_add_func(c, "__lat_gpu_launch_packed", true);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 120);
+        emit_b(c, 0x49); emit_b(c, 0x8D); emit_b(c, 0x40); emit_b(c, 7);
+        emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE8); emit_b(c, 3);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x04); emit_b(c, 0x24);
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x41); emit_b(c, 15);
+        emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE8); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 8);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 16); emit_u32(c, 1);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 24); emit_u32(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 32); emit_u32(c, 1);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 40); emit_u32(c, 1);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 48); emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 56);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x74); emit_b(c, 0x24); emit_b(c, 64);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x54); emit_b(c, 0x24); emit_b(c, 72);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x4C); emit_b(c, 0x24); emit_b(c, 80);
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 88);
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x4C); emit_b(c, 0x24); emit_b(c, 96);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xE2);
+        emit_b(c, 0xB9); emit_u32(c, 6);
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x35);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ent_ro - 4);
+        emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ptx_ro - 4);
+        emit_u32(c, 0);
+        emit_b(c, 0xE8);
+        add_reloc(c, c->text_len, fn_raw, R_X86_64_PLT32, -4);
+        emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 120);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fidx].size = c->text_len - fstart;
+        c->has_gpu_contracts = true;
         return;
     }
 

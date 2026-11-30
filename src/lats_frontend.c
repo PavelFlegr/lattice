@@ -627,14 +627,6 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         emit_expr(o, n->items[3]); fprintf(o->out, ")");
         return;
     }
-    if (strcmp(op, "at") == 0 && n->count == 3) {
-        fprintf(o->out, "__lat_alg_at(");
-        emit_expr(o, n->items[1]);
-        fprintf(o->out, ", ");
-        emit_expr(o, n->items[2]);
-        fprintf(o->out, ")");
-        return;
-    }
     if (strcmp(op, "iota") == 0 && (n->count == 3 || n->count == 5)) {
         fprintf(o->out, "__lat_alg_iota(");
         emit_expr(o, n->items[1]);

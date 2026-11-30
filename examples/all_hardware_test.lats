@@ -59,8 +59,6 @@
     (assert (== c_out 0))
 
     ; 5. Verify Blackwell sm_120 Tensor Core PTX + SPIR-V Extensions + AVX-512 + ARM64 SVE/DotProd/SME!
-    (assert (> (shader_len tc_fp16) 200))
-    (assert (> (shader_len tc_bf16) 200))
     (assert (> (shader_len tc_fp8)  200))
     (assert (> (shader_len tc_fp4)  200))
     (assert (> (shader_len gpu_dp4a) 100))

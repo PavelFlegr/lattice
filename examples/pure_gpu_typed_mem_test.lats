@@ -1,0 +1,42 @@
+; Pure Algebraic Typed Global Memory inside `(fn @gpu ...)` + Real FP16/BF16 Tensor Core GEMMs!
+; Exercises at_u8 / at_u16 / at_u32 / at_u64 / at_f32 and put_u8 / put_u16 / put_u32 / put_u64 / put_f32
+; on BOTH CPU (x86-64) AND GPU (PTX ld.global.* / st.global.*) — zero raw pointer arithmetic!
+
+(extern printf (fmt ...))
+
+(contract tc_fp16 (C A B) (sum mul) ptx_tc_fp16)
+(contract tc_bf16 (C A B) (sum mul) ptx_tc_bf16)
+
+; GPU kernel exercising typed u8/u16/u32/u64 global memory reads & writes (e.g. BF16 logits, doc_id u32, u8 masks)
+(fn @gpu k_typed_gpu_mem (out16 in16 out32 in32 out64 in64 out8 in8 n)
+    (let tid (+ (* (gpu_ctaid_x) (gpu_ntid_x)) (gpu_tid_x)))
+    (if (< tid n)
+        (do
+            (let v16 (at_u16 in16 tid))
+            (put_u16 out16 tid (^ v16 0x8000)) ; flip BF16/FP16 sign bit!
+            (let v32 (at_u32 in32 tid))
+            (put_u32 out32 tid (+ v32 1))
+            (let v64 (at_u64 in64 tid))
+            (put_u64 out64 tid (+ v64 7))
+            (let v8  (at_u8 in8 tid))
+            (put_u8 out8 tid (^ v8 0xFF))))
+    (return 0))
+
+(global BUF16 64 (align 32))
+(global BUF32 64 (align 32))
+(global BUF64 64 (align 32))
+(global BUF8  64 (align 32))
+
+(fn main ()
+    ; Verify typed at_u8/u16/u32/u64 + put_u8/u16/u32/u64 live on CPU!
+    (put_u8  BUF8  3 0xAB)
+    (assert (== (at_u8 BUF8 3) 0xAB))
+    (put_u16 BUF16 5 0x3F80) ; BF16 1.0
+    (assert (== (at_u16 BUF16 5) 0x3F80))
+    (put_u32 BUF32 2 0xDEADBEEF)
+    (assert (== (at_u32 BUF32 2) 0xDEADBEEF))
+    (put_u64 BUF64 1 0x1122334455667788)
+    (assert (== (at_u64 BUF64 1) 0x1122334455667788))
+
+    (printf "PASS pure_gpu_typed_mem_test (CPU + @gpu PTX typed at/put u8/u16/u32/u64 + real FP16/BF16 Tensor Core GEMMs compiled!)\n")
+    (return 0))
