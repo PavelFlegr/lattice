@@ -1,0 +1,122 @@
+; cmd: sed -n "s/^;| //p" examples/r7_shader_test.lats | bash -euo pipefail -s -- $LATTICE
+; Regression tests for the Vulkan shader features (review 7, section H).
+; The checks are shell commands, so run this file's '#| ' lines as a script (from the repo root, it
+; exits nonzero on the first failure):
+;
+;   sed -n 's/^;| //p' examples/r7_shader_test.lats | bash -euo pipefail -s -- ./lattice
+;
+; It needs spirv-val/spirv-dis (SPIRV_TOOLS, default ~/Projects/toolchains/spirv-tools/bin) and
+; glslc (shaderc) on PATH.
+;
+;| L=$(realpath "$1"); SRC=examples/r7_shader_test.lats; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+;| V=${SPIRV_TOOLS:-$HOME/Projects/toolchains/spirv-tools/bin}
+;| fail() { echo "r7_shader_test FAIL: $*" >&2; exit 1; }
+;| spv() { "$L" build "$SRC" "$1" -o "$T/$1.spv" >/dev/null
+;|         for env in vulkan1.0 vulkan1.1 vulkan1.2 vulkan1.3; do "$V/spirv-val" --target-env $env "$T/$1.spv"; done
+;|         "$V/spirv-dis" --raw-id "$T/$1.spv" > "$T/$1.dis"; }
+;| locations() { grep -oE 'Location [0-9]+' "$1" | sort; }
+;|
+;| # H1: the fused pipeline must compile to exactly the shader of the hand-fused kernel
+;| spv fused_frag; spv manual_frag
+;| cmp "$T/fused_frag.spv" "$T/manual_frag.spv" || fail "H1: fused pipeline differs from the hand-fused kernel"
+;| # H1: pipelines inherit the SPIR-V-only flags, so a CPU plan of one is rejected, not miscompiled
+;| printf '(table T (x f32) (y f32))\n(kernel s ((t table T)) (set (field t y) (sin (field t x))))\n(pipeline pp ((t table T)) (s t))\n(plan c pp (target x64))\n' > "$T/cpu.lats"
+;| ! "$L" check "$T/cpu.lats" 2> "$T/cpu.err" && grep -q 'only supported on SPIR-V targets' "$T/cpu.err" || fail "H1: CPU plan of a sin() pipeline accepted"
+;|
+;| # H2: auto-numbered SSBOs, ubo and samplers skip the explicit bindings; no slot is used twice
+;| spv bindings_comp
+;| [ -z "$(grep -E 'OpDecorate %[0-9]+ Binding' "$T/bindings_comp.dis" | awk '{print $4}' | sort | uniq -d)" ] || fail "H2: duplicate binding"
+;| [ "$(grep -cE 'OpDecorate %[0-9]+ Binding' "$T/bindings_comp.dis")" = 6 ] || fail "H2: expected 6 bindings"
+;| printf '(table T (x f32) (y f32))\n(table U (k f32))\n(kernel k ((t table T) (a ubo U (binding 0 0)) (b sampler2D (binding 0 0)))\n (set (field t y) (+ (* (field t x) (field a k)) (sample_r b (field t x) (field t x)))))\n(plan c k (target spirv_compute) (workgroup 64))\n' > "$T/dup.lats"
+;| ! "$L" check "$T/dup.lats" 2> "$T/dup.err" && grep -q "both use @binding(0, 0)" "$T/dup.err" || fail "H2: duplicate @binding accepted"
+;|
+;| # H3: every backend uses the field-index locations; the vertex outputs line up with the fragment inputs
+;| spv locs_vert; spv locs_frag
+;| "$L" build "$SRC" locs_vert_glsl -o "$T/v.vert" >/dev/null; glslc --target-env=vulkan1.2 -c "$T/v.vert" -o "$T/v.spv"
+;| "$L" build "$SRC" locs_frag_glsl -o "$T/f.frag" >/dev/null; glslc --target-env=vulkan1.2 -c "$T/f.frag" -o "$T/f.spv"
+;| "$V/spirv-dis" "$T/v.spv" > "$T/v.dis"; "$V/spirv-dis" "$T/f.spv" > "$T/f.dis"
+;| [ "$(locations "$T/locs_vert.dis")" = "$(locations "$T/v.dis")" ] || fail "H3: GLSL vertex locations differ from SPIR-V"
+;| [ "$(locations "$T/locs_frag.dis")" = "$(locations "$T/f.dis")" ] || fail "H3: GLSL fragment locations differ from SPIR-V"
+;| grep -qE '^ *OpDecorate %[0-9]+ Location 2$' "$T/locs_vert.dis" || fail "H3: vertex vo.w not at location 2"
+;| for b in hlsl msl wgsl; do "$L" build "$SRC" locs_frag_$b -o "$T/f.$b" >/dev/null; done
+;| grep -q 'in0 : TEXCOORD2' "$T/f.hlsl" && grep -q 'SV_Target2' "$T/f.hlsl" || fail "H3: HLSL locations"
+;| grep -q 'user(loc2)' "$T/f.msl" && grep -q 'color(2)' "$T/f.msl" || fail "H3: MSL locations"
+;| [ "$(grep -c '@location(2)' "$T/f.wgsl")" = 2 ] || fail "H3: WGSL locations"
+;|
+;| # H4: narrow ubo / push_constant fields use the C struct layout
+;| spv packed_comp
+;| for member_offset in '3 Offset 10' '4 Offset 12' '5 Offset 16' '1 Offset 2' '3 Offset 8'; do
+;|     grep -qE "OpMemberDecorate %[0-9]+ $member_offset\$" "$T/packed_comp.dis" || fail "H4: no member at '$member_offset'"
+;| done
+;| grep -q 'OpCapability StoragePushConstant8' "$T/packed_comp.dis" && grep -q 'OpCapability UniformAndStorageBuffer16BitAccess' "$T/packed_comp.dis" || fail "H4: 8/16-bit block capabilities"
+;| # H4: push-constant blocks over 128 bytes and table params over 32 fields are errors
+;| { printf '(table T (x f32) (y f32))\n(table P '; for i in $(seq 0 31); do printf "(p$i f32) "; done; printf '(q f32))\n'
+;|   printf '(kernel k ((t table T) (pc push_constant P)) (set (field t y) (* (field t x) (field pc p0))))\n(plan c k (target spirv_vertex))\n'; } > "$T/pc.lats"
+;| ! "$L" check "$T/pc.lats" 2> "$T/pc.err" && grep -q 'is 132 bytes' "$T/pc.err" || fail "H4: 132-byte push-constant block accepted"
+;| { printf '(table W '; for i in $(seq 0 39); do printf "(f$i f32) "; done; printf '(g f32))\n'
+;|   printf '(kernel k ((t table W)) (set (field t f35) (field t f33)))\n(plan c k (target cpu))\n'; } > "$T/wide.lats"
+;| ! "$L" check "$T/wide.lats" 2> "$T/wide.err" && grep -q "has 41 fields (max 32" "$T/wide.err" || fail "H4: 41-field table param accepted"
+;| # H4: emit-ir prints the operands of the shader ops
+;| "$L" emit-ir "$SRC" manual_frag > "$T/ir.txt"
+;| grep -q 'load.ubo     uu.k' "$T/ir.txt" && grep -q 'load.push_constant pc.bias' "$T/ir.txt" && grep -q 'sample2d.ch  tex(%' "$T/ir.txt" \
+;|     && grep -q 'sample2d.shadow sh(%' "$T/ir.txt" && grep -q 'discard      if %' "$T/ir.txt" && grep -qE 'sin.f32 +%[0-9]+$' "$T/ir.txt" || fail "H4: emit-ir operands"
+;| echo "r7_shader_test: all checks passed"
+(table FI (u f32) (v f32) (w f32))
+(table FO (r f32) (g f32) (b f32) (a f32))
+(table U (k f32) (j f32))
+(table P (scale f32) (bias u8) (off i16))
+; H1: two stages whose ubo / push_constant / sampler params sit at different positions than in the
+; pipeline, so every param operand must go through the stage arg map; the shadow sample keeps its
+; depth reference, the channel sample its channel, and the discard and sin/pow survive fusion.
+(kernel stage_shade ((fi table FI) (fo table FO) (uu ubo U) (pc push_constant P) (tex sampler2D) (sh sampler2DShadow))
+    (discard (< (field fi u) (field uu k)))
+    (set (field fo r) (+ (* (dot (sample tex (field fi u) (field fi v)) g) (field pc scale)) (sin (field fi w))))
+    (set (field fo g) (+ (sample_shadow sh (field fi u) (field fi v) (field fi w)) (pow (field fi u) 2.0))))
+(kernel stage_tint ((fo table FO) (pc push_constant P) (uu ubo U))
+    (set (field fo b) (+ (* (field fo r) (field uu j)) (field pc bias) (field pc off)))
+    (set (field fo a) 1.0))
+(pipeline fused ((fi table FI) (fo table FO) (uu ubo U (binding 1 0)) (pc push_constant P) (tex sampler2D (binding 1 1)) (sh sampler2DShadow))
+    (stage_shade fi fo uu pc tex sh)
+    (stage_tint fo pc uu))
+(kernel manual ((fi table FI) (fo table FO) (uu ubo U (binding 1 0)) (pc push_constant P) (tex sampler2D (binding 1 1)) (sh sampler2DShadow))
+    (discard (< (field fi u) (field uu k)))
+    (let r (+ (* (dot (sample tex (field fi u) (field fi v)) g) (field pc scale)) (sin (field fi w))))
+    (set (field fo r) r)
+    (set (field fo g) (+ (sample_shadow sh (field fi u) (field fi v) (field fi w)) (pow (field fi u) 2.0)))
+    (set (field fo b) (+ (* r (field uu j)) (field pc bias) (field pc off)))
+    (set (field fo a) 1.0))
+(plan fused_frag fused (target spirv_fragment))
+(plan manual_frag manual (target spirv_fragment))
+; H2: explicit set-0 bindings 0 and 2; the two SSBOs, the second ubo and the second sampler
+; must be numbered around them (1, 3, 4, 5)
+(table T (x f32) (y f32))
+(kernel bindings ((t table T) (b ubo U (binding 0 0)) (a ubo U) (s sampler2D (binding 0 2)) (c sampler2D))
+    (set (field t y) (+ (* (field t x) (field a k) (field b k)) (sample_r s (field t x) (field t x)) (sample_r c (field t x) (field t x)))))
+(plan bindings_comp bindings (target spirv_compute) (workgroup 64))
+; H3: the stages skip fields, so sequential numbering would differ from field-index numbering
+(table VI (px f32) (py f32) (u f32) (v f32))
+(table VO (cx f32) (cy f32) (cz f32) (cw f32) (u f32) (v f32) (w f32))
+(table FIn (u f32) (v f32) (w f32))
+(table FOut (r f32) (g f32) (b f32) (a f32) (e0 f32) (e1 f32))
+(kernel locs_v ((vi table VI) (vo table VO))
+    (set (field vo cx) (field vi px))
+    (set (field vo cy) (field vi py))
+    (set (field vo cz) 0.0)
+    (set (field vo cw) 1.0)
+    (set (field vo w) (field vi v)))
+(kernel locs_f ((fi table FIn) (fo table FOut))
+    (set (field fo r) (field fi w))
+    (set (field fo a) 1.0)
+    (set (field fo e1) (field fi w)))
+(plan locs_vert locs_v (target spirv_vertex))
+(plan locs_vert_glsl locs_v (target glsl_vertex))
+(plan locs_frag locs_f (target spirv_fragment))
+(plan locs_frag_glsl locs_f (target glsl_fragment))
+(plan locs_frag_hlsl locs_f (target hlsl_fragment))
+(plan locs_frag_msl locs_f (target msl_fragment))
+(plan locs_frag_wgsl locs_f (target wgsl_fragment))
+; H4: push constants [count u32][s f32][P: a u8 @8, b i16 @10, c f32 @12, d i32 @16]; ubo P at 0, 2, 4, 8
+(table Packed (a u8) (b i16) (c f32) (d i32))
+(kernel packed ((t table T) (pc push_constant Packed) (uu ubo Packed) (s f32))
+    (set (field t y) (+ (* (field t x) (field pc c)) (field pc a) (field pc b) (field pc d) s (field uu a) (field uu b) (field uu c) (field uu d))))
+(plan packed_comp packed (target spirv_compute) (workgroup 64))

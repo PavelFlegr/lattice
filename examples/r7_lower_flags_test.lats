@@ -1,0 +1,38 @@
+; cmd: $LATTICE compile examples/r7_lower_flags_test.lats -o "$R7_TMP/t" && "$R7_TMP/t" && sh examples/r7_lower_flags_reject/run.sh $LATTICE "$R7_TMP"
+; Regression tests for the r7-lower-flags fixes: B5 (@safe) and C5 (rodata) run here; the reject/
+; programs cover B5, C4, C5, C6 (--no-sse) and D6 (linker options, --target output names).
+; Run: ./lattice compile examples/r7_lower_flags_test.lats -o /tmp/r7_lower_flags && /tmp/r7_lower_flags
+; Programs the compiler must reject, each naming the expected error (and any extra
+; compile flags) in its first lines:
+;   for f in examples/r7_lower_flags_reject/*.lat; do
+;     exp=$(sed -n 's/^# expect-error: //p' "$f"); flags=$(sed -n 's/^# flags: //p' "$f")
+;     ./lattice compile "$f" -o /tmp/r7_reject $flags 2>&1 | grep -qF -e "$exp" || { echo "FAIL $f"; exit 1; }
+;   done
+; Other files: r7_lower_flags_{nosse,thunk,sanitize,f32}_test.lat (commands in their headers).
+(struct S (a i64) (arr (array 4 i64)))
+; B5: what @safe still allows: typed struct parameters, stack structs and arrays,
+; struct variables set from another struct variable or a large enough buffer
+(fn @safe safe_get ((s S))
+    (return (+ (arrow s a) (idx (arrow s arr) 2))))
+(fn @safe safe_mix (i)
+    (let t (struct S))
+    (set (arrow t a) 5)
+    (set (idx (arrow t arr) 2) 3)
+    (let u (struct S) t)
+    (set u t)
+    (let a (array 4 i64))
+    (set (idx a i) 2)
+    (let buf (array 40 u8))
+    (let v (struct S) buf)
+    (set (arrow v a) 1)
+    (return (+ (safe_get u) (idx a i) (arrow v a))))
+; C5: the largest in-range rodata values are stored exactly
+(rodata_u32 RO32 0xFFFFFFFF 7 4294967295)
+(rodata_u8 RO8 255 0 0xFF)
+(fn main ()
+    (assert (== (safe_mix 1) 11))
+    (assert (== (idx RO32 0) 0xFFFFFFFF))
+    (assert (== (idx RO32 2) 4294967295))
+    (assert (== (idx RO8 0) 255))
+    (assert (== (idx RO8 2) 255))
+    (return 0))

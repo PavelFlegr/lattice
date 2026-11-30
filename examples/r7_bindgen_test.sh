@@ -50,19 +50,19 @@ int sized[sizeof(int)];
 static const int K = sizeof(int);
 EOF
 
-"$LATTICE" bindgen "$dir/t.h" -o "$dir/t.lat" 2>"$dir/t.err" || fail "bindgen t.h: $(cat "$dir/t.err")"
-expect_line 'extern fn attr_ret(a0: i64) -> i32' "$dir/t.lat"
-expect_line 'extern fn attr_ret2(a0: i64) -> u32' "$dir/t.lat"
-expect_line 'extern fn my_strtol(a0: ptr, a1: ptr, a2: i64) -> i64 link "__isoc23_strtol"' "$dir/t.lat"
-expect_line 'extern fn get_handler(a0: i64) -> ptr' "$dir/t.lat"
-expect_line 'extern fn get_cmp() -> ptr' "$dir/t.lat"
-if grep -q 'sizeof\|fn __isoc23_strtol' "$dir/t.lat"; then fail "variables or the asm label as a name were bound: $(cat "$dir/t.lat")"; fi
+"$LATTICE" bindgen "$dir/t.h" -o "$dir/t.lats" 2>"$dir/t.err" || fail "bindgen t.h: $(cat "$dir/t.err")"
+expect_line '(extern attr_ret ((a0 i64)) -> i32)' "$dir/t.lats"
+expect_line '(extern attr_ret2 ((a0 i64)) -> u32)' "$dir/t.lats"
+expect_line '(extern my_strtol ((a0 ptr) (a1 ptr) (a2 i64)) -> i64 (link "__isoc23_strtol"))' "$dir/t.lats"
+expect_line '(extern get_handler ((a0 i64)) -> ptr)' "$dir/t.lats"
+expect_line '(extern get_cmp () -> ptr)' "$dir/t.lats"
+if grep -q 'sizeof\|extern __isoc23_strtol' "$dir/t.lats"; then fail "variables or the asm label as a name were bound: $(cat "$dir/t.lats")"; fi
 
 # Enum return types: ask the C compiler for each enum's size and signedness
 cat > "$dir/enum_types.c" <<'EOF'
 #include <stdio.h>
 #include "t.h"
-#define SHOW(fn, T) printf("extern fn %s() -> %s%d\n", fn, (T)-1 < 0 ? "i" : "u", (int)sizeof(T) * 8)
+#define SHOW(fn, T) printf("(extern %s () -> %s%d)\n", fn, (T)-1 < 0 ? "i" : "u", (int)sizeof(T) * 8)
 int main(void) {
     SHOW("ret_small", enum Small);   SHOW("ret_neg", enum Neg);       SHOW("ret_big", enum Big);
     SHOW("ret_huge", enum Huge);     SHOW("ret_packed", enum Packed); SHOW("ret_packed2", enum Packed2);
@@ -73,29 +73,28 @@ int main(void) {
 EOF
 $CC -std=gnu23 -I"$dir" "$dir/enum_types.c" -o "$dir/enum_types"
 # Lattice has no u64 return; 64-bit values are i64 either way
-"$dir/enum_types" | sed 's/-> u64$/-> i64/' > "$dir/enum_expected.txt"
-while IFS= read -r line; do expect_line "$line" "$dir/t.lat"; done < "$dir/enum_expected.txt"
+"$dir/enum_types" | sed 's/-> u64)$/-> i64)/' > "$dir/enum_expected.txt"
+while IFS= read -r line; do expect_line "$line" "$dir/t.lats"; done < "$dir/enum_expected.txt"
 
 # glibc's C23 strtol redirect, end to end: the pre-C23 strtol parses "0b101" as 0
-"$LATTICE" bindgen /usr/include/stdlib.h -o "$dir/stdlib_bind.lat" 2>/dev/null
-strtol_line='extern fn strtol(a0: ptr, a1: ptr, a2: i64) -> i64 link "__isoc23_strtol"'
-expect_line "$strtol_line" "$dir/stdlib_bind.lat"
+"$LATTICE" bindgen /usr/include/stdlib.h -o "$dir/stdlib_bind.lats" 2>/dev/null
+strtol_line='(extern strtol ((a0 ptr) (a1 ptr) (a2 i64)) -> i64 (link "__isoc23_strtol"))'
+expect_line "$strtol_line" "$dir/stdlib_bind.lats"
 # Import only that binding: linking all of stdlib.h's would drag in mktemp's link warning
-grep -xF "$strtol_line" "$dir/stdlib_bind.lat" > "$dir/strtol_bind.lat"
-cat > "$dir/strtol_test.lat" <<'EOF'
-import "strtol_bind.lat"
-fn main() {
-    if strtol("0b101", 0, 0) != 5 { return 1 }
-    return 0
-}
+grep -xF "$strtol_line" "$dir/stdlib_bind.lats" > "$dir/strtol_bind.lats"
+cat > "$dir/strtol_test.lats" <<'EOF'
+(import "strtol_bind.lats")
+(fn main ()
+    (if (!= (strtol "0b101" 0 0) 5) (return 1))
+    (return 0))
 EOF
-"$LATTICE" compile "$dir/strtol_test.lat" -o "$dir/strtol_test" >/dev/null
+"$LATTICE" compile "$dir/strtol_test.lats" -o "$dir/strtol_test" >/dev/null
 "$dir/strtol_test" || fail "strtol(\"0b101\") != 5"
 
 # A header the preprocessor cannot handle is an error, not a raw-text fallback
 printf '#include "r7_no_such_header.h"\nint f(void);\n' > "$dir/bad.h"
-if "$LATTICE" bindgen "$dir/bad.h" -o "$dir/bad.lat" 2>/dev/null; then fail "failed cpp run was accepted"; fi
-"$LATTICE" bindgen "$dir/bad.h" --no-cpp -o "$dir/bad.lat" 2>/dev/null || fail "--no-cpp should scan the raw header"
-expect_line 'extern fn f() -> i32' "$dir/bad.lat"
+if "$LATTICE" bindgen "$dir/bad.h" -o "$dir/bad.lats" 2>/dev/null; then fail "failed cpp run was accepted"; fi
+"$LATTICE" bindgen "$dir/bad.h" --no-cpp -o "$dir/bad.lats" 2>/dev/null || fail "--no-cpp should scan the raw header"
+expect_line '(extern f () -> i32)' "$dir/bad.lats"
 
 echo "r7_bindgen_test: PASS"

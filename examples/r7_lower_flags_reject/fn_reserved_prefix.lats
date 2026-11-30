@@ -1,0 +1,9 @@
+; expect-error: function names starting with '__lat_' are reserved
+(table T (a f32) (b f32))
+(kernel k ((f table T) (g f32))
+    (set (field f b) (* (field f a) g)))
+(plan p8 k (layout f soa) (vectorize avx2) (parallel 4))
+(fn __lat_w_p8 (x)
+    (return 42))
+(fn main ()
+    (return (__lat_w_p8 1)))

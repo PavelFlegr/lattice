@@ -1,3 +1,0 @@
-# expect-error: indexing a pointer of unknown length is not allowed in @safe fn
-@safe fn r(p) { return p[1] }
-fn main() { return r(0) }

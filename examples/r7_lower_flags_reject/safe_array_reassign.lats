@@ -1,0 +1,8 @@
+; expect-error: cannot assign a whole struct or array
+(fn @safe w (n)
+    (let a (array 4 i64))
+    (set a n)
+    (set (idx a 0) 1)
+    (return 0))
+(fn main ()
+    (return (w 0)))

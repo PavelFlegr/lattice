@@ -1,0 +1,4 @@
+; expect-error: rodata_u32 element 8589934591 out of range (0..4294967295)
+(rodata_u32 T 0x1FFFFFFFF)
+(fn main ()
+    (return (idx T 0)))

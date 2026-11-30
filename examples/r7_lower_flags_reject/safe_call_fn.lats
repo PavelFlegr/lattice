@@ -1,0 +1,7 @@
+; expect-error: unsafe operation 'call_fn' not allowed in @safe fn
+(fn f (x)
+    (return x))
+(fn @safe g ()
+    (return (call_fn (fn_addr f) 5)))
+(fn main ()
+    (return (g)))

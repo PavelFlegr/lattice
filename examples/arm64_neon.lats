@@ -1,0 +1,13 @@
+; AArch64 + ARM NEON 128-bit SIMD Kernel Example
+;   Compiles directly to ELF64 EM_AARCH64 (.o) with zero external assembler!
+;   Supports: 4-wide NEON f32 FMA (`fmla v.4s`), u8/u16/i16/i32 pixel widening/saturation, where masks
+(table Vec (a f32) (b f32) (c f32))
+(kernel axpy ((v table Vec) (scale f32))
+    (set (field v c) (+ (* (field v a) scale) (field v b))))
+(plan arm64_neon_axpy axpy (layout v soa) (target arm64) (vectorize neon) (fma on))
+(plan macos_arm64_axpy axpy (layout v soa) (target macos_arm64) (vectorize neon) (fma on))
+(plan macos_x64_axpy axpy (layout v soa) (target macos_x64) (vectorize avx2) (fma on))
+(table YuvPlane (y_in u8) (y_out u8))
+(kernel eq_u8 ((p table YuvPlane) (gain f32) (bias f32))
+    (set (field p y_out) (+ (* (field p y_in) gain) bias)))
+(plan arm64_neon_u8 eq_u8 (layout p soa) (target arm64) (vectorize neon) (fma on))
