@@ -764,6 +764,29 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         if (try_rcx && fn->spill_count == xmm_spills) break;
     }
 
+    /* Spill-slot coloring / reuse: pack non-overlapping spilled GP vregs into the minimum
+     * number of stack slots so frames stay tiny and reloads use 1-byte [rbp - disp8]! */
+    if (fn->spill_count > xmm_spills) {
+        int max_gp_slots = fn->spill_count - xmm_spills;
+        int *slot_end = (int *)malloc((size_t)max_gp_slots * sizeof(int));
+        if (slot_end) {
+            int used_slots = 0;
+            for (int i = 0; i < iv_cnt; i++) {
+                int v = ivs[i].vreg;
+                if (fn->vreg_reg[v] != -1 || fn->vreg_spill[v] <= xmm_spills) continue;
+                int chosen_s = -1;
+                for (int s = 0; s < used_slots; s++) {
+                    if (slot_end[s] <= ivs[i].start) { chosen_s = s; break; }
+                }
+                if (chosen_s < 0) chosen_s = used_slots++;
+                slot_end[chosen_s] = ivs[i].end;
+                fn->vreg_spill[v] = xmm_spills + chosen_s + 1;
+            }
+            fn->spill_count = xmm_spills + used_slots;
+            free(slot_end);
+        }
+    }
+
     /* Record IPRA clobber mask for leaf functions */
     if (!fn->has_calls) {
         uint16_t cm = (uint16_t)((1u << G_RAX) | (1u << G_RCX) | (1u << G_RDX));
@@ -1468,12 +1491,16 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                         erex(t, 1, s1 >> 3, 0, d >> 3); eb(t, 0x01); eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
                     } else if (d == s1) {
                         erex(t, 1, s0 >> 3, 0, d >> 3); eb(t, 0x01); eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
-                    } else if ((s1 & 7) != G_RSP && (s0 & 7) != G_RBP) {
-                        erex(t, 1, d >> 3, s1 >> 3, s0 >> 3); eb(t, 0x8D);
-                        emodrm_sib_disp(t, d, s0, s1, 0, 0);
                     } else {
-                        emov_rr(t, d, s0);
-                        erex(t, 1, s1 >> 3, 0, d >> 3); eb(t, 0x01); eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                        int breg = s0, ireg = s1;
+                        if ((ireg & 7) == G_RSP || (breg & 7) == G_RBP) { int tmp = breg; breg = ireg; ireg = tmp; }
+                        if ((ireg & 7) != G_RSP && (breg & 7) != G_RBP) {
+                            erex(t, 1, d >> 3, ireg >> 3, breg >> 3); eb(t, 0x8D);
+                            emodrm_sib_disp(t, d, breg, ireg, 0, 0);
+                        } else {
+                            emov_rr(t, d, s0);
+                            erex(t, 1, s1 >> 3, 0, d >> 3); eb(t, 0x01); eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                        }
                     }
                 }
                 store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
@@ -1510,13 +1537,26 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 } else {
                     int s1 = fn->vreg_reg[in->src1];
                     if (d == G_RAX) rax_vreg = -1;
-                    if (d == s1 && d != s0) { int tmp = s0; s0 = s1; s1 = tmp; }
-                    if (d != s0) {
-                        erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
+                    if (d == s0) {
+                        erex(t, 0, s1 >> 3, 0, d >> 3); eb(t, 0x01);
+                        eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                    } else if (d == s1) {
+                        erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x01);
                         eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
+                    } else {
+                        int breg = s0, ireg = s1;
+                        if ((ireg & 7) == G_RSP || (breg & 7) == G_RBP) { int tmp = breg; breg = ireg; ireg = tmp; }
+                        if ((ireg & 7) != G_RSP && (breg & 7) != G_RBP) {
+                            /* 3-address 32-bit lea d, [breg + ireg] (zero-extends to 64b!) */
+                            erex(t, 0, d >> 3, ireg >> 3, breg >> 3); eb(t, 0x8D);
+                            emodrm_sib_disp(t, d, breg, ireg, 0, 0);
+                        } else {
+                            erex(t, 0, s0 >> 3, 0, d >> 3); eb(t, 0x89);
+                            eb(t, (uint8_t)(0xC0 | ((s0 & 7) << 3) | (d & 7)));
+                            erex(t, 0, s1 >> 3, 0, d >> 3); eb(t, 0x01);
+                            eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
+                        }
                     }
-                    erex(t, 0, s1 >> 3, 0, d >> 3); eb(t, 0x01);
-                    eb(t, (uint8_t)(0xC0 | ((s1 & 7) << 3) | (d & 7)));
                 }
                 store_vreg_cached(t, fn, callee_cnt, in->dst, d, &rax_vreg);
                 break;
