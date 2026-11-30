@@ -13,20 +13,20 @@
 
 static void print_usage(void) {
     fprintf(stderr,
-        "Lattice — Two-Plane (Logical Semantics + Physical Realization) Native Toolchain\n"
+        "Lattice — Pure Algebraic & Coalgebraic Native Toolchain (.lats)\n"
         "Usage:\n"
-        "  lattice check <file.lat> [--json]\n"
-        "  lattice query <file.lat> [--json]\n"
-        "  lattice emit-ir <file.lat> <plan_name>\n"
-        "  lattice emit-asm <file.lat> <plan_name> [--bin <out.bin>]\n"
-        "  lattice build <file.lat> <plan_name> -o <out.o> [--symbol <name>]\n"
-        "  lattice compile <file.lat> -o <out_exe_or_o> [--freestanding] [--target=win64|macos] [--sanitize] [--direct-elf]\n"
+        "  lattice check <file.lats> [--json]\n"
+        "  lattice query <file.lats> [--json]\n"
+        "  lattice emit-ir <file.lats> <plan_name>\n"
+        "  lattice emit-asm <file.lats> <plan_name> [--bin <out.bin>]\n"
+        "  lattice build <file.lats> <plan_name> -o <out.o> [--symbol <name>]\n"
+        "  lattice compile <file.lats> -o <out_exe_or_o> [--freestanding] [--target=win64|macos] [--sanitize] [--direct-elf]\n"
         "                  [--safe-default] [--mcmodel=kernel] [--no-red-zone] [--no-sse] [--return-thunk]\n"
         "                  [-lNAME] [-LDIR] [-Wl,...] [--ldflags \"...\"]\n"
-        "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp] [--target=linux|win64|macos]\n"
-        "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
-        "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n"
-        "  lattice tune <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n");
+        "  lattice bindgen <header.h> [-o <out.lats>] [-I dir] [-D name[=val]] [--no-cpp] [--target=linux|win64|macos]\n"
+        "  lattice diff-test <file.lats> <kernel_name> [--json]\n"
+        "  lattice bench <file.lats> <kernel_name> [--count N] [--iters K] [--json]\n"
+        "  lattice tune <file.lats> <kernel_name> [--count N] [--iters K] [--json]\n");
 }
 
 static void print_json_str(const char *s) {
@@ -627,19 +627,7 @@ static int cmd_tune(LatModule *mod, const char *kernel_name,
                sp, (i == 0) ? "  <-- BEST" : "");
     }
 
-    printf("\nOptimal plan (.lat):\n  plan tuned_%s for %s {\n", kernel_name, kernel_name);
-    for (int p = 0; p < k->param_count; p++) {
-        if (k->params[p].kind == LAT_PARAM_TABLE) {
-            printf("    layout %s = %s\n", k->params[p].name, best->layout == LAT_LAYOUT_SOA ? "soa" : "aos");
-        }
-    }
-    printf("    vectorize = %s\n    fma = %s\n",
-           best->vec_mode == LAT_VEC_AVX2 ? "avx2" : "scalar", best->fma ? "on" : "off");
-    if (best->unroll > 1) printf("    unroll = %d\n", best->unroll);
-    if (best->parallel > 1) printf("    parallel = %d\n", best->parallel);
-    printf("  }\n");
-
-    printf("\nOptimal plan (.lats):\n  (plan tuned_%s %s", kernel_name, kernel_name);
+    printf("\nOptimal plan:\n  (plan tuned_%s %s", kernel_name, kernel_name);
     for (int p = 0; p < k->param_count; p++) {
         if (k->params[p].kind == LAT_PARAM_TABLE) {
             printf(" (layout %s %s)", k->params[p].name, best->layout == LAT_LAYOUT_SOA ? "soa" : "aos");
@@ -816,7 +804,7 @@ static int run_command(int argc, char **argv) {
         return 1;
     }
     if (positional_missing(argc, argv, 2)) {
-        fprintf(stderr, "error: '%s' needs a <file.lat> argument\n", cmd);
+        fprintf(stderr, "error: '%s' needs a <file.lats> argument\n", cmd);
         print_usage();
         return 1;
     }

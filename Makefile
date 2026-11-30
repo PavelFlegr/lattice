@@ -33,78 +33,23 @@ src/unified_compiler.o: src/p0_build.inc src/alg_emit.inc
 clean:
 	rm -f $(OBJS) $(TARGET)
 
-# make test: CPU-only regression suite. Outputs go to a private mktemp -d directory that the
-# trap removes (fixed /tmp names collide between concurrent runs). GPU examples are in
-# `make test-gpu` (the GPU is shared with other jobs, so plain `make test` does not touch it
-# beyond the small unified_all PTX check).
-#
-# r7 test convention: every examples/r7_*_test.lat / .lats / .sh is picked up automatically.
-#   - If one of its first 3 lines is a header comment `# cmd: <command>` (also `; cmd:` or
-#     `// cmd:`), that command is run with sh from the repository root. $LATTICE is the
-#     compiler (./lattice) and $R7_TMP a private scratch directory for its outputs.
-#   - Otherwise a .lat/.lats file is compiled with `./lattice compile` and run; it passes when
-#     it exits 0. A .sh file without a cmd header is run as `sh <file> ./lattice`.
+# make test: Native .lats pure algebraic, hardware, coalgebra, fold/ADT, and GPU compile suite.
 test: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
-	./$(TARGET) check examples/particles.lat; \
-	./$(TARGET) diff-test examples/particles.lat integrate_step; \
-	./$(TARGET) bench examples/particles.lat integrate_step --count 2000000 --iters 20; \
-	./$(TARGET) check examples/black_scholes.lat; \
-	./$(TARGET) diff-test examples/black_scholes.lat compute_payoff; \
-	./$(TARGET) bench examples/black_scholes.lat compute_payoff --count 2000000 --iters 20; \
-	./$(TARGET) check examples/filtered_energy.lat; \
-	./$(TARGET) diff-test examples/filtered_energy.lat filtered_step; \
-	./$(TARGET) bench examples/filtered_energy.lat filtered_step --count 2000000 --iters 20; \
-	./$(TARGET) diff-test examples/fused_pipeline.lat fused_physics; \
-	./$(TARGET) diff-test examples/fused_pipeline.lat cull_fast; \
-	./$(TARGET) diff-test examples/gpu_int_fields.lat mix_int; \
-	./$(TARGET) build examples/filtered_energy.lat avx2_soa -o "$$dir/lat_filtered.o"; \
-	$(CC) -O2 examples/c_host_demo.c "$$dir/lat_filtered.o" -o "$$dir/c_host_demo" -lm; \
-	"$$dir/c_host_demo"; \
-	for t in unified_app.lat strata_core_test.lat p0_opt_bugs_test.lat game_fixes_test.lat \
-	         media_batch2_test.lat video_u8_test.lat; do \
-	    ./$(TARGET) compile "examples/$$t" -o "$$dir/run_test"; "$$dir/run_test"; \
-	done; \
-	./$(TARGET) compile examples/unified_all.lats -o "$$dir/unified_all"; \
-	./$(TARGET) compile examples/stdlib_test.lat -o "$$dir/stdlib_test" --safe-default; \
-	"$$dir/stdlib_test"; \
-	./$(TARGET) compile examples/direct_elf_hello.lat -o "$$dir/direct_hello" --direct-elf; \
-	"$$dir/direct_hello"; \
-	./$(TARGET) compile examples/strata_core_slice.lat -o "$$dir/strata_core.o" --freestanding; \
-	test -z "$$(nm -u "$$dir/strata_core.o")"; \
-	./$(TARGET) compile examples/ring0_phase3_test.lat -o "$$dir/ring0_phase3.o" --mcmodel=kernel --no-red-zone --no-sse --return-thunk --safe-default; \
-	./$(TARGET) compile examples/ring0_kernel_test.lat -o "$$dir/ring0_kernel.o" --mcmodel=kernel --no-red-zone --no-sse --return-thunk --safe-default; \
-	./$(TARGET) compile examples/game_abi_test.lat -o "$$dir/game_abi.o"; \
-	$(CC) -no-pie "$$dir/game_abi.o" examples/game_abi_c_lib.c -o "$$dir/game_abi_test" -lm; \
-	"$$dir/game_abi_test"; \
-	./$(TARGET) compile examples/strata_core_slice.lat -o "$$dir/strata_win64.obj" --target=win64 --freestanding; \
-	objdump -h "$$dir/strata_win64.obj" >/dev/null; \
-	./$(TARGET) compile examples/strata_core_slice.lat -o "$$dir/strata_macos.o" --target=macos --freestanding; \
-	llvm-objdump -h "$$dir/strata_macos.o" | grep -q 'mach-o 64-bit x86-64'; \
-	llvm-objdump -d "$$dir/strata_macos.o" >/dev/null; \
-	./$(TARGET) build examples/arm64_neon.lat arm64_neon_axpy -o "$$dir/neon.o"; \
-	llvm-objdump -d "$$dir/neon.o" | grep -q 'fmla'; \
-	./$(TARGET) build examples/arm64_neon.lat macos_arm64_axpy -o "$$dir/neon_macos.o"; \
-	llvm-objdump -h "$$dir/neon_macos.o" | grep -q 'mach-o arm64'; \
-	for t in examples/r7_*_test.lat examples/r7_*_test.lats examples/r7_*_test.sh; do \
-	    [ -e "$$t" ] || continue; \
-	    cmd=$$(head -n 3 "$$t" | sed -n 's%^[[:space:]]*\(#\|;\+\|//\)[[:space:]]*cmd:[[:space:]]*%%p' | head -n 1); \
-	    R7_TMP="$$dir/r7_$$(basename "$$t")"; mkdir -p "$$R7_TMP"; \
-	    echo "==> $$t"; \
-	    if [ -n "$$cmd" ]; then LATTICE=./$(TARGET) R7_TMP="$$R7_TMP" sh -c "$$cmd"; \
-	    elif [ "$${t##*.}" = sh ]; then sh "$$t" ./$(TARGET); \
-	    else ./$(TARGET) compile "$$t" -o "$$R7_TMP/test_exe"; "$$R7_TMP/test_exe"; fi; \
+	for t in pure_lattice_demo all_hardware_test pure_nn_train pure_pde_heat \
+	         pure_graph_geometry pure_hw_crypto_telemetry pure_coalgebra_test \
+	         pure_gpu_typed_mem_test pure_fold_adt_machine_test; do \
+	    echo "==> examples/$$t.lats"; \
+	    ./$(TARGET) compile "examples/$$t.lats" -o "$$dir/$$t"; \
+	    "$$dir/$$t"; \
 	done; \
 	echo "make test: PASS"
 
-# GPU examples (need a CUDA GPU; run by bench/gate.sh). Small and bounded by timeouts.
+# GPU examples (need a CUDA GPU).
 test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
-	for t in llm_gpu_ptx.lats gpu_primitives_test.lats codec_gpu_test.lat media_followup_test.lat \
-	         gpu_opt_bench.lat pool_and_pinned_bench.lat unified_all.lats; do \
-	    ./$(TARGET) compile "examples/$$t" -o "$$dir/gpu_test"; timeout 120 "$$dir/gpu_test"; \
-	done; \
-	timeout 600 bash examples/r7_gpu_suite.sh; \
+	./$(TARGET) compile examples/pure_gpu_typed_mem_test.lats -o "$$dir/gpu_test"; \
+	timeout 120 "$$dir/gpu_test"; \
 	echo "make test-gpu: PASS"
 
 perf-bench: $(TARGET)

@@ -4985,25 +4985,23 @@ static void resolve_import_path(const char *importer, const char *rel, char *out
     else snprintf(out, cap, "%s/%s", dirname(dir_copy), rel);
 }
 
-/* The file's text in .lat syntax (.lats is lowered), or NULL after reporting why */
+/* Load a native .lats source file (legacy .lat surface syntax has been removed). */
 static char *load_lat_source(const char *path) {
+    size_t plen = strlen(path);
+    if (plen >= 4 && strcmp(path + plen - 4, ".lat") == 0) {
+        fprintf(stderr, "error: '%s': legacy .lat format has been removed; Lattice is .lats-only\n", path);
+        return NULL;
+    }
     char *src = lat_read_source_file(path);
     if (!src) return NULL;
 
-
-    /* Unified .lats S-expression frontend (Plane 0 + Plane 1/2 + compile-time defmacro) */
-    size_t plen = strlen(path);
-    if (plen >= 5 && strcmp(path + plen - 5, ".lats") == 0) {
-        char *lat_src = NULL;
-        if (!lat_lower_lats_source(src, path, &lat_src)) {
-            free(src);
-            return NULL;
-        }
+    char *lowered = NULL;
+    if (!lat_lower_lats_source(src, path, &lowered)) {
         free(src);
-        src = lat_src;
+        return NULL;
     }
-
-    return src;
+    free(src);
+    return lowered;
 }
 
 static UUserFn *add_user_fn(UComp *c, const char *name, bool is_gpu, bool is_system) {

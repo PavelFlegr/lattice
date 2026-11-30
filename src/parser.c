@@ -2111,26 +2111,25 @@ bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) 
 
 bool lat_parse_file(const char *path, LatModule *out_mod) {
     memset(out_mod, 0, sizeof(*out_mod));
+    size_t plen = strlen(path);
+    if (plen >= 4 && strcmp(path + plen - 4, ".lat") == 0) {
+        lat_add_diag(out_mod, 0, 0, "legacy .lat format has been removed; Lattice is .lats-only ('%s')", path);
+        return false;
+    }
     char *buf = lat_read_source_file(path);
     if (!buf) {
         lat_add_diag(out_mod, 0, 0, "cannot load file '%s'", path);
         return false;
     }
 
-    size_t plen = strlen(path);
-    bool ok;
-    if (plen >= 5 && strcmp(path + plen - 5, ".lats") == 0) {
-        char *lat_src = NULL;
-        if (!lat_lower_lats_source(buf, path, &lat_src)) {
-            free(buf);
-            lat_add_diag(out_mod, 0, 0, "failed to parse .lats file '%s'", path);
-            return false;
-        }
-        ok = lat_parse_source(lat_src, path, out_mod);
-        free(lat_src);
-    } else {
-        ok = lat_parse_source(buf, path, out_mod);
+    char *lowered = NULL;
+    if (!lat_lower_lats_source(buf, path, &lowered)) {
+        free(buf);
+        lat_add_diag(out_mod, 0, 0, "failed to parse .lats file '%s'", path);
+        return false;
     }
+    bool ok = lat_parse_source(lowered, path, out_mod);
+    free(lowered);
     free(buf);
     return ok;
 }

@@ -1084,7 +1084,7 @@ static bool already_seen(BgEmitter *em, const char *name) {
 }
 
 static void emit_skip(BgEmitter *em, const char *fname, const char *why) {
-    fprintf(em->out, "# bindgen: skipped %s: %s\n", fname, why);
+    fprintf(em->out, "; bindgen: skipped %s: %s\n", fname, why);
     fprintf(stderr, "[lattice bindgen] warning: skipped %s: %s\n", fname, why);
     em->skipped++;
 }
@@ -1159,7 +1159,7 @@ static bool append_params(char *params, const BgTypedefs *tds, char *decl, size_
         *q = '\0';
         char *tok = cur;
         trim_ws(tok);
-        const char *sep = p_idx > 0 ? ", " : "";
+        const char *sep = p_idx > 0 ? " " : "";
         if (strcmp(tok, "...") == 0) {
             *dlen += (size_t)snprintf(decl + *dlen, cap - *dlen, "%s...", sep);
         } else {
@@ -1171,7 +1171,7 @@ static bool append_params(char *params, const BgTypedefs *tds, char *decl, size_
                 snprintf(why, why_cap, "void parameter");
                 return false;
             }
-            *dlen += (size_t)snprintf(decl + *dlen, cap - *dlen, "%sa%d: %s", sep, p_idx, pt);
+            *dlen += (size_t)snprintf(decl + *dlen, cap - *dlen, "%s(a%d %s)", sep, p_idx, pt);
         }
         p_idx++;
         if (is_last) break;
@@ -1305,7 +1305,7 @@ static void emit_binding(BgEmitter *em, const char *fname, char *params, const c
         return;
     }
     char decl[1024];
-    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "extern fn %s(", fname);
+    size_t dlen = (size_t)snprintf(decl, sizeof(decl), "(extern %s (", fname);
     if (!append_params(params, em->tds, decl, sizeof(decl), &dlen, why, sizeof(why))) {
         emit_skip(em, fname, why);
         return;
@@ -1313,8 +1313,8 @@ static void emit_binding(BgEmitter *em, const char *fname, char *params, const c
     if (dlen >= sizeof(decl)) { emit_skip(em, fname, "prototype too long"); return; }
     fprintf(em->out, "%s)", decl);
     if (strcmp(ret_t, "void") != 0) fprintf(em->out, " -> %s", ret_t);
-    if (link_name[0] && strcmp(link_name, fname) != 0) fprintf(em->out, " link \"%s\"", link_name);
-    fprintf(em->out, "\n");
+    if (link_name[0] && strcmp(link_name, fname) != 0) fprintf(em->out, " (link \"%s\")", link_name);
+    fprintf(em->out, ")\n");
     em->count++;
 }
 
@@ -1747,13 +1747,13 @@ int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptio
         return 1;
     }
 
-    fprintf(out, "# Auto-generated Lattice C-ABI bindings from %s\n", header_path);
+    fprintf(out, "; Auto-generated Lattice (.lats) C-ABI bindings from %s\n", header_path);
     static const char *const abi_names[] = {
         [BG_TARGET_LINUX] = "x86-64 System V (LP64), for compile without --target",
         [BG_TARGET_WIN64] = "x86-64 Windows (LLP64), for compile --target=win64",
         [BG_TARGET_MACOS] = "x86-64 System V (LP64) on macOS, for compile --target=macos",
     };
-    fprintf(out, "# Target ABI: %s\n\n", abi_names[opts->target]);
+    fprintf(out, "; Target ABI: %s\n\n", abi_names[opts->target]);
     BgEmitter em = { .out = out, .tds = tds, .target = opts->target, .collect_labels = true };
     scan_header_prototypes(clean, &em);
     em.collect_labels = false;
