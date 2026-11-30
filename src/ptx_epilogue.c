@@ -1040,7 +1040,9 @@ static void emit_fragment(FILE *f, const EpilogueSpec *s, const EpiPlan *pl, con
         for (int k = 0; k < 4; k++) nreg(s, n, k, r[k]);
         if (pl->from_stash[p][n]) {
             emit_stash_addr(f, fc, pl->stash_slot[n]);
-            P("    ld.shared.v4.f32 {%s, %s, %s, %s}, [%%epr0];\n", r[0], r[1], r[2], r[3]);
+            /* Columns past N were never staged and lie past the allocation */
+            for (int k = 0; k < 4; k++) P("    mov.f32 %s, 0f00000000;\n", r[k]);
+            P("    @%%epk0 ld.shared.v4.f32 {%s, %s, %s, %s}, [%%epr0];\n", r[0], r[1], r[2], r[3]);
             continue;
         }
         if (!pl->eval[p][n]) continue;
