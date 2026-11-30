@@ -1,0 +1,8 @@
+; expect-error: uses 'shared.store', which is only supported in compute shaders
+; Workgroup shared memory does not exist in fragment shaders (review 2026-11-30 D5).
+(table V (a f32) (b f32))
+(kernel kf ((v table V))
+    (shared_store 0.0 (field v a))
+    (set (field v b) (field v a)))
+(plan p_frag kf (target spirv_fragment))
+(fn main () (return 0))

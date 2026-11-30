@@ -1,0 +1,39 @@
+; Kernel SPIR-V with barrier() (review 2026-11-30 D5): the barrier used to be emitted inside the
+; `if (gid < count)` selection, i.e. in non-uniform control flow (undefined behaviour). Every
+; OpControlBarrier must now sit outside any selection construct.
+(table T (a f32) (b f32) (c f32))
+(kernel kr ((v table T))
+    (let l (field v a))
+    (shared_store l (field v b))
+    (barrier)
+    (set (field v c) (shared_load (bit_xor l 1.0))))
+(plan p_bar kr (target spirv_compute) (workgroup 64))
+
+; cond ? a : b for cond in {0, 1} (if is a statement, not an expression)
+(fn pick (cond a b) (return (+ b (* cond (- a b)))))
+
+; Walks the instruction stream; returns the number of OpControlBarrier inside a selection
+; (between an OpSelectionMerge and the OpLabel of its merge block) or -1 if none was found.
+(fn barriers_in_selections (words nwords)
+    (fold (i nwords) ((next_inst 5) (open_merge 0) (bad 0) (barriers 0))
+        (let w (at_u32 words i))
+        (let at_inst (== i next_inst))
+        (let opcode (* at_inst (& w 0xFFFF)))
+        (let wc (>> w 16))
+        (let merge_target (at_u32 words (+ i (* at_inst 1))))
+        ; OpSelectionMerge (247) opens a construct; the OpLabel (248) of its merge block closes it
+        (let opens (== opcode 247))
+        (let closes (* (== opcode 248) (* (!= open_merge 0) (== merge_target open_merge))))
+        (let is_barrier (== opcode 224))
+        (next (pick at_inst (+ next_inst wc) next_inst)
+              (pick opens merge_target (pick closes 0 open_merge))
+              (+ bad (* is_barrier (!= open_merge 0)))
+              (+ barriers is_barrier)))
+    (return (pick (== barriers 0) -1 bad)))
+
+(fn main ()
+    (let words (spirv_ptr p_bar))
+    (let nwords (/ (spirv_len p_bar) 4))
+    (if (!= (at_u32 words 0) 0x07230203) (return 1))
+    (if (!= (barriers_in_selections words nwords) 0) (return 2))
+    (return 0))

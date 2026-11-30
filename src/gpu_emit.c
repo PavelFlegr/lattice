@@ -772,6 +772,51 @@ static bool gpu_has_spirv_only_ops(const LatLowered *low, const char *backend) {
     return true;
 }
 
+/*
+ * Guarded blocks for compute kernels that use barrier(). OpControlBarrier must be reached in
+ * uniform control flow, so such kernels are not wrapped in `if (gid < count)`; instead every
+ * memory access of an out-of-range invocation is skipped individually while all invocations
+ * still reach every barrier.
+ */
+typedef struct { uint32_t then_label, else_label, merge_label; } SpvGuard;
+
+/* if (cond) { ...  -- closed by spv_guard_end or spv_guard_end_value */
+static SpvGuard spv_guard_begin(SpvGen *g, uint32_t cond) {
+    SpvGuard gd = { spv_id(g), spv_id(g), spv_id(g) };
+    spv_op(&g->body, SPV_OP_SELECTION_MERGE, 3); spv_push(&g->body, gd.merge_label); spv_push(&g->body, 0);
+    spv_op(&g->body, SPV_OP_BRANCH_COND, 4); spv_push(&g->body, cond); spv_push(&g->body, gd.then_label); spv_push(&g->body, gd.else_label);
+    spv_op(&g->body, SPV_OP_LABEL, 2); spv_push(&g->body, gd.then_label);
+    return gd;
+}
+
+static void spv_guard_close(SpvGen *g, SpvGuard gd) {
+    spv_op(&g->body, SPV_OP_BRANCH, 2); spv_push(&g->body, gd.merge_label);
+    spv_op(&g->body, SPV_OP_LABEL, 2); spv_push(&g->body, gd.else_label);
+    spv_op(&g->body, SPV_OP_BRANCH, 2); spv_push(&g->body, gd.merge_label);
+    spv_op(&g->body, SPV_OP_LABEL, 2); spv_push(&g->body, gd.merge_label);
+}
+
+static void spv_guard_end(SpvGen *g, SpvGuard gd) { spv_guard_close(g, gd); }
+
+/* Closes the guard and returns `cond ? f32 value : undef`; the then-block must be one block. */
+static uint32_t spv_guard_end_value(SpvGen *g, SpvGuard gd, uint32_t value) {
+    spv_guard_close(g, gd);
+    uint32_t undef = spv_id(g);
+    spv_op(&g->types, 1 /* OpUndef */, 3); spv_push(&g->types, g->t_f32); spv_push(&g->types, undef);
+    uint32_t phi = spv_id(g);
+    spv_op(&g->body, 245 /* OpPhi */, 7); spv_push(&g->body, g->t_f32); spv_push(&g->body, phi);
+    spv_push(&g->body, value); spv_push(&g->body, gd.then_label);
+    spv_push(&g->body, undef); spv_push(&g->body, gd.else_label);
+    return phi;
+}
+
+static bool lat_lowered_has_barrier(const LatLowered *low) {
+    for (int i = 0; i < low->inst_count; i++) {
+        if (!low->insts[i].dead && low->insts[i].op == LAT_OP_BARRIER) return true;
+    }
+    return false;
+}
+
 /* Shared vertex/fragment restrictions so SPIR-V and the text emitters accept the same kernels */
 static bool gpu_check_graphics_stage(const LatModule *mod, const LatKernel *k, const LatLowered *low,
                                      bool is_fragment, const char *backend) {
@@ -779,6 +824,16 @@ static bool gpu_check_graphics_stage(const LatModule *mod, const LatKernel *k, c
         /* A skipped store would leave the stage outputs undefined, not unchanged */
         fprintf(stderr, "%s backend error: 'where' predicates are only supported in compute shaders\n", backend);
         return false;
+    }
+    for (int i = 0; i < low->inst_count; i++) {
+        LatOp op = low->insts[i].op;
+        if (low->insts[i].dead) continue;
+        if (op == LAT_OP_BARRIER || op == LAT_OP_SHARED_LOAD || op == LAT_OP_SHARED_STORE) {
+            /* Workgroups (and so barriers and Workgroup memory) exist only in compute shaders */
+            fprintf(stderr, "%s backend error: kernel '%s' uses '%s', which is only supported in compute shaders\n",
+                    backend, k->name, lat_op_name(op));
+            return false;
+        }
     }
     if (!is_fragment) return true;
     int in_loc[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS], out_loc[LAT_MAX_PARAMS][LAT_MAX_TABLE_FIELDS];
@@ -1183,6 +1238,9 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
 
     uint32_t gid_x = 0;
     uint32_t lbl_end = spv_id(&g);
+    /* barrier() must be reached by the whole workgroup: no `if (gid < count)` around the body */
+    bool uniform_barriers = is_compute && lat_lowered_has_barrier(low);
+    uint32_t in_range = 0;  /* gid < count, when uniform_barriers */
     if (is_compute) {
         /* gid_x = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * wg_size) + gl_GlobalInvocationID.x;
          * if (gid_x < count) { body }   (2D dispatch lifts the 65535-workgroup cap of one dimension) */
@@ -1194,10 +1252,14 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
         spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, g.t_u32); spv_push(&g.body, cnt); spv_push(&g.body, p_cnt);
         uint32_t in_b = spv_id(&g);
         spv_op(&g.body, SPV_OP_ULESS_THAN, 5); spv_push(&g.body, g.t_bool); spv_push(&g.body, in_b); spv_push(&g.body, gid_x); spv_push(&g.body, cnt);
-        uint32_t lbl_work = spv_id(&g);
-        spv_op(&g.body, SPV_OP_SELECTION_MERGE, 3); spv_push(&g.body, lbl_end); spv_push(&g.body, 0);
-        spv_op(&g.body, SPV_OP_BRANCH_COND, 4); spv_push(&g.body, in_b); spv_push(&g.body, lbl_work); spv_push(&g.body, lbl_end);
-        spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, lbl_work);
+        if (uniform_barriers) {
+            in_range = in_b;  /* each memory access is guarded instead (see SpvGuard) */
+        } else {
+            uint32_t lbl_work = spv_id(&g);
+            spv_op(&g.body, SPV_OP_SELECTION_MERGE, 3); spv_push(&g.body, lbl_end); spv_push(&g.body, 0);
+            spv_op(&g.body, SPV_OP_BRANCH_COND, 4); spv_push(&g.body, in_b); spv_push(&g.body, lbl_work); spv_push(&g.body, lbl_end);
+            spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, lbl_work);
+        }
     }
 
     uint32_t val_id[LAT_MAX_INSTS];
@@ -1228,6 +1290,8 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
             uint32_t load_t = (ft == LAT_TYPE_F32) ? g.t_f32 :
                               is_compute ? spv_field_elem_type(&g, ft) : spv_field_int_type(&g, ft);
             uint32_t v = spv_id(&g);
+            SpvGuard guard = {0};
+            if (uniform_barriers) guard = spv_guard_begin(&g, in_range);
             if (is_compute) {
                 uint32_t ptr = spv_id(&g);
                 spv_op(&g.body, SPV_OP_ACCESS_CHAIN, 6);
@@ -1238,10 +1302,21 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
                 spv_op(&g.body, SPV_OP_LOAD, 4); spv_push(&g.body, load_t); spv_push(&g.body, v); spv_push(&g.body, var);
             }
             if (ft != LAT_TYPE_F32) v = spv_emit_widen(&g, ft, v, !is_compute);
+            if (uniform_barriers) v = spv_guard_end_value(&g, guard, v);
             if (ins->arg1 < LAT_MAX_TABLE_FIELDS) loaded_field_id[ins->arg0][ins->arg1] = v;
             val_id[i] = v;
         } else if (ins->op == LAT_OP_STORE_FIELD) {
-            if (low->where_inst >= 0 && !in_where) {
+            SpvGuard guard = {0};
+            if (uniform_barriers) {
+                /* Per-store guard (a selection spanning a later barrier would make it non-uniform) */
+                uint32_t cond = in_range;
+                if (low->where_inst >= 0) {
+                    cond = spv_id(&g);
+                    spv_op(&g.body, SPV_OP_LOGICAL_AND, 5); spv_push(&g.body, g.t_bool); spv_push(&g.body, cond);
+                    spv_push(&g.body, in_range); spv_push(&g.body, val_id[low->where_inst]);
+                }
+                guard = spv_guard_begin(&g, cond);
+            } else if (low->where_inst >= 0 && !in_where) {
                 lbl_where_end = spv_id(&g);
                 uint32_t lbl_then = spv_id(&g);
                 spv_op(&g.body, SPV_OP_SELECTION_MERGE, 3); spv_push(&g.body, lbl_where_end); spv_push(&g.body, 0);
@@ -1266,6 +1341,7 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
                 spv_push(&g.body, field_elem_ptr[ins->arg0][ins->arg1]); spv_push(&g.body, ptr);
                 spv_push(&g.body, var); spv_push(&g.body, g.c_u32_0); spv_push(&g.body, gid_x);
                 spv_op(&g.body, SPV_OP_STORE, 3); spv_push(&g.body, ptr); spv_push(&g.body, sv);
+                if (uniform_barriers) spv_guard_end(&g, guard);
             } else {
                 if (ins->arg1 < 4) {
                     /* gl_Position / colour 0 are float: carry the stored-and-reloaded integer value */
@@ -1291,6 +1367,8 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
         } else if (ins->op == LAT_OP_LOAD_SSBO) {
             uint32_t idx_f = val_id[ins->arg0];
             int pidx = ins->arg1;
+            SpvGuard guard = {0};
+            if (uniform_barriers) guard = spv_guard_begin(&g, in_range);
             uint32_t uidx = spv_id(&g);
             spv_op(&g.body, SPV_OP_CONVERT_F_TO_U, 4);
             spv_push(&g.body, g.t_u32); spv_push(&g.body, uidx); spv_push(&g.body, idx_f);
@@ -1302,11 +1380,13 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
             uint32_t v = spv_id(&g);
             spv_op(&g.body, SPV_OP_LOAD, 4);
             spv_push(&g.body, g.t_f32); spv_push(&g.body, v); spv_push(&g.body, ptr);
-            val_id[i] = v;
+            val_id[i] = uniform_barriers ? spv_guard_end_value(&g, guard, v) : v;
         } else if (ins->op == LAT_OP_STORE_SSBO) {
             uint32_t idx_f = val_id[ins->arg0];
             uint32_t val_f = val_id[ins->arg1];
             int pidx = ins->arg2;
+            SpvGuard guard = {0};
+            if (uniform_barriers) guard = spv_guard_begin(&g, in_range);
             uint32_t uidx = spv_id(&g);
             spv_op(&g.body, SPV_OP_CONVERT_F_TO_U, 4);
             spv_push(&g.body, g.t_u32); spv_push(&g.body, uidx); spv_push(&g.body, idx_f);
@@ -1317,7 +1397,10 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
             spv_push(&g.body, ssbo_vars[pidx]); spv_push(&g.body, g.c_u32_0); spv_push(&g.body, uidx);
             spv_op(&g.body, SPV_OP_STORE, 3);
             spv_push(&g.body, ptr); spv_push(&g.body, val_f);
+            if (uniform_barriers) spv_guard_end(&g, guard);
         } else if (ins->op == LAT_OP_SHARED_LOAD || ins->op == LAT_OP_SHARED_STORE) {
+            SpvGuard guard = {0};
+            if (uniform_barriers) guard = spv_guard_begin(&g, in_range);
             uint32_t uidx = spv_id(&g);
             spv_op(&g.body, SPV_OP_CONVERT_F_TO_U, 4);
             spv_push(&g.body, g.t_u32); spv_push(&g.body, uidx); spv_push(&g.body, val_id[ins->arg0]);
@@ -1330,10 +1413,11 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
                 uint32_t v = spv_id(&g);
                 spv_op(&g.body, SPV_OP_LOAD, 4);
                 spv_push(&g.body, g.t_f32); spv_push(&g.body, v); spv_push(&g.body, ptr);
-                val_id[i] = v;
+                val_id[i] = uniform_barriers ? spv_guard_end_value(&g, guard, v) : v;
             } else {
                 spv_op(&g.body, SPV_OP_STORE, 3);
                 spv_push(&g.body, ptr); spv_push(&g.body, val_id[ins->arg1]);
+                if (uniform_barriers) spv_guard_end(&g, guard);
             }
         } else if (ins->op == LAT_OP_BARRIER) {
             uint32_t c_wg = spv_get_uconst(&g, 2u);     /* Scope::Workgroup */
@@ -1385,6 +1469,8 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
             uint32_t coord = spv_id(&g);
             spv_op(&g.body, SPV_OP_COMPOSITE_CONSTR, 5);
             spv_push(&g.body, g.t_uvec2); spv_push(&g.body, coord); spv_push(&g.body, ux); spv_push(&g.body, uy);
+            SpvGuard guard = {0};
+            if (uniform_barriers) guard = spv_guard_begin(&g, in_range);
             uint32_t img = spv_id(&g);
             spv_op(&g.body, SPV_OP_LOAD, 4);
             spv_push(&g.body, g.t_img_storage_2d); spv_push(&g.body, img); spv_push(&g.body, sampler_vars[pidx]);
@@ -1395,7 +1481,7 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
                 uint32_t comp = spv_id(&g);
                 spv_op(&g.body, SPV_OP_COMPOSITE_EXTRACT, 5);
                 spv_push(&g.body, g.t_f32); spv_push(&g.body, comp); spv_push(&g.body, rgba); spv_push(&g.body, (uint32_t)ins->arg2);
-                val_id[i] = comp;
+                val_id[i] = uniform_barriers ? spv_guard_end_value(&g, guard, comp) : comp;
             } else {
                 uint32_t v = val_id[ins->arg2];
                 uint32_t texel = spv_id(&g);
@@ -1404,6 +1490,7 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
                 spv_push(&g.body, v); spv_push(&g.body, v); spv_push(&g.body, v); spv_push(&g.body, g.c_f32_1);
                 spv_op(&g.body, SPV_OP_IMAGE_WRITE, 4);
                 spv_push(&g.body, img); spv_push(&g.body, coord); spv_push(&g.body, texel);
+                if (uniform_barriers) spv_guard_end(&g, guard);
             }
         } else if (ins->op == LAT_OP_BIT_AND || ins->op == LAT_OP_BIT_OR ||
                    ins->op == LAT_OP_BIT_XOR || ins->op == LAT_OP_BIT_SHL || ins->op == LAT_OP_BIT_SHR) {
@@ -1510,7 +1597,7 @@ bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_by
         spv_op(&g.body, SPV_OP_BRANCH, 2); spv_push(&g.body, lbl_where_end);
         spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, lbl_where_end);
     }
-    if (is_compute) {
+    if (is_compute && !uniform_barriers) {
         spv_op(&g.body, SPV_OP_BRANCH, 2); spv_push(&g.body, lbl_end);
         spv_op(&g.body, SPV_OP_LABEL, 2); spv_push(&g.body, lbl_end);
     }
