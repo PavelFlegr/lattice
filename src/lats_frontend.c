@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+const char lat_lats_lowered_prelude[] = "struct LatSlice { ptr: i64, len: i64, esz: i64 } ";
+
 /*
  * Unified `.lats` S-Expression Canonical Frontend
  *
@@ -2614,8 +2616,8 @@ bool lat_lower_lats_source_ex(const char *lats_src, const char *path, char **out
     /* Always defined, so a fn can take a LatSlice parameter without using any slice-* form.
      * No newline: the lowered text must keep every .lats line on its own line number. */
     if (!failed && *out_lat_src) {
-        static const char slice_hdr[] = "struct LatSlice { ptr: i64, len: i64, esz: i64 } ";
-        size_t hlen = sizeof(slice_hdr) - 1;
+        const char *slice_hdr = lat_lats_lowered_prelude;
+        size_t hlen = strlen(slice_hdr);
         size_t slen = strlen(*out_lat_src);
         char *with_hdr = (char *)malloc(hlen + slen + 1);
         if (with_hdr) {

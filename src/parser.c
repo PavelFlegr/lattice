@@ -2246,7 +2246,12 @@ bool lat_parse_file(const char *path, LatModule *out_mod) {
         lat_add_diag(out_mod, 0, 0, "failed to parse .lats file '%s'", path);
         return false;
     }
-    bool ok = lat_parse_source(lowered, path, out_mod);
+    /* The Plane-1/2 parser takes only tables, kernels and plans: skip the frontend's Plane-0
+     * prelude (its LatSlice struct), as the unified compiler does when it splits the planes. */
+    const char *plane12 = lowered;
+    size_t prelude_len = strlen(lat_lats_lowered_prelude);
+    if (strncmp(plane12, lat_lats_lowered_prelude, prelude_len) == 0) plane12 += prelude_len;
+    bool ok = lat_parse_source(plane12, path, out_mod);
     free(lowered);
     free(buf);
     return ok;
