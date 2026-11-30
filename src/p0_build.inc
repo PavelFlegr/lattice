@@ -1610,7 +1610,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "iterate")) {
+    if (accept_loop_kw(c, "iterate")) {
         if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -1647,7 +1647,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "fix")) {
+    if (accept_loop_kw(c, "fix")) {
         if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -1685,7 +1685,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "fold")) {
+    if (accept_loop_kw(c, "fold")) {
         /* Unboxed register-carried pure multi-value fold:
          *   fold i in N with (a = init_a, b = init_b, ...) [until cond] { ... next (na, nb, ...) }
          * Accumulators live in is_local vregs (GPR/XMM/YMM) and remain bound after the loop! */

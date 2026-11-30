@@ -495,8 +495,10 @@ typedef struct {
     bool in_fn_body;   /* lowering a Plane-0 fn body, where calls are checked against declarations */
     bool has_imports;  /* an (import ...) may declare names this file cannot see */
     unsigned slice_mask; /* emitted bounds-checked slice helpers */
+    char helper_tag[16]; /* per-file suffix of lifted helper names: imported files lift their own */
     LatsNameList declared; /* fns, externs, plans, ... this file defines (callable by name) */
     LatsNameList calls;    /* every plain call in a fn body, checked once all forms are seen */
+    LatsNameList user_fns; /* (fn ...) / (extern ...) names, prescanned before lowering */
     LatsAdt adts[64];
     int adt_count;
     LatsGeneric generics[64];
@@ -603,38 +605,38 @@ static void ensure_slice_helper(LatsOut *o, SliceHelper kind, int ty_idx) {
     int esz = SLICE_TY_SIZES[ty_idx];
     switch (kind) {
     case SLICE_INDEX_OK:
-        fprintf(o->lifted, "\nfn _lats_slice_index_ok(s: LatSlice, idx, esz) {\n"
-                           "  if " SLICE_INDEX_OK_COND " { return 1 }\n  return 0\n}\n");
+        fprintf(o->lifted, "\nfn _lats_slice_index_ok%s(s: LatSlice, idx, esz) {\n"
+                           "  if " SLICE_INDEX_OK_COND " { return 1 }\n  return 0\n}\n", o->helper_tag);
         break;
     case SLICE_SUB_OK:
-        fprintf(o->lifted, "\nfn _lats_slice_sub_ok(src: LatSlice, start, sublen, stride) {\n"
-                           "  if " SLICE_SUB_OK_COND " { return 1 }\n  return 0\n}\n");
+        fprintf(o->lifted, "\nfn _lats_slice_sub_ok%s(src: LatSlice, start, sublen, stride) {\n"
+                           "  if " SLICE_SUB_OK_COND " { return 1 }\n  return 0\n}\n", o->helper_tag);
         break;
     /* `checked` is the caller's own assert (see emit_slice_call); the helpers check again
      * because a caller with side-effecting operands cannot evaluate them twice */
     case SLICE_AT:
         fprintf(o->lifted,
-                "\nfn _lats_slice_at_%s(s: LatSlice, idx, checked) {\n"
+                "\nfn _lats_slice_at_%s%s(s: LatSlice, idx, checked) {\n"
                 "  let esz = %d\n"
                 "  if !(" SLICE_INDEX_OK_COND ") { assert(0) }\n"
-                "  return at_%s(s->ptr, idx)\n}\n", t, esz, t);
+                "  return at_%s(s->ptr, idx)\n}\n", t, o->helper_tag, esz, t);
         break;
     case SLICE_PUT:
         fprintf(o->lifted,
-                "\nfn _lats_slice_put_%s(s: LatSlice, idx, val, checked) {\n"
+                "\nfn _lats_slice_put_%s%s(s: LatSlice, idx, val, checked) {\n"
                 "  let esz = %d\n"
                 "  if !(" SLICE_INDEX_OK_COND ") { assert(0) }\n"
                 "  put_%s(s->ptr, idx, val)\n"
-                "  return 0\n}\n", t, esz, t);
+                "  return 0\n}\n", t, o->helper_tag, esz, t);
         break;
     case SLICE_SUB:
         fprintf(o->lifted,
-                "\nfn _lats_slice_sub(dst: LatSlice, src: LatSlice, start, sublen, stride, checked) {\n"
+                "\nfn _lats_slice_sub%s(dst: LatSlice, src: LatSlice, start, sublen, stride, checked) {\n"
                 "  if !(" SLICE_SUB_OK_COND ") { assert(0) }\n"
                 "  dst->ptr = src->ptr + start * src->esz\n"
                 "  dst->len = sublen\n"
                 "  dst->esz = src->esz\n"
-                "  return 0\n}\n");
+                "  return 0\n}\n", o->helper_tag);
         break;
     }
 }
@@ -774,6 +776,9 @@ static const char *const STATEMENT_FORMS[][2] = {
     { "fix", "(fix i count until-cond body...)" },
     { "fold", "(fold (i count) ((acc init) ...) [until cond] body... (next value...))" },
     { "next", "(next value...)" },
+    { "while", "(while cond body...)" },
+    { "break", "(break)" },
+    { "continue", "(continue)" },
     { "slice-init", "(slice-init s ptr len elem-type)" },
     { "match", "(match Type value (Pattern body...) ...)" },
     { "map", "(map (out (v buf) ...) count expr)" },
@@ -869,6 +874,9 @@ static void check_recorded_calls(LatsOut *o) {
  * are diagnosed here, before their operands are lowered as if they were arguments.
  */
 static void emit_call(LatsOut *o, const SxNode *n, const char *op) {
+    /* Older programs may name a fn like a newer keyword (fill, map, fix, ...); a call
+     * of it with a shape the keyword form does not take is still that fn */
+    if (name_list_has(&o->user_fns, op)) goto plain_call;
     if (strcmp(op, "if") == 0) {
         lats_error(o, n, "%s", "'if' is a statement and has no value; use (select cond a b) for a value");
         return;
@@ -879,6 +887,7 @@ static void emit_call(LatsOut *o, const SxNode *n, const char *op) {
         lats_error(o, n, "'%s' is a statement and cannot be used as a value", op);
         return;
     }
+plain_call:
     if (o->in_fn_body && !name_list_add(&o->calls, op, n->line)) {
         lats_error(o, n, "%s", "out of memory");
         return;
@@ -945,11 +954,11 @@ static void emit_slice_access(LatsOut *o, const SxNode *n, const char *op) {
         ti = slice_ty_index(ty);
         if (ti < 0) { lats_error(o, n, "unknown slice element type '%s' (u8, u16, u32, u64 or f32)", ty); return; }
         ensure_slice_helper(o, is_at ? SLICE_AT : SLICE_PUT, ti);
-        fprintf(o->out, "_lats_slice_%s_%s(", is_at ? "at" : "put", SLICE_TY_NAMES[ti]);
+        fprintf(o->out, "_lats_slice_%s_%s%s(", is_at ? "at" : "put", SLICE_TY_NAMES[ti], o->helper_tag);
         emit_args(o, n, 1, n->count);
         if (is_pure_operand(n->items[1]) && is_pure_operand(n->items[2])) {
             ensure_slice_helper(o, SLICE_INDEX_OK, 0);
-            fprintf(o->out, ", assert(_lats_slice_index_ok(");
+            fprintf(o->out, ", assert(_lats_slice_index_ok%s(", o->helper_tag);
             emit_args(o, n, 1, 3);
             fprintf(o->out, ", %d)))", SLICE_TY_SIZES[ti]);
         } else {
@@ -958,14 +967,14 @@ static void emit_slice_access(LatsOut *o, const SxNode *n, const char *op) {
         return;
     }
     ensure_slice_helper(o, SLICE_SUB, 0);
-    fprintf(o->out, "_lats_slice_sub(");
+    fprintf(o->out, "_lats_slice_sub%s(", o->helper_tag);
     emit_args(o, n, 1, n->count);
     if (n->count == 5) fprintf(o->out, ", 0");
     bool pure = true;
     for (int i = 2; i < n->count; i++) pure = pure && is_pure_operand(n->items[i]);
     if (pure) {
         ensure_slice_helper(o, SLICE_SUB_OK, 0);
-        fprintf(o->out, ", assert(_lats_slice_sub_ok(");
+        fprintf(o->out, ", assert(_lats_slice_sub_ok%s(", o->helper_tag);
         emit_args(o, n, 2, n->count);
         fprintf(o->out, n->count == 5 ? ", 0)))" : ")))");
     } else {
@@ -1747,6 +1756,14 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         return;
     }
     lats_at(o, n->line);
+    /* where/discard/emit/require are Plane-1/2 kernel statements; in a fn body a fn of
+     * the same name (from before these forms existed) is called instead */
+    bool kernel_only_stmt = strcmp(op, "where") == 0 || strcmp(op, "discard") == 0 ||
+                            strcmp(op, "emit") == 0 || strcmp(op, "require") == 0;
+    if (kernel_only_stmt && o->in_fn_body && name_list_has(&o->user_fns, op)) {
+        emit_expr(o, n);
+        return;
+    }
     if (strcmp(op, "let") == 0) {
         const SxNode *rhs = n->count >= 3 ? n->items[2] : NULL;
         bool is_struct_let = rhs && rhs->kind == SX_LIST && rhs->count >= 2 && sx_is_atom(rhs->items[0], "struct");
@@ -2002,7 +2019,7 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
 
     /* A statement keyword that reaches here has the wrong shape; as a call it would only fail to link */
     const char *usage = statement_form_usage(op);
-    if (usage) { lats_error_usage(o, n, "malformed", op, usage); return; }
+    if (usage && !name_list_has(&o->user_fns, op)) { lats_error_usage(o, n, "malformed", op, usage); return; }
 
     /* Expression statement (e.g. function call) */
     emit_expr(o, n);
@@ -2426,6 +2443,29 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
     return !o->err;
 }
 
+/*
+ * Collects the names of top-level (fn [@attr] name ...) and (extern name ...) forms before
+ * lowering, so a fn whose name is also a keyword form is recognised at calls that come
+ * before its definition. Parse errors are left for the main pass to report.
+ */
+static void prescan_user_fns(const char *lats_src, LatsNameList *names) {
+    SxParser p;
+    memset(&p, 0, sizeof(p));
+    p.src = lats_src;
+    p.line = 1;
+    for (;;) {
+        SxNode *top = sx_parse_one(&p);
+        if (!top || p.err) { sx_free(top); return; }
+        if (top->kind == SX_LIST && top->count >= 2 &&
+            (sx_is_atom(top->items[0], "fn") || sx_is_atom(top->items[0], "extern"))) {
+            int idx = 1;
+            if (top->items[1]->kind == SX_ATOM && top->items[1]->text[0] == '@') idx = 2;
+            if (idx < top->count && top->items[idx]->kind == SX_ATOM) name_list_add(names, top->items[idx]->text, top->line);
+        }
+        sx_free(top);
+    }
+}
+
 bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_lat_src) {
     *out_lat_src = NULL;
 
@@ -2442,6 +2482,12 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     FILE *lifted_f = open_memstream(&lifted_str, &lifted_len);
     if (!lifted_f) { fclose(flat); free(*out_lat_src); *out_lat_src = NULL; return false; }
     LatsOut o = { .out = flat, .lifted = lifted_f, .lifted_id = 0, .path = path, .line = 1, .line_empty = true, .err = false };
+
+    prescan_user_fns(lats_src, &o.user_fns);
+    /* FNV-1a of the path: a file and the files it imports each lift their own helpers */
+    uint32_t path_hash = 2166136261u;
+    for (const char *c = path; *c; c++) path_hash = (path_hash ^ (uint8_t)*c) * 16777619u;
+    snprintf(o.helper_tag, sizeof(o.helper_tag), "_%08x", path_hash);
 
     SxMacro macros[64];
     int mcnt = 0;
@@ -2543,6 +2589,7 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
         failed = o.err;
     }
     name_list_free(&o.declared);
+    name_list_free(&o.user_fns);
     name_list_free(&o.calls);
     for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
     for (int g = 0; g < o.generic_count; g++) sx_free(o.generics[g].form);
