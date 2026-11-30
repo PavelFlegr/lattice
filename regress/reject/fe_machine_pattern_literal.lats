@@ -1,0 +1,7 @@
+; expect-error: fe_machine_pattern_literal.lats:6: .lats error: pattern field '0' must be a name or _
+; B9: machine rule patterns are validated the same way
+(machine M
+  (states (S x))
+  (events (E y))
+  (on ((S 0) (E y)) -> (S y)))
+(fn main () (return 0))

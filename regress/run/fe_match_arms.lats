@@ -1,0 +1,17 @@
+; B8/B9: a trailing wildcard arm, `_` payload fields, and a binding shadowing a parameter
+(data Shape (Circle r) (Rect w h) Empty)
+(fn area (s v)
+  (match Shape s
+    ((Rect w _) (return (* w v)))
+    ((Circle v) (return (* 3 v)))
+    (_ (return v)))
+  (return -1))
+(fn main ()
+  (let s (struct Shape))
+  (Shape_mk_Rect s 4 5)
+  (if (!= (area s 2) 8) (return 1))
+  (Shape_mk_Circle s 7)
+  (if (!= (area s 2) 21) (return 2))
+  (Shape_mk_Empty s)
+  (if (!= (area s 9) 9) (return 3))
+  (return 0))

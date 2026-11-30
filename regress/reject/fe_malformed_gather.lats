@@ -1,0 +1,5 @@
+; expect-error: fe_malformed_gather.lats:4: .lats error: malformed 'gather'
+; 0.3
+(fn main ()
+  (gather 1 2 3)
+  (return 0))

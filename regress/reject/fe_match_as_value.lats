@@ -1,0 +1,7 @@
+; expect-error: fe_match_as_value.lats:5: .lats error: 'match' is a statement and cannot be used as a value
+; 0.3
+(data Opt None (Some v))
+(fn f (o)
+  (let r (match Opt o (None 1) ((Some v) v)))
+  (return r))
+(fn main () (return 0))

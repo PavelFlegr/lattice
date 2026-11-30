@@ -1,0 +1,11 @@
+; expect-error: fe_line_after_match.lats:10: error: undefined identifier
+; B10: data/match/machine expansions used to emit raw newlines, so later errors drifted
+(data Opt None (Some v))
+(fn f (o)
+  (match Opt o
+    (None (return 1))
+    ((Some v) (return 2)))
+  (return 0))
+(fn g ()
+  (return (+ 1 nosuchvar)))
+(fn main () (return 0))

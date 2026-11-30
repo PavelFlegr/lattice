@@ -1,0 +1,8 @@
+; expect-abort: ASSERT FAILED
+; B4: with a side-effecting index the helper's own check still stops the access
+(global B 64 (align 16))
+(fn four () (return 4))
+(fn main ()
+  (let s (struct LatSlice))
+  (slice-init s B 4 u32)
+  (return (slice-at-u32 s (four))))

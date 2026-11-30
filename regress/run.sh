@@ -4,9 +4,11 @@
 #   regress/gpu/*.lats     same, but need a CUDA GPU; run only with --gpu.
 #   regress/reject/*.lats  must fail to compile, with stderr containing the text after
 #                          "; expect-error: " on the file's first line.
+#   regress/abort/*.lats   must compile, then exit non-zero (a runtime check fired) with
+#                          output containing the text after "; expect-abort: " on line 1.
 # Usage: regress/run.sh [--gpu] [path/to/lattice]
 set -u
-dirs="run reject"
+dirs="run reject abort"
 if [ "${1:-}" = "--gpu" ]; then dirs="gpu"; shift; fi
 lattice=${1:-./lattice}
 here=$(dirname "$0")
@@ -23,6 +25,15 @@ for d in $dirs; do
                 echo "FAIL $name: compiled, expected error: $want"; fail=$((fail+1))
             elif grep -qF -- "$want" "$tmp/out"; then pass=$((pass+1))
             else echo "FAIL $name: error lacks '$want':"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1)); fi
+        elif [ "$d" = abort ]; then
+            want=$(head -n 1 "$t" | sed -n 's/^; expect-abort: //p')
+            if [ -z "$want" ]; then echo "FAIL $name: first line lacks '; expect-abort: '"; fail=$((fail+1)); continue; fi
+            if ! "$lattice" compile "$t" -o "$tmp/bin" >"$tmp/out" 2>&1; then
+                echo "FAIL $name: compile failed:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))
+            elif timeout 60 "$tmp/bin" >"$tmp/out" 2>&1; then
+                echo "FAIL $name: exited 0, expected abort: $want"; fail=$((fail+1))
+            elif grep -qF -- "$want" "$tmp/out"; then pass=$((pass+1))
+            else echo "FAIL $name: abort output lacks '$want':"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1)); fi
         else
             if ! "$lattice" compile "$t" -o "$tmp/bin" >"$tmp/out" 2>&1; then
                 echo "FAIL $name: compile failed:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))

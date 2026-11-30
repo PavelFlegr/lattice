@@ -475,6 +475,14 @@ typedef struct {
     SxNode *form; /* cloned (generic-fn ...) AST owned by LatsOut */
 } LatsGeneric;
 
+/* A growable list of names; used for the declared callables and the calls to check */
+typedef struct {
+    char **names;
+    int   *lines;
+    int    count;
+    int    cap;
+} LatsNameList;
+
 typedef struct {
     FILE *out;
     FILE *lifted;      /* side stream for auto-lifted Plane-1/2 tables/kernels/plans */
@@ -484,8 +492,11 @@ typedef struct {
     int depth;         /* current AST recursion depth in emit_expr / emit_stmt */
     bool line_empty;   /* nothing written on `line` yet, so no separator is needed */
     bool in_machine;   /* true only while lowering a hardware (machine ...) transition */
-    bool has_slice;    /* true if any slice-* form was used (emits struct LatSlice) */
+    bool in_fn_body;   /* lowering a Plane-0 fn body, where calls are checked against declarations */
+    bool has_imports;  /* an (import ...) may declare names this file cannot see */
     unsigned slice_mask; /* emitted bounds-checked slice helpers */
+    LatsNameList declared; /* fns, externs, plans, ... this file defines (callable by name) */
+    LatsNameList calls;    /* every plain call in a fn body, checked once all forms are seen */
     LatsAdt adts[64];
     int adt_count;
     LatsGeneric generics[64];
@@ -493,7 +504,14 @@ typedef struct {
     bool err;
 } LatsOut;
 
-static SxNode *sx_clone_subst_types(const SxNode *n, char tparams[8][64], const char *const *concrete, int nt) {
+/*
+ * Deep-copies a generic-fn template with type parameters replaced by `concrete` (also in
+ * at_T / put_T / slice-at-T / slice-put-T names). The template's own name becomes
+ * `self_alias`, so a self-recursive generic calls its specialization: the template name
+ * has no code of its own and used to fail only at link time.
+ */
+static SxNode *sx_clone_subst_types(const SxNode *n, char tparams[8][64], const char *const *concrete, int nt,
+                                    const char *self_name, const char *self_alias) {
     if (!n) return NULL;
     SxNode *c = (SxNode *)calloc(1, sizeof(SxNode));
     if (!c) return NULL;
@@ -506,6 +524,7 @@ static SxNode *sx_clone_subst_types(const SxNode *n, char tparams[8][64], const 
             for (int i = 0; i < nt; i++) {
                 if (strcmp(n->text, tparams[i]) == 0) { rep = concrete[i]; break; }
             }
+            if (!rep && self_name && strcmp(n->text, self_name) == 0) rep = self_alias;
             /* Also support typed-op suffix substitution: at_T, put_T, slice-at-T, slice-put-T */
             if (!rep) {
                 static const char *const pfxs[] = { "at_", "put_", "slice-at-", "slice-put-" };
@@ -534,45 +553,89 @@ static SxNode *sx_clone_subst_types(const SxNode *n, char tparams[8][64], const 
         c->count = n->count;
         c->cap = n->count;
         for (int i = 0; i < n->count; i++) {
-            c->items[i] = sx_clone_subst_types(n->items[i], tparams, concrete, nt);
+            c->items[i] = sx_clone_subst_types(n->items[i], tparams, concrete, nt, self_name, self_alias);
         }
     }
     return c;
 }
 
+/*
+ * Bounds-checked slices: struct LatSlice { ptr, len, esz } where len counts elements and
+ * esz is the element size in bytes recorded by (slice-init s ptr len T). Every typed
+ * access checks the index and that T has the recorded size, so a u64 access cannot run
+ * past a slice set up for bytes. The checks live in lifted helper fns (_lats_slice_*).
+ */
 static const char *const SLICE_TY_NAMES[5] = { "u8", "u16", "u32", "u64", "f32" };
+static const int SLICE_TY_SIZES[5] = { 1, 2, 4, 8, 4 };
 
 static int slice_ty_index(const char *suf) {
     for (int i = 0; i < 5; i++) if (strcmp(suf, SLICE_TY_NAMES[i]) == 0) return i;
     return -1;
 }
 
-static void ensure_slice_helper(LatsOut *o, int kind, int ty_idx) {
-    /* kind: 0=at, 1=put, 2=sub */
-    o->has_slice = true;
-    unsigned bit = (kind == 2) ? (1u << 10) : (1u << (kind * 5 + ty_idx));
+typedef enum { SLICE_AT, SLICE_PUT, SLICE_SUB, SLICE_INDEX_OK, SLICE_SUB_OK } SliceHelper;
+
+/* Bit in o->slice_mask for a helper (typed ones get one bit per element type) */
+static unsigned slice_helper_bit(SliceHelper kind, int ty_idx) {
+    switch (kind) {
+    case SLICE_AT: return 1u << ty_idx;
+    case SLICE_PUT: return 1u << (5 + ty_idx);
+    case SLICE_SUB: return 1u << 10;
+    case SLICE_INDEX_OK: return 1u << 11;
+    case SLICE_SUB_OK: return 1u << 12;
+    }
+    return 0;
+}
+
+/* The conditions are written once here and shared by the accessors and the call-site checks */
+#define SLICE_INDEX_OK_COND "idx >= 0 && idx < s->len && s->esz == esz"
+/* start > len first, so `len - start` cannot be negative; `start + sublen` could overflow.
+ * A stride of 0 means "the source's element size". */
+#define SLICE_SUB_OK_COND \
+    "start >= 0 && sublen >= 0 && start <= src->len && sublen <= src->len - start && " \
+    "(stride == 0 || stride == src->esz)"
+
+static void ensure_slice_helper(LatsOut *o, SliceHelper kind, int ty_idx) {
+    unsigned bit = slice_helper_bit(kind, ty_idx);
     if (o->slice_mask & bit) return;
     o->slice_mask |= bit;
-    if (kind == 0) {
-        const char *t = SLICE_TY_NAMES[ty_idx];
+    const char *t = SLICE_TY_NAMES[ty_idx];
+    int esz = SLICE_TY_SIZES[ty_idx];
+    switch (kind) {
+    case SLICE_INDEX_OK:
+        fprintf(o->lifted, "\nfn _lats_slice_index_ok(s: LatSlice, idx, esz) {\n"
+                           "  if " SLICE_INDEX_OK_COND " { return 1 }\n  return 0\n}\n");
+        break;
+    case SLICE_SUB_OK:
+        fprintf(o->lifted, "\nfn _lats_slice_sub_ok(src: LatSlice, start, sublen, stride) {\n"
+                           "  if " SLICE_SUB_OK_COND " { return 1 }\n  return 0\n}\n");
+        break;
+    /* `checked` is the caller's own assert (see emit_slice_call); the helpers check again
+     * because a caller with side-effecting operands cannot evaluate them twice */
+    case SLICE_AT:
         fprintf(o->lifted,
-                "\nfn _lats_slice_at_%s(s: LatSlice, idx) {\n"
-                "  if idx < 0 || idx >= s->len { assert(0) }\n"
-                "  return at_%s(s->ptr, idx)\n}\n", t, t);
-    } else if (kind == 1) {
-        const char *t = SLICE_TY_NAMES[ty_idx];
+                "\nfn _lats_slice_at_%s(s: LatSlice, idx, checked) {\n"
+                "  let esz = %d\n"
+                "  if !(" SLICE_INDEX_OK_COND ") { assert(0) }\n"
+                "  return at_%s(s->ptr, idx)\n}\n", t, esz, t);
+        break;
+    case SLICE_PUT:
         fprintf(o->lifted,
-                "\nfn _lats_slice_put_%s(s: LatSlice, idx, val) {\n"
-                "  if idx < 0 || idx >= s->len { assert(0) }\n"
+                "\nfn _lats_slice_put_%s(s: LatSlice, idx, val, checked) {\n"
+                "  let esz = %d\n"
+                "  if !(" SLICE_INDEX_OK_COND ") { assert(0) }\n"
                 "  put_%s(s->ptr, idx, val)\n"
-                "  return 0\n}\n", t, t);
-    } else {
+                "  return 0\n}\n", t, esz, t);
+        break;
+    case SLICE_SUB:
         fprintf(o->lifted,
-                "\nfn _lats_slice_sub(dst: LatSlice, src: LatSlice, start, sublen, stride) {\n"
-                "  if start < 0 || sublen < 0 || start + sublen > src->len { assert(0) }\n"
-                "  dst->ptr = src->ptr + start * stride\n"
+                "\nfn _lats_slice_sub(dst: LatSlice, src: LatSlice, start, sublen, stride, checked) {\n"
+                "  if !(" SLICE_SUB_OK_COND ") { assert(0) }\n"
+                "  dst->ptr = src->ptr + start * src->esz\n"
                 "  dst->len = sublen\n"
+                "  dst->esz = src->esz\n"
                 "  return 0\n}\n");
+        break;
     }
 }
 
@@ -616,6 +679,218 @@ static bool has_named_head(LatsOut *o, const SxNode *n) {
     return false;
 }
 
+/* ---- Call checking ----------------------------------------------------------------
+ * Any `(op ...)` the frontend does not lower itself becomes a backend call `op(...)`,
+ * and the backend treats an unknown callee as an external symbol. A typo or a
+ * malformed form like `(iota)` would then
+ * compile and fail only at link time, without a source line. So the frontend checks
+ * every plain call in a fn body: the callee must be a name this file declares, or a
+ * backend builtin. Declarations may come after their first call, so the check runs
+ * once the whole file has been lowered. */
+
+static bool name_list_add(LatsNameList *l, const char *name, int line) {
+    if (l->count >= l->cap) {
+        int ncap = l->cap ? l->cap * 2 : 64;
+        char **nnames = (char **)realloc(l->names, (size_t)ncap * sizeof(char *));
+        if (!nnames) return false;
+        l->names = nnames;
+        int *nlines = (int *)realloc(l->lines, (size_t)ncap * sizeof(int));
+        if (!nlines) return false;
+        l->lines = nlines;
+        l->cap = ncap;
+    }
+    char *copy = strdup(name);
+    if (!copy) return false;
+    l->names[l->count] = copy;
+    l->lines[l->count] = line;
+    l->count++;
+    return true;
+}
+
+static bool name_list_has(const LatsNameList *l, const char *name) {
+    for (int i = 0; i < l->count; i++) {
+        if (strcmp(l->names[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static void name_list_free(LatsNameList *l) {
+    for (int i = 0; i < l->count; i++) free(l->names[i]);
+    free(l->names);
+    free(l->lines);
+    memset(l, 0, sizeof(*l));
+}
+
+/* Records a name a fn body may call (fn, extern, plan, generated constructor, ...) */
+static void lats_declare(LatsOut *o, const char *name) {
+    if (!name_list_add(&o->declared, name, 0)) {
+        lats_error(o, NULL, "%s", "out of memory");
+    }
+}
+
+/* Builtins the backend expands itself (unified_compiler.c, p0_build.inc, p0_ptx.c). */
+static const char *const BACKEND_BUILTINS[] = {
+    "abs", "add32", "aesdec", "aesdeclast", "aesenc", "aesenclast", "aesimc", "assert", "at",
+    "ballot_sync", "bar_sync", "bar_warp_sync", "bit_and", "bit_or", "bit_shl", "bit_shr", "bit_xor",
+    "bounds_check", "bswap16", "bswap32", "bswap64", "bzhi64", "call_fn", "cas32", "cas64", "clamp",
+    "cli", "clz64", "cos", "crc32q", "ctz64", "dFdx", "dFdy", "exp", "floor", "fma", "fn_addr",
+    "fract", "hlt", "image_load", "inb", "inl", "invlpg", "inw", "lgdt", "lidt", "ltr", "max",
+    "mfence", "min", "not32", "offsetof", "outb", "outl", "outw", "pause", "pclmulqdq", "pext64",
+    "popcnt64", "pow", "prefetch", "put", "rdmsr", "rdtsc", "rdtscp", "rol32", "rol64", "ror32",
+    "ror64", "select", "shader_len", "shader_ptr", "shared_load", "sin", "sizeof", "smulh64",
+    "spirv_len", "spirv_ptr", "sqrt", "sqrtf", "ssbo_load", "sti", "sub32", "swapgs", "syscall",
+    "udiv", "udiv64", "uge", "ugt", "ule", "ult", "umod", "umulh64", "urem64", "va_arg", "vmrun",
+    "wrmsr", "load8", "load16", "load32", "load64", "store8", "store16", "store32", "store64",
+    /* synthesized by alg_emit.inc when called */
+    "adx_add128", "f16_to_f32", "rdrand64", "rdseed64", "vaesdec256", "vaesenc256", "vpclmul256",
+};
+
+/* Builtin families: typed memory, scalar float, SIMD, atomics, GPU and crypto intrinsics */
+static const char *const BACKEND_BUILTIN_PREFIXES[] = {
+    "at_", "put_", "f32_", "f64_", "f32x8_", "f64x4_", "i32x8_", "i64x4_", "u32x4_", "u8x16_",
+    "u8x32_", "simd_", "atomic_", "smem_", "gpu_", "cp_async_", "shfl_", "ld_global_",
+    "st_global_", "ldmatrix_", "mma_", "membar_", "cvt_", "sample", "warp_vote_", "read_cr",
+    "write_cr", "sha256", "__lat_", "_lats_",
+};
+
+static bool is_backend_builtin(const char *name) {
+    for (size_t i = 0; i < sizeof(BACKEND_BUILTINS) / sizeof(BACKEND_BUILTINS[0]); i++) {
+        if (strcmp(name, BACKEND_BUILTINS[i]) == 0) return true;
+    }
+    for (size_t i = 0; i < sizeof(BACKEND_BUILTIN_PREFIXES) / sizeof(BACKEND_BUILTIN_PREFIXES[0]); i++) {
+        const char *pfx = BACKEND_BUILTIN_PREFIXES[i];
+        if (strncmp(name, pfx, strlen(pfx)) == 0) return true;
+    }
+    return false;
+}
+
+/* Statement forms and their syntax, for "malformed" and "not a value" diagnostics */
+static const char *const STATEMENT_FORMS[][2] = {
+    { "let", "(let name value)" },
+    { "set", "(set target value)" },
+    { "if", "(if cond then [else])" },
+    { "do", "(do stmt...)" },
+    { "iterate", "(iterate i count body...)" },
+    { "fix", "(fix i count until-cond body...)" },
+    { "fold", "(fold (i count) ((acc init) ...) [until cond] body... (next value...))" },
+    { "next", "(next value...)" },
+    { "slice-init", "(slice-init s ptr len elem-type)" },
+    { "match", "(match Type value (Pattern body...) ...)" },
+    { "map", "(map (out (v buf) ...) count expr)" },
+    { "switch", "(switch value (case v body...) ... (default body...))" },
+    { "return", "(return [value])" },
+    { "where", "(where pred)" },
+    { "discard", "(discard pred)" },
+    { "emit", "(emit name value)" },
+    { "require", "(require cond)" },
+};
+
+static const char *statement_form_usage(const char *name) {
+    for (size_t i = 0; i < sizeof(STATEMENT_FORMS) / sizeof(STATEMENT_FORMS[0]); i++) {
+        if (strcmp(name, STATEMENT_FORMS[i][0]) == 0) return STATEMENT_FORMS[i][1];
+    }
+    return NULL;
+}
+
+/* Expression forms the frontend lowers itself; reaching the call fallback means a bad shape */
+static const char *expression_form_usage(const char *name) {
+    static const char *const FORMS[][2] = {
+        { "gather", "(gather dst src indices count)" },
+        { "scatter", "(scatter dst values indices count)" },
+        { "compact", "(compact dst src mask count)" },
+        { "iota", "(iota buf count) or (iota buf count start step)" },
+        { "fill", "(fill buf count value)" },
+        { "copy", "(copy dst src count)" },
+        { "reduce", "(reduce sum|min|max buf count)" },
+        { "idx", "(idx array index)" },
+        { "arrow", "(arrow ptr field)" },
+        { "dot", "(dot value field)" },
+        { "addr", "(addr place)" },
+        { "not", "(not x)" },
+        { "!", "(! x)" },
+        { "~", "(~ x)" },
+        { "-", "(- x) or (- a b ...)" },
+        { "slice-len", "(slice-len s)" },
+        { "slice-ptr", "(slice-ptr s)" },
+        { "slice-sub", "(slice-sub dst src start len [stride])" },
+        { "mmio-read", "(mmio-read reg offset)" },
+        { "mmio-write", "(mmio-write reg offset value)" },
+    };
+    for (size_t i = 0; i < sizeof(FORMS) / sizeof(FORMS[0]); i++) {
+        if (strcmp(name, FORMS[i][0]) == 0) return FORMS[i][1];
+    }
+    if (strncmp(name, "slice-at-", 9) == 0) return "(slice-at-T s index)";
+    if (strncmp(name, "slice-put-", 10) == 0) return "(slice-put-T s index value)";
+    if (is_binop(name)) return "two or more operands: (op a b ...)";
+    return NULL;
+}
+
+static void lats_error_usage(LatsOut *o, const SxNode *n, const char *what, const char *name,
+                             const char *usage) {
+    char msg[320];
+    snprintf(msg, sizeof(msg), "%s '%s': expected %s", what, name, usage);
+    lats_error(o, n, "%s", msg);
+}
+
+/* Is n the name of a generic-fn template (callable only through a specialization)? */
+static bool is_generic_name(const LatsOut *o, const char *name) {
+    for (int i = 0; i < o->generic_count; i++) {
+        if (strcmp(o->generics[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+/* After the whole file is lowered: every recorded call must reach a declaration */
+static void check_recorded_calls(LatsOut *o) {
+    for (int i = 0; i < o->calls.count && !o->err; i++) {
+        const char *name = o->calls.names[i];
+        int line = o->calls.lines[i];
+        if (name_list_has(&o->declared, name)) continue;
+        char msg[320];
+        if (is_generic_name(o, name)) {
+            snprintf(msg, sizeof(msg),
+                     "generic-fn '%s' has no code of its own: call a (specialize %s (Type...) [name]) instance",
+                     name, name);
+        } else if (is_backend_builtin(name) || o->has_imports) {
+            /* An imported file may declare it; the backend reports it if not */
+            continue;
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "call to undeclared function '%s' (define it with (fn ...) or declare it with (extern ...))",
+                     name);
+        }
+        fprintf(stderr, "%s:%d: .lats error: %s\n", o->path, line, msg);
+        o->err = true;
+    }
+}
+
+/*
+ * The fallback for `(op args...)` that no form above lowered: a call. Language keywords
+ * are diagnosed here, before their operands are lowered as if they were arguments.
+ */
+static void emit_call(LatsOut *o, const SxNode *n, const char *op) {
+    if (strcmp(op, "if") == 0) {
+        lats_error(o, n, "%s", "'if' is a statement and has no value; use (select cond a b) for a value");
+        return;
+    }
+    const char *usage = expression_form_usage(op);
+    if (usage) { lats_error_usage(o, n, "malformed", op, usage); return; }
+    if (statement_form_usage(op)) {
+        lats_error(o, n, "'%s' is a statement and cannot be used as a value", op);
+        return;
+    }
+    if (o->in_fn_body && !name_list_add(&o->calls, op, n->line)) {
+        lats_error(o, n, "%s", "out of memory");
+        return;
+    }
+    fprintf(o->out, "%s(", op);
+    for (int i = 1; i < n->count; i++) {
+        if (i > 1) fprintf(o->out, ", ");
+        emit_expr(o, n->items[i]);
+    }
+    fprintf(o->out, ")");
+}
+
 static bool is_comparison(const char *op) {
     return strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
            strcmp(op, "<=") == 0 || strcmp(op, ">") == 0 || strcmp(op, ">=") == 0;
@@ -632,6 +907,70 @@ static void emit_binop_chain(LatsOut *o, const SxNode *n) {
 
 static bool is_binop_form(const SxNode *n) {
     return n && n->kind == SX_LIST && n->count >= 3 && n->items[0]->kind == SX_ATOM && is_binop(n->items[0]->text);
+}
+
+/* Can n be evaluated a second time without changing the program (no calls or stores)? */
+static bool is_pure_operand(const SxNode *n) {
+    if (n->kind == SX_ATOM) return true;
+    if (n->kind != SX_LIST || n->count < 2 || n->items[0]->kind != SX_ATOM) return false;
+    const char *op = n->items[0]->text;
+    bool reads_only = is_binop(op) || strcmp(op, "!") == 0 || strcmp(op, "not") == 0 || strcmp(op, "~") == 0 ||
+                      strcmp(op, "arrow") == 0 || strcmp(op, "dot") == 0 || strcmp(op, "idx") == 0;
+    if (!reads_only) return false;
+    for (int i = 1; i < n->count; i++) {
+        if (!is_pure_operand(n->items[i])) return false;
+    }
+    return true;
+}
+
+static void emit_args(LatsOut *o, const SxNode *n, int from, int to) {
+    for (int i = from; i < to; i++) {
+        if (i > from) fprintf(o->out, ", ");
+        emit_expr(o, n->items[i]);
+    }
+}
+
+/*
+ * (slice-at-T s i), (slice-put-T s i v), (slice-sub dst src start len [stride]).
+ * The helper's own assert would report the helper's line, so when the checked operands
+ * are pure the call passes `assert(<check>)` as its last argument, which fails on the
+ * caller's line before the helper runs.
+ */
+static void emit_slice_access(LatsOut *o, const SxNode *n, const char *op) {
+    bool is_sub = strcmp(op, "slice-sub") == 0;
+    int ti = 0;
+    if (!is_sub) {
+        bool is_at = strncmp(op, "slice-at-", 9) == 0;
+        const char *ty = op + (is_at ? 9 : 10);
+        ti = slice_ty_index(ty);
+        if (ti < 0) { lats_error(o, n, "unknown slice element type '%s' (u8, u16, u32, u64 or f32)", ty); return; }
+        ensure_slice_helper(o, is_at ? SLICE_AT : SLICE_PUT, ti);
+        fprintf(o->out, "_lats_slice_%s_%s(", is_at ? "at" : "put", SLICE_TY_NAMES[ti]);
+        emit_args(o, n, 1, n->count);
+        if (is_pure_operand(n->items[1]) && is_pure_operand(n->items[2])) {
+            ensure_slice_helper(o, SLICE_INDEX_OK, 0);
+            fprintf(o->out, ", assert(_lats_slice_index_ok(");
+            emit_args(o, n, 1, 3);
+            fprintf(o->out, ", %d)))", SLICE_TY_SIZES[ti]);
+        } else {
+            fprintf(o->out, ", 1)");
+        }
+        return;
+    }
+    ensure_slice_helper(o, SLICE_SUB, 0);
+    fprintf(o->out, "_lats_slice_sub(");
+    emit_args(o, n, 1, n->count);
+    if (n->count == 5) fprintf(o->out, ", 0");
+    bool pure = true;
+    for (int i = 2; i < n->count; i++) pure = pure && is_pure_operand(n->items[i]);
+    if (pure) {
+        ensure_slice_helper(o, SLICE_SUB_OK, 0);
+        fprintf(o->out, ", assert(_lats_slice_sub_ok(");
+        emit_args(o, n, 2, n->count);
+        fprintf(o->out, n->count == 5 ? ", 0)))" : ")))");
+    } else {
+        fprintf(o->out, ", 1)");
+    }
 }
 
 static void emit_expr_inner(LatsOut *o, const SxNode *n) {
@@ -728,42 +1067,17 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         return;
     }
     if (strcmp(op, "slice-len") == 0 && n->count == 2) {
-        o->has_slice = true;
         fprintf(o->out, "("); emit_expr(o, n->items[1]); fprintf(o->out, "->len)");
         return;
     }
     if (strcmp(op, "slice-ptr") == 0 && n->count == 2) {
-        o->has_slice = true;
         fprintf(o->out, "("); emit_expr(o, n->items[1]); fprintf(o->out, "->ptr)");
         return;
     }
-    if (strncmp(op, "slice-at-", 9) == 0 && n->count == 3) {
-        int ti = slice_ty_index(op + 9);
-        if (ti < 0) { lats_error(o, n, "unknown slice element type '%s'", op + 9); return; }
-        ensure_slice_helper(o, 0, ti);
-        fprintf(o->out, "_lats_slice_at_%s(", SLICE_TY_NAMES[ti]);
-        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[2]); fprintf(o->out, ")");
-        return;
-    }
-    if (strncmp(op, "slice-put-", 10) == 0 && n->count == 4) {
-        int ti = slice_ty_index(op + 10);
-        if (ti < 0) { lats_error(o, n, "unknown slice element type '%s'", op + 10); return; }
-        ensure_slice_helper(o, 1, ti);
-        fprintf(o->out, "_lats_slice_put_%s(", SLICE_TY_NAMES[ti]);
-        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[3]); fprintf(o->out, ")");
-        return;
-    }
-    if (strcmp(op, "slice-sub") == 0 && n->count == 6) {
-        ensure_slice_helper(o, 2, 0);
-        fprintf(o->out, "_lats_slice_sub(");
-        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[3]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[4]); fprintf(o->out, ", ");
-        emit_expr(o, n->items[5]); fprintf(o->out, ")");
+    if ((strncmp(op, "slice-at-", 9) == 0 && n->count == 3) ||
+        (strncmp(op, "slice-put-", 10) == 0 && n->count == 4) ||
+        (strcmp(op, "slice-sub") == 0 && (n->count == 5 || n->count == 6))) {
+        emit_slice_access(o, n, op);
         return;
     }
     if (strcmp(op, "mmio-write") == 0 && n->count == 4) {
@@ -826,13 +1140,7 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         }
         return;
     }
-    /* Function / intrinsic call */
-    fprintf(o->out, "%s(", op);
-    for (int i = 1; i < n->count; i++) {
-        if (i > 1) fprintf(o->out, ", ");
-        emit_expr(o, n->items[i]);
-    }
-    fprintf(o->out, ")");
+    emit_call(o, n, op);
 }
 
 static void emit_expr(LatsOut *o, const SxNode *n) {
@@ -886,11 +1194,541 @@ static void emit_where_pred(LatsOut *o, const SxNode *n) {
 }
 
 static void emit_stmt(LatsOut *o, const SxNode *n);
+
 static void emit_map_expr(FILE *out, const SxNode *n, const char **vars, int nvars);
 
 /* Closes a `{` block on the current output line */
 static void emit_block_close(LatsOut *o) {
     lats_word(o, "}");
+}
+
+/* ---- Constructor patterns (shared by match arms and machine rules) ------------------ */
+
+static bool is_identifier(const char *s) {
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+    for (const char *c = s + 1; *c; c++) {
+        if (!(isalnum((unsigned char)*c) || *c == '_')) return false;
+    }
+    return true;
+}
+
+static bool is_wildcard(const SxNode *n) {
+    return sx_is_atom(n, "_");
+}
+
+/* Constructor name of `Name` or `(Name fields...)`, NULL if the pattern has neither shape */
+static const char *pattern_ctor_name(const SxNode *pat) {
+    if (pat->kind == SX_ATOM) return pat->text;
+    if (pat->kind == SX_LIST && pat->count >= 1 && pat->items[0]->kind == SX_ATOM) return pat->items[0]->text;
+    return NULL;
+}
+
+static int pattern_field_count(const SxNode *pat) {
+    return pat->kind == SX_LIST ? pat->count - 1 : 0;
+}
+
+/*
+ * The fields of `(Name f0 f1 ...)` bind payload values, so each must be a fresh name or `_`.
+ * Only the arity used to be checked: a nested pattern bound nothing yet matched every
+ * value, and a literal lowered to `let 5 = ...`. `taken` (may be NULL) holds names
+ * already bound by another pattern of the same rule.
+ */
+static bool check_pattern_fields(LatsOut *o, const SxNode *pat, const SxNode *taken) {
+    for (int f = 1; f < pat->count; f++) {
+        const SxNode *field = pat->items[f];
+        if (field->kind != SX_ATOM || !is_identifier(field->text)) {
+            lats_error(o, field, "pattern field '%s' must be a name or _ (literal and nested patterns are not supported)",
+                       field->kind == SX_ATOM ? field->text : "(...)");
+            return false;
+        }
+        if (is_wildcard(field)) continue;
+        for (int g = 1; g < f; g++) {
+            if (sx_is_atom(pat->items[g], field->text)) {
+                lats_error(o, field, "pattern binds '%s' twice", field->text);
+                return false;
+            }
+        }
+        for (int g = 1; taken && taken->kind == SX_LIST && g < taken->count; g++) {
+            if (sx_is_atom(taken->items[g], field->text)) {
+                lats_error(o, field, "pattern binds '%s' twice", field->text);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Index of `name` in a constructor table of `count` entries with stride-separated names */
+static int find_ctor(const char *name, const char *const *names, int count) {
+    for (int i = 0; name && i < count; i++) {
+        if (strcmp(names[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+/* ---- data ---------------------------------------------------------------------------- */
+
+/*
+ * Standalone algebraic data type (sum type):
+ *   (data Result (Ok val) (Err code))
+ * Emits tag constants, a tagged struct with one i64 per payload slot, and `Name_mk_<Var>`
+ * constructors, enabling compile-time exhaustive `(match Name val ...)`. Everything is
+ * written on the form's line so later diagnostics keep their .lats line numbers.
+ */
+static bool emit_data_form(LatsOut *o, const SxNode *top) {
+    if (o->adt_count >= 64) { lats_error(o, top, "%s", "too many data ADT declarations (max 64)"); return false; }
+    LatsAdt *adt = &o->adts[o->adt_count];
+    memset(adt, 0, sizeof(*adt));
+    if (strlen(top->items[1]->text) >= sizeof(adt->name)) { lats_error(o, top, "%s", "data type name too long"); return false; }
+    snprintf(adt->name, sizeof(adt->name), "%s", top->items[1]->text);
+    const char *var_names[32];
+    for (int i = 2; i < top->count; i++) {
+        if (adt->var_count >= 32) { lats_error(o, top, "%s", "data ADT supports up to 32 variants"); return false; }
+        const SxNode *v = top->items[i];
+        const char *vname = pattern_ctor_name(v);
+        if (!vname || !is_identifier(vname) || is_wildcard(v)) {
+            lats_error(o, v, "%s", "a data variant is Name or (Name field...)");
+            return false;
+        }
+        if (find_ctor(vname, var_names, adt->var_count) >= 0) {
+            lats_error(o, v, "duplicate data variant '%s'", vname);
+            return false;
+        }
+        LatsAdtVar *av = &adt->vars[adt->var_count];
+        if (strlen(vname) >= sizeof(av->name)) { lats_error(o, v, "%s", "data variant name too long"); return false; }
+        snprintf(av->name, sizeof(av->name), "%s", vname);
+        av->arity = pattern_field_count(v);
+        if (av->arity > 4) { lats_error(o, v, "%s", "data variant supports up to 4 payload fields"); return false; }
+        if (!check_pattern_fields(o, v, NULL)) return false;
+        if (av->arity > adt->max_arity) adt->max_arity = av->arity;
+        var_names[adt->var_count] = av->name;
+        fprintf(o->out, "const %s_%s = %d ", adt->name, av->name, adt->var_count);
+        adt->var_count++;
+    }
+    o->adt_count++;
+    int nfields = adt->max_arity > 0 ? adt->max_arity : 1;
+    fprintf(o->out, "struct %s { tag: i64,", adt->name);
+    for (int f = 0; f < nfields; f++) fprintf(o->out, " p%d: i64,", f);
+    fprintf(o->out, " }");
+    for (int v = 0; v < adt->var_count; v++) {
+        const LatsAdtVar *av = &adt->vars[v];
+        char ctor[160];
+        snprintf(ctor, sizeof(ctor), "%s_mk_%s", adt->name, av->name);
+        lats_declare(o, ctor);
+        fprintf(o->out, " fn %s(dst: %s", ctor, adt->name);
+        for (int f = 0; f < av->arity; f++) fprintf(o->out, ", f%d", f);
+        fprintf(o->out, ") { dst->tag = %s_%s", adt->name, av->name);
+        for (int f = 0; f < nfields; f++) {
+            if (f < av->arity) fprintf(o->out, " dst->p%d = f%d", f, f);
+            else fprintf(o->out, " dst->p%d = 0", f);
+        }
+        fprintf(o->out, " return %s_%s }", adt->name, av->name);
+    }
+    return !o->err;
+}
+
+/* ---- match --------------------------------------------------------------------------- */
+
+static const LatsAdt *find_adt(const LatsOut *o, const char *name) {
+    for (int i = 0; i < o->adt_count; i++) {
+        if (strcmp(o->adts[i].name, name) == 0) return &o->adts[i];
+    }
+    return NULL;
+}
+
+/* Variant index an arm's pattern selects (-1 for `_`), after checking it; -2 on error */
+static int check_match_arm(LatsOut *o, const LatsAdt *adt, const SxNode *arm, bool is_last,
+                           const bool covered[32]) {
+    if (arm->kind != SX_LIST || arm->count < 2) {
+        lats_error(o, arm, "%s", "match arm must be (Pattern body...)");
+        return -2;
+    }
+    const SxNode *pat = arm->items[0];
+    if (is_wildcard(pat)) {
+        /* Arms after `_` could never run, and the lowered else-chain would not parse */
+        if (!is_last) { lats_error(o, pat, "%s", "the wildcard arm '_' must be the last match arm"); return -2; }
+        return -1;
+    }
+    const char *vname = pattern_ctor_name(pat);
+    int vi = -1;
+    for (int v = 0; vname && v < adt->var_count; v++) {
+        if (strcmp(adt->vars[v].name, vname) == 0) { vi = v; break; }
+    }
+    if (vi < 0) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "unknown variant '%s' for ADT %s", vname ? vname : "(...)", adt->name);
+        lats_error(o, pat, "%s", msg);
+        return -2;
+    }
+    if (covered[vi]) {
+        lats_error(o, pat, "duplicate match arm for variant '%s'", adt->vars[vi].name);
+        return -2;
+    }
+    if (pattern_field_count(pat) != adt->vars[vi].arity) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "variant '%s' expects %d field(s), got %d", adt->vars[vi].name,
+                 adt->vars[vi].arity, pattern_field_count(pat));
+        lats_error(o, pat, "%s", msg);
+        return -2;
+    }
+    if (!check_pattern_fields(o, pat, NULL)) return -2;
+    return vi;
+}
+
+/*
+ * Exhaustive ADT pattern match, lowered to an if/else chain on the tag:
+ *   (match Type expr
+ *     ((Variant a b) body...)
+ *     (BareVariant body...)
+ *     (_ body...))            ; optional, last
+ */
+static void emit_match_stmt(LatsOut *o, const SxNode *n) {
+    const char *tname = n->items[1]->text;
+    const LatsAdt *adt = find_adt(o, tname);
+    if (!adt) { lats_error(o, n->items[1], "unknown ADT '%s' in match", tname); return; }
+    int mid = ++o->lifted_id;
+    fprintf(o->out, "let __lat_m%d: %s = ", mid, tname);
+    emit_expr(o, n->items[2]);
+
+    bool covered[32];
+    memset(covered, 0, sizeof(covered));
+    bool has_wildcard = false;
+    for (int a = 3; a < n->count && !o->err; a++) {
+        const SxNode *arm = n->items[a];
+        int vi = check_match_arm(o, adt, arm, a == n->count - 1, covered);
+        if (vi == -2) return;
+        lats_at(o, arm->line);
+        if (a > 3) fprintf(o->out, "else ");
+        if (vi < 0) {
+            has_wildcard = true;
+            /* A lone wildcard arm still needs a statement head the backend accepts */
+            fprintf(o->out, a > 3 ? "{" : "if 1 {");
+        } else {
+            covered[vi] = true;
+            fprintf(o->out, "if __lat_m%d->tag == %s_%s {", mid, tname, adt->vars[vi].name);
+            const SxNode *pat = arm->items[0];
+            for (int f = 1; f < pattern_field_count(pat) + 1; f++) {
+                if (!is_wildcard(pat->items[f])) {
+                    fprintf(o->out, " let %s = __lat_m%d->p%d", pat->items[f]->text, mid, f - 1);
+                }
+            }
+        }
+        for (int s = 1; s < arm->count; s++) emit_stmt(o, arm->items[s]);
+        emit_block_close(o);
+    }
+    for (int v = 0; v < adt->var_count && !has_wildcard && !o->err; v++) {
+        if (!covered[v]) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "non-exhaustive match on %s: missing variant '%s'", tname, adt->vars[v].name);
+            lats_error(o, n, "%s", msg);
+            return;
+        }
+    }
+}
+
+/* ---- machine ------------------------------------------------------------------------- */
+
+#define LATS_MACHINE_MAX_CTORS 32
+
+typedef struct {
+    const char *name;
+    int arity;
+} LatsMachineCtor;
+
+typedef struct {
+    const char *name;
+    LatsMachineCtor states[LATS_MACHINE_MAX_CTORS];
+    LatsMachineCtor events[LATS_MACHINE_MAX_CTORS];
+    int nstates, nevents;
+    int max_state_arity, max_event_arity;
+    bool require_exhaustive;
+    bool is_adt;   /* some state or event carries a payload */
+} LatsMachine;
+
+static int find_machine_ctor(const LatsMachineCtor *ctors, int count, const char *name) {
+    for (int i = 0; name && i < count; i++) {
+        if (strcmp(ctors[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+/* (states A (B x) ...) or (events ...): fills `ctors`, emitting `Machine_Name` tag constants */
+static bool parse_machine_ctors(LatsOut *o, const LatsMachine *m, const SxNode *cl, const char *kind,
+                                LatsMachineCtor *ctors, int *count, int *max_arity) {
+    for (int k = 1; k < cl->count; k++) {
+        const SxNode *it = cl->items[k];
+        if (*count >= LATS_MACHINE_MAX_CTORS) { lats_error(o, cl, "machine supports up to 32 %ss", kind); return false; }
+        const char *name = pattern_ctor_name(it);
+        if (!name || !is_identifier(name) || is_wildcard(it)) {
+            lats_error(o, it, "invalid machine %s declaration", kind);
+            return false;
+        }
+        if (find_machine_ctor(ctors, *count, name) >= 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "duplicate machine %s '%s'", kind, name);
+            lats_error(o, it, "%s", msg);
+            return false;
+        }
+        int arity = pattern_field_count(it);
+        if (arity > 4) { lats_error(o, it, "machine %s supports up to 4 payload fields", kind); return false; }
+        if (!check_pattern_fields(o, it, NULL)) return false;
+        if (arity > *max_arity) *max_arity = arity;
+        ctors[*count].name = name;
+        ctors[*count].arity = arity;
+        (*count)++;
+        fprintf(o->out, "const %s_%s = %d ", m->name, name, *count - 1);
+    }
+    return true;
+}
+
+static bool is_machine_rule(const SxNode *cl) {
+    return cl->kind == SX_LIST && cl->count >= 1 && sx_is_atom(cl->items[0], "on");
+}
+
+/* First pass over the clauses: states, events and (exhaustive); rules are checked later */
+static bool parse_machine_decls(LatsOut *o, const SxNode *top, LatsMachine *m) {
+    for (int i = 2; i < top->count; i++) {
+        const SxNode *cl = top->items[i];
+        if (is_machine_rule(cl)) continue;
+        if (cl->kind == SX_LIST && cl->count >= 1 && sx_is_atom(cl->items[0], "states")) {
+            if (!parse_machine_ctors(o, m, cl, "state", m->states, &m->nstates, &m->max_state_arity)) return false;
+        } else if (cl->kind == SX_LIST && cl->count >= 1 && sx_is_atom(cl->items[0], "events")) {
+            if (!parse_machine_ctors(o, m, cl, "event", m->events, &m->nevents, &m->max_event_arity)) return false;
+        } else if (cl->kind == SX_LIST && cl->count == 1 && sx_is_atom(cl->items[0], "exhaustive")) {
+            m->require_exhaustive = true;
+        } else {
+            /* A misspelt clause used to be skipped, silently dropping its rules or check */
+            lats_error(o, cl, "unknown machine clause '%s': expected (states ...), (events ...), (exhaustive) "
+                              "or (on (State Event) -> Target effects...)",
+                       cl->kind == SX_LIST && cl->count >= 1 ? sx_txt(cl->items[0]) : sx_txt(cl));
+            return false;
+        }
+    }
+    if (m->nstates == 0 || m->nevents == 0) {
+        lats_error(o, top, "%s", "a machine needs (states ...) and (events ...)");
+        return false;
+    }
+    m->is_adt = m->max_state_arity > 0 || m->max_event_arity > 0;
+    /* Payload machines have no fallback state to return, so every pair must be handled */
+    if (m->is_adt) m->require_exhaustive = true;
+    return true;
+}
+
+/*
+ * Generated names inside Machine_step carry the __lat_ prefix so payload bindings
+ * cannot shadow them: `(on ((S e0) (E y)) ...)` used to bind `let e0 = st->p0` and then
+ * read the shadowed e0 as the event payload. Only `reg` (and `arg` in payload-free
+ * machines) are meant to be visible to rule code.
+ */
+static void emit_machine_header(LatsOut *o, const LatsMachine *m) {
+    char fname[160];
+    if (m->is_adt) {
+        int nfields = m->max_state_arity > 0 ? m->max_state_arity : 1;
+        fprintf(o->out, "struct %s_State { tag: i64,", m->name);
+        for (int f = 0; f < nfields; f++) fprintf(o->out, " p%d: i64,", f);
+        fprintf(o->out, " }");
+        for (int s = 0; s < m->nstates; s++) {
+            const LatsMachineCtor *st = &m->states[s];
+            snprintf(fname, sizeof(fname), "%s_init_%s", m->name, st->name);
+            lats_declare(o, fname);
+            fprintf(o->out, " fn %s(st: %s_State", fname, m->name);
+            for (int f = 0; f < st->arity; f++) fprintf(o->out, ", f%d", f);
+            fprintf(o->out, ") { st->tag = %s_%s", m->name, st->name);
+            for (int f = 0; f < nfields; f++) {
+                if (f < st->arity) fprintf(o->out, " st->p%d = f%d", f, f);
+                else fprintf(o->out, " st->p%d = 0", f);
+            }
+            fprintf(o->out, " return %s_%s }", m->name, st->name);
+        }
+        snprintf(fname, sizeof(fname), "%s_step", m->name);
+        lats_declare(o, fname);
+        fprintf(o->out, " fn %s(__lat_st: %s_State, __lat_event", fname, m->name);
+        for (int f = 0; f < m->max_event_arity; f++) fprintf(o->out, ", __lat_e%d", f);
+        fprintf(o->out, ", reg) {");
+    } else {
+        snprintf(fname, sizeof(fname), "%s_step", m->name);
+        lats_declare(o, fname);
+        fprintf(o->out, "fn %s(__lat_state, __lat_event, arg, reg) {", fname);
+    }
+}
+
+/* Resolves one side of an (on (State Event) ...) pattern: index, -1 for `_`, -2 on error */
+static int check_rule_pattern(LatsOut *o, const LatsMachine *m, const SxNode *pat, const char *kind,
+                              const LatsMachineCtor *ctors, int count, const SxNode *taken) {
+    if (is_wildcard(pat)) return -1;
+    const char *name = pattern_ctor_name(pat);
+    int idx = find_machine_ctor(ctors, count, name);
+    char msg[200];
+    if (idx < 0) {
+        snprintf(msg, sizeof(msg), "unknown %s '%s' in machine %s", kind, name ? name : "(...)", m->name);
+        lats_error(o, pat, "%s", msg);
+        return -2;
+    }
+    if (pattern_field_count(pat) != ctors[idx].arity) {
+        snprintf(msg, sizeof(msg), "%s '%s' expects %d payload field(s), got %d", kind, ctors[idx].name,
+                 ctors[idx].arity, pattern_field_count(pat));
+        lats_error(o, pat, "%s", msg);
+        return -2;
+    }
+    if (!check_pattern_fields(o, pat, taken)) return -2;
+    for (int f = 1; f < pat->count; f++) {
+        if (sx_is_atom(pat->items[f], "reg")) {
+            lats_error(o, pat->items[f], "%s", "a payload binding named 'reg' would hide the machine's reg parameter");
+            return -2;
+        }
+    }
+    return idx;
+}
+
+static void emit_machine_target(LatsOut *o, const LatsMachine *m, const SxNode *tgt);
+
+/* A payload-machine target `State` or `(State v...)`: store the payload and tag, return the tag */
+static void emit_machine_adt_transition(LatsOut *o, const LatsMachine *m, const SxNode *tgt) {
+    const char *name = pattern_ctor_name(tgt);
+    int ti = find_machine_ctor(m->states, m->nstates, name);
+    char msg[200];
+    if (ti < 0) {
+        snprintf(msg, sizeof(msg), "unknown target state '%s' in machine %s", name ? name : "(...)", m->name);
+        lats_error(o, tgt, "%s", msg);
+        return;
+    }
+    int arity = pattern_field_count(tgt);
+    if (arity != m->states[ti].arity) {
+        snprintf(msg, sizeof(msg), "target state '%s' expects %d payload field(s), got %d", m->states[ti].name,
+                 m->states[ti].arity, arity);
+        lats_error(o, tgt, "%s", msg);
+        return;
+    }
+    /* All payload values are computed before any field is overwritten: (S b a) swaps */
+    for (int f = 0; f < arity; f++) {
+        fprintf(o->out, " let __lat_next%d = ", f);
+        emit_expr(o, tgt->items[f + 1]);
+    }
+    fprintf(o->out, " __lat_st->tag = %s_%s", m->name, m->states[ti].name);
+    for (int f = 0; f < arity; f++) fprintf(o->out, " __lat_st->p%d = __lat_next%d", f, f);
+    fprintf(o->out, " return %s_%s", m->name, m->states[ti].name);
+}
+
+/* A payload-free target: a state name, or any expression yielding a tag */
+static void emit_machine_bare_transition(LatsOut *o, const LatsMachine *m, const SxNode *tgt) {
+    fprintf(o->out, " return ");
+    if (tgt->kind == SX_ATOM) {
+        int ti = find_machine_ctor(m->states, m->nstates, tgt->text);
+        if (ti < 0) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "unknown target state '%s' in machine %s", tgt->text, m->name);
+            lats_error(o, tgt, "%s", msg);
+            return;
+        }
+        fprintf(o->out, "%s_%s", m->name, m->states[ti].name);
+    } else {
+        emit_expr(o, tgt);
+    }
+}
+
+/* Target := State | (State v...) | (if cond Target Target), for both machine kinds */
+static void emit_machine_target(LatsOut *o, const LatsMachine *m, const SxNode *tgt) {
+    if (tgt->kind == SX_LIST && tgt->count >= 1 && sx_is_atom(tgt->items[0], "if")) {
+        if (tgt->count != 4) {
+            lats_error(o, tgt, "%s", "a conditional target is (if cond TargetA TargetB)");
+            return;
+        }
+        fprintf(o->out, " if ");
+        emit_expr(o, tgt->items[1]);
+        fprintf(o->out, " {");
+        emit_machine_target(o, m, tgt->items[2]);
+        fprintf(o->out, " } else {");
+        emit_machine_target(o, m, tgt->items[3]);
+        fprintf(o->out, " }");
+        return;
+    }
+    if (m->is_adt) emit_machine_adt_transition(o, m, tgt);
+    else emit_machine_bare_transition(o, m, tgt);
+}
+
+/* One (on (State Event) -> Target effects...) rule; marks the pairs it handles in `covered` */
+static void emit_machine_rule(LatsOut *o, const LatsMachine *m, const SxNode *cl,
+                              bool covered[LATS_MACHINE_MAX_CTORS][LATS_MACHINE_MAX_CTORS]) {
+    if (cl->count < 4 || cl->items[1]->kind != SX_LIST || cl->items[1]->count != 2 || !sx_is_atom(cl->items[2], "->")) {
+        lats_error(o, cl, "%s", "machine rule must be (on (State Event) -> Target effects...)");
+        return;
+    }
+    const SxNode *sp = cl->items[1]->items[0];
+    const SxNode *ep = cl->items[1]->items[1];
+    int s_idx = check_rule_pattern(o, m, sp, "state", m->states, m->nstates, NULL);
+    if (s_idx == -2) return;
+    int e_idx = check_rule_pattern(o, m, ep, "event", m->events, m->nevents, sp);
+    if (e_idx == -2) return;
+    for (int s = 0; s < m->nstates; s++) {
+        for (int e = 0; e < m->nevents; e++) {
+            if ((s_idx < 0 || s == s_idx) && (e_idx < 0 || e == e_idx)) covered[s][e] = true;
+        }
+    }
+
+    lats_at(o, cl->line);
+    const char *tag = m->is_adt ? "__lat_st->tag" : "__lat_state";
+    if (s_idx >= 0 && e_idx >= 0) {
+        fprintf(o->out, "if %s == %s_%s && __lat_event == %s_%s {", tag, m->name, m->states[s_idx].name,
+                m->name, m->events[e_idx].name);
+    } else if (s_idx >= 0) {
+        fprintf(o->out, "if %s == %s_%s {", tag, m->name, m->states[s_idx].name);
+    } else if (e_idx >= 0) {
+        fprintf(o->out, "if __lat_event == %s_%s {", m->name, m->events[e_idx].name);
+    } else {
+        fprintf(o->out, "if 1 {");
+    }
+    for (int f = 1; f < pattern_field_count(sp) + 1; f++) {
+        if (!is_wildcard(sp->items[f])) fprintf(o->out, " let %s = __lat_st->p%d", sp->items[f]->text, f - 1);
+    }
+    for (int f = 1; f < pattern_field_count(ep) + 1; f++) {
+        if (!is_wildcard(ep->items[f])) fprintf(o->out, " let %s = __lat_e%d", ep->items[f]->text, f - 1);
+    }
+    for (int e = 4; e < cl->count; e++) emit_stmt(o, cl->items[e]);
+    emit_machine_target(o, m, cl->items[3]);
+    fprintf(o->out, " }");
+}
+
+/*
+ * First-class hardware state machine (coalgebra + ADTs):
+ *   (machine Name
+ *     (states Idle (Armed deadline_ns) (Fired count))
+ *     (events (Arm ticks) (Tick dt) Reset)
+ *     [(exhaustive)]
+ *     (on ((Armed d) (Tick dt)) -> (if (<= d dt) (Fired 1) (Armed (- d dt)))
+ *       (mmio-write reg 0 d)))
+ * Payload-free machines get Name_step(state, event, arg, reg) returning the next tag;
+ * payload machines get struct Name_State, Name_init_<S> and Name_step(st, ev, e0.., reg).
+ */
+static bool emit_machine_form(LatsOut *o, const SxNode *top) {
+    LatsMachine m;
+    memset(&m, 0, sizeof(m));
+    m.name = top->items[1]->text;
+    if (!parse_machine_decls(o, top, &m)) return false;
+    emit_machine_header(o, &m);
+
+    static bool covered[LATS_MACHINE_MAX_CTORS][LATS_MACHINE_MAX_CTORS];
+    memset(covered, 0, sizeof(covered));
+    o->in_machine = true;
+    o->in_fn_body = true;
+    for (int i = 2; i < top->count && !o->err; i++) {
+        if (is_machine_rule(top->items[i])) emit_machine_rule(o, &m, top->items[i], covered);
+    }
+    o->in_machine = false;
+    o->in_fn_body = false;
+    if (o->err) return false;
+    for (int s = 0; s < m.nstates && m.require_exhaustive; s++) {
+        for (int e = 0; e < m.nevents; e++) {
+            if (!covered[s][e]) {
+                char msg[200];
+                snprintf(msg, sizeof(msg), "machine %s is non-exhaustive: missing transition for (%s, %s)", m.name,
+                         m.states[s].name, m.events[e].name);
+                lats_error(o, top, "%s", msg);
+                return false;
+            }
+        }
+    }
+    lats_word(o, "return -1 }");
+    return true;
 }
 
 static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
@@ -1033,83 +1871,19 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         fprintf(o->out, ")");
         return;
     }
-    if (strcmp(op, "slice-init") == 0 && n->count == 4) {
-        o->has_slice = true;
+    if (strcmp(op, "slice-init") == 0 && n->count == 5 && n->items[4]->kind == SX_ATOM) {
+        /* (slice-init s ptr len T): T's size is recorded so typed accesses can be checked */
+        int ti = slice_ty_index(n->items[4]->text);
+        if (ti < 0) { lats_error(o, n->items[4], "unknown slice element type '%s' (u8, u16, u32, u64 or f32)", n->items[4]->text); return; }
         emit_expr(o, n->items[1]); fprintf(o->out, "->ptr = "); emit_expr(o, n->items[2]);
         fprintf(o->out, "; ");
         emit_expr(o, n->items[1]); fprintf(o->out, "->len = "); emit_expr(o, n->items[3]);
+        fprintf(o->out, "; ");
+        emit_expr(o, n->items[1]); fprintf(o->out, "->esz = %d", SLICE_TY_SIZES[ti]);
         return;
     }
     if (strcmp(op, "match") == 0 && n->count >= 4 && n->items[1]->kind == SX_ATOM) {
-        /* Exhaustive ADT pattern match:
-         *   (match Type expr
-         *     ((Variant a b) body...)
-         *     (BareVariant body...)
-         *     (_ body...)) */
-        const char *tname = sx_txt(n->items[1]);
-        const LatsAdt *adt = NULL;
-        for (int i = 0; i < o->adt_count; i++) {
-            if (strcmp(o->adts[i].name, tname) == 0) { adt = &o->adts[i]; break; }
-        }
-        if (!adt) { lats_error(o, n->items[1], "unknown ADT '%s' in match", tname); return; }
-        int mid = ++o->lifted_id;
-        fprintf(o->out, "let __lat_m%d: %s = ", mid, tname);
-        emit_expr(o, n->items[2]);
-        fprintf(o->out, "\n");
-
-        bool covered[32];
-        memset(covered, 0, sizeof(covered));
-        for (int a = 3; a < n->count; a++) {
-            const SxNode *arm = n->items[a];
-            if (arm->kind != SX_LIST || arm->count < 2) {
-                lats_error(o, arm, "%s", "match arm must be (Pattern body...)");
-                return;
-            }
-            const SxNode *pat = arm->items[0];
-            bool is_wild = (pat->kind == SX_ATOM && strcmp(sx_txt(pat), "_") == 0);
-            int vi = -1;
-            if (!is_wild) {
-                const char *vn = (pat->kind == SX_ATOM) ? sx_txt(pat) :
-                                 (pat->kind == SX_LIST && pat->count >= 1 && pat->items[0]->kind == SX_ATOM) ? sx_txt(pat->items[0]) : NULL;
-                int pat_arity = (pat->kind == SX_LIST) ? (pat->count - 1) : 0;
-                for (int v = 0; v < adt->var_count; v++) {
-                    if (vn && strcmp(adt->vars[v].name, vn) == 0) { vi = v; break; }
-                }
-                if (vi < 0) {
-                    char eb[160]; snprintf(eb, sizeof(eb), "unknown variant '%s' for ADT %s", vn ? vn : "?", tname);
-                    lats_error(o, pat, "%s", eb); return;
-                }
-                if (pat_arity != adt->vars[vi].arity) {
-                    char eb[160]; snprintf(eb, sizeof(eb), "variant '%s' expects %d field(s), got %d", adt->vars[vi].name, adt->vars[vi].arity, pat_arity);
-                    lats_error(o, pat, "%s", eb); return;
-                }
-                covered[vi] = true;
-            } else {
-                for (int v = 0; v < adt->var_count; v++) covered[v] = true;
-            }
-            if (a > 3) fprintf(o->out, " else ");
-            if (is_wild) fprintf(o->out, "{");
-            else fprintf(o->out, "if __lat_m%d->tag == %s_%s {", mid, tname, adt->vars[vi].name);
-            if (!is_wild && pat->kind == SX_LIST) {
-                for (int f = 1; f < pat->count; f++) {
-                    if (pat->items[f]->kind == SX_ATOM && strcmp(sx_txt(pat->items[f]), "_") != 0) {
-                        fprintf(o->out, "\nlet %s = __lat_m%d->p%d", sx_txt(pat->items[f]), mid, f - 1);
-                    }
-                }
-            }
-            for (int s = 1; s < arm->count; s++) {
-                fprintf(o->out, "\n");
-                emit_stmt(o, arm->items[s]);
-            }
-            fprintf(o->out, "\n}");
-        }
-        for (int v = 0; v < adt->var_count; v++) {
-            if (!covered[v]) {
-                char eb[192]; snprintf(eb, sizeof(eb), "non-exhaustive match on %s: missing variant '%s'", tname, adt->vars[v].name);
-                lats_error(o, n, "%s", eb);
-                return;
-            }
-        }
+        emit_match_stmt(o, n);
         return;
     }
     if (strcmp(op, "map") == 0 && n->count == 4 && n->items[1]->kind == SX_LIST && n->items[1]->count >= 2) {
@@ -1208,6 +1982,10 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         else emit_expr(o, n->items[1]);
         return;
     }
+
+    /* A statement keyword that reaches here has the wrong shape; as a call it would only fail to link */
+    const char *usage = statement_form_usage(op);
+    if (usage) { lats_error_usage(o, n, "malformed", op, usage); return; }
 
     /* Expression statement (e.g. function call) */
     emit_expr(o, n);
@@ -1343,12 +2121,26 @@ static void emit_link_option(LatsOut *o, const SxNode *opt) {
     fprintf(o->out, " link \"%s\"", sym);
 }
 
+/* Dataflow forms whose name a fn body can call like a function (plans run kernels, etc.) */
+static bool declares_callable_dataflow_name(const char *hd) {
+    static const char *const FORMS[] = { "kernel", "pipeline", "plan", "grad", "contract", "scan",
+                                         "pairwise", "contract_grad" };
+    for (size_t i = 0; i < sizeof(FORMS) / sizeof(FORMS[0]); i++) {
+        if (strcmp(hd, FORMS[i]) == 0) return true;
+    }
+    return false;
+}
+
 /* Lowers one macro-expanded top-level form; returns false on a malformed form */
 static bool emit_top_form(LatsOut *o, const SxNode *top) {
     const char *hd = top->items[0]->text;
     lats_at(o, top->line);
+    if (declares_callable_dataflow_name(hd) && top->count >= 2 && top->items[1]->kind == SX_ATOM) {
+        lats_declare(o, top->items[1]->text);
+    }
 
     if (strcmp(hd, "import") == 0 && top->count == 2) {
+        o->has_imports = true;
         fprintf(o->out, "import \"%s\"", sx_txt(top->items[1]));
     } else if (strcmp(hd, "const") == 0 && top->count == 3) {
         fprintf(o->out, "const %s = ", sx_txt(top->items[1]));
@@ -1382,44 +2174,7 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         }
         emit_block_close(o);
     } else if (strcmp(hd, "data") == 0 && top->count >= 3 && top->items[1]->kind == SX_ATOM) {
-        /* Standalone Algebraic Data Type (Sum Type):
-         *   (data Result (Ok val) (Err code))
-         * Emits tag constants, zero-overhead tagged struct, and `Name_mk_<Var>` constructors,
-         * enabling compile-time exhaustive `(match Name val ...)`. */
-        if (o->adt_count >= 64) { lats_error(o, top, "%s", "too many data ADT declarations (max 64)"); return false; }
-        LatsAdt *adt = &o->adts[o->adt_count++];
-        memset(adt, 0, sizeof(*adt));
-        snprintf(adt->name, sizeof(adt->name), "%s", sx_txt(top->items[1]));
-        for (int i = 2; i < top->count; i++) {
-            if (adt->var_count >= 32) { lats_error(o, top, "%s", "data ADT supports up to 32 variants"); return false; }
-            const SxNode *v = top->items[i];
-            LatsAdtVar *av = &adt->vars[adt->var_count];
-            if (v->kind == SX_ATOM) {
-                snprintf(av->name, sizeof(av->name), "%s", sx_txt(v));
-                av->arity = 0;
-            } else if (v->kind == SX_LIST && v->count >= 1 && v->items[0]->kind == SX_ATOM) {
-                snprintf(av->name, sizeof(av->name), "%s", sx_txt(v->items[0]));
-                av->arity = v->count - 1;
-                if (av->arity > 4) { lats_error(o, v, "%s", "data variant supports up to 4 payload fields"); return false; }
-                if (av->arity > adt->max_arity) adt->max_arity = av->arity;
-            } else {
-                lats_error(o, v, "%s", "invalid data variant"); return false;
-            }
-            fprintf(o->out, "const %s_%s = %d\n", adt->name, av->name, adt->var_count);
-            adt->var_count++;
-        }
-        int nfields = adt->max_arity > 0 ? adt->max_arity : 1;
-        fprintf(o->out, "struct %s {\n  tag: i64,\n", adt->name);
-        for (int f = 0; f < nfields; f++) fprintf(o->out, "  p%d: i64,\n", f);
-        fprintf(o->out, "}\n");
-        for (int v = 0; v < adt->var_count; v++) {
-            fprintf(o->out, "fn %s_mk_%s(dst: %s", adt->name, adt->vars[v].name, adt->name);
-            for (int f = 0; f < adt->vars[v].arity; f++) fprintf(o->out, ", f%d", f);
-            fprintf(o->out, ") {\n  dst->tag = %s_%s\n", adt->name, adt->vars[v].name);
-            for (int f = 0; f < adt->vars[v].arity; f++) fprintf(o->out, "  dst->p%d = f%d\n", f, f);
-            for (int f = adt->vars[v].arity; f < nfields; f++) fprintf(o->out, "  dst->p%d = 0\n", f);
-            fprintf(o->out, "  return %s_%s\n}\n", adt->name, adt->vars[v].name);
-        }
+        if (!emit_data_form(o, top)) return false;
     } else if (strcmp(hd, "generic-fn") == 0 && top->count >= 5 &&
                top->items[1]->kind == SX_LIST && top->items[1]->count >= 1 &&
                top->items[2]->kind == SX_ATOM && top->items[3]->kind == SX_LIST) {
@@ -1434,7 +2189,7 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             if (top->items[1]->items[i]->kind != SX_ATOM) { lats_error(o, top, "%s", "generic type parameter must be an identifier"); return false; }
             snprintf(g->tparams[g->tparam_count++], 64, "%s", sx_txt(top->items[1]->items[i]));
         }
-        g->form = sx_clone_subst_types(top, g->tparams, NULL, 0);
+        g->form = sx_clone_subst_types(top, g->tparams, NULL, 0, NULL, NULL);
     } else if (strcmp(hd, "specialize") == 0 && (top->count == 3 || top->count == 4) &&
                top->items[1]->kind == SX_ATOM && top->items[2]->kind == SX_LIST) {
         /* Monomorphize a generic-fn for concrete type arguments:
@@ -1451,14 +2206,31 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         }
         const char *concrete[8];
         for (int i = 0; i < g->tparam_count; i++) {
-            if (top->items[2]->items[i]->kind != SX_ATOM) { lats_error(o, top->items[2], "%s", "type argument must be an identifier"); return false; }
-            concrete[i] = sx_txt(top->items[2]->items[i]);
+            const SxNode *targ = top->items[2]->items[i];
+            if (targ->kind != SX_ATOM || !is_identifier(targ->text)) {
+                lats_error(o, targ, "%s", "type argument must be an identifier");
+                return false;
+            }
+            concrete[i] = targ->text;
         }
+        if (top->count == 4 && (top->items[3]->kind != SX_ATOM || !is_identifier(top->items[3]->text))) {
+            lats_error(o, top->items[3], "%s", "the specialization name must be an identifier");
+            return false;
+        }
+        /* The default name joins every type argument: pick_u32 alone would let
+         * (specialize pick (u32 u8)) and (specialize pick (u32 u64)) collide */
         char alias[128];
-        if (top->count == 4 && top->items[3]->kind == SX_ATOM) {
-            snprintf(alias, sizeof(alias), "%s", sx_txt(top->items[3]));
+        if (top->count == 4) {
+            snprintf(alias, sizeof(alias), "%s", top->items[3]->text);
         } else {
-            snprintf(alias, sizeof(alias), "%s_%s", gname, concrete[0]);
+            int len = snprintf(alias, sizeof(alias), "%s", gname);
+            for (int i = 0; i < g->tparam_count && len < (int)sizeof(alias); i++) {
+                len += snprintf(alias + len, sizeof(alias) - (size_t)len, "_%s", concrete[i]);
+            }
+        }
+        if (strlen(alias) >= 64) {
+            lats_error(o, top, "specialization name '%s' is too long (max 63 characters)", alias);
+            return false;
         }
         /* Build a synthetic `(fn <alias> <params> <body...>)` with all type params substituted */
         SxNode *spec = (SxNode *)calloc(1, sizeof(SxNode));
@@ -1475,253 +2247,14 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         size_t al = strlen(alias);
         spec->items[1]->text = (char *)malloc(al + 1); memcpy(spec->items[1]->text, alias, al + 1);
         for (int i = 3; i < g->form->count; i++) {
-            spec->items[i - 1] = sx_clone_subst_types(g->form->items[i], g->tparams, concrete, g->tparam_count);
+            spec->items[i - 1] = sx_clone_subst_types(g->form->items[i], g->tparams, concrete, g->tparam_count,
+                                                      gname, alias);
         }
         bool ok = emit_top_form(o, spec);
         sx_free(spec);
         if (!ok) return false;
     } else if (strcmp(hd, "machine") == 0 && top->count >= 4 && top->items[1]->kind == SX_ATOM) {
-        /* First-class Hardware State Machine (Coalgebra + Algebraic Data Types):
-         *   (machine Name
-         *     (states Idle (Armed deadline_ns) (Fired count))
-         *     (events (Arm ticks) (Tick dt) Reset)
-         *     [(exhaustive)]
-         *     (on ((Armed d) (Tick dt)) -> (if (<= d dt) (Fired 1) (Armed (- d dt)))
-         *       (mmio-write reg 0 d)))
-         * Supports both zero-payload bare machines (Name_step(state, event, arg, reg))
-         * and ADT payload-carrying machines (struct Name_State + Name_init_<S> + Name_step(st, ev, e0.., reg))
-         * with compile-time variant/arity validation and exhaustiveness checking. */
-        const char *mname = sx_txt(top->items[1]);
-        typedef struct { const char *name; int arity; } MVar;
-        MVar states[32], events[32];
-        int nstates = 0, nevents = 0;
-        int max_s_arity = 0, max_e_arity = 0;
-        bool require_exhaustive = false;
-
-        for (int i = 2; i < top->count; i++) {
-            const SxNode *cl = top->items[i];
-            if (cl->kind != SX_LIST || cl->count < 1 || cl->items[0]->kind != SX_ATOM) continue;
-            if (sx_is_atom(cl->items[0], "exhaustive")) {
-                require_exhaustive = true;
-            } else if (sx_is_atom(cl->items[0], "states")) {
-                for (int k = 1; k < cl->count; k++) {
-                    if (nstates >= 32) { lats_error(o, cl, "%s", "machine supports up to 32 states"); return false; }
-                    const SxNode *it = cl->items[k];
-                    if (it->kind == SX_ATOM) {
-                        states[nstates].name = sx_txt(it);
-                        states[nstates].arity = 0;
-                    } else if (it->kind == SX_LIST && it->count >= 1 && it->items[0]->kind == SX_ATOM) {
-                        states[nstates].name = sx_txt(it->items[0]);
-                        states[nstates].arity = it->count - 1;
-                        if (states[nstates].arity > 4) { lats_error(o, it, "%s", "machine state supports up to 4 payload fields"); return false; }
-                        if (states[nstates].arity > max_s_arity) max_s_arity = states[nstates].arity;
-                    } else {
-                        lats_error(o, it, "%s", "invalid machine state declaration");
-                        return false;
-                    }
-                    fprintf(o->out, "const %s_%s = %d\n", mname, states[nstates].name, nstates);
-                    nstates++;
-                }
-            } else if (sx_is_atom(cl->items[0], "events")) {
-                for (int k = 1; k < cl->count; k++) {
-                    if (nevents >= 32) { lats_error(o, cl, "%s", "machine supports up to 32 events"); return false; }
-                    const SxNode *it = cl->items[k];
-                    if (it->kind == SX_ATOM) {
-                        events[nevents].name = sx_txt(it);
-                        events[nevents].arity = 0;
-                    } else if (it->kind == SX_LIST && it->count >= 1 && it->items[0]->kind == SX_ATOM) {
-                        events[nevents].name = sx_txt(it->items[0]);
-                        events[nevents].arity = it->count - 1;
-                        if (events[nevents].arity > 4) { lats_error(o, it, "%s", "machine event supports up to 4 payload fields"); return false; }
-                        if (events[nevents].arity > max_e_arity) max_e_arity = events[nevents].arity;
-                    } else {
-                        lats_error(o, it, "%s", "invalid machine event declaration");
-                        return false;
-                    }
-                    fprintf(o->out, "const %s_%s = %d\n", mname, events[nevents].name, nevents);
-                    nevents++;
-                }
-            }
-        }
-
-        bool is_adt = (max_s_arity > 0 || max_e_arity > 0);
-        if (is_adt) require_exhaustive = true;
-
-        if (is_adt) {
-            int nfields = max_s_arity > 0 ? max_s_arity : 1;
-            fprintf(o->out, "struct %s_State {\n  tag: i64,\n", mname);
-            for (int f = 0; f < nfields; f++) fprintf(o->out, "  p%d: i64,\n", f);
-            fprintf(o->out, "}\n");
-            for (int s = 0; s < nstates; s++) {
-                fprintf(o->out, "fn %s_init_%s(st: %s_State", mname, states[s].name, mname);
-                for (int f = 0; f < states[s].arity; f++) fprintf(o->out, ", f%d", f);
-                fprintf(o->out, ") {\n  st->tag = %s_%s\n", mname, states[s].name);
-                for (int f = 0; f < states[s].arity; f++) fprintf(o->out, "  st->p%d = f%d\n", f, f);
-                for (int f = states[s].arity; f < nfields; f++) fprintf(o->out, "  st->p%d = 0\n", f);
-                fprintf(o->out, "  return %s_%s\n}\n", mname, states[s].name);
-            }
-            fprintf(o->out, "fn %s_step(st: %s_State, event", mname, mname);
-            for (int f = 0; f < max_e_arity; f++) fprintf(o->out, ", e%d", f);
-            fprintf(o->out, ", reg) {\n");
-        } else {
-            fprintf(o->out, "fn %s_step(state, event, arg, reg) {\n", mname);
-        }
-
-        bool covered[32][32];
-        memset(covered, 0, sizeof(covered));
-        o->in_machine = true;
-        for (int i = 2; i < top->count; i++) {
-            const SxNode *cl = top->items[i];
-            if (cl->kind != SX_LIST || cl->count < 4 || !sx_is_atom(cl->items[0], "on")) continue;
-            const SxNode *pat = cl->items[1];
-            if (pat->kind != SX_LIST || pat->count != 2 || !sx_is_atom(cl->items[2], "->")) {
-                lats_error(o, cl, "%s", "machine rule must be (on (State Event) -> NextState effects...)");
-                o->in_machine = false;
-                return false;
-            }
-            const SxNode *sp = pat->items[0];
-            const SxNode *ep = pat->items[1];
-            int s_idx = -1, e_idx = -1;
-            bool s_wild = (sp->kind == SX_ATOM && strcmp(sx_txt(sp), "_") == 0);
-            bool e_wild = (ep->kind == SX_ATOM && strcmp(sx_txt(ep), "_") == 0);
-
-            if (!s_wild) {
-                const char *sn = (sp->kind == SX_ATOM) ? sx_txt(sp) :
-                                 (sp->kind == SX_LIST && sp->count >= 1 && sp->items[0]->kind == SX_ATOM) ? sx_txt(sp->items[0]) : NULL;
-                int s_pat_arity = (sp->kind == SX_LIST) ? (sp->count - 1) : 0;
-                for (int s = 0; s < nstates; s++) if (sn && strcmp(states[s].name, sn) == 0) { s_idx = s; break; }
-                if (s_idx < 0) {
-                    char eb[160]; snprintf(eb, sizeof(eb), "unknown state '%s' in machine %s", sn ? sn : "?", mname);
-                    lats_error(o, sp, "%s", eb); o->in_machine = false; return false;
-                }
-                if (s_pat_arity != states[s_idx].arity) {
-                    char eb[160]; snprintf(eb, sizeof(eb), "state '%s' expects %d payload field(s), got %d", states[s_idx].name, states[s_idx].arity, s_pat_arity);
-                    lats_error(o, sp, "%s", eb); o->in_machine = false; return false;
-                }
-            }
-            if (!e_wild) {
-                const char *en = (ep->kind == SX_ATOM) ? sx_txt(ep) :
-                                 (ep->kind == SX_LIST && ep->count >= 1 && ep->items[0]->kind == SX_ATOM) ? sx_txt(ep->items[0]) : NULL;
-                int e_pat_arity = (ep->kind == SX_LIST) ? (ep->count - 1) : 0;
-                for (int e = 0; e < nevents; e++) if (en && strcmp(events[e].name, en) == 0) { e_idx = e; break; }
-                if (e_idx < 0) {
-                    char eb[160]; snprintf(eb, sizeof(eb), "unknown event '%s' in machine %s", en ? en : "?", mname);
-                    lats_error(o, ep, "%s", eb); o->in_machine = false; return false;
-                }
-                if (e_pat_arity != events[e_idx].arity) {
-                    char eb[160]; snprintf(eb, sizeof(eb), "event '%s' expects %d payload field(s), got %d", events[e_idx].name, events[e_idx].arity, e_pat_arity);
-                    lats_error(o, ep, "%s", eb); o->in_machine = false; return false;
-                }
-            }
-            for (int s = 0; s < nstates; s++) {
-                if (!s_wild && s != s_idx) continue;
-                for (int e = 0; e < nevents; e++) {
-                    if (!e_wild && e != e_idx) continue;
-                    covered[s][e] = true;
-                }
-            }
-
-            const char *st_expr = is_adt ? "st->tag" : "state";
-            if (!s_wild && !e_wild) {
-                fprintf(o->out, "if %s == %s_%s && event == %s_%s {\n", st_expr, mname, states[s_idx].name, mname, events[e_idx].name);
-            } else if (!s_wild) {
-                fprintf(o->out, "if %s == %s_%s {\n", st_expr, mname, states[s_idx].name);
-            } else if (!e_wild) {
-                fprintf(o->out, "if event == %s_%s {\n", mname, events[e_idx].name);
-            } else {
-                fprintf(o->out, "if 1 {\n");
-            }
-            if (is_adt && sp->kind == SX_LIST) {
-                for (int f = 1; f < sp->count; f++) {
-                    if (sp->items[f]->kind == SX_ATOM && strcmp(sx_txt(sp->items[f]), "_") != 0) {
-                        fprintf(o->out, "let %s = st->p%d\n", sx_txt(sp->items[f]), f - 1);
-                    }
-                }
-            }
-            if (is_adt && ep->kind == SX_LIST) {
-                for (int f = 1; f < ep->count; f++) {
-                    if (ep->items[f]->kind == SX_ATOM && strcmp(sx_txt(ep->items[f]), "_") != 0) {
-                        fprintf(o->out, "let %s = e%d\n", sx_txt(ep->items[f]), f - 1);
-                    }
-                }
-            }
-            for (int e = 4; e < cl->count; e++) {
-                emit_stmt(o, cl->items[e]);
-                fprintf(o->out, "\n");
-            }
-
-            const SxNode *tgt = cl->items[3];
-            if (!is_adt) {
-                fprintf(o->out, "return ");
-                if (tgt->kind == SX_ATOM) {
-                    int ti = -1;
-                    for (int s = 0; s < nstates; s++) if (strcmp(states[s].name, sx_txt(tgt)) == 0) { ti = s; break; }
-                    if (ti < 0) {
-                        char eb[160]; snprintf(eb, sizeof(eb), "unknown target state '%s' in machine %s", sx_txt(tgt), mname);
-                        lats_error(o, tgt, "%s", eb); o->in_machine = false; return false;
-                    }
-                    fprintf(o->out, "%s_%s", mname, states[ti].name);
-                } else {
-                    emit_expr(o, tgt);
-                }
-                fprintf(o->out, "\n}\n");
-            } else {
-                /* Emit ADT state transition (supports bare State, (State p0..), or (if cond TgtA TgtB)) */
-                const SxNode *branches[2] = { tgt, NULL };
-                const SxNode *cond = NULL;
-                int nbranches = 1;
-                if (tgt->kind == SX_LIST && tgt->count == 4 && sx_is_atom(tgt->items[0], "if")) {
-                    cond = tgt->items[1];
-                    branches[0] = tgt->items[2];
-                    branches[1] = tgt->items[3];
-                    nbranches = 2;
-                }
-                for (int bi = 0; bi < nbranches; bi++) {
-                    if (nbranches == 2) {
-                        if (bi == 0) { fprintf(o->out, "if "); emit_expr(o, cond); fprintf(o->out, " {\n"); }
-                        else fprintf(o->out, "} else {\n");
-                    }
-                    const SxNode *bt = branches[bi];
-                    const char *tn = (bt->kind == SX_ATOM) ? sx_txt(bt) :
-                                     (bt->kind == SX_LIST && bt->count >= 1 && bt->items[0]->kind == SX_ATOM) ? sx_txt(bt->items[0]) : NULL;
-                    int t_arity = (bt->kind == SX_LIST) ? (bt->count - 1) : 0;
-                    int ti = -1;
-                    for (int s = 0; s < nstates; s++) if (tn && strcmp(states[s].name, tn) == 0) { ti = s; break; }
-                    if (ti < 0) {
-                        char eb[160]; snprintf(eb, sizeof(eb), "unknown target state '%s' in machine %s", tn ? tn : "?", mname);
-                        lats_error(o, bt, "%s", eb); o->in_machine = false; return false;
-                    }
-                    if (t_arity != states[ti].arity) {
-                        char eb[160]; snprintf(eb, sizeof(eb), "target state '%s' expects %d payload field(s), got %d", states[ti].name, states[ti].arity, t_arity);
-                        lats_error(o, bt, "%s", eb); o->in_machine = false; return false;
-                    }
-                    for (int f = 0; f < t_arity; f++) {
-                        fprintf(o->out, "let __lat_mp%d = ", f);
-                        emit_expr(o, bt->items[f + 1]);
-                        fprintf(o->out, "\n");
-                    }
-                    fprintf(o->out, "st->tag = %s_%s\n", mname, states[ti].name);
-                    for (int f = 0; f < t_arity; f++) fprintf(o->out, "st->p%d = __lat_mp%d\n", f, f);
-                    fprintf(o->out, "return %s_%s\n", mname, states[ti].name);
-                }
-                if (nbranches == 2) fprintf(o->out, "}\n");
-                fprintf(o->out, "}\n");
-            }
-        }
-        o->in_machine = false;
-        if (require_exhaustive) {
-            for (int s = 0; s < nstates; s++) {
-                for (int e = 0; e < nevents; e++) {
-                    if (!covered[s][e]) {
-                        char eb[192]; snprintf(eb, sizeof(eb), "machine %s is non-exhaustive: missing transition for (%s, %s)",
-                                               mname, states[s].name, events[e].name);
-                        lats_error(o, top, "%s", eb);
-                        return false;
-                    }
-                }
-            }
-        }
-        fprintf(o->out, "return -1\n}");
+        if (!emit_machine_form(o, top)) return false;
     } else if (strcmp(hd, "tensor") == 0 && top->count >= 3) {
         fprintf(o->out, "rodata_u32 %s = [", sx_txt(top->items[1]));
         for (int i = 2; i < top->count; i++) {
@@ -1765,6 +2298,10 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             fprintf(o->out, "global %s[%s]", sx_txt(top->items[1]), lats_atom(o, top->items[2]));
         }
     } else if (strcmp(hd, "struct") == 0 && top->count >= 2) {
+        if (sx_is_atom(top->items[1], "LatSlice")) {
+            lats_error(o, top, "%s", "'LatSlice' is the built-in slice type; name this struct differently");
+            return false;
+        }
         fprintf(o->out, "struct %s {", sx_txt(top->items[1]));
         emit_typed_members(o, top);
         emit_block_close(o);
@@ -1778,6 +2315,7 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             return false;
         }
         /* (extern name (p1 p2)) or (extern name ((p1 f32)) -> f32) */
+        lats_declare(o, sx_txt(top->items[1]));
         fprintf(o->out, "extern fn %s(", sx_txt(top->items[1]));
         emit_params(o, top->items[2]);
         fprintf(o->out, ")");
@@ -1793,10 +2331,13 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             lats_error(o, top, "%s", "malformed 'fn' (expected name and parameter list)");
             return false;
         }
+        lats_declare(o, top->items[idx]->text);
         fprintf(o->out, "fn %s(", top->items[idx]->text);
         emit_params(o, top->items[idx + 1]);
         fprintf(o->out, ") {");
+        o->in_fn_body = true;
         for (int i = idx + 2; i < top->count; i++) emit_stmt(o, top->items[i]);
+        o->in_fn_body = false;
         emit_block_close(o);
     } else if (strcmp(hd, "table") == 0 && top->count >= 2) {
         fprintf(o->out, "table %s {", sx_txt(top->items[1]));
@@ -1980,6 +2521,12 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
         }
     }
 
+    if (!failed) {
+        check_recorded_calls(&o);
+        failed = o.err;
+    }
+    name_list_free(&o.declared);
+    name_list_free(&o.calls);
     for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
     for (int g = 0; g < o.generic_count; g++) sx_free(o.generics[g].form);
     fclose(lifted_f);
@@ -1990,8 +2537,10 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     free(lifted_str);
     fputc('\n', flat);
     fclose(flat);
-    if (!failed && o.has_slice && *out_lat_src) {
-        static const char slice_hdr[] = "struct LatSlice { ptr: i64, len: i64 } ";
+    /* Always defined, so a fn can take a LatSlice parameter without using any slice-* form.
+     * No newline: the lowered text must keep every .lats line on its own line number. */
+    if (!failed && *out_lat_src) {
+        static const char slice_hdr[] = "struct LatSlice { ptr: i64, len: i64, esz: i64 } ";
         size_t hlen = sizeof(slice_hdr) - 1;
         size_t slen = strlen(*out_lat_src);
         char *with_hdr = (char *)malloc(hlen + slen + 1);
