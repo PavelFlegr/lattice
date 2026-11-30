@@ -1097,6 +1097,96 @@ static int lat_inst_deps(const LatInst *in, int32_t deps[3]) {
     }
 }
 
+/* Associative reduction tree balancer:
+ * Reassociates deep serial chains (((a+b)+c)+d) of ADD/MUL/MIN/MAX into
+ * minimum-height balanced binary trees (a+b)+(c+d) in-place, preserving SSA
+ * dominance (every operand index < node index) and halving critical-path depth. */
+static void lat_balance_reduction_trees(LatLowered *out) {
+    int n = out->inst_count;
+    if (n < 4 || n > LAT_MAX_INSTS) return;
+    int uses[LAT_MAX_INSTS];
+    memset(uses, 0, (size_t)n * sizeof(int));
+    for (int i = 0; i < n; i++) {
+        if (out->insts[i].dead) continue;
+        int32_t deps[3];
+        int nd = lat_inst_deps(&out->insts[i], deps);
+        for (int d = 0; d < nd; d++) {
+            if (deps[d] >= 0 && deps[d] < n) uses[deps[d]]++;
+        }
+    }
+
+    bool visited[LAT_MAX_INSTS];
+    memset(visited, 0, (size_t)n * sizeof(bool));
+
+    for (int r = n - 1; r >= 0; r--) {
+        if (out->insts[r].dead || visited[r]) continue;
+        LatOp op = out->insts[r].op;
+        if (op != LAT_OP_ADD && op != LAT_OP_MUL && op != LAT_OP_MIN && op != LAT_OP_MAX) continue;
+
+        /* Collect internal single-use nodes and leaves of this associative tree */
+        int nodes[256], leaves[257];
+        int nn = 0, nl = 0;
+        int stack[256], sp = 0;
+        stack[sp++] = r;
+        bool abort_tree = false;
+        while (sp > 0) {
+            int cur = stack[--sp];
+            if (cur < 0 || cur >= n) { abort_tree = true; break; }
+            if (cur != r && (out->insts[cur].op != op || uses[cur] != 1 || visited[cur])) {
+                if (nl >= 257) { abort_tree = true; break; }
+                leaves[nl++] = cur;
+            } else {
+                if (nn >= 256) { abort_tree = true; break; }
+                nodes[nn++] = cur;
+                stack[sp++] = out->insts[cur].arg0;
+                stack[sp++] = out->insts[cur].arg1;
+            }
+        }
+        if (abort_tree || nl < 4 || nn != nl - 1) continue;
+
+        /* Sort internal nodes ascending by SSA index (guarantees topological order) */
+        for (int i = 1; i < nn; i++) {
+            int key = nodes[i], j = i - 1;
+            while (j >= 0 && nodes[j] > key) { nodes[j + 1] = nodes[j]; j--; }
+            nodes[j + 1] = key;
+        }
+        for (int i = 0; i < nn; i++) visited[nodes[i]] = true;
+
+        /* Maintain available values with their tree heights; greedily pair the two
+         * minimum-height values with SSA index < nodes[ni]. */
+        int avail_id[512], avail_h[512];
+        bool avail_used[512];
+        int na = nl;
+        for (int i = 0; i < nl; i++) {
+            avail_id[i] = leaves[i];
+            avail_h[i] = 0;
+            avail_used[i] = false;
+        }
+        for (int ni = 0; ni < nn; ni++) {
+            int dst = nodes[ni];
+            int b1 = -1, b2 = -1;
+            for (int a = 0; a < na; a++) {
+                if (avail_used[a] || avail_id[a] >= dst) continue;
+                if (b1 < 0 || avail_h[a] < avail_h[b1]) {
+                    b2 = b1; b1 = a;
+                } else if (b2 < 0 || avail_h[a] < avail_h[b2]) {
+                    b2 = a;
+                }
+            }
+            if (b1 < 0 || b2 < 0) break; /* defensive */
+            avail_used[b1] = true;
+            avail_used[b2] = true;
+            out->insts[dst].arg0 = avail_id[b1];
+            out->insts[dst].arg1 = avail_id[b2];
+            int nh = (avail_h[b1] > avail_h[b2] ? avail_h[b1] : avail_h[b2]) + 1;
+            avail_id[na] = dst;
+            avail_h[na] = nh;
+            avail_used[na] = false;
+            na++;
+        }
+    }
+}
+
 /* Critical-path DAG list scheduler for pure Plane-1/2 SSA prefixes:
  * schedules high-latency paths (div/sqrt/loads) earliest to hide latency and
  * keep live ranges compact before register allocation. */
@@ -1366,6 +1456,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
 
     /* 1c. Bounded E-graph equality saturation & minimum-cost extraction */
     lat_egraph_optimize(out, pl);
+    lat_balance_reduction_trees(out);
 
     /* 2. FMA fusion */
     if (pl->fma) {

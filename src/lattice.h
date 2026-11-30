@@ -268,6 +268,7 @@ typedef struct {
     bool fast_math;    /* enables reciprocal div->mul and aggressive algebraic rewrites */
     bool stream_store; /* emits non-temporal vmovntps + sfence to eliminate RFO traffic */
     int block_size;    /* 0 = 1D/2D loop, 4 = 4x4 block kernel, 8 = 8x8 block kernel */
+    bool swizzle_xor;  /* true = XOR shared-memory bank-conflict swizzling */
     bool transpose;    /* true = in-register 4x4/8x8 AVX2 transpose before block store */
     int parallel; /* number of worker threads (1 = single-threaded) */
 

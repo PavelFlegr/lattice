@@ -1046,6 +1046,7 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             else if (sx_is_atom(top->items[4], "wgsl")) tgt = " @wgsl";
             else if (sx_is_atom(top->items[4], "metal")) tgt = " @metal";
             else if (sx_is_atom(top->items[4], "arm64")) tgt = " @arm64";
+            else if (sx_is_atom(top->items[4], "ptx_tc")) tgt = " @ptx_tc";
         }
         fprintf(o->out, "contract %s(%s, %s, %s) : (%s, %s)%s",
                 sx_txt(top->items[1]),
@@ -1060,11 +1061,27 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             else if (sx_is_atom(top->items[4], "wgsl")) tgt = " @wgsl";
             else if (sx_is_atom(top->items[4], "metal")) tgt = " @metal";
             else if (sx_is_atom(top->items[4], "arm64")) tgt = " @arm64";
+            else if (sx_is_atom(top->items[4], "ptx_tc")) tgt = " @ptx_tc";
         }
         fprintf(o->out, "scan %s(%s, %s) : %s%s",
                 sx_txt(top->items[1]),
                 sx_txt(top->items[2]->items[0]), sx_txt(top->items[2]->items[1]),
                 sx_txt(top->items[3]), tgt);
+    } else if (strcmp(hd, "pairwise") == 0 && top->count == 5 &&
+               top->items[2]->kind == SX_LIST && top->items[2]->count == 2) {
+        fprintf(o->out, "pairwise %s(%s, %s) : %s (%s)",
+                sx_txt(top->items[1]),
+                sx_txt(top->items[2]->items[0]), sx_txt(top->items[2]->items[1]),
+                sx_txt(top->items[3]), sx_txt(top->items[4]));
+    } else if (strcmp(hd, "contract_grad") == 0 && top->count == 4 &&
+               top->items[2]->kind == SX_LIST && top->items[2]->count == 5 &&
+               top->items[3]->kind == SX_LIST && top->items[3]->count == 2) {
+        fprintf(o->out, "contract_grad %s(%s, %s, %s, %s, %s) : (%s, %s)",
+                sx_txt(top->items[1]),
+                sx_txt(top->items[2]->items[0]), sx_txt(top->items[2]->items[1]),
+                sx_txt(top->items[2]->items[2]), sx_txt(top->items[2]->items[3]),
+                sx_txt(top->items[2]->items[4]),
+                sx_txt(top->items[3]->items[0]), sx_txt(top->items[3]->items[1]));
     } else if (strcmp(hd, "plan") == 0 && top->count >= 3) {
         fprintf(o->out, "plan %s for %s {", sx_txt(top->items[1]), sx_txt(top->items[2]));
         for (int i = 3; i < top->count; i++) {

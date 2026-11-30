@@ -1387,6 +1387,16 @@ static bool parse_plan(Parser *p) {
                 return false;
             }
             pl->parallel = (int)threads;
+        } else if (accept_kw(p, "swizzle")) {
+            if (!expect_tok(p, TOK_EQ, "'='")) return false;
+            char val[LAT_MAX_NAME];
+            if (!expect_ident(p, val, "swizzle mode (xor|none)")) return false;
+            if (strcmp(val, "xor") == 0) pl->swizzle_xor = true;
+            else if (strcmp(val, "none") == 0) pl->swizzle_xor = false;
+            else {
+                lat_add_diag(p->mod, line, 1, "invalid swizzle setting '%s' (expected xor or none)", val);
+                return false;
+            }
         } else {
             lat_add_diag(p->mod, line, p->cur.col, "unknown physical directive '%s'", p->cur.text);
             return false;
@@ -1741,6 +1751,52 @@ static bool grad_accum(Parser *p, LatKernel *gk, int32_t *slot, int32_t contrib,
     return true;
 }
 
+/* Clone an SSA subgraph inside `gk` with every LOAD_FIELD shifted by (sx, sy).
+ * Turns forward stencil gather in[x+dx, y+dy] into race-free reverse-mode adjoint
+ * gather at (-dx, -dy) for arbitrary linear and nonlinear 2D stencils! */
+static int32_t grad_clone_shifted(Parser *p, LatKernel *gk, int32_t idx,
+                                  int16_t sx, int16_t sy, int32_t *memo, int line) {
+    if (sx == 0 && sy == 0) return idx;
+    if (idx < 0 || idx >= gk->inst_count) return idx;
+    if (memo[idx] >= 0) return memo[idx];
+    LatInst in = gk->insts[idx]; /* copy by value since emit_inst grows gk->insts */
+    int32_t a0 = in.arg0, a1 = in.arg1, a2 = in.arg2;
+    switch (in.op) {
+        case LAT_OP_LOAD_FIELD: {
+            int32_t ni = emit_inst(p, gk, LAT_OP_LOAD_FIELD, a0, a1, a2, 0.0f, line);
+            if (ni < 0) return -1;
+            gk->insts[ni].off_x = (int16_t)(in.off_x + sx);
+            gk->insts[ni].off_y = (int16_t)(in.off_y + sy);
+            memo[idx] = ni;
+            return ni;
+        }
+        case LAT_OP_CONST_F32: case LAT_OP_LOAD_SCALAR:
+        case LAT_OP_LOAD_UBO:  case LAT_OP_LOAD_PUSH_CONST:
+            memo[idx] = idx;
+            return idx;
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
+            a0 = grad_clone_shifted(p, gk, a0, sx, sy, memo, line);
+            if (a0 < 0) return -1;
+            break;
+        case LAT_OP_FMA:
+            a0 = grad_clone_shifted(p, gk, a0, sx, sy, memo, line);
+            a1 = grad_clone_shifted(p, gk, a1, sx, sy, memo, line);
+            a2 = grad_clone_shifted(p, gk, a2, sx, sy, memo, line);
+            if (a0 < 0 || a1 < 0 || a2 < 0) return -1;
+            break;
+        default:
+            a0 = grad_clone_shifted(p, gk, a0, sx, sy, memo, line);
+            a1 = grad_clone_shifted(p, gk, a1, sx, sy, memo, line);
+            if (a0 < 0 || a1 < 0) return -1;
+            break;
+    }
+    int32_t ni = emit_inst(p, gk, in.op, a0, a1, a2, in.imm_f32, line);
+    if (ni < 0) return -1;
+    memo[idx] = ni;
+    return ni;
+}
+
 static bool parse_grad(Parser *p) {
     int line = p->cur.line;
     if (p->mod->kernel_count >= LAT_MAX_KERNELS) {
@@ -1765,10 +1821,6 @@ static bool parse_grad(Parser *p) {
         return false;
     }
     const LatKernel *fwd = &p->mod->kernels[fidx];
-    if (fwd->is_2d) {
-        lat_add_diag(p->mod, line, 1, "grad '%s': reverse-mode autodiff does not yet support 2D stencils", gname);
-        return false;
-    }
     for (int i = 0; i < fwd->param_count; i++) {
         if (fwd->params[i].kind == LAT_PARAM_REDUCE && fwd->params[i].reduce_op != LAT_RED_SUM) {
             lat_add_diag(p->mod, line, 1, "grad '%s': only 'reduce sum' is differentiable", gname);
@@ -1780,6 +1832,7 @@ static bool parse_grad(Parser *p) {
     memset(gk, 0, sizeof(*gk));
     copy_name(gk->name, gname);
     gk->line = line;
+    gk->is_2d = fwd->is_2d;
     gk->where_inst = -1;
 
     int pmap[LAT_MAX_PARAMS];
@@ -1854,6 +1907,10 @@ static bool parse_grad(Parser *p) {
         }
         int32_t ni = emit_inst(p, gk, in->op, a0, a1, a2, in->imm_f32, line);
         if (ni < 0) return false;
+        if (in->op == LAT_OP_LOAD_FIELD) {
+            gk->insts[ni].off_x = in->off_x;
+            gk->insts[ni].off_y = in->off_y;
+        }
         fmap[i] = ni;
     }
 
@@ -1883,9 +1940,17 @@ static bool parse_grad(Parser *p) {
         if (g < 0) continue;
         const LatInst *in = &fwd->insts[i];
         switch (in->op) {
-            case LAT_OP_LOAD_FIELD:
-                if (!grad_accum(p, gk, &field_adj[in->arg0][in->arg1], g, line)) return false;
+            case LAT_OP_LOAD_FIELD: {
+                int32_t contrib = g;
+                if (in->off_x != 0 || in->off_y != 0) {
+                    int32_t memo[LAT_MAX_INSTS];
+                    for (int m = 0; m < LAT_MAX_INSTS; m++) memo[m] = -1;
+                    contrib = grad_clone_shifted(p, gk, g, (int16_t)(-in->off_x), (int16_t)(-in->off_y), memo, line);
+                    if (contrib < 0) return false;
+                }
+                if (!grad_accum(p, gk, &field_adj[in->arg0][in->arg1], contrib, line)) return false;
                 break;
+            }
             case LAT_OP_ADD:
                 if (!grad_accum(p, gk, &adj[in->arg0], g, line)) return false;
                 if (!grad_accum(p, gk, &adj[in->arg1], g, line)) return false;

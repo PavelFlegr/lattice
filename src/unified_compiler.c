@@ -6565,7 +6565,7 @@ static void parse_contract(UComp *c) {
     next_tok(c);
     expect_tok(c, UTOK_RPAREN, "expected ')'");
 
-    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64 */
+    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=ptx_tc */
     int target = 0;
     if (c->cur.kind == UTOK_AT) {
         next_tok(c);
@@ -6574,7 +6574,8 @@ static void parse_contract(UComp *c) {
         else if (accept_kw(c, "wgsl")) target = 3;
         else if (accept_kw(c, "metal")) target = 4;
         else if (accept_kw(c, "arm64")) target = 5;
-        else { u_err(c, "expected '@ptx', '@spirv', '@wgsl', '@metal', or '@arm64' after contract semiring"); return; }
+        else if (accept_kw(c, "ptx_tc")) target = 6;
+        else { u_err(c, "expected '@ptx', '@ptx_tc', '@spirv', '@wgsl', '@metal', or '@arm64' after contract semiring"); return; }
     }
 
     int add_op = (strcmp(oplus, "sum") == 0) ? 0 : (strcmp(oplus, "min") == 0) ? 1 : (strcmp(oplus, "max") == 0) ? 2 : -1;
@@ -6584,7 +6585,7 @@ static void parse_contract(UComp *c) {
         return;
     }
 
-    if (target >= 2) {
+    if (target >= 2 && target <= 5) {
         uint8_t *buf = NULL;
         size_t len = 0;
         bool ok = (target == 2) ? lat_emit_spirv_contract_mem(add_op, mul_op, &buf, &len)
@@ -6594,6 +6595,126 @@ static void parse_contract(UComp *c) {
         if (!ok) { u_err(c, "failed to emit contract target"); return; }
         emit_embedded_blob_accessors(c, name, buf, len, (target == 2 || target == 5) ? 4 : 1, (target == 3 || target == 4));
         free(buf);
+        return;
+    }
+
+    if (target == 6) {
+        if (add_op != 0 || mul_op != 0) {
+            u_err(c, "@ptx_tc Tensor Core lowering requires (sum, mul) semiring");
+            return;
+        }
+        /* Hardware RTX Tensor Core (sm_80 TF32): mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
+         * 1 warp (32 threads) computes a 16x8 output tile of C = A * B. */
+        char ptx[6144];
+        int plen = snprintf(ptx, sizeof(ptx),
+            ".version 8.0\n.target sm_80\n.address_size 64\n"
+            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
+            "  .reg .u32 %%lane, %%gid, %%t4, %%bx, %%by, %%r0, %%r1, %%c0, %%c1, %%k0, %%k1, %%t;\n"
+            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1;\n"
+            "  .reg .u64 %%C, %%A, %%B, %%M, %%N, %%K, %%rr, %%cc, %%kk, %%off, %%ptr;\n"
+            "  .reg .f32 %%d0, %%d1, %%d2, %%d3, %%fv;\n"
+            "  .reg .pred %%p0, %%p1, %%p2;\n"
+            "  ld.param.u64 %%C, [pC]; ld.param.u64 %%A, [pA]; ld.param.u64 %%B, [pB];\n"
+            "  ld.param.u64 %%M, [pM]; ld.param.u64 %%N, [pN]; ld.param.u64 %%K, [pK];\n"
+            "  mov.u32 %%lane, %%tid.x; shr.u32 %%gid, %%lane, 2; and.b32 %%t4, %%lane, 3;\n"
+            "  mov.u32 %%bx, %%ctaid.x; mov.u32 %%by, %%ctaid.y;\n"
+            "  mad.lo.u32 %%r0, %%by, 16, %%gid; add.u32 %%r1, %%r0, 8;\n"
+            "  shl.b32 %%c0, %%bx, 3; add.u32 %%c1, %%c0, %%gid;\n"
+            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
+            "  mov.u32 %%t, 0;\n"
+            "L_K:\n"
+            "  cvt.u64.u32 %%kk, %%t; setp.ge.u64 %%p0, %%kk, %%K; @%%p0 bra L_STORE;\n"
+            "  add.u32 %%k0, %%t, %%t4; add.u32 %%k1, %%k0, 4;\n"
+            /* Load a0 = A[r0, k0] */
+            "  cvt.u64.u32 %%rr, %%r0; cvt.u64.u32 %%kk, %%k0;\n"
+            "  setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%fv, 0f00000000; @!%%p2 bra L_A0; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%fv, [%%ptr];\n"
+            "L_A0: cvt.rna.tf32.f32 %%a0, %%fv;\n"
+            /* Load a1 = A[r1, k0] */
+            "  cvt.u64.u32 %%rr, %%r1; setp.lt.u64 %%p0, %%rr, %%M; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%fv, 0f00000000; @!%%p2 bra L_A1; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%fv, [%%ptr];\n"
+            "L_A1: cvt.rna.tf32.f32 %%a1, %%fv;\n"
+            /* Load a2 = A[r0, k1] */
+            "  cvt.u64.u32 %%rr, %%r0; cvt.u64.u32 %%kk, %%k1;\n"
+            "  setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%fv, 0f00000000; @!%%p2 bra L_A2; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%fv, [%%ptr];\n"
+            "L_A2: cvt.rna.tf32.f32 %%a2, %%fv;\n"
+            /* Load a3 = A[r1, k1] */
+            "  cvt.u64.u32 %%rr, %%r1; setp.lt.u64 %%p0, %%rr, %%M; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%fv, 0f00000000; @!%%p2 bra L_A3; mul.lo.u64 %%off, %%rr, %%K; add.u64 %%off, %%off, %%kk; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%A, %%off; ld.global.f32 %%fv, [%%ptr];\n"
+            "L_A3: cvt.rna.tf32.f32 %%a3, %%fv;\n"
+            /* Load b0 = B[k0, c1] and b1 = B[k1, c1] */
+            "  cvt.u64.u32 %%cc, %%c1; cvt.u64.u32 %%kk, %%k0;\n"
+            "  setp.lt.u64 %%p0, %%kk, %%K; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%fv, 0f00000000; @!%%p2 bra L_B0; mul.lo.u64 %%off, %%kk, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%B, %%off; ld.global.f32 %%fv, [%%ptr];\n"
+            "L_B0: cvt.rna.tf32.f32 %%b0, %%fv;\n"
+            "  cvt.u64.u32 %%kk, %%k1; setp.lt.u64 %%p0, %%kk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+            "  mov.f32 %%fv, 0f00000000; @!%%p2 bra L_B1; mul.lo.u64 %%off, %%kk, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%B, %%off; ld.global.f32 %%fv, [%%ptr];\n"
+            "L_B1: cvt.rna.tf32.f32 %%b1, %%fv;\n"
+            /* Hardware Tensor Core MMA! */
+            "  mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
+            "  add.u32 %%t, %%t, 8; bra L_K;\n"
+            "L_STORE:\n"
+            "  mad.lo.u32 %%c1, %%t4, 2, %%c0;\n"
+            /* d0 -> C[r0, c1], d1 -> C[r0, c1+1], d2 -> C[r1, c1], d3 -> C[r1, c1+1] */
+            "  cvt.u64.u32 %%rr, %%r0; cvt.u64.u32 %%cc, %%c1;\n"
+            "  setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_S1; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d0;\n"
+            "L_S1: add.u64 %%cc, %%cc, 1; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_S2; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d1;\n"
+            "L_S2: cvt.u64.u32 %%rr, %%r1; cvt.u64.u32 %%cc, %%c1;\n"
+            "  setp.lt.u64 %%p0, %%rr, %%M; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_S3; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d2;\n"
+            "L_S3: add.u64 %%cc, %%cc, 1; setp.lt.u64 %%p1, %%cc, %%N; and.pred %%p2, %%p0, %%p1;\n"
+            "  @!%%p2 bra L_RET; mul.lo.u64 %%off, %%rr, %%N; add.u64 %%off, %%off, %%cc; shl.b64 %%off, %%off, 2; add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%d3;\n"
+            "L_RET: ret;\n}\n", name);
+        size_t ptx_ro = add_rodata_str(c, ptx, (size_t)plen);
+        size_t ent_ro = add_rodata_str(c, name, strlen(name));
+
+        while (c->text_len & 15) emit_b(c, 0x90);
+        int fidx = find_or_add_func(c, name, false);
+        size_t fstart = c->text_len;
+        c->funcs[fidx].is_extern = false;
+        c->funcs[fidx].offset = fstart;
+        int fn_raw = find_or_add_func(c, "__lat_gpu_launch_packed", true);
+
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 120);
+        /* gx = (N + 7) >> 3 -> [rsp+0] */
+        emit_b(c, 0x49); emit_b(c, 0x8D); emit_b(c, 0x40); emit_b(c, 7);
+        emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE8); emit_b(c, 3);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x04); emit_b(c, 0x24);
+        /* gy = (M + 15) >> 4 -> [rsp+8] */
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x41); emit_b(c, 15);
+        emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE8); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 8);
+        /* gz=1, bx=32, by=1, bz=1, smem=0 */
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 16); emit_u32(c, 1);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 24); emit_u32(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 32); emit_u32(c, 1);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 40); emit_u32(c, 1);
+        emit_b(c, 0x48); emit_b(c, 0xC7); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 48); emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 56);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x74); emit_b(c, 0x24); emit_b(c, 64);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x54); emit_b(c, 0x24); emit_b(c, 72);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x4C); emit_b(c, 0x24); emit_b(c, 80);
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 88);
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x4C); emit_b(c, 0x24); emit_b(c, 96);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xE2);
+        emit_b(c, 0xB9); emit_u32(c, 6);
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x35);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ent_ro - 4);
+        emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)ptx_ro - 4);
+        emit_u32(c, 0);
+        emit_b(c, 0xE8);
+        add_reloc(c, c->text_len, fn_raw, R_X86_64_PLT32, -4);
+        emit_u32(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 120);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fidx].size = c->text_len - fstart;
+        c->has_gpu_contracts = true;
         return;
     }
 
@@ -6634,7 +6755,8 @@ static void parse_contract(UComp *c) {
             "  cvt.u64.u32 %%tk, %%t;\n"
             "  setp.ge.u64 %%p0, %%tk, %%K;\n"
             "  @%%p0 bra L_DONE;\n"
-            "  mad.lo.u32 %%sidx, %%ty, 16, %%tx;\n"
+            "  xor.b32 %%idx, %%tx, %%ty;\n"
+            "  mad.lo.u32 %%sidx, %%ty, 16, %%idx;\n"
             "  shl.b32 %%sidx, %%sidx, 2;\n"
             "  add.u32 %%idx, %%t, %%tx; cvt.u64.u32 %%tk, %%idx;\n"
             "  setp.lt.u64 %%p0, %%row, %%M; setp.lt.u64 %%p1, %%tk, %%K; and.pred %%p2, %%p0, %%p1;\n"
@@ -6660,9 +6782,9 @@ static void parse_contract(UComp *c) {
             "  add.u32 %%idx, %%t, %%kk; cvt.u64.u32 %%tk, %%idx;\n"
             "  setp.ge.u64 %%p0, %%tk, %%K;\n"
             "  @%%p0 bra L_KK_END;\n"
-            "  mad.lo.u32 %%idx, %%ty, 16, %%kk; shl.b32 %%idx, %%idx, 2;\n"
+            "  xor.b32 %%idx, %%kk, %%ty; mad.lo.u32 %%idx, %%ty, 16, %%idx; shl.b32 %%idx, %%idx, 2;\n"
             "  mov.u64 %%ptr, shA; cvt.u64.u32 %%off, %%idx; add.u64 %%ptr, %%ptr, %%off; ld.shared.f32 %%fa, [%%ptr];\n"
-            "  mad.lo.u32 %%idx, %%kk, 16, %%tx; shl.b32 %%idx, %%idx, 2;\n"
+            "  xor.b32 %%idx, %%tx, %%kk; mad.lo.u32 %%idx, %%kk, 16, %%idx; shl.b32 %%idx, %%idx, 2;\n"
             "  mov.u64 %%ptr, shB; cvt.u64.u32 %%off, %%idx; add.u64 %%ptr, %%ptr, %%off; ld.shared.f32 %%fb, [%%ptr];\n"
             "  %s\n"
             "  add.u32 %%kk, %%kk, 1;\n"
@@ -6876,6 +6998,7 @@ static void parse_contract(UComp *c) {
     emit_ret_or_thunk(c);
     c->funcs[fidx].size = c->text_len - fstart;
 }
+
 
 /* Native AVX2 Monoid Prefix-Scan emitter (8-wide Hillis-Steele intra-register scan + carry):
  *   scan name(out, in) : sum|min|max
@@ -7129,6 +7252,369 @@ static void parse_scan(UComp *c) {
     c->text[j_end] = (uint8_t)(int8_t)(done - (j_end + 1));
     emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77); /* vzeroupper */
     emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax */
+    emit_ret_or_thunk(c);
+    c->funcs[fidx].size = c->text_len - fstart;
+}
+
+/* Native Symmetric / Antisymmetric Pairwise Kernel emitter (exact 2x FLOP reduction):
+ *   pairwise name(M, A) : sym|antisym (dot|sqdist|diff)
+ * Emits callable x86-64 function:
+ *   name(M: ptr, A: ptr, N: i64, D: i64) -> i64
+ * Computes ONLY the upper triangle (j >= i or j > i) and mirrors M[j,i] = +/-M[i,j]. */
+static void parse_pairwise(UComp *c) {
+    char name[64], sym_kw[32], op_kw[32];
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected pairwise name"); return; }
+    copy_str64(name, c->cur.text);
+    next_tok(c);
+    expect_tok(c, UTOK_LPAREN, "expected '('");
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected out matrix param"); return; }
+    next_tok(c);
+    expect_tok(c, UTOK_COMMA, "expected ','");
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected input matrix param"); return; }
+    next_tok(c);
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+    expect_tok(c, UTOK_COLON, "expected ':'");
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected sym or antisym"); return; }
+    snprintf(sym_kw, sizeof(sym_kw), "%s", c->cur.text);
+    next_tok(c);
+    expect_tok(c, UTOK_LPAREN, "expected '('");
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected pairwise op (dot|sqdist|diff)"); return; }
+    snprintf(op_kw, sizeof(op_kw), "%s", c->cur.text);
+    next_tok(c);
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+
+    bool antisym = (strcmp(sym_kw, "antisym") == 0);
+    if (!antisym && strcmp(sym_kw, "sym") != 0) {
+        u_err(c, "expected 'sym' or 'antisym' in pairwise"); return;
+    }
+    int kind = (strcmp(op_kw, "dot") == 0) ? 0 : (strcmp(op_kw, "sqdist") == 0) ? 1 : (strcmp(op_kw, "diff") == 0) ? 2 : -1;
+    if (kind < 0) { u_err(c, "unsupported pairwise op (expected dot|sqdist|diff)"); return; }
+
+    while (c->text_len & 15) emit_b(c, 0x90);
+    int fidx = find_or_add_func(c, name, false);
+    if (fidx < 0) { u_err(c, "too many functions"); return; }
+    size_t fstart = c->text_len;
+    c->funcs[fidx].is_extern = false;
+    c->funcs[fidx].offset = fstart;
+
+    /* push rbx, r12, r13, r14, r15 */
+    emit_b(c, 0x53);
+    emit_b(c, 0x41); emit_b(c, 0x54);
+    emit_b(c, 0x41); emit_b(c, 0x55);
+    emit_b(c, 0x41); emit_b(c, 0x56);
+    emit_b(c, 0x41); emit_b(c, 0x57);
+
+    /* rbx=M, r12=A, r13=N, r14=D */
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xFB);
+    emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xF4);
+    emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xD5);
+    emit_b(c, 0x49); emit_b(c, 0x89); emit_b(c, 0xCE);
+
+    if (antisym) {
+        emit_b(c, 0xB8); emit_u32(c, 0x80000000u); /* mov eax, 0x80000000 */
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xD8); /* vmovd xmm3, eax */
+    }
+    emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xFF); /* xor r15d, r15d (i = 0) */
+
+    size_t i_loop = c->text_len;
+    emit_b(c, 0x4D); emit_b(c, 0x39); emit_b(c, 0xEF); /* cmp r15, r13 */
+    emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_done = c->text_len; emit_u32(c, 0);
+
+    /* r10 = A + i * D * 4 */
+    emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xFA);
+    emit_b(c, 0x4D); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xD6);
+    emit_b(c, 0x49); emit_b(c, 0xC1); emit_b(c, 0xE2); emit_b(c, 0x02);
+    emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xE2);
+
+    if (kind != 0 || antisym) {
+        /* Diagonal M[i*N + i] = 0.0f; j = i + 1 */
+        emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xF8);
+        emit_b(c, 0x49); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
+        emit_b(c, 0x4C); emit_b(c, 0x01); emit_b(c, 0xF8);
+        emit_b(c, 0xC7); emit_b(c, 0x04); emit_b(c, 0x83); emit_u32(c, 0);
+        emit_b(c, 0x4D); emit_b(c, 0x8D); emit_b(c, 0x47); emit_b(c, 0x01); /* lea r8, [r15+1] */
+    } else {
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xF8); /* mov r8, r15 (j = i) */
+    }
+
+    size_t j_loop = c->text_len;
+    emit_b(c, 0x4D); emit_b(c, 0x39); emit_b(c, 0xE8); /* cmp r8, r13 */
+    emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_next_i = c->text_len; emit_u32(c, 0);
+
+    /* r11 = A + j * D * 4 */
+    emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xC3);
+    emit_b(c, 0x4D); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xDE);
+    emit_b(c, 0x49); emit_b(c, 0xC1); emit_b(c, 0xE3); emit_b(c, 0x02);
+    emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xE3);
+
+    emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x57); emit_b(c, 0xC0); /* vxorps xmm0, xmm0, xmm0 */
+    emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xC9); /* xor r9d, r9d (d = 0) */
+
+    size_t d_loop = c->text_len;
+    emit_b(c, 0x4D); emit_b(c, 0x39); emit_b(c, 0xF1); /* cmp r9, r14 */
+    emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_d_done = c->text_len; emit_u32(c, 0);
+
+    emit_b(c, 0xC4); emit_b(c, 0x81); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x0C); emit_b(c, 0x8A); /* vmovss xmm1, [r10+r9*4] */
+    emit_b(c, 0xC4); emit_b(c, 0x81); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x8B); /* vmovss xmm2, [r11+r9*4] */
+    if (kind == 0) {
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x71); emit_b(c, 0xB9); emit_b(c, 0xC2); /* vfmadd231ss xmm0, xmm1, xmm2 */
+    } else if (kind == 1) {
+        emit_b(c, 0xC5); emit_b(c, 0xF2); emit_b(c, 0x5C); emit_b(c, 0xCA); /* vsubss xmm1, xmm1, xmm2 */
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x71); emit_b(c, 0xB9); emit_b(c, 0xC1); /* vfmadd231ss xmm0, xmm1, xmm1 */
+    } else {
+        emit_b(c, 0xC5); emit_b(c, 0xF2); emit_b(c, 0x5C); emit_b(c, 0xCA); /* vsubss xmm1, xmm1, xmm2 */
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x58); emit_b(c, 0xC1); /* vaddss xmm0, xmm0, xmm1 */
+    }
+    emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC1); /* inc r9 */
+    emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(d_loop - (c->text_len + 4)));
+
+    patch_i32(c, j_d_done, (int32_t)(c->text_len - (j_d_done + 4)));
+    /* M[i*N + j] = xmm0 */
+    emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xF8);
+    emit_b(c, 0x49); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
+    emit_b(c, 0x4C); emit_b(c, 0x01); emit_b(c, 0xC0);
+    emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x11); emit_b(c, 0x04); emit_b(c, 0x83);
+    /* Mirror M[j*N + i] = +/-xmm0 */
+    if (antisym) {
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x57); emit_b(c, 0xC3); /* vxorps xmm0, xmm0, xmm3 */
+    }
+    emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xC0);
+    emit_b(c, 0x49); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
+    emit_b(c, 0x4C); emit_b(c, 0x01); emit_b(c, 0xF8);
+    emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x11); emit_b(c, 0x04); emit_b(c, 0x83);
+
+    emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC0); /* inc r8 */
+    emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(j_loop - (c->text_len + 4)));
+
+    patch_i32(c, j_next_i, (int32_t)(c->text_len - (j_next_i + 4)));
+    emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC7); /* inc r15 */
+    emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(i_loop - (c->text_len + 4)));
+
+    patch_i32(c, j_done, (int32_t)(c->text_len - (j_done + 4)));
+    emit_b(c, 0x31); emit_b(c, 0xC0);
+    emit_b(c, 0x41); emit_b(c, 0x5F);
+    emit_b(c, 0x41); emit_b(c, 0x5E);
+    emit_b(c, 0x41); emit_b(c, 0x5D);
+    emit_b(c, 0x41); emit_b(c, 0x5C);
+    emit_b(c, 0x5B);
+    emit_ret_or_thunk(c);
+    c->funcs[fidx].size = c->text_len - fstart;
+}
+
+/* Native Differentiable Semiring Contraction (Reverse-Mode Adjoint):
+ *   contract_grad name(dA, dB, dC, A, B) : (sum|min|max, mul|add)
+ * Callable as: name(dA, dB, dC, A, B, M, N, K) -> i64
+ *   (sum, mul): exact dA = dC @ B^T, dB = A^T @ dC via FMA
+ *   (min, add) / (max, add): exact tropical argmin/argmax subgradient routing! */
+static void parse_contract_grad(UComp *c) {
+    char name[64], oplus[32], otimes[32];
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected contract_grad name"); return; }
+    copy_str64(name, c->cur.text);
+    next_tok(c);
+    expect_tok(c, UTOK_LPAREN, "expected '('");
+    for (int p = 0; p < 5; p++) {
+        if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected parameter name in contract_grad"); return; }
+        next_tok(c);
+        if (p < 4) expect_tok(c, UTOK_COMMA, "expected ','");
+    }
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+    expect_tok(c, UTOK_COLON, "expected ':'");
+    expect_tok(c, UTOK_LPAREN, "expected '('");
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected semiring add op"); return; }
+    snprintf(oplus, sizeof(oplus), "%s", c->cur.text);
+    next_tok(c);
+    expect_tok(c, UTOK_COMMA, "expected ','");
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected semiring mul op"); return; }
+    snprintf(otimes, sizeof(otimes), "%s", c->cur.text);
+    next_tok(c);
+    expect_tok(c, UTOK_RPAREN, "expected ')'");
+
+    int add_op = (strcmp(oplus, "sum") == 0) ? 0 : (strcmp(oplus, "min") == 0) ? 1 : (strcmp(oplus, "max") == 0) ? 2 : -1;
+    int mul_op = (strcmp(otimes, "mul") == 0) ? 0 : (strcmp(otimes, "add") == 0) ? 1 : -1;
+    if (add_op < 0 || mul_op < 0 || (add_op == 0 && mul_op != 0) || (add_op > 0 && mul_op != 1)) {
+        u_err(c, "contract_grad supports (sum, mul), (min, add), and (max, add)");
+        return;
+    }
+
+    while (c->text_len & 15) emit_b(c, 0x90);
+    int fidx = find_or_add_func(c, name, false);
+    if (fidx < 0) { u_err(c, "too many functions"); return; }
+    size_t fstart = c->text_len;
+    c->funcs[fidx].is_extern = false;
+    c->funcs[fidx].offset = fstart;
+
+    /* push rbp, rbx, r12, r13, r14, r15 (48B); sub rsp, 64 -> total 112B before ret addr */
+    emit_b(c, 0x55); emit_b(c, 0x53);
+    emit_b(c, 0x41); emit_b(c, 0x54); emit_b(c, 0x41); emit_b(c, 0x55);
+    emit_b(c, 0x41); emit_b(c, 0x56); emit_b(c, 0x41); emit_b(c, 0x57);
+    emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEC); emit_b(c, 64);
+
+    /* Save args into [rsp+0..56]: dA=0, dB=8, dC=16, A=24, B=32, M=40, N=48, K=56 */
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 0);
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x74); emit_b(c, 0x24); emit_b(c, 8);
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x54); emit_b(c, 0x24); emit_b(c, 16);
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x4C); emit_b(c, 0x24); emit_b(c, 24);
+    emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 32);
+    emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x4C); emit_b(c, 0x24); emit_b(c, 40);
+    /* N = [rsp+120] -> [rsp+48]; K = [rsp+128] -> [rsp+56] */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 120);
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 48);
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x84); emit_b(c, 0x24); emit_u32(c, 128);
+    emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 56);
+
+    /* Zero dA (M*K floats) */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 40); /* rax = M */
+    emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 56); /* imul rax, K */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 0);  /* rdi = dA */
+    emit_b(c, 0x31); emit_b(c, 0xC9); /* xor ecx, ecx */
+    size_t za_l = c->text_len;
+    emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1); /* cmp rcx, rax */
+    emit_b(c, 0x7D); size_t za_e = c->text_len; emit_b(c, 0);
+    emit_b(c, 0xC7); emit_b(c, 0x04); emit_b(c, 0x8F); emit_u32(c, 0); /* mov dword [rdi+rcx*4], 0 */
+    emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC1);
+    emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(za_l - (c->text_len + 1)));
+    c->text[za_e] = (uint8_t)(int8_t)(c->text_len - (za_e + 1));
+
+    /* Zero dB (K*N floats) */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 56); /* rax = K */
+    emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0x44); emit_b(c, 0x24); emit_b(c, 48); /* imul rax, N */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 8);  /* rdi = dB */
+    emit_b(c, 0x31); emit_b(c, 0xC9);
+    size_t zb_l = c->text_len;
+    emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1);
+    emit_b(c, 0x7D); size_t zb_e = c->text_len; emit_b(c, 0);
+    emit_b(c, 0xC7); emit_b(c, 0x04); emit_b(c, 0x8F); emit_u32(c, 0);
+    emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC1);
+    emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(zb_l - (c->text_len + 1)));
+    c->text[zb_e] = (uint8_t)(int8_t)(c->text_len - (zb_e + 1));
+
+    /* Keep M=[rsp+40], rbx=N, rbp=K, r12=i, r13=j, r14=k */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x5C); emit_b(c, 0x24); emit_b(c, 48); /* rbx = N */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x6C); emit_b(c, 0x24); emit_b(c, 56); /* rbp = K */
+    emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xE4); /* xor r12d, r12d (i = 0) */
+
+    size_t i_loop = c->text_len;
+    emit_b(c, 0x4C); emit_b(c, 0x3B); emit_b(c, 0x64); emit_b(c, 0x24); emit_b(c, 40); /* cmp r12, M */
+    emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_done = c->text_len; emit_u32(c, 0);
+
+    emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xED); /* xor r13d, r13d (j = 0) */
+    size_t j_loop = c->text_len;
+    emit_b(c, 0x49); emit_b(c, 0x39); emit_b(c, 0xDD); /* cmp r13, rbx (N) */
+    emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_next_i = c->text_len; emit_u32(c, 0);
+
+    /* Load dc = dC[i*N + j] into xmm0 */
+    emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xE0); /* mov rax, r12 */
+    emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC3); /* imul rax, rbx */
+    emit_b(c, 0x4C); emit_b(c, 0x01); emit_b(c, 0xE8); /* add rax, r13 */
+    emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x54); emit_b(c, 0x24); emit_b(c, 16); /* rdx = dC */
+    emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x10); emit_b(c, 0x04); emit_b(c, 0x82); /* vmovss xmm0, [rdx+rax*4] */
+
+    if (add_op == 0) {
+        /* (sum, mul): for k = 0..K-1: dA[i,k] += dc*B[k,j]; dB[k,j] += A[i,k]*dc */
+        emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xF6); /* xor r14d, r14d (k = 0) */
+        size_t k_loop = c->text_len;
+        emit_b(c, 0x49); emit_b(c, 0x39); emit_b(c, 0xEE); /* cmp r14, rbp (K) */
+        emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_next_j = c->text_len; emit_u32(c, 0);
+
+        /* r8 = i*K + k, r9 = k*N + j */
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xE0); /* mov r8, r12 */
+        emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5); /* imul r8, rbp */
+        emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xF0); /* add r8, r14 */
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xF1); /* mov r9, r14 */
+        emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xCB); /* imul r9, rbx */
+        emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xE9); /* add r9, r13 */
+
+        /* dA[r8] += dc * B[r9] */
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x74); emit_b(c, 0x24); emit_b(c, 32); /* rsi = B */
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 0);  /* rdi = dA */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x0C); emit_b(c, 0x8E); /* vmovss xmm1, [rsi+r9*4] */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x87); /* vmovss xmm2, [rdi+r8*4] */
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x79); emit_b(c, 0xB9); emit_b(c, 0xD1); /* vfmadd231ss xmm2, xmm0, xmm1 */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x11); emit_b(c, 0x14); emit_b(c, 0x87); /* vmovss [rdi+r8*4], xmm2 */
+
+        /* dB[r9] += A[r8] * dc */
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x74); emit_b(c, 0x24); emit_b(c, 24); /* rsi = A */
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 8);  /* rdi = dB */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x0C); emit_b(c, 0x86); /* vmovss xmm1, [rsi+r8*4] */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x8F); /* vmovss xmm2, [rdi+r9*4] */
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x79); emit_b(c, 0xB9); emit_b(c, 0xD1); /* vfmadd231ss xmm2, xmm0, xmm1 */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x11); emit_b(c, 0x14); emit_b(c, 0x8F); /* vmovss [rdi+r9*4], xmm2 */
+
+        emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC6); /* inc r14 */
+        emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(k_loop - (c->text_len + 4)));
+        patch_i32(c, j_next_j, (int32_t)(c->text_len - (j_next_j + 4)));
+    } else {
+        /* (min, add) / (max, add): find winning k* = argmin/argmax_k (A[i,k] + B[k,j]),
+         * then route dA[i, k*] += dc and dB[k*, j] += dc! */
+        uint32_t zbits = (add_op == 1) ? 0x7F800000u : 0xFF800000u;
+        emit_b(c, 0xB8); emit_u32(c, zbits);
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xD8); /* vmovd xmm3, eax (best_val) */
+        emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xFF); /* xor r15d, r15d (best_k = 0) */
+        emit_b(c, 0x45); emit_b(c, 0x31); emit_b(c, 0xF6); /* xor r14d, r14d (k = 0) */
+        size_t k_loop = c->text_len;
+        emit_b(c, 0x49); emit_b(c, 0x39); emit_b(c, 0xEE); /* cmp r14, rbp (K) */
+        emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_k_done = c->text_len; emit_u32(c, 0);
+
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xE0);
+        emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
+        emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xF0); /* r8 = i*K + k */
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xF1);
+        emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xCB);
+        emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xE9); /* r9 = k*N + j */
+
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x74); emit_b(c, 0x24); emit_b(c, 24); /* rsi = A */
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 32); /* rdi = B */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x0C); emit_b(c, 0x86); /* xmm1 = A[r8] */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x8F); /* xmm2 = B[r9] */
+        emit_b(c, 0xC5); emit_b(c, 0xF2); emit_b(c, 0x58); emit_b(c, 0xCA); /* vaddss xmm1, xmm1, xmm2 */
+        if (add_op == 1) {
+            /* min: if (xmm3 <= xmm1) skip */
+            emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x2E); emit_b(c, 0xD9); /* vucomiss xmm3, xmm1 */
+        } else {
+            /* max: if (xmm1 <= xmm3) skip */
+            emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x2E); emit_b(c, 0xCB); /* vucomiss xmm1, xmm3 */
+        }
+        emit_b(c, 0x76); size_t j_skip = c->text_len; emit_b(c, 0); /* jbe skip */
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x28); emit_b(c, 0xD9); /* vmovaps xmm3, xmm1 */
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xF7); /* mov r15, r14 (best_k = k) */
+        c->text[j_skip] = (uint8_t)(int8_t)(c->text_len - (j_skip + 1));
+
+        emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC6); /* inc r14 */
+        emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(k_loop - (c->text_len + 4)));
+        patch_i32(c, j_k_done, (int32_t)(c->text_len - (j_k_done + 4)));
+
+        /* Route dc (xmm0) to dA[i*K + best_k] and dB[best_k*N + j] */
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xE0);
+        emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
+        emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xF8); /* r8 = i*K + r15 */
+        emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xF9);
+        emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xCB);
+        emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xE9); /* r9 = r15*N + j */
+
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 0); /* rdi = dA */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x87);
+        emit_b(c, 0xC5); emit_b(c, 0xEA); emit_b(c, 0x58); emit_b(c, 0xD0); /* vaddss xmm2, xmm2, xmm0 */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x11); emit_b(c, 0x14); emit_b(c, 0x87);
+
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x7C); emit_b(c, 0x24); emit_b(c, 8); /* rdi = dB */
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x8F);
+        emit_b(c, 0xC5); emit_b(c, 0xEA); emit_b(c, 0x58); emit_b(c, 0xD0);
+        emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x11); emit_b(c, 0x14); emit_b(c, 0x8F);
+    }
+
+    emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC5); /* inc r13 (j++) */
+    emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(j_loop - (c->text_len + 4)));
+
+    patch_i32(c, j_next_i, (int32_t)(c->text_len - (j_next_i + 4)));
+    emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC4); /* inc r12 (i++) */
+    emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(i_loop - (c->text_len + 4)));
+
+    patch_i32(c, j_done, (int32_t)(c->text_len - (j_done + 4)));
+    emit_b(c, 0x31); emit_b(c, 0xC0);
+    emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC4); emit_b(c, 64);
+    emit_b(c, 0x41); emit_b(c, 0x5F); emit_b(c, 0x41); emit_b(c, 0x5E);
+    emit_b(c, 0x41); emit_b(c, 0x5D); emit_b(c, 0x41); emit_b(c, 0x5C);
+    emit_b(c, 0x5B); emit_b(c, 0x5D);
     emit_ret_or_thunk(c);
     c->funcs[fidx].size = c->text_len - fstart;
 }
@@ -7935,6 +8421,10 @@ static bool parse_file_into(UComp *c, const char *path) {
             parse_contract(c);
         } else if (accept_kw(c, "scan")) {
             parse_scan(c);
+        } else if (accept_kw(c, "pairwise")) {
+            parse_pairwise(c);
+        } else if (accept_kw(c, "contract_grad")) {
+            parse_contract_grad(c);
         } else if (accept_kw(c, "table") || accept_kw(c, "kernel") ||
                    accept_kw(c, "pipeline") || accept_kw(c, "plan") || accept_kw(c, "grad")) {
             capture_plane12_item(c, item_start, item_line);
