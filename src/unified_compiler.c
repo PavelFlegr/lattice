@@ -2557,18 +2557,21 @@ static void parse_primary_operand(UComp *c) {
                 emit_store_sized(c, sz);
                 return;
             }
-            /* Branchless select(cond, if_true, if_false) -> cmovne */
+            /* select(cond, if_true, if_false) evaluates only the chosen arm (an arm may divide by
+             * zero or dereference a pointer the condition guards), so it is a branch here; the
+             * Plane-0 optimizer turns it into a cmov when both arms are safe to speculate. */
             if (strcmp(name, "select") == 0) {
-                parse_expr(c); emit_push_reg(c, GPR_RAX); /* cond */
+                parse_expr(c); /* cond */
+                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
+                emit_b(c, 0x0F); emit_b(c, 0x84); size_t jz_false = c->text_len; emit_u32(c, 0);
                 expect_tok(c, UTOK_COMMA, "expected ','");
-                parse_expr(c); emit_push_reg(c, GPR_RAX); /* if_true */
+                parse_expr(c); /* if_true in rax */
+                emit_b(c, 0xE9); size_t jmp_end = c->text_len; emit_u32(c, 0);
+                patch_i32(c, jz_false, (int32_t)(c->text_len - (jz_false + 4)));
                 expect_tok(c, UTOK_COMMA, "expected ','");
                 parse_expr(c); /* if_false in rax */
+                patch_i32(c, jmp_end, (int32_t)(c->text_len - (jmp_end + 4)));
                 expect_tok(c, UTOK_RPAREN, "expected ')'");
-                emit_pop_reg(c, GPR_RDX); /* if_true */
-                emit_pop_reg(c, GPR_RCX); /* cond */
-                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
-                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x45); emit_b(c, 0xC2); /* cmovne rax, rdx */
                 return;
             }
             /* f32_neg(x): flip IEEE-754 sign bit */

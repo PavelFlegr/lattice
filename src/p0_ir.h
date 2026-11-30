@@ -345,6 +345,7 @@ void    p0_func_free(P0Func *fn);
 int32_t p0_new_vreg(P0Func *fn, bool is_local);
 int32_t p0_new_label(P0Func *fn);
 int     p0_emit(P0Func *fn, P0Inst in);
+bool    p0_op_is_pure(P0Op op);
 
 void    p0_mod_init(P0Module *m);
 void    p0_mod_add(P0Module *m, P0Func *fn);

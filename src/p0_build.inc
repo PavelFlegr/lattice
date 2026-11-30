@@ -81,6 +81,48 @@ static P0Inst p0_mk(P0Op op, int32_t dst, int32_t s0, int32_t s1, int64_t imm, i
     return in;
 }
 
+/* True if every instruction in [begin, end) may run whether or not the program would run it:
+ * no side effect and no trap (see p0_op_is_pure), or an address computation. */
+static bool p0b_insts_speculatable(const P0Func *fn, int begin, int end) {
+    for (int i = begin; i < end; i++) {
+        P0Op op = fn->insts[i].op;
+        if (!p0_op_is_pure(op) && op != P0_LEA_SYM && op != P0_LEA_FRAME) return false;
+    }
+    return true;
+}
+
+/* select(cond, t, f) evaluates only the chosen arm. Both arms have already been lowered in
+ * order at [arms_begin, false_begin) and [false_begin, inst_count); when either may trap or
+ * has an effect, re-emit them behind a branch on cond:
+ *     if (cond == 0) goto Lf;  <t>; res = vt; goto Lend;  Lf: <f>; res = vf;  Lend:
+ * Returns the result vreg, or -1 on allocation failure. */
+static int32_t p0b_select_as_branch(P0Build *b, int32_t cond, int arms_begin, int false_begin,
+                                    int32_t vt, int32_t vf) {
+    P0Func *fn = b->fn;
+    int arms_len = fn->inst_count - arms_begin;
+    P0Inst *arms = NULL;
+    if (arms_len > 0) {
+        arms = (P0Inst *)malloc((size_t)arms_len * sizeof(P0Inst));
+        if (!arms) return -1;
+        memcpy(arms, &fn->insts[arms_begin], (size_t)arms_len * sizeof(P0Inst));
+    }
+    int true_len = false_begin - arms_begin;
+    fn->inst_count = arms_begin;
+
+    int32_t res = p0_new_vreg(fn, true); /* assigned on both paths */
+    int32_t l_false = p0_new_label(fn), l_end = p0_new_label(fn);
+    p0_emit(fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_false));
+    for (int i = 0; i < true_len; i++) p0_emit(fn, arms[i]);
+    p0_emit(fn, p0_mk(P0_MOV, res, vt, -1, 0, 0));
+    p0_emit(fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
+    p0_emit(fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_false));
+    for (int i = true_len; i < arms_len; i++) p0_emit(fn, arms[i]);
+    p0_emit(fn, p0_mk(P0_MOV, res, vf, -1, 0, 0));
+    p0_emit(fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
+    free(arms);
+    return res;
+}
+
 static int32_t p0b_expr(P0Build *b);
 
 /* Calls the IR lowers itself: every argument and the return travel in GPRs as
@@ -278,16 +320,23 @@ static int32_t p0b_primary(P0Build *b) {
                 int32_t cond = p0b_expr(b);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
+                int arms_begin = b->fn->inst_count;
                 int32_t vt = p0b_expr(b);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
+                int false_arm_begin = b->fn->inst_count;
                 int32_t vf = p0b_expr(b);
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
-                res = p0_new_vreg(b->fn, false);
-                P0Inst sel = p0_mk(P0_SELECT, res, cond, vt, 0, 0);
-                sel.src2 = vf;
-                p0_emit(b->fn, sel);
+                if (p0b_insts_speculatable(b->fn, arms_begin, b->fn->inst_count)) {
+                    res = p0_new_vreg(b->fn, false);
+                    P0Inst sel = p0_mk(P0_SELECT, res, cond, vt, 0, 0);
+                    sel.src2 = vf;
+                    p0_emit(b->fn, sel);
+                } else {
+                    res = p0b_select_as_branch(b, cond, arms_begin, false_arm_begin, vt, vf);
+                    if (res < 0) { b->abort = true; b->depth--; return -1; }
+                }
             } else if (strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
                        strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
                        strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0 ||

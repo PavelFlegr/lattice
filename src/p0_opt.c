@@ -77,7 +77,9 @@ void p0_mod_free(P0Module *m) {
     memset(m, 0, sizeof(*m));
 }
 
-static bool p0_op_is_pure(P0Op op) {
+/* No side effect and cannot trap, so the instruction may run speculatively (if-conversion,
+ * eager select arms). Divisions by a register, memory access, calls and branches are not. */
+bool p0_op_is_pure(P0Op op) {
     switch (op) {
         case P0_CONST: case P0_MOV:
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64: case P0_SMULH64:
