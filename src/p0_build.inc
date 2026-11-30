@@ -25,6 +25,9 @@ typedef struct {
     int32_t fold_accs[P0_MAX_FOLD_DEPTH][P0_MAX_FOLD_ACCS];
     int     fold_acc_cnt[P0_MAX_FOLD_DEPTH];
     int     fold_depth;
+    int32_t loop_cont[32]; /* per enclosing `while`: label `continue` jumps to */
+    int32_t loop_brk[32];  /* ... and label `break` jumps to */
+    int     loop_depth;
     int     depth;
     bool    abort;
 } P0Build;
@@ -163,7 +166,28 @@ static int32_t p0b_primary(P0Build *b) {
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
             /* Builtins supported directly in Plane-0 IR (CPU x86-64 AND @gpu PTX!) */
-            if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
+            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t addr = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[4] == '8') ? P0_LOAD8 : (name[4] == '1') ? P0_LOAD16 : (name[4] == '3') ? P0_LOAD32 : P0_LOAD64;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, addr, -1, 0, 0));
+            } else if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                       strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t addr = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t val = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[5] == '8') ? P0_STORE8 : (name[5] == '1') ? P0_STORE16 : (name[5] == '3') ? P0_STORE32 : P0_STORE64;
+                p0_emit(b->fn, p0_mk(op, -1, addr, val, 0, 0));
+                res = val; /* a store yields the stored value, as on the direct path */
+            } else if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
                 strcmp(name, "at_u8") == 0 || strcmp(name, "at_u16") == 0 || strcmp(name, "at_u64") == 0) {
                 int sz = (strcmp(name, "at_u8") == 0) ? 1 : (strcmp(name, "at_u16") == 0) ? 2 : (strcmp(name, "at_u64") == 0) ? 8 : 4;
                 int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
@@ -1740,9 +1764,9 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "next")) {
-        if (b->fold_depth <= 0 || c->cur.kind != UTOK_LPAREN) { b->abort = true; b->depth--; return; }
-        next_tok(c);
+    if (at_fold_next(c, b->fold_depth)) {
+        next_tok(c); /* next */
+        next_tok(c); /* ( */
         int fd = b->fold_depth - 1;
         int nacc = b->fold_acc_cnt[fd];
         int32_t tmp[P0_MAX_FOLD_ACCS];
@@ -1759,6 +1783,39 @@ static void p0b_stmt_inner(P0Build *b) {
         for (int k = 0; k < nacc; k++) {
             p0_emit(b->fn, p0_mk(P0_MOV, b->fold_accs[fd][k], tmp[k], -1, 0, 0));
         }
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "while")) {
+        if (b->loop_depth >= 32) { b->abort = true; b->depth--; return; }
+        int32_t l_top = p0_new_label(b->fn);
+        int32_t l_body = p0_new_label(b->fn);
+        int32_t l_exit = p0_new_label(b->fn);
+        b->loop_cont[b->loop_depth] = l_top;
+        b->loop_brk[b->loop_depth] = l_exit;
+        b->loop_depth++;
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
+        p0b_cond_branch(b, l_body, l_exit, true, false);
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_body));
+        p0b_block(b);
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
+        b->loop_depth--;
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "break")) {
+        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_brk[b->loop_depth - 1]));
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "continue")) {
+        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_cont[b->loop_depth - 1]));
         b->depth--;
         return;
     }
@@ -1834,11 +1891,24 @@ static void p0b_stmt_inner(P0Build *b) {
         b->abort = true; b->depth--; return;
     }
 
-    /* Stream-array initialization for lifted map: arr[i] = expr */
+    /* Assignments: x = expr, arr[i] = expr, p->field = expr, p->arr[i]->field = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
         char name[64]; copy_str64(name, c->cur.text); next_tok(c);
 
+        if (c->cur.kind == UTOK_EQ) {
+            int lidx = p0b_find_loc(b, name);
+            /* The direct path reports undefined names and whole-aggregate assignments */
+            if (lidx < 0 || b->locs[lidx].is_aggregate) { b->abort = true; b->depth--; return; }
+            /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
+            bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
+            if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
+            next_tok(c);
+            int32_t val = p0b_expr_as_kind(b, store_kind_of_var(find_var_info(c, name)));
+            p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
+            b->depth--;
+            return;
+        }
         if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
             int lidx = p0b_find_loc(b, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;

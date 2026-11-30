@@ -34,6 +34,7 @@
 
 #define U_MAX_SFIELDS 128
 #define U_MAX_LOCALS  1024
+#define U_MAX_LOOPS   64
 #define U_MAX_IDENT_LEN 63 /* name buffers are char[64] */
 #define U_MAX_FRAME_BYTES (INT32_MAX / 2) /* keeps frame size and rbp offsets in int32 */
 #define U_MAX_BSS_BYTES ((int64_t)INT32_MAX / 2) /* keeps RIP-relative global addressing in disp32 */
@@ -216,6 +217,14 @@ typedef struct {
     bool is_aggregate; /* holds the address of its own stack struct or array */
 } ULocal;
 
+/* A `while` being compiled: where `continue` jumps and the `break` jumps to patch at its end */
+typedef struct {
+    size_t continue_target;
+    size_t *break_patches;
+    int break_count;
+    int break_cap;
+} ULoop;
+
 /* Instruction-set extensions beyond baseline x86-64 that the emitted code uses. Hosted
  * executables check them at startup (see write_cpu_check_runtime) so that a CPU without
  * them gets an error message instead of SIGILL, or wrong results from lzcnt/tzcnt, which
@@ -342,6 +351,9 @@ typedef struct {
     int  fn_callee_saved;
     int  fn_return_count;
     size_t fn_last_ret_off;
+
+    ULoop loops[U_MAX_LOOPS];
+    int loop_depth;
 
     int fold_locs[8][16];
     int fold_acc_cnt[8];
@@ -1371,6 +1383,17 @@ static bool accept_kw(UComp *c, const char *kw) {
     return false;
 }
 
+/* `next (...)` is the fold-step statement only inside a fold and only when a '(' follows:
+ * elsewhere `next` is an ordinary identifier, e.g. a local written `next = i + 1`. */
+static bool at_fold_next(UComp *c, int fold_depth) {
+    if (fold_depth <= 0 || c->cur.kind != UTOK_IDENT || strcmp(c->cur.text, "next") != 0) return false;
+    size_t saved_pos = c->pos; int saved_line = c->line; UToken saved_tok = c->cur;
+    next_tok(c);
+    bool is_step = c->cur.kind == UTOK_LPAREN;
+    c->pos = saved_pos; c->line = saved_line; c->cur = saved_tok;
+    return is_step;
+}
+
 static void expect_tok(UComp *c, UTokKind k, const char *msg) {
     if (c->cur.kind != k) u_err(c, msg);
     else next_tok(c);
@@ -1770,6 +1793,77 @@ static void emit_report_and_exit(UComp *c, const char *what, int line) {
  * Checking the whole page rather than just 0 also catches a field or small index off a
  * null base; callers check the base itself before adding a larger offset. */
 #define SANITIZE_NULL_PAGE_SIZE 4096
+/* Direct x86-64 addressing-mode load into rax: [base], [base+disp32], or [base+idx*1] */
+static void emit_load_sized_mem(UComp *c, int sz, int base, int idx, int32_t disp) {
+    /* Normalize: r12/rsp cannot be SIB index */
+    if (idx >= 0 && (idx & 7) == 4) { int t = base; base = idx; idx = t; }
+    bool need_disp8 = (disp == 0 && (base & 7) == 5); /* rbp/r13 needs disp8=0 */
+    bool has_disp8 = need_disp8 || (disp >= -128 && disp <= 127 && disp != 0);
+    bool has_disp32 = (!has_disp8 && disp != 0);
+    uint8_t mod = has_disp32 ? 0x80 : has_disp8 ? 0x40 : 0x00;
+
+    uint8_t rex_w = (sz == 4) ? 0 : 1;
+    uint8_t rex_x = (idx >= 0) ? (uint8_t)(idx >> 3) : 0;
+    uint8_t rex_b = (uint8_t)(base >> 3);
+    if (rex_w || rex_x || rex_b) emit_rex(c, rex_w, 0, rex_x, rex_b);
+
+    if (sz == 1) { emit_b(c, 0x0F); emit_b(c, 0xB6); }
+    else if (sz == 2) { emit_b(c, 0x0F); emit_b(c, 0xB7); }
+    else { emit_b(c, 0x8B); }
+
+    if (idx >= 0) {
+        emit_b(c, (uint8_t)(mod | 0x04)); /* SIB */
+        emit_b(c, (uint8_t)(((idx & 7) << 3) | (base & 7)));
+    } else if ((base & 7) == 4) {
+        emit_b(c, (uint8_t)(mod | 0x04));
+        emit_b(c, 0x24);
+    } else {
+        emit_b(c, (uint8_t)(mod | (base & 7)));
+    }
+    if (has_disp8) emit_b(c, (uint8_t)(int8_t)disp);
+    else if (has_disp32) emit_u32(c, (uint32_t)disp);
+}
+
+static bool try_emit_direct_load(UComp *c, int sz) {
+    if (c->sanitize || c->cur.kind != UTOK_IDENT) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    int l1 = find_local_idx(c, c->cur.text);
+    if (l1 >= 0 && c->locals[l1].reg >= 0) {
+        int r1 = c->locals[l1].reg;
+        next_tok(c);
+        if (c->cur.kind == UTOK_RPAREN) {
+            next_tok(c);
+            emit_load_sized_mem(c, sz, r1, -1, 0);
+            return true;
+        }
+        if (c->cur.kind == UTOK_PLUS) {
+            next_tok(c);
+            if (c->cur.kind == UTOK_INT && c->cur.ival >= -2147483648LL && c->cur.ival <= 2147483647LL) {
+                int32_t d = (int32_t)c->cur.ival;
+                next_tok(c);
+                if (c->cur.kind == UTOK_RPAREN) {
+                    next_tok(c);
+                    emit_load_sized_mem(c, sz, r1, -1, d);
+                    return true;
+                }
+            } else if (c->cur.kind == UTOK_IDENT) {
+                int l2 = find_local_idx(c, c->cur.text);
+                if (l2 >= 0 && c->locals[l2].reg >= 0 && !((r1 & 7) == 4 && (c->locals[l2].reg & 7) == 4)) {
+                    int r2 = c->locals[l2].reg;
+                    next_tok(c);
+                    if (c->cur.kind == UTOK_RPAREN) {
+                        next_tok(c);
+                        emit_load_sized_mem(c, sz, r1, r2, 0);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    return false;
+}
+
 static void emit_null_check_reg(UComp *c, int reg) {
     if (!c->sanitize) return;
     emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, (uint8_t)(0xF8 | reg)); /* cmp reg, 4096 */
@@ -2081,6 +2175,11 @@ static UValKind var_kind(const UVarInfo *v) {
     if (!v->annotated) return v->assigned;
     if (is_float_kind(v->declared)) return v->declared;
     return (v->assigned == VK_ZERO || v->assigned == v->declared) ? v->declared : VK_RAW;
+}
+
+/* Kind a value assigned to the variable is converted to: its float annotation, if any */
+static UValKind store_kind_of_var(const UVarInfo *v) {
+    return (v && v->annotated && is_float_kind(v->declared)) ? v->declared : VK_RAW;
 }
 
 static UValKind int_constant_kind(int64_t v, bool is_bit_pattern) {
@@ -2525,6 +2624,29 @@ static void parse_primary_operand(UComp *c) {
             /* A function the program defines wins over a builtin of the same name */
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
+            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
+                require_unsafe(c, name);
+                int sz = (name[4] == '8') ? 1 : (name[4] == '1') ? 2 : (name[4] == '3') ? 4 : 8;
+                if (try_emit_direct_load(c, sz)) return;
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_load_sized(c, sz);
+                return;
+            }
+            if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c);
+                emit_push_reg(c, GPR_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RCX);
+                int sz = (name[5] == '8') ? 1 : (name[5] == '1') ? 2 : (name[5] == '3') ? 4 : 8;
+                emit_store_sized(c, sz);
+                return;
+            }
             /* Typed indexed element read/write: at/at_u8/at_u16/at_u32/at_u64/at_f32 and put* */
             if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
                 strcmp(name, "at_u8") == 0 || strcmp(name, "at_u16") == 0 || strcmp(name, "at_u64") == 0) {
@@ -4019,6 +4141,54 @@ static void parse_stmt(UComp *c) {
         c->parse_depth--;
         return;
     }
+    if (accept_kw(c, "while")) {
+        if (c->loop_depth >= U_MAX_LOOPS) { u_err(c, "loop nesting limit exceeded"); return; }
+        ULoop *lp = &c->loops[c->loop_depth++];
+        lp->continue_target = c->text_len;
+        lp->break_patches = NULL;
+        lp->break_count = 0;
+        lp->break_cap = 0;
+
+        size_t exit_jz = emit_cond_jump_false(c);
+
+        c->parse_depth++;
+        parse_block(c);
+        c->parse_depth--;
+
+        emit_b(c, 0xE9);
+        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
+        emit_u32(c, (uint32_t)back);
+
+        size_t end_pos = c->text_len;
+        patch_i32(c, exit_jz, (int32_t)(end_pos - (exit_jz + 4)));
+        for (int i = 0; i < lp->break_count; i++) {
+            patch_i32(c, lp->break_patches[i], (int32_t)(end_pos - (lp->break_patches[i] + 4)));
+        }
+        free(lp->break_patches);
+        lp->break_patches = NULL;
+        c->loop_depth--;
+        return;
+    }
+    if (accept_kw(c, "break")) {
+        if (c->loop_depth <= 0) { u_err(c, "break outside loop"); return; }
+        ULoop *lp = &c->loops[c->loop_depth - 1];
+        if (lp->break_count >= lp->break_cap) {
+            lp->break_cap = lp->break_cap ? lp->break_cap * 2 : 64;
+            lp->break_patches = (size_t *)realloc(lp->break_patches, (size_t)lp->break_cap * sizeof(size_t));
+        }
+        emit_b(c, 0xE9);
+        lp->break_patches[lp->break_count++] = c->text_len;
+        emit_u32(c, 0);
+        return;
+    }
+    if (accept_kw(c, "continue")) {
+        if (c->loop_depth <= 0) { u_err(c, "continue outside loop"); return; }
+        ULoop *lp = &c->loops[c->loop_depth - 1];
+        emit_b(c, 0xE9);
+        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
+        emit_u32(c, (uint32_t)back);
+        return;
+    }
     if (accept_kw(c, "iterate")) {
         if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in iterate"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
@@ -4146,9 +4316,9 @@ static void parse_stmt(UComp *c) {
         c->fold_depth--;
         return;
     }
-    if (accept_kw(c, "next")) {
-        if (c->fold_depth <= 0 || c->cur.kind != UTOK_LPAREN) { u_err(c, "next outside fold"); return; }
-        next_tok(c);
+    if (at_fold_next(c, c->fold_depth)) {
+        next_tok(c); /* next */
+        next_tok(c); /* ( */
         int fd = c->fold_depth - 1;
         int nacc = c->fold_acc_cnt[fd];
         int tmp[16];
@@ -4171,7 +4341,7 @@ static void parse_stmt(UComp *c) {
         return;
     }
 
-    /* Stream-array initialization for lifted map: arr[i] = expr */
+    /* Assignments: x = expr, p->field = expr, p->arr[i] = expr, p->arr[i]->field = expr, arr[i] = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t saved_pos = c->pos;
         int saved_line = c->line;
@@ -4180,6 +4350,83 @@ static void parse_stmt(UComp *c) {
         copy_str64(name, c->cur.text);
         next_tok(c);
 
+        if (c->cur.kind == UTOK_EQ) {
+            next_tok(c);
+            int lidx = find_local_idx(c, name);
+            if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
+            /* `t = s` would only repoint t at s's storage */
+            if (c->locals[lidx].is_aggregate) {
+                u_err(c, "cannot assign a whole struct or array; assign its members or use memcpy");
+                return;
+            }
+            if (c->fn_is_safe && c->locals[lidx].arr_len > 0) {
+                u_errf(c, "@safe fn cannot reassign array '%s'", name);
+                return;
+            }
+            require_safe_struct_value(c, c->locals[lidx].struct_idx, name);
+            /* Fast-path direct in-place RMW on register local: `x = x <op> imm/reg` (1 instruction!) */
+            if (c->locals[lidx].reg >= 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, name) == 0) {
+                size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+                int lreg = c->locals[lidx].reg;
+                next_tok(c);
+                UTokKind op = c->cur.kind;
+                if (op == UTOK_PLUS || op == UTOK_MINUS || op == UTOK_AMP || op == UTOK_PIPE ||
+                    op == UTOK_CARET || op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
+                    next_tok(c);
+                    /* Check imm32 RHS (only if not followed by any binary/postfix op) */
+                    int32_t imm = 0;
+                    if (try_parse_imm32(c, &imm, 7) &&
+                        c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
+                        c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
+                        c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
+                        c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
+                        if (op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
+                            if (imm >= 0 && imm < 64) {
+                                if (imm > 0) {
+                                    uint8_t sub = (op == UTOK_SHL) ? 0xE0 : (op == UTOK_USHR) ? 0xE8 : 0xF8;
+                                    emit_rex(c, 1, 0, 0, lreg >> 3);
+                                    emit_b(c, 0xC1); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)imm);
+                                }
+                                return;
+                            }
+                        } else {
+                            uint8_t sub = (op == UTOK_PLUS) ? 0xC0 : (op == UTOK_MINUS) ? 0xE8 :
+                                          (op == UTOK_AMP)  ? 0xE0 : (op == UTOK_PIPE)  ? 0xC8 : 0xF0;
+                            emit_rex(c, 1, 0, 0, lreg >> 3);
+                            if (imm >= -128 && imm <= 127) {
+                                emit_b(c, 0x83); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)(int8_t)imm);
+                            } else {
+                                emit_b(c, 0x81); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_u32(c, (uint32_t)imm);
+                            }
+                            return;
+                        }
+                    } else if (c->cur.kind == UTOK_IDENT &&
+                               op != UTOK_SHL && op != UTOK_SHR && op != UTOK_USHR) {
+                        int ridx = find_local_idx(c, c->cur.text);
+                        if (ridx >= 0 && c->locals[ridx].reg >= 0) {
+                            int rreg = c->locals[ridx].reg;
+                            next_tok(c);
+                            if (!next_is_higher_prec(c->cur.kind, 7) &&
+                                c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
+                                c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
+                                c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
+                                c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
+                                uint8_t opc = (op == UTOK_PLUS) ? 0x01 : (op == UTOK_MINUS) ? 0x29 :
+                                              (op == UTOK_AMP)  ? 0x21 : (op == UTOK_PIPE)  ? 0x09 : 0x31;
+                                emit_rex(c, 1, rreg >> 3, 0, lreg >> 3);
+                                emit_b(c, opc);
+                                emit_b(c, (uint8_t)(0xC0 | ((rreg & 7) << 3) | (lreg & 7)));
+                                return;
+                            }
+                        }
+                    }
+                }
+                c->pos = sp; c->line = sl; c->cur = st;
+            }
+            parse_expr_as_kind(c, store_kind_of_var(find_var_info(c, name)));
+            emit_store_local(c, lidx);
+            return;
+        }
         if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
             int lidx = find_local_idx(c, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
@@ -4404,8 +4651,12 @@ static void parse_struct_def(UComp *c) {
 }
 
 static bool is_pure_leaf_builtin(const char *name) {
-    return strcmp(name, "if") == 0 || strcmp(name, "iterate") == 0 ||
+    return strcmp(name, "if") == 0 || strcmp(name, "while") == 0 || strcmp(name, "iterate") == 0 ||
            strcmp(name, "return") == 0 ||
+           strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+           strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
+           strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+           strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0 ||
            strcmp(name, "select") == 0 || strcmp(name, "sizeof") == 0 ||
            strcmp(name, "offsetof") == 0 || strcmp(name, "add32") == 0 ||
            strcmp(name, "sub32") == 0 || strcmp(name, "not32") == 0 ||
@@ -4449,7 +4700,7 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
                 char id[64];
                 copy_str64(id, c->cur.text);
                 next_tok(c);
-                if (strcmp(id, "if") == 0 || strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) {
+                if (strcmp(id, "if") == 0 || strcmp(id, "while") == 0 || strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) {
                     cf = true;
                     continue;
                 }
