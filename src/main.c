@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lattice.h"
 #include "lattice_sys.h"
-#include "ssa_opt.h"
 #include "file_io.h"
 
 #include <errno.h>
@@ -21,11 +20,9 @@ static void print_usage(void) {
         "  lattice emit-ir <file.lat> <plan_name>\n"
         "  lattice emit-asm <file.lat> <plan_name> [--bin <out.bin>]\n"
         "  lattice build <file.lat> <plan_name> -o <out.o> [--symbol <name>]\n"
-        "  lattice build-sys <file.lat> -o <out.o>\n"
         "  lattice compile <file.lat> -o <out_exe_or_o> [--freestanding] [--target=win64|macos] [--sanitize] [--direct-elf]\n"
         "                  [--safe-default] [--mcmodel=kernel] [--no-red-zone] [--no-sse] [--return-thunk]\n"
         "                  [-lNAME] [-LDIR] [-Wl,...] [--ldflags \"...\"]\n"
-        "  lattice fuzz-ssa [--iters N] [--seed S]\n"
         "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp] [--target=linux|win64|macos]\n"
         "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
         "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n"
@@ -670,7 +667,6 @@ static const FileCommand FILE_COMMANDS[] = {
     { "emit-ir", "plan_name", "" },
     { "emit-asm", "plan_name", "--bin" },
     { "build", "plan_name", "-o --symbol" },
-    { "build-sys", NULL, "-o" },
     { "compile", NULL, "-o --freestanding --target=win64 --target=macos --target=macos-x64 --sanitize "
                        "--direct-elf --mcmodel=kernel --no-red-zone --no-sse --return-thunk --safe-default "
                        "--ldflags" },
@@ -764,30 +760,6 @@ static int run_command(int argc, char **argv) {
     if (strcmp(cmd, "spirv-dis") == 0) {
         if (argc != 3) { print_usage(); return 1; }
         return lat_spirv_disassemble_and_validate(argv[2]);
-    }
-    if (strcmp(cmd, "fuzz-ssa") == 0) {
-        int n = 10000;
-        uint64_t seed = 0x5EEDCAFE12345678ULL;
-        for (int i = 2; i < argc; i++) {
-            const char *value = NULL;
-            if (match_value_option("--iters", argc, argv, &i, &value) && value) {
-                int64_t v;
-                if (!parse_int_option("--iters", value, 1, INT32_MAX, &v)) return 1;
-                n = (int)v;
-                continue;
-            }
-            if (match_value_option("--seed", argc, argv, &i, &value) && value) {
-                if (value[0] != '\0') {
-                    errno = 0;
-                    char *end = NULL;
-                    seed = (uint64_t)strtoull(value, &end, 0);
-                    if (errno != ERANGE && *end == '\0') continue;
-                }
-            }
-            fprintf(stderr, "error: bad fuzz-ssa argument '%s'\n", argv[i]);
-            return 1;
-        }
-        return ssa_run_fuzzer(n, seed);
     }
     if (strcmp(cmd, "bindgen") == 0) {
         if (argc < 3) { print_usage(); return 1; }
@@ -927,11 +899,6 @@ static int run_command(int argc, char **argv) {
         return 1;
     }
 
-    if (strcmp(cmd, "build-sys") == 0) {
-        free(ldflags);
-        if (!obj_out) { print_usage(); return 1; }
-        return lat_compile_sys_file(file, obj_out) ? 0 : 1;
-    }
     if (strcmp(cmd, "compile") == 0) {
         if (!obj_out) { print_usage(); free(ldflags); return 1; }
         size_t olen = strlen(obj_out);

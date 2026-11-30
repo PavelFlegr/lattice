@@ -1,5 +1,5 @@
 #define _GNU_SOURCE /* fork/exec/pipe, realpath */
-#include "ssa_opt.h"
+#include "lattice_sys.h"
 #include "file_io.h"
 
 #include <ctype.h>

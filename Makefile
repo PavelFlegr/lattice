@@ -2,11 +2,11 @@ CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -g
 LDFLAGS = -lm -lpthread
 
-SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/macho_emit.c src/runtime.c src/sys_compiler.c src/unified_compiler.c src/lats_frontend.c src/ssa_opt.c src/cbindgen.c src/p0_opt.c src/p0_x64.c src/p0_ptx.c src/file_io.c
+SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/macho_emit.c src/runtime.c src/unified_compiler.c src/lats_frontend.c src/cbindgen.c src/p0_opt.c src/p0_x64.c src/p0_ptx.c src/file_io.c
 OBJS = $(SRCS:.c=.o)
 TARGET = lattice
 
-.PHONY: all clean test test-gpu bootstrap bootstrap-lats perf-bench perf-gate perf-lock
+.PHONY: all clean test test-gpu bootstrap-lats perf-bench perf-gate perf-lock
 
 all: $(TARGET)
 
@@ -22,22 +22,13 @@ bootstrap-lats: $(TARGET)
 	cmp "$$dir/lats_s2.o" "$$dir/lats_s3.o"; \
 	cd "$$dir" && sha256sum lats_s2.o lats_s3.o
 
-bootstrap: $(TARGET)
-	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
-	./$(TARGET) build-sys bootstrap/compiler.lat -o "$$dir/stage1.o"; \
-	$(CC) -no-pie "$$dir/stage1.o" -o "$$dir/lattice-stage1"; \
-	"$$dir/lattice-stage1" bootstrap/compiler.lat -o "$$dir/stage2.o"; \
-	$(CC) -no-pie "$$dir/stage2.o" -o "$$dir/lattice-stage2"; \
-	"$$dir/lattice-stage2" bootstrap/compiler.lat -o "$$dir/stage3.o"; \
-	cmp "$$dir/stage1.o" "$$dir/stage2.o"; \
-	cmp "$$dir/stage2.o" "$$dir/stage3.o"; \
-	cd "$$dir" && sha256sum stage1.o stage2.o stage3.o
-
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-src/%.o: src/%.c src/lattice.h src/lattice_sys.h src/ssa_opt.h src/p0_ir.h src/file_io.h
+src/%.o: src/%.c src/lattice.h src/lattice_sys.h src/p0_ir.h src/file_io.h
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+src/unified_compiler.o: src/p0_build.inc src/alg_emit.inc
 
 clean:
 	rm -f $(OBJS) $(TARGET)

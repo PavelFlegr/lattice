@@ -85,8 +85,20 @@ bool lat_write_elf64_exe(const char *out_path, const LatElfObject *obj,
 bool lat_write_coff64_object(const char *out_path, const LatElfObject *obj);
 bool lat_write_macho64_multi(const char *out_path, const LatElfObject *obj, bool is_arm64);
 
-/* sys_compiler.c (stage0 exact-match bootstrap compiler) */
-bool lat_compile_sys_file(const char *in_path, const char *out_obj_path);
+/* C header binding generator (cbindgen.c) */
+typedef enum {
+    BG_TARGET_LINUX = 0, /* x86-64 SysV, LP64 (the default) */
+    BG_TARGET_WIN64,     /* x86-64 Windows, LLP64: long is 32 bits, wchar_t 16 */
+    BG_TARGET_MACOS,     /* x86-64 macOS: LP64 like Linux, Mach-O symbols */
+} BgTarget;
+
+typedef struct {
+    bool use_preprocessor;          /* run `$CC -E` first (default); --no-cpp turns it off */
+    BgTarget target;
+    const char *const *cpp_args;    /* -I/-D/-U/-isystem/-isysroot/-include flags passed through */
+    int cpp_arg_count;
+} BgOptions;
+int lat_cmd_bindgen(const char *header_path, const char *out_path, const BgOptions *opts);
 
 typedef struct {
     bool link_exe;
