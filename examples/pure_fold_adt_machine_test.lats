@@ -1,0 +1,114 @@
+; ============================================================================
+; Pure Unboxed Register-Carried `fold` + ADT Payload `machine` Test
+;   1. Scalar multi-value `fold` (Fibonacci + 4-reg ARX mixing + `until` exit)
+;   2. AVX2 `v256` 4-register `fold` (ChaCha-style 10 rounds in YMM registers)
+;   3. ADT `machine` with typed state/event payloads, conditional transitions,
+;      wildcard `_`, scoped MMIO, and compile-time exhaustiveness checking!
+; ============================================================================
+
+(extern printf (fmt ...))
+
+; 1. ADT Hardware State Machine with typed state & event payloads (exhaustively checked!)
+(machine DmaTimer
+    (states
+        Idle
+        (Armed deadline)
+        (Fired count))
+    (events
+        (Arm ticks)
+        (Tick dt)
+        Reset)
+    (on (Idle (Arm ticks)) -> (Armed ticks)
+        (mmio-write reg 0 ticks))
+    (on (Idle (Tick dt)) -> Idle)
+    (on ((Armed d) (Arm ticks)) -> (Armed (+ d ticks))
+        (mmio-write reg 0 (+ d ticks)))
+    (on ((Armed d) (Tick dt)) -> (if (<= d dt) (Fired 1) (Armed (- d dt)))
+        (mmio-write reg 4 dt))
+    (on ((Fired c) (Arm ticks)) -> (Armed ticks)
+        (mmio-write reg 0 ticks))
+    (on ((Fired c) (Tick dt)) -> (Fired (+ c 1)))
+    (on (_ Reset) -> Idle
+        (mmio-write reg 0 0)
+        (mmio-write reg 4 0)))
+
+(global MMIO_REGS 64 (align 32))
+(global VEC_OUT   32 (align 32))
+
+(fn fib_fold (n)
+    (fold (i n) ((a 0) (b 1))
+        (next b (+ a b)))
+    (return a))
+
+(fn arx_fold_4reg (rounds)
+    (fold (i rounds) ((a 1) (b 2) (c 3) (d 4))
+        (let a1 (+ a b))
+        (let d1 (^ d a1))
+        (let c1 (+ c d1))
+        (let b1 (^ b c1))
+        (next a1 b1 c1 b1))
+    (return (+ (+ a b) (+ c d))))
+
+(fn converge_fold (target)
+    ; Pure register-carried `fold` with `until` early exit (no LatCell!)
+    (fold (i 100) ((x 1) (steps 0)) until (>= (* x x) target)
+        (next (+ x 1) (+ steps 1)))
+    (return (+ (* x 1000) steps)))
+
+(fn avx2_fold_4ymm (rounds out)
+    (let v0 (i32x8_splat 1))
+    (let v1 (i32x8_splat 2))
+    (let v2 (i32x8_splat 3))
+    (let v3 (i32x8_splat 4))
+    (fold (i rounds) ((r0 v0) (r1 v1) (r2 v2) (r3 v3))
+        (let n0 (i32x8_add r0 r1))
+        (let n3 (i32x8_xor r3 n0))
+        (let n2 (i32x8_add r2 n3))
+        (let n1 (i32x8_xor r1 n2))
+        (next n0 n1 n2 n3))
+    (let sum (i32x8_add (i32x8_add r0 r1) (i32x8_add r2 r3)))
+    (i32x8_store out sum)
+    (return (at_u32 out 0)))
+
+(fn main ()
+    ; --- 1. Scalar multi-value register-carried fold ---
+    (assert (== (fib_fold 0) 0))
+    (assert (== (fib_fold 1) 1))
+    (assert (== (fib_fold 10) 55))
+    (assert (== (fib_fold 20) 6765))
+
+    ; 4-register ARX fold
+    (let arx (arx_fold_4reg 10))
+    (assert (!= arx 0))
+
+    ; Bounded convergence fold with `until` (sqrt(49) = 7 in 6 steps from 1)
+    (assert (== (converge_fold 49) 7006))
+
+    ; --- 2. AVX2 4-YMM register-carried fold ---
+    (let lane0 (avx2_fold_4ymm 10 VEC_OUT))
+    (assert (!= lane0 0))
+    (assert (== (at_u32 VEC_OUT 0) (at_u32 VEC_OUT 7)))
+
+    ; --- 3. ADT Hardware State Machine (`DmaTimer`) ---
+    (let st (struct DmaTimer_State))
+    (assert (== (DmaTimer_init_Idle st) DmaTimer_Idle))
+    ; Idle --(Arm 10)--> Armed(10)
+    (assert (== (DmaTimer_step st DmaTimer_Arm 10 MMIO_REGS) DmaTimer_Armed))
+    (assert (== (arrow st p0) 10))
+    (assert (== (at_u32 MMIO_REGS 0) 10))
+    ; Armed(10) --(Tick 3)--> Armed(7)
+    (assert (== (DmaTimer_step st DmaTimer_Tick 3 MMIO_REGS) DmaTimer_Armed))
+    (assert (== (arrow st p0) 7))
+    ; Armed(7) --(Tick 7)--> Fired(1)
+    (assert (== (DmaTimer_step st DmaTimer_Tick 7 MMIO_REGS) DmaTimer_Fired))
+    (assert (== (arrow st p0) 1))
+    ; Fired(1) --(Tick 1)--> Fired(2)
+    (assert (== (DmaTimer_step st DmaTimer_Tick 1 MMIO_REGS) DmaTimer_Fired))
+    (assert (== (arrow st p0) 2))
+    ; Fired(2) --(Reset)--> Idle (wildcard `_` rule!)
+    (assert (== (DmaTimer_step st DmaTimer_Reset 0 MMIO_REGS) DmaTimer_Idle))
+    (assert (== (at_u32 MMIO_REGS 0) 0))
+
+    (printf "PASS pure_fold_adt_machine_test (fib20=%lld, arx=%lld, ymm_lane0=%lld, DmaTimer ADT exhaustive!)\n"
+            (fib_fold 20) arx lane0)
+    (return 0))

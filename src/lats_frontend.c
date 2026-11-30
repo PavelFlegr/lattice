@@ -842,6 +842,50 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         emit_block_close(o);
         return;
     }
+    if (strcmp(op, "fold") == 0 && n->count >= 4 &&
+        n->items[1]->kind == SX_LIST && n->items[1]->count == 2 && n->items[1]->items[0]->kind == SX_ATOM &&
+        n->items[2]->kind == SX_LIST && n->items[2]->count >= 1) {
+        /* Unboxed register-carried pure multi-value fold:
+         *   (fold (i N) ((a init_a) (b init_b) ...) [until cond] body... (next na nb ...))
+         * Accumulators a, b, ... stay in CPU registers (GPR/XMM/YMM) across iterations and
+         * remain bound in the enclosing scope after the fold completes. */
+        const SxNode *iter = n->items[1];
+        const SxNode *accs = n->items[2];
+        if (accs->count > 16) { lats_error(o, accs, "%s", "fold supports up to 16 register accumulators"); return; }
+        fprintf(o->out, "fold %s in ", sx_txt(iter->items[0]));
+        emit_expr(o, iter->items[1]);
+        fprintf(o->out, " with (");
+        for (int k = 0; k < accs->count; k++) {
+            const SxNode *b = accs->items[k];
+            if (b->kind != SX_LIST || b->count != 2 || b->items[0]->kind != SX_ATOM) {
+                lats_error(o, b, "%s", "fold accumulator binding must be (name init_expr)");
+                return;
+            }
+            if (k > 0) fprintf(o->out, ", ");
+            fprintf(o->out, "%s = ", sx_txt(b->items[0]));
+            emit_expr(o, b->items[1]);
+        }
+        fprintf(o->out, ")");
+        int body_start = 3;
+        if (n->count >= 6 && sx_is_atom(n->items[3], "until")) {
+            fprintf(o->out, " until ");
+            emit_expr(o, n->items[4]);
+            body_start = 5;
+        }
+        fprintf(o->out, " {");
+        for (int i = body_start; i < n->count; i++) emit_stmt(o, n->items[i]);
+        emit_block_close(o);
+        return;
+    }
+    if (strcmp(op, "next") == 0 && n->count >= 2) {
+        fprintf(o->out, "next (");
+        for (int i = 1; i < n->count; i++) {
+            if (i > 1) fprintf(o->out, ", ");
+            emit_expr(o, n->items[i]);
+        }
+        fprintf(o->out, ")");
+        return;
+    }
     if (strcmp(op, "map") == 0 && n->count == 4 && n->items[1]->kind == SX_LIST && n->items[1]->count >= 2) {
         /* (map (OUT (v1 BUF1) [(v2 BUF2) ...]) N EXPR)
          * Auto-lifts directly into a Plane-1/2 table + kernel + AVX2/FMA plan
@@ -1112,24 +1156,94 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         }
         emit_block_close(o);
     } else if (strcmp(hd, "machine") == 0 && top->count >= 4 && top->items[1]->kind == SX_ATOM) {
-        /* First-class Hardware State Machine (Coalgebra):
+        /* First-class Hardware State Machine (Coalgebra + Algebraic Data Types):
          *   (machine Name
-         *     (states S0 S1 ...)
-         *     (events E0 E1 ...)
-         *     (on (FromState Event) -> NextState effect...))
-         * Emits typed state/event constants + zero-overhead native `Name_step(state, event, arg, reg)`
-         * with scoped MMIO (`mmio-read` / `mmio-write` + mfence) and protocol enforcement (-1 on invalid transition). */
+         *     (states Idle (Armed deadline_ns) (Fired count))
+         *     (events (Arm ticks) (Tick dt) Reset)
+         *     [(exhaustive)]
+         *     (on ((Armed d) (Tick dt)) -> (if (<= d dt) (Fired 1) (Armed (- d dt)))
+         *       (mmio-write reg 0 d)))
+         * Supports both zero-payload bare machines (Name_step(state, event, arg, reg))
+         * and ADT payload-carrying machines (struct Name_State + Name_init_<S> + Name_step(st, ev, e0.., reg))
+         * with compile-time variant/arity validation and exhaustiveness checking. */
         const char *mname = sx_txt(top->items[1]);
+        typedef struct { const char *name; int arity; } MVar;
+        MVar states[32], events[32];
+        int nstates = 0, nevents = 0;
+        int max_s_arity = 0, max_e_arity = 0;
+        bool require_exhaustive = false;
+
         for (int i = 2; i < top->count; i++) {
             const SxNode *cl = top->items[i];
-            if (cl->kind != SX_LIST || cl->count < 2 || cl->items[0]->kind != SX_ATOM) continue;
-            if (sx_is_atom(cl->items[0], "states") || sx_is_atom(cl->items[0], "events")) {
+            if (cl->kind != SX_LIST || cl->count < 1 || cl->items[0]->kind != SX_ATOM) continue;
+            if (sx_is_atom(cl->items[0], "exhaustive")) {
+                require_exhaustive = true;
+            } else if (sx_is_atom(cl->items[0], "states")) {
                 for (int k = 1; k < cl->count; k++) {
-                    fprintf(o->out, "const %s_%s = %d\n", mname, sx_txt(cl->items[k]), k - 1);
+                    if (nstates >= 32) { lats_error(o, cl, "%s", "machine supports up to 32 states"); return false; }
+                    const SxNode *it = cl->items[k];
+                    if (it->kind == SX_ATOM) {
+                        states[nstates].name = sx_txt(it);
+                        states[nstates].arity = 0;
+                    } else if (it->kind == SX_LIST && it->count >= 1 && it->items[0]->kind == SX_ATOM) {
+                        states[nstates].name = sx_txt(it->items[0]);
+                        states[nstates].arity = it->count - 1;
+                        if (states[nstates].arity > 4) { lats_error(o, it, "%s", "machine state supports up to 4 payload fields"); return false; }
+                        if (states[nstates].arity > max_s_arity) max_s_arity = states[nstates].arity;
+                    } else {
+                        lats_error(o, it, "%s", "invalid machine state declaration");
+                        return false;
+                    }
+                    fprintf(o->out, "const %s_%s = %d\n", mname, states[nstates].name, nstates);
+                    nstates++;
+                }
+            } else if (sx_is_atom(cl->items[0], "events")) {
+                for (int k = 1; k < cl->count; k++) {
+                    if (nevents >= 32) { lats_error(o, cl, "%s", "machine supports up to 32 events"); return false; }
+                    const SxNode *it = cl->items[k];
+                    if (it->kind == SX_ATOM) {
+                        events[nevents].name = sx_txt(it);
+                        events[nevents].arity = 0;
+                    } else if (it->kind == SX_LIST && it->count >= 1 && it->items[0]->kind == SX_ATOM) {
+                        events[nevents].name = sx_txt(it->items[0]);
+                        events[nevents].arity = it->count - 1;
+                        if (events[nevents].arity > 4) { lats_error(o, it, "%s", "machine event supports up to 4 payload fields"); return false; }
+                        if (events[nevents].arity > max_e_arity) max_e_arity = events[nevents].arity;
+                    } else {
+                        lats_error(o, it, "%s", "invalid machine event declaration");
+                        return false;
+                    }
+                    fprintf(o->out, "const %s_%s = %d\n", mname, events[nevents].name, nevents);
+                    nevents++;
                 }
             }
         }
-        fprintf(o->out, "fn %s_step(state, event, arg, reg) {\n", mname);
+
+        bool is_adt = (max_s_arity > 0 || max_e_arity > 0);
+        if (is_adt) require_exhaustive = true;
+
+        if (is_adt) {
+            int nfields = max_s_arity > 0 ? max_s_arity : 1;
+            fprintf(o->out, "struct %s_State {\n  tag: i64,\n", mname);
+            for (int f = 0; f < nfields; f++) fprintf(o->out, "  p%d: i64,\n", f);
+            fprintf(o->out, "}\n");
+            for (int s = 0; s < nstates; s++) {
+                fprintf(o->out, "fn %s_init_%s(st: %s_State", mname, states[s].name, mname);
+                for (int f = 0; f < states[s].arity; f++) fprintf(o->out, ", f%d", f);
+                fprintf(o->out, ") {\n  st->tag = %s_%s\n", mname, states[s].name);
+                for (int f = 0; f < states[s].arity; f++) fprintf(o->out, "  st->p%d = f%d\n", f, f);
+                for (int f = states[s].arity; f < nfields; f++) fprintf(o->out, "  st->p%d = 0\n", f);
+                fprintf(o->out, "  return %s_%s\n}\n", mname, states[s].name);
+            }
+            fprintf(o->out, "fn %s_step(st: %s_State, event", mname, mname);
+            for (int f = 0; f < max_e_arity; f++) fprintf(o->out, ", e%d", f);
+            fprintf(o->out, ", reg) {\n");
+        } else {
+            fprintf(o->out, "fn %s_step(state, event, arg, reg) {\n", mname);
+        }
+
+        bool covered[32][32];
+        memset(covered, 0, sizeof(covered));
         o->in_machine = true;
         for (int i = 2; i < top->count; i++) {
             const SxNode *cl = top->items[i];
@@ -1140,21 +1254,148 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
                 o->in_machine = false;
                 return false;
             }
-            fprintf(o->out, "if state == %s_%s && event == %s_%s {\n",
-                    mname, sx_txt(pat->items[0]), mname, sx_txt(pat->items[1]));
+            const SxNode *sp = pat->items[0];
+            const SxNode *ep = pat->items[1];
+            int s_idx = -1, e_idx = -1;
+            bool s_wild = (sp->kind == SX_ATOM && strcmp(sx_txt(sp), "_") == 0);
+            bool e_wild = (ep->kind == SX_ATOM && strcmp(sx_txt(ep), "_") == 0);
+
+            if (!s_wild) {
+                const char *sn = (sp->kind == SX_ATOM) ? sx_txt(sp) :
+                                 (sp->kind == SX_LIST && sp->count >= 1 && sp->items[0]->kind == SX_ATOM) ? sx_txt(sp->items[0]) : NULL;
+                int s_pat_arity = (sp->kind == SX_LIST) ? (sp->count - 1) : 0;
+                for (int s = 0; s < nstates; s++) if (sn && strcmp(states[s].name, sn) == 0) { s_idx = s; break; }
+                if (s_idx < 0) {
+                    char eb[160]; snprintf(eb, sizeof(eb), "unknown state '%s' in machine %s", sn ? sn : "?", mname);
+                    lats_error(o, sp, "%s", eb); o->in_machine = false; return false;
+                }
+                if (s_pat_arity != states[s_idx].arity) {
+                    char eb[160]; snprintf(eb, sizeof(eb), "state '%s' expects %d payload field(s), got %d", states[s_idx].name, states[s_idx].arity, s_pat_arity);
+                    lats_error(o, sp, "%s", eb); o->in_machine = false; return false;
+                }
+            }
+            if (!e_wild) {
+                const char *en = (ep->kind == SX_ATOM) ? sx_txt(ep) :
+                                 (ep->kind == SX_LIST && ep->count >= 1 && ep->items[0]->kind == SX_ATOM) ? sx_txt(ep->items[0]) : NULL;
+                int e_pat_arity = (ep->kind == SX_LIST) ? (ep->count - 1) : 0;
+                for (int e = 0; e < nevents; e++) if (en && strcmp(events[e].name, en) == 0) { e_idx = e; break; }
+                if (e_idx < 0) {
+                    char eb[160]; snprintf(eb, sizeof(eb), "unknown event '%s' in machine %s", en ? en : "?", mname);
+                    lats_error(o, ep, "%s", eb); o->in_machine = false; return false;
+                }
+                if (e_pat_arity != events[e_idx].arity) {
+                    char eb[160]; snprintf(eb, sizeof(eb), "event '%s' expects %d payload field(s), got %d", events[e_idx].name, events[e_idx].arity, e_pat_arity);
+                    lats_error(o, ep, "%s", eb); o->in_machine = false; return false;
+                }
+            }
+            for (int s = 0; s < nstates; s++) {
+                if (!s_wild && s != s_idx) continue;
+                for (int e = 0; e < nevents; e++) {
+                    if (!e_wild && e != e_idx) continue;
+                    covered[s][e] = true;
+                }
+            }
+
+            const char *st_expr = is_adt ? "st->tag" : "state";
+            if (!s_wild && !e_wild) {
+                fprintf(o->out, "if %s == %s_%s && event == %s_%s {\n", st_expr, mname, states[s_idx].name, mname, events[e_idx].name);
+            } else if (!s_wild) {
+                fprintf(o->out, "if %s == %s_%s {\n", st_expr, mname, states[s_idx].name);
+            } else if (!e_wild) {
+                fprintf(o->out, "if event == %s_%s {\n", mname, events[e_idx].name);
+            } else {
+                fprintf(o->out, "if 1 {\n");
+            }
+            if (is_adt && sp->kind == SX_LIST) {
+                for (int f = 1; f < sp->count; f++) {
+                    if (sp->items[f]->kind == SX_ATOM && strcmp(sx_txt(sp->items[f]), "_") != 0) {
+                        fprintf(o->out, "let %s = st->p%d\n", sx_txt(sp->items[f]), f - 1);
+                    }
+                }
+            }
+            if (is_adt && ep->kind == SX_LIST) {
+                for (int f = 1; f < ep->count; f++) {
+                    if (ep->items[f]->kind == SX_ATOM && strcmp(sx_txt(ep->items[f]), "_") != 0) {
+                        fprintf(o->out, "let %s = e%d\n", sx_txt(ep->items[f]), f - 1);
+                    }
+                }
+            }
             for (int e = 4; e < cl->count; e++) {
                 emit_stmt(o, cl->items[e]);
                 fprintf(o->out, "\n");
             }
-            fprintf(o->out, "return ");
-            if (cl->items[3]->kind == SX_ATOM) {
-                fprintf(o->out, "%s_%s", mname, sx_txt(cl->items[3]));
+
+            const SxNode *tgt = cl->items[3];
+            if (!is_adt) {
+                fprintf(o->out, "return ");
+                if (tgt->kind == SX_ATOM) {
+                    int ti = -1;
+                    for (int s = 0; s < nstates; s++) if (strcmp(states[s].name, sx_txt(tgt)) == 0) { ti = s; break; }
+                    if (ti < 0) {
+                        char eb[160]; snprintf(eb, sizeof(eb), "unknown target state '%s' in machine %s", sx_txt(tgt), mname);
+                        lats_error(o, tgt, "%s", eb); o->in_machine = false; return false;
+                    }
+                    fprintf(o->out, "%s_%s", mname, states[ti].name);
+                } else {
+                    emit_expr(o, tgt);
+                }
+                fprintf(o->out, "\n}\n");
             } else {
-                emit_expr(o, cl->items[3]);
+                /* Emit ADT state transition (supports bare State, (State p0..), or (if cond TgtA TgtB)) */
+                const SxNode *branches[2] = { tgt, NULL };
+                const SxNode *cond = NULL;
+                int nbranches = 1;
+                if (tgt->kind == SX_LIST && tgt->count == 4 && sx_is_atom(tgt->items[0], "if")) {
+                    cond = tgt->items[1];
+                    branches[0] = tgt->items[2];
+                    branches[1] = tgt->items[3];
+                    nbranches = 2;
+                }
+                for (int bi = 0; bi < nbranches; bi++) {
+                    if (nbranches == 2) {
+                        if (bi == 0) { fprintf(o->out, "if "); emit_expr(o, cond); fprintf(o->out, " {\n"); }
+                        else fprintf(o->out, "} else {\n");
+                    }
+                    const SxNode *bt = branches[bi];
+                    const char *tn = (bt->kind == SX_ATOM) ? sx_txt(bt) :
+                                     (bt->kind == SX_LIST && bt->count >= 1 && bt->items[0]->kind == SX_ATOM) ? sx_txt(bt->items[0]) : NULL;
+                    int t_arity = (bt->kind == SX_LIST) ? (bt->count - 1) : 0;
+                    int ti = -1;
+                    for (int s = 0; s < nstates; s++) if (tn && strcmp(states[s].name, tn) == 0) { ti = s; break; }
+                    if (ti < 0) {
+                        char eb[160]; snprintf(eb, sizeof(eb), "unknown target state '%s' in machine %s", tn ? tn : "?", mname);
+                        lats_error(o, bt, "%s", eb); o->in_machine = false; return false;
+                    }
+                    if (t_arity != states[ti].arity) {
+                        char eb[160]; snprintf(eb, sizeof(eb), "target state '%s' expects %d payload field(s), got %d", states[ti].name, states[ti].arity, t_arity);
+                        lats_error(o, bt, "%s", eb); o->in_machine = false; return false;
+                    }
+                    for (int f = 0; f < t_arity; f++) {
+                        fprintf(o->out, "let __lat_mp%d = ", f);
+                        emit_expr(o, bt->items[f + 1]);
+                        fprintf(o->out, "\n");
+                    }
+                    fprintf(o->out, "st->tag = %s_%s\n", mname, states[ti].name);
+                    for (int f = 0; f < t_arity; f++) fprintf(o->out, "st->p%d = __lat_mp%d\n", f, f);
+                    fprintf(o->out, "return %s_%s\n", mname, states[ti].name);
+                }
+                if (nbranches == 2) fprintf(o->out, "}\n");
+                fprintf(o->out, "}\n");
             }
-            fprintf(o->out, "\n}\n");
         }
         o->in_machine = false;
+        if (require_exhaustive) {
+            for (int s = 0; s < nstates; s++) {
+                for (int e = 0; e < nevents; e++) {
+                    if (!covered[s][e]) {
+                        char eb[192]; snprintf(eb, sizeof(eb), "machine %s is non-exhaustive: missing transition for (%s, %s)",
+                                               mname, states[s].name, events[e].name);
+                        lats_error(o, top, "%s", eb);
+                        return false;
+                    }
+                }
+            }
+        }
         fprintf(o->out, "return -1\n}");
     } else if (strcmp(hd, "tensor") == 0 && top->count >= 3) {
         fprintf(o->out, "rodata_u32 %s = [", sx_txt(top->items[1]));

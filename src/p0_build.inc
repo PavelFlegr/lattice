@@ -14,11 +14,17 @@ typedef struct {
     bool    is_aggregate; /* as ULocal.is_aggregate */
 } P0Loc;
 
+#define P0_MAX_FOLD_ACCS  16
+#define P0_MAX_FOLD_DEPTH 8
+
 typedef struct {
     UComp  *c;
     P0Func *fn;
     P0Loc   locs[U_MAX_LOCALS];
     int     loc_cnt;
+    int32_t fold_accs[P0_MAX_FOLD_DEPTH][P0_MAX_FOLD_ACCS];
+    int     fold_acc_cnt[P0_MAX_FOLD_DEPTH];
+    int     fold_depth;
     int     depth;
     bool    abort;
 } P0Build;
@@ -1651,6 +1657,108 @@ static void p0b_stmt_inner(P0Build *b) {
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
         b->loc_cnt = saved_loc_cnt;
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "fold")) {
+        /* Unboxed register-carried pure multi-value fold:
+         *   fold i in N with (a = init_a, b = init_b, ...) [until cond] { ... next (na, nb, ...) }
+         * Accumulators live in is_local vregs (GPR/XMM/YMM) and remain bound after the loop! */
+        if (b->fold_depth >= P0_MAX_FOLD_DEPTH || c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        char iname[64]; copy_str64(iname, c->cur.text);
+        next_tok(c);
+        if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
+        int32_t lim = p0b_expr(b);
+        if (b->abort || !accept_kw(c, "with") || c->cur.kind != UTOK_LPAREN) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        char acc_names[P0_MAX_FOLD_ACCS][64];
+        int32_t init_v[P0_MAX_FOLD_ACCS];
+        int nacc = 0;
+        while (!b->abort && c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+            if (nacc >= P0_MAX_FOLD_ACCS || c->cur.kind != UTOK_IDENT) { b->abort = true; break; }
+            copy_str64(acc_names[nacc], c->cur.text);
+            next_tok(c);
+            if (c->cur.kind != UTOK_EQ) { b->abort = true; break; }
+            next_tok(c);
+            init_v[nacc] = p0b_expr(b);
+            nacc++;
+            if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            else break;
+        }
+        if (b->abort || nacc == 0 || c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        if (b->loc_cnt + nacc + 1 > U_MAX_LOCALS) { b->abort = true; b->depth--; return; }
+
+        int fd = b->fold_depth++;
+        b->fold_acc_cnt[fd] = nacc;
+        for (int k = 0; k < nacc; k++) {
+            int32_t av = p0_new_vreg(b->fn, true);
+            p0_emit(b->fn, p0_mk(P0_MOV, av, init_v[k], -1, 0, 0));
+            b->fold_accs[fd][k] = av;
+            int lidx = b->loc_cnt++;
+            memset(&b->locs[lidx], 0, sizeof(b->locs[lidx]));
+            copy_str64(b->locs[lidx].name, acc_names[k]);
+            b->locs[lidx].vreg = av;
+            b->locs[lidx].struct_idx = -1;
+        }
+
+        /* Index variable i is scoped to the fold body; accumulators persist after the loop */
+        int saved_body_loc_cnt = b->loc_cnt;
+        int32_t iv = p0_new_vreg(b->fn, true);
+        int iv_loc = b->loc_cnt++;
+        memset(&b->locs[iv_loc], 0, sizeof(b->locs[iv_loc]));
+        copy_str64(b->locs[iv_loc].name, iname);
+        b->locs[iv_loc].vreg = iv;
+        b->locs[iv_loc].struct_idx = -1;
+        int32_t z = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, z, -1, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_MOV, iv, z, -1, 0, 0));
+
+        int32_t l_top = p0_new_label(b->fn);
+        int32_t l_body = p0_new_label(b->fn);
+        int32_t l_exit = p0_new_label(b->fn);
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, iv, lim, 0, p0_cbr_aux(P0_CC_GE, l_exit)));
+        if (accept_kw(c, "until")) {
+            int32_t cond = p0b_expr(b);
+            if (b->abort) { b->fold_depth--; b->loc_cnt = saved_body_loc_cnt; b->depth--; return; }
+            p0_emit(b->fn, p0_mk(P0_CBR_NONZERO, -1, cond, -1, 0, l_exit));
+        }
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_body));
+        p0b_block(b);
+        int32_t one = p0_new_vreg(b->fn, false);
+        int32_t next_i = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, one, -1, -1, 1, 0));
+        p0_emit(b->fn, p0_mk(P0_ADD, next_i, iv, one, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_MOV, iv, next_i, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
+        b->fold_depth--;
+        b->loc_cnt = saved_body_loc_cnt;
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "next")) {
+        if (b->fold_depth <= 0 || c->cur.kind != UTOK_LPAREN) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        int fd = b->fold_depth - 1;
+        int nacc = b->fold_acc_cnt[fd];
+        int32_t tmp[P0_MAX_FOLD_ACCS];
+        int n = 0;
+        while (!b->abort && c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+            if (n >= P0_MAX_FOLD_ACCS) { b->abort = true; break; }
+            tmp[n++] = p0b_expr(b);
+            if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            else break;
+        }
+        if (b->abort || n != nacc || c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
+        next_tok(c);
+        /* Simultaneous register update: all tmp[k] evaluated before writing fold_accs */
+        for (int k = 0; k < nacc; k++) {
+            p0_emit(b->fn, p0_mk(P0_MOV, b->fold_accs[fd][k], tmp[k], -1, 0, 0));
+        }
         b->depth--;
         return;
     }

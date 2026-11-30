@@ -343,6 +343,9 @@ typedef struct {
     int  fn_return_count;
     size_t fn_last_ret_off;
 
+    int fold_locs[8][16];
+    int fold_acc_cnt[8];
+    int fold_depth;
     int parse_depth;
 
     /* Plane-0 Optimizing IR module (inlining + constfold + rotates + BCE + unroll4 + regalloc) */
@@ -4078,6 +4081,95 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_conv, (int32_t)(end_p - (j_conv + 4)));
         return;
     }
+    if (accept_kw(c, "fold")) {
+        if (c->fold_depth >= 8 || c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in fold"); return; }
+        char iname[64]; copy_str64(iname, c->cur.text);
+        next_tok(c);
+        if (!accept_kw(c, "in")) { u_err(c, "expected 'in' in fold"); return; }
+        parse_expr(c);
+        int lim_idx = add_local(c, "__lat_fold_lim", -1);
+        emit_store_local(c, lim_idx);
+        if (!accept_kw(c, "with") || c->cur.kind != UTOK_LPAREN) { u_err(c, "expected 'with (...)' in fold"); return; }
+        next_tok(c);
+        char acc_names[16][64];
+        int tmp_locs[16];
+        int nacc = 0;
+        while (!c->err && c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+            if (nacc >= 16 || c->cur.kind != UTOK_IDENT) { u_err(c, "bad fold accumulator"); return; }
+            copy_str64(acc_names[nacc], c->cur.text);
+            next_tok(c);
+            if (c->cur.kind != UTOK_EQ) { u_err(c, "expected '=' in fold accumulator"); return; }
+            next_tok(c);
+            parse_expr(c);
+            tmp_locs[nacc] = add_local(c, "__lat_finit", -1);
+            emit_store_local(c, tmp_locs[nacc]);
+            nacc++;
+            if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            else break;
+        }
+        if (c->err || nacc == 0 || c->cur.kind != UTOK_RPAREN) { u_err(c, "expected ')' in fold"); return; }
+        next_tok(c);
+        int fd = c->fold_depth++;
+        c->fold_acc_cnt[fd] = nacc;
+        for (int k = 0; k < nacc; k++) {
+            int aloc = add_local(c, acc_names[k], -1);
+            emit_load_local(c, tmp_locs[k]);
+            emit_store_local(c, aloc);
+            c->fold_locs[fd][k] = aloc;
+        }
+        int idx_loc = add_local(c, iname, -1);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_store_local(c, idx_loc);
+        size_t top = c->text_len;
+        emit_load_local(c, idx_loc);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC1);
+        emit_load_local(c, lim_idx);
+        emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1);
+        emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_end = c->text_len; emit_u32(c, 0);
+        bool has_until = accept_kw(c, "until");
+        size_t j_conv = 0;
+        if (has_until) {
+            parse_expr(c);
+            emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0);
+            emit_b(c, 0x0F); emit_b(c, 0x85); j_conv = c->text_len; emit_u32(c, 0);
+        }
+        c->parse_depth++;
+        parse_block(c);
+        c->parse_depth--;
+        emit_load_local(c, idx_loc);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC0);
+        emit_store_local(c, idx_loc);
+        emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)((int64_t)top - (int64_t)(c->text_len + 4)));
+        size_t end_p = c->text_len;
+        patch_i32(c, j_end, (int32_t)(end_p - (j_end + 4)));
+        if (has_until) patch_i32(c, j_conv, (int32_t)(end_p - (j_conv + 4)));
+        c->fold_depth--;
+        return;
+    }
+    if (accept_kw(c, "next")) {
+        if (c->fold_depth <= 0 || c->cur.kind != UTOK_LPAREN) { u_err(c, "next outside fold"); return; }
+        next_tok(c);
+        int fd = c->fold_depth - 1;
+        int nacc = c->fold_acc_cnt[fd];
+        int tmp[16];
+        int n = 0;
+        while (!c->err && c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
+            if (n >= 16) { u_err(c, "too many next values"); return; }
+            parse_expr(c);
+            tmp[n] = add_local(c, "__lat_fnext", -1);
+            emit_store_local(c, tmp[n]);
+            n++;
+            if (c->cur.kind == UTOK_COMMA) next_tok(c);
+            else break;
+        }
+        if (c->err || n != nacc || c->cur.kind != UTOK_RPAREN) { u_err(c, "next arity mismatch"); return; }
+        next_tok(c);
+        for (int k = 0; k < nacc; k++) {
+            emit_load_local(c, tmp[k]);
+            emit_store_local(c, c->fold_locs[fd][k]);
+        }
+        return;
+    }
 
     /* Stream-array initialization for lifted map: arr[i] = expr */
     if (c->cur.kind == UTOK_IDENT) {
@@ -4357,7 +4449,12 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
                 char id[64];
                 copy_str64(id, c->cur.text);
                 next_tok(c);
-                if (strcmp(id, "if") == 0 || strcmp(id, "iterate") == 0) {
+                if (strcmp(id, "if") == 0 || strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) {
+                    cf = true;
+                    continue;
+                }
+                if (strcmp(id, "fold") == 0) {
+                    lets += 16;
                     cf = true;
                     continue;
                 }
