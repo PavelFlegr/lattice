@@ -1,0 +1,84 @@
+; Fused GEMM + ReLU^2 -> bf16 + NVFP4 epilogue vs the GEMM (bf16 output) followed by
+; gpu_relu2_nvfp4_bf16, for the sm_120a FP8 and NVFP4 contracts, M = 8192. Timings come from the
+; runtime's CUDA-event profiler (one shape per process, see bench/gemm_sm120_bench.lats):
+;
+;   ./lattice compile bench/gemm_sm120_epilogue_bench.lats -o /tmp/epi_bench
+;   for n in 1024 4096; do for k in 1024 4096; do
+;       LAT_GPU_PROFILE=1 LAT_GPU_PROFILE_WARMUP=5 /tmp/epi_bench $n $k; done; done
+;
+; Unfused time = GEMM median + relu2_nvfp4_bf16 median.
+
+(extern printf (fmt ...))
+(extern atoi (s))
+(extern calloc (n size))
+(extern free (p))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_f32_to_fp8_rowwise (dst scales src rows cols))
+(extern gpu_quant_nvfp4 (dQ dS dScale dIn rows cols sr_seed))
+(extern gpu_relu2_nvfp4_bf16 (dOutB dOutQ dOutS dScale dIn rows rht_cols))
+
+(contract g8 (C A B) (sum mul) ptx_tc_fp8)
+(contract g4 (C A B) (sum mul) ptx_tc_fp4)
+(contract g8_relu2 (C A B) (sum mul) ptx_tc_fp8
+    (epilogue (scalar rht u32) (let a (sq (relu (bf16 x)))) (out ab bf16 a) (out aq nvfp4 a (dscale 0.75) (rht16 rht))))
+(contract g4_relu2 (C A B) (sum mul) ptx_tc_fp4
+    (epilogue (scalar rht u32) (let a (sq (relu (bf16 x)))) (out ab bf16 a) (out aq nvfp4 a (dscale 0.75) (rht16 rht))))
+
+(const RUNS 30)
+
+(fn upload_random (n seed)
+    (let h (calloc n 4))
+    (fold (i n) ((s seed))
+        (let s1 (+ (* s 6364136223846793005) 1442695040888963407))
+        (put_f32 h i (f32_div (f32_from_int (- (& (>>> s1 33) 65535) 32768)) (f32_from_int 32768)))
+        (next s1))
+    (let d (gpu_alloc (* n 4)))
+    (gpu_h2d d h (* n 4))
+    (free h)
+    (return d))
+
+(fn main (argc argv)
+    (if (!= argc 3)
+        (do (printf "usage: epi_bench N K\n") (return 2)))
+    (let m 8192)
+    (let n (atoi (at_u64 argv 1)))
+    (let k (atoi (at_u64 argv 2)))
+    (let fa (upload_random (* m k) 1))
+    (let fb (upload_random (* n k) 2))
+    (let cb (gpu_alloc (* (* m n) 2)))
+    (let ab (gpu_alloc (* (* m n) 2)))
+    (let q (gpu_alloc (/ (* m n) 2)))
+    (let s (gpu_alloc (/ (* m n) 16)))
+    (let sc (gpu_alloc 4))
+
+    (let a8 (gpu_alloc (* m k)))
+    (let b8 (gpu_alloc (* n k)))
+    (let sa (gpu_alloc (* m 4)))
+    (let sb (gpu_alloc (* n 4)))
+    (gpu_f32_to_fp8_rowwise a8 sa fa m k)
+    (gpu_f32_to_fp8_rowwise b8 sb fb n k)
+    (iterate r RUNS
+        (g8 cb a8 b8 sa sb m n k 4)
+        (gpu_relu2_nvfp4_bf16 ab q s sc cb m n))
+    (iterate r RUNS (g8_relu2 a8 b8 sa sb m n k 0 0 ab q s sc))
+
+    (let hs (calloc 1 4))
+    (put_f32 hs 0 (f32_div (f32_from_int 1) (f32_from_int 448)))
+    (let st (gpu_alloc 4))
+    (gpu_h2d st hs 4)
+    (let qa (gpu_alloc (+ (/ (* m k) 2) (/ (* m k) 16))))
+    (let qb (gpu_alloc (+ (/ (* n k) 2) (/ (* n k) 16))))
+    (let qsa (+ qa (/ (* m k) 2)))
+    (let qsb (+ qb (/ (* n k) 2)))
+    (gpu_quant_nvfp4 qa qsa st fa m k 0)
+    (gpu_quant_nvfp4 qb qsb st fb n k 0)
+    (iterate r RUNS
+        (g4 cb qa qb qsa qsb st st m n k 4)
+        (gpu_relu2_nvfp4_bf16 ab q s sc cb m n))
+    (iterate r RUNS (g4_relu2 qa qb qsa qsb st st m n k 0 0 ab q s sc))
+    (gpu_sync)
+    (printf "shape M=%lld N=%lld K=%lld\n" m n k)
+    (return 0))

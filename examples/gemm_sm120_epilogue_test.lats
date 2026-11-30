@@ -1,0 +1,158 @@
+; =============================================================================
+; sm_120a FP8 / NVFP4 GEMM contracts with a fused ReLU^2 -> bf16 + NVFP4 epilogue, checked byte for
+; byte against the unfused sequence: the same GEMM with bf16 output, then gpu_relu2_nvfp4_bf16
+; (lat_relu2_nvfp4_bf16). Covers RHT-16 off and on, M/N not multiples of the 128x128 tile, and
+; more tiles than persistent CTAs. Exits nonzero on any difference.
+;
+;   ./lattice compile examples/gemm_sm120_epilogue_test.lats -o /tmp/t && /tmp/t
+; =============================================================================
+
+(extern printf (fmt ...))
+(extern calloc (n size))
+(extern free (p))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_f32_to_fp8_rowwise (dst scales src rows cols))
+(extern gpu_quant_nvfp4 (dQ dS dScale dIn rows cols sr_seed))
+(extern gpu_relu2_nvfp4_bf16 (dOutB dOutQ dOutS dScale dIn rows rht_cols))
+
+(const BF16_OUT 4)
+
+; Plain GEMMs (the unfused reference produces bf16 C with these)
+(contract g8 (C A B) (sum mul) ptx_tc_fp8)
+(contract g4 (C A B) (sum mul) ptx_tc_fp4)
+
+; The same GEMMs with ReLU^2 fused: the bf16 rounding of x mirrors the bf16 C the unfused kernel
+; reads; d_scale 0.75 and RHT-16 behave as in lat_relu2_nvfp4_bf16.
+;   g8_relu2(A, B, sA, sB, M, N, K, flags, rht, ab, aq_q, aq_s, aq_scale)
+(contract g8_relu2 (C A B) (sum mul) ptx_tc_fp8
+    (epilogue
+        (scalar rht u32)
+        (let a (sq (relu (bf16 x))))
+        (out ab bf16 a)
+        (out aq nvfp4 a (dscale 0.75) (rht16 rht))))
+;   g4_relu2(Aq, Bq, SA, SB, stA, stB, M, N, K, flags, rht, ab, aq_q, aq_s, aq_scale)
+(contract g4_relu2 (C A B) (sum mul) ptx_tc_fp4
+    (epilogue
+        (scalar rht u32)
+        (let a (sq (relu (bf16 x))))
+        (out ab bf16 a)
+        (out aq nvfp4 a (dscale 0.75) (rht16 rht))))
+
+(fn fill_random (buf n seed)
+    (fold (i n) ((s seed))
+        (let s1 (+ (* s 6364136223846793005) 1442695040888963407))
+        (put_f32 buf i (f32_div (f32_from_int (- (& (>>> s1 33) 65535) 32768)) (f32_from_int 32768)))
+        (next s1))
+    (return 0))
+
+(fn upload_random (n seed)
+    (let h (calloc n 4))
+    (fill_random h n seed)
+    (let d (gpu_alloc (* n 4)))
+    (gpu_h2d d h (* n 4))
+    (free h)
+    (return d))
+
+(fn zeroed (bytes)
+    (let h (calloc bytes 1))
+    (let d (gpu_alloc bytes))
+    (gpu_h2d d h bytes)
+    (free h)
+    (return d))
+
+; Number of differing bytes between two device buffers
+(fn diff_bytes (da db bytes)
+    (let ha (calloc bytes 1))
+    (let hb (calloc bytes 1))
+    (gpu_sync)
+    (gpu_d2h ha da bytes)
+    (gpu_d2h hb db bytes)
+    (fold (i bytes) ((bad 0)) (next (+ bad (!= (at_u8 ha i) (at_u8 hb i)))))
+    (free ha) (free hb)
+    (return bad))
+
+; Output buffers of one run: [ab, q, s, scale]
+(fn outputs (m n out)
+    (put_u64 out 0 (zeroed (* (* m n) 2)))
+    (put_u64 out 1 (zeroed (/ (* m n) 2)))
+    (put_u64 out 2 (zeroed (/ (* m n) 16)))
+    (put_u64 out 3 (zeroed 4))
+    (return 0))
+
+(fn compare (what m n k rht fused ref)
+    (let bad_b (diff_bytes (at_u64 fused 0) (at_u64 ref 0) (* (* m n) 2)))
+    (let bad_q (diff_bytes (at_u64 fused 1) (at_u64 ref 1) (/ (* m n) 2)))
+    (let bad_s (diff_bytes (at_u64 fused 2) (at_u64 ref 2) (/ (* m n) 16)))
+    (let bad_sc (diff_bytes (at_u64 fused 3) (at_u64 ref 3) 4))
+    (iterate i 4 (gpu_free (at_u64 fused i)) (gpu_free (at_u64 ref i)))
+    (if (!= (+ (+ bad_b bad_q) (+ bad_s bad_sc)) 0)
+        (do (printf "FAIL %s relu2 epilogue M=%lld N=%lld K=%lld rht=%lld: bytes differ: bf16 %lld, e2m1 %lld, scales %lld, d_scale %lld\n"
+                    what m n k rht bad_b bad_q bad_s bad_sc)
+            (return 1)))
+    (printf "ok   %s relu2 epilogue M=%lld N=%lld K=%lld rht=%lld: bit-exact\n" what m n k rht)
+    (return 0))
+
+(fn fp8_case (m n k rht seed)
+    (let da (upload_random (* m k) seed))
+    (let db (upload_random (* n k) (+ seed 1)))
+    (let a8 (gpu_alloc (* m k)))
+    (let b8 (gpu_alloc (* n k)))
+    (let sa (gpu_alloc (* m 4)))
+    (let sb (gpu_alloc (* n 4)))
+    (gpu_f32_to_fp8_rowwise a8 sa da m k)
+    (gpu_f32_to_fp8_rowwise b8 sb db n k)
+    (let fused (array 4 i64))
+    (let ref (array 4 i64))
+    (outputs m n fused)
+    (outputs m n ref)
+    (g8_relu2 a8 b8 sa sb m n k 0 rht (at_u64 fused 0) (at_u64 fused 1) (at_u64 fused 2) (at_u64 fused 3))
+    (let cb (gpu_alloc (* (* m n) 2)))
+    (g8 cb a8 b8 sa sb m n k BF16_OUT)
+    (gpu_relu2_nvfp4_bf16 (at_u64 ref 0) (at_u64 ref 1) (at_u64 ref 2) (at_u64 ref 3) cb m (| (<< rht 32) n))
+    (let fail (compare "fp8  " m n k rht fused ref))
+    (gpu_free da) (gpu_free db) (gpu_free a8) (gpu_free b8) (gpu_free sa) (gpu_free sb) (gpu_free cb)
+    (return fail))
+
+(fn fp4_case (m n k rht seed)
+    (let hs (calloc 1 4))
+    (put_f32 hs 0 (f32_div (f32_from_int 1) (f32_from_int 448)))
+    (let st (gpu_alloc 4))
+    (gpu_h2d st hs 4)
+    (free hs)
+    (let da (upload_random (* m k) seed))
+    (let db (upload_random (* n k) (+ seed 1)))
+    (let qa (gpu_alloc (+ (/ (* m k) 2) (/ (* m k) 16))))
+    (let qb (gpu_alloc (+ (/ (* n k) 2) (/ (* n k) 16))))
+    (let sa (+ qa (/ (* m k) 2)))
+    (let sb (+ qb (/ (* n k) 2)))
+    (gpu_quant_nvfp4 qa sa st da m k 0)
+    (gpu_quant_nvfp4 qb sb st db n k 0)
+    (let fused (array 4 i64))
+    (let ref (array 4 i64))
+    (outputs m n fused)
+    (outputs m n ref)
+    (g4_relu2 qa qb sa sb st st m n k 0 rht (at_u64 fused 0) (at_u64 fused 1) (at_u64 fused 2) (at_u64 fused 3))
+    (let cb (gpu_alloc (* (* m n) 2)))
+    (g4 cb qa qb sa sb st st m n k BF16_OUT)
+    (gpu_relu2_nvfp4_bf16 (at_u64 ref 0) (at_u64 ref 1) (at_u64 ref 2) (at_u64 ref 3) cb m (| (<< rht 32) n))
+    (let fail (compare "nvfp4" m n k rht fused ref))
+    (gpu_free st) (gpu_free da) (gpu_free db) (gpu_free qa) (gpu_free qb) (gpu_free cb)
+    (return fail))
+
+(fn main ()
+    (let fails
+        (+ (fp8_case 256 1024 512 0 1)
+        (+ (fp8_case 200 272 320 1 2)                                ; M, N not tile multiples
+        (+ (fp8_case 1100 1040 1024 1 3)                             ; more tiles than CTAs
+        (+ (fp4_case 256 1024 512 0 4)
+        (+ (fp4_case 200 272 320 1 5)
+           (fp4_case 1100 1040 1024 1 6)))))))
+    (if (!= fails 0)
+        (do (printf "FAIL gemm_sm120_epilogue_test: %lld failing cases\n" fails)
+            (return 1)))
+    (printf "PASS gemm_sm120_epilogue_test (fused ReLU^2 -> bf16 + NVFP4 bit-exact vs GEMM + lat_relu2_nvfp4_bf16)\n")
+    (return 0))

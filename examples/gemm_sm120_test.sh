@@ -1,6 +1,6 @@
 #!/bin/bash
-# sm_120a FP8 / NVFP4 GEMM contracts: numerical test (examples/gemm_sm120_test.lats) plus the
-# compile-time and run-time errors. Run from the repository root after `make`:
+# sm_120a FP8 / NVFP4 GEMM contracts: numerical tests (examples/gemm_sm120_test.lats,
+# examples/gemm_sm120_epilogue_test.lats) plus the compile-time and run-time errors. Run from the repository root after `make`:
 #   bash examples/gemm_sm120_test.sh
 # Needs an RTX 50xx (sm_120) GPU with libcuda.so.1. Exits nonzero on any failure.
 set -u
@@ -76,6 +76,9 @@ expect_runtime_error negative "g4: size -1 out of range" "(g4 d d d d d d d (- 0
 
 "$LATTICE" compile examples/gemm_sm120_test.lats -o "$WORK/gemm_sm120_test" > /dev/null || fail=1
 timeout 300 "$WORK/gemm_sm120_test" || fail=1
+
+"$LATTICE" compile examples/gemm_sm120_epilogue_test.lats -o "$WORK/gemm_sm120_epilogue_test" > /dev/null || fail=1
+timeout 300 "$WORK/gemm_sm120_epilogue_test" || fail=1
 
 if [ "$fail" -ne 0 ]; then echo "gemm_sm120_test.sh: FAIL"; exit 1; fi
 echo "gemm_sm120_test.sh: PASS"
