@@ -232,6 +232,12 @@ enum {
     CPU_FEAT_AES    = 1u << 8,
     CPU_FEAT_PCLMUL = 1u << 9,
     CPU_FEAT_SHA    = 1u << 10,
+    CPU_FEAT_F16C   = 1u << 11,
+    CPU_FEAT_VAES   = 1u << 12, /* 256-bit (VEX.256) vaesenc/vaesdec */
+    CPU_FEAT_VPCLMULQDQ = 1u << 13, /* 256-bit vpclmulqdq */
+    CPU_FEAT_RDRAND = 1u << 14,
+    CPU_FEAT_RDSEED = 1u << 15,
+    CPU_FEAT_ADX    = 1u << 16,
 };
 
 typedef struct {
@@ -6168,7 +6174,8 @@ static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
         "#include <stdio.h>\n"
         "#include <unistd.h>\n"
         "/* Same bit order as CPU_FEAT_* in unified_compiler.c */\n"
-        "static const char *const lat_cpu_feat_names[] = { \"SSE4.2\", \"POPCNT\", \"LZCNT\", \"BMI1\", \"BMI2\", \"AVX\", \"AVX2\", \"FMA\", \"AES\", \"PCLMULQDQ\", \"SHA\" };\n"
+        "static const char *const lat_cpu_feat_names[] = { \"SSE4.2\", \"POPCNT\", \"LZCNT\", \"BMI1\", \"BMI2\", \"AVX\", \"AVX2\", \"FMA\", \"AES\", \"PCLMULQDQ\", \"SHA\",\n"
+        "    \"F16C\", \"VAES\", \"VPCLMULQDQ\", \"RDRAND\", \"RDSEED\", \"ADX\" };\n"
         "__attribute__((constructor)) static void lat_check_cpu(void) {\n"
         "    unsigned a, b, c, d, have = 0;\n"
         "    if (__get_cpuid(1, &a, &b, &c, &d)) {\n"
@@ -6176,6 +6183,7 @@ static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
         "        if (c & (1u << 23)) have |= 1u << 1;            /* POPCNT */\n"
         "        if (c & (1u << 25)) have |= 1u << 8;            /* AES */\n"
         "        if (c & (1u << 1))  have |= 1u << 9;            /* PCLMULQDQ */\n"
+        "        if (c & (1u << 30)) have |= 1u << 14;           /* RDRAND */\n"
         "        /* AVX state must also be enabled by the OS (OSXSAVE + XCR0 bits 1-2) */\n"
         "        int os_avx = 0;\n"
         "        if ((c & (1u << 27)) && (c & (1u << 28))) {\n"
@@ -6185,11 +6193,16 @@ static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
         "        }\n"
         "        if (os_avx) have |= 1u << 5;                    /* AVX */\n"
         "        if (os_avx && (c & (1u << 12))) have |= 1u << 7; /* FMA */\n"
+        "        if (os_avx && (c & (1u << 29))) have |= 1u << 11; /* F16C (VEX-encoded) */\n"
         "        if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {\n"
         "            if (b & (1u << 3)) have |= 1u << 3;          /* BMI1 */\n"
         "            if (b & (1u << 8)) have |= 1u << 4;          /* BMI2 */\n"
         "            if (os_avx && (b & (1u << 5))) have |= 1u << 6; /* AVX2 */\n"
         "            if (b & (1u << 29)) have |= 1u << 10;         /* SHA */\n"
+        "            if (b & (1u << 18)) have |= 1u << 15;         /* RDSEED */\n"
+        "            if (b & (1u << 19)) have |= 1u << 16;         /* ADX */\n"
+        "            if (os_avx && (c & (1u << 9)))  have |= 1u << 12; /* VAES */\n"
+        "            if (os_avx && (c & (1u << 10))) have |= 1u << 13; /* VPCLMULQDQ */\n"
         "        }\n"
         "    }\n"
         "    if (__get_cpuid(0x80000001u, &a, &b, &c, &d) && (c & (1u << 5))) have |= 1u << 2; /* LZCNT (ABM) */\n"

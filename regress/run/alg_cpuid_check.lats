@@ -1,0 +1,24 @@
+; The startup CPU check covers the extensions the algebraic builtins use (review-9 C4): run
+; on an emulated Haswell (no VAES, VPCLMULQDQ, RDSEED or ADX), this program must stop with
+; the "does not support" message naming them instead of dying of SIGILL.
+; Skips (passes) when qemu-x86_64-static is not installed.
+(extern system (cmd))
+(extern snprintf (buf n fmt ...))
+(global S 32 (align 32))
+(global D 32 (align 32))
+(rodata_u32 ONE 1 0 0 0)
+(global CMD 4096)
+
+(fn use_every_extension ()
+    (vaesenc256 D S S)
+    (vaesdec256 D S S)
+    (vpclmul256 D S S)
+    (f32_to_f16 D S 4)
+    (f16_to_f32 D S 4)
+    (return (+ (+ (rdrand64) (rdseed64)) (adx_add128 D ONE ONE))))
+
+(fn main (argc argv)
+    (if (> argc 1) (return (& (use_every_extension) 0)))
+    (snprintf CMD 4096 "command -v qemu-x86_64-static >/dev/null || exit 0; qemu-x86_64-static -cpu Haswell '%s' child 2>&1 | grep -q 'compiled for a CPU with VAES VPCLMULQDQ RDSEED ADX, which this CPU does not support'" (at_u64 argv 0))
+    (if (!= (system CMD) 0) (return 1))
+    (return 0))

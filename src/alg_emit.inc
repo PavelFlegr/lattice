@@ -1420,7 +1420,7 @@ static void emit_algebraic_builtins(UComp *c) {
      * F16C (f16_to_f32 / f32_to_f16), 256-bit VAES (vaesenc256 / vaesdec256),
      * 256-bit VPCLMULQDQ (vpclmul256), RDRAND (rdrand64), RDSEED (rdseed64), ADX (adx_add128). */
     if ((fi = find_extern_func(c, "f16_to_f32")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_F16C;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1452,7 +1452,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "f32_to_f16")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_F16C;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1484,7 +1484,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "vaesenc256")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_AES;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_VAES;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1498,7 +1498,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "vaesdec256")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_AES;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_VAES;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1512,7 +1512,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "vpclmul256")) >= 0) {
-        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_PCLMUL;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_VPCLMULQDQ;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1526,6 +1526,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "rdrand64")) >= 0) {
+        c->cpu_features |= CPU_FEAT_RDRAND;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1535,6 +1536,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "rdseed64")) >= 0) {
+        c->cpu_features |= CPU_FEAT_RDSEED;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
@@ -1544,6 +1546,7 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "adx_add128")) >= 0) {
+        c->cpu_features |= CPU_FEAT_ADX;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
