@@ -14,6 +14,7 @@
  * Parses a single `.lats` file containing ANY combination of:
  *   - Plane 0 Systems:    (import ...) (const ...) (global ...) (struct ...) (extern ...) (fn ...)
  *   - Plane 1/2 Dataflow: (table ...) (kernel ...) (pipeline ...) (plan ...)
+ *   - GPU fusion:         (contract ... (epilogue ...)) (fused_rows ...), see ptx_epilogue.c
  *   - Plane 3 Graph DB:   (entity ...) (index ...) (join ...) (view ...) (tx ...) (workload ...)
  *
  * Zero grammar ambiguity, zero precedence rules, zero semicolon/newline friction.

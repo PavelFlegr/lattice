@@ -16,7 +16,43 @@
  * results match bit for bit). The GEMM path gets fragments from the shared tile; the fused row
  * kernel gets them from global memory, one pass per level of row-reduction dependency.
  *
- * Register names all start with %ep so they cannot collide with the host kernel's. */
+ * Register names all start with %ep so they cannot collide with the host kernel's.
+ *
+ * .lats forms (clause syntax: see the S-expression front end at the end of this file):
+ *
+ *   (contract mm (C A B) (sum mul) ptx
+ *       (epilogue (colvec bias f32) (rowvec tgt i32) (scalar cap f32)
+ *                 (let y (+ x bias))
+ *                 (out pre bf16 y)                                ; pre-activation
+ *                 (out act nvfp4 (sq (relu y)) (dscale 0.75) rht16)
+ *                 (rowreduce lse lse (softcap cap y))             ; per-tile partials
+ *                 (pick zt (softcap cap y) tgt)))
+ *   -> mm(A, B, M, N, K, bias, tgt, cap, pre, act_q, act_s, act_scale, lse, zt)
+ *      (epilogue parameters in declaration order; C is not passed). Finish lse with
+ *      gpu_epi_combine_lse(out, lse, M, ceil(N / 16)) - 16 being the @ptx tile width.
+ *
+ *   (fused_rows add_rmsnorm
+ *       (in x bf16) (in r bf16) (colvec w f32) (scalar eps f32)
+ *       (let h (+ x r)) (out xout bf16 h)
+ *       (rowreduce ss sumsq h)
+ *       (let y (* (* (bf16 h) (rsqrt (fma ss (rcp ncols) eps))) w))
+ *       (out yb bf16 y) (out yq nvfp4 y rht16))
+ *   -> add_rmsnorm(x, r, w, eps, xout, yb, yq_q, yq_s, yq_scale, rows, cols)
+ *
+ * Kernel arguments are 64-bit: pointers, u32 scalars, and f32 scalars as their IEEE bits (as the
+ * built-in gpu_* ops take eps). A null output pointer skips that output.
+ *
+ * Fused row kernels run one pass per level of row-reduction dependency: above, pass 1 stores
+ * xout and sums h*h, pass 2 needs ss and stores yb/yq; an fp8 rowwise output adds a pass for its
+ * absmax. A later pass recomputes earlier values from the inputs, or, once some output has been
+ * stored (it might alias an input), reloads them from shared memory where the earlier pass
+ * staged them (4 * cols bytes per value; the launcher rejects rows that do not fit).
+ *
+ * Numerics follow the hand-written kernels: + - * without rounding modifiers (ptxas may contract
+ * them as it does there), fma.rn, approximate sqrt/rsqrt/rcp/exp/log, div.rn for / and
+ * div.approx for div_fast, tanh as 1 - 2/(e^2x + 1). Reductions use the hand-written kernels'
+ * orders (per-thread fma over columns, warp butterfly, warps folded pairwise), which is why the
+ * generated RMSNorm/ReLU^2/AdamW kernels match theirs bit for bit. */
 #include "ptx_epilogue.h"
 #include "lattice.h"
 
@@ -111,7 +147,7 @@ typedef struct {
     int out_pass[EPI_MAX_OUTPUTS];
     int red_pass[EPI_MAX_REDUCE];
     bool stores_before[EPI_MAX_PASSES + 1]; /* some output is stored in a pass before p */
-    bool any_varying_decl[EPI_MAX_NODES];
+    bool varying_used[EPI_MAX_NODES]; /* computed in some pass: needs its 4 registers */
 } EpiPlan;
 
 /* ------------------------------------------------------------------------------------- */
@@ -302,8 +338,6 @@ int lat_epi_out(EpilogueSpec *s, const char *name, EpiFormat fmt, int node, cons
     if (fmt == EPI_FMT_ROW) {
         if (s->ctx != EPI_CTX_ROWS) return epi_fail(s, "output '%s': per-row outputs need a fused row kernel (a GEMM tile sees part of a row)", name);
         if (n->varying) return epi_fail(s, "output '%s': a per-row output needs a per-row value (use a row reduction)", name);
-    } else if (!n->varying && s->ctx == EPI_CTX_GEMM) {
-        /* fine: a broadcast value, still one store per element */
     }
     if (o.accumulate && fmt != EPI_FMT_F32 && fmt != EPI_FMT_BF16) return epi_fail(s, "output '%s': accumulate works for f32 and bf16 outputs", name);
     if (fmt == EPI_FMT_FP8 || fmt == EPI_FMT_NVFP4) {
@@ -480,7 +514,7 @@ static void mark_needed(const EpilogueSpec *s, EpiPlan *pl, int n, int pass) {
     }
     if (pl->eval[pass][n]) return;
     pl->eval[pass][n] = true;
-    pl->any_varying_decl[n] = true;
+    pl->varying_used[n] = true;
     if (nd->kind == NODE_OP) {
         for (int i = 0; i < 4; i++) if (nd->arg[i] >= 0) mark_needed(s, pl, nd->arg[i], pass);
     }
@@ -516,12 +550,6 @@ static void plan_spec(const EpilogueSpec *s, EpiPlan *pl) {
         for (int r = 0; r < s->n_reds; r++) if (pl->red_pass[r] == p) mark_needed(s, pl, s->reds[r].node, p);
         for (int n = 0; n < s->n_nodes; n++) {
             if (pl->stash_slot[n] >= 0 && s->nodes[n].phase == p) mark_needed(s, pl, n, p);
-        }
-    }
-    /* Row statistics feeding a later uniform node must be read at that pass start */
-    for (int n = 0; n < s->n_nodes; n++) {
-        if (s->nodes[n].kind == NODE_ROWSTAT && pl->uniform_needed[n]) {
-            /* nothing more: the reduction itself is always computed */
         }
     }
 }
@@ -629,7 +657,7 @@ static void emit_decls_and_prologue(FILE *f, const EpilogueSpec *s, const EpiPla
     }
     for (int n = 0; n < s->n_nodes; n++) {
         if (s->nodes[n].varying) {
-            if (pl->any_varying_decl[n] || pl->stash_slot[n] >= 0) P("    .reg .f32 %%epv%d_<4>;\n", n);
+            if (pl->varying_used[n] || pl->stash_slot[n] >= 0) P("    .reg .f32 %%epv%d_<4>;\n", n);
         } else if (pl->uniform_needed[n]) {
             P("    .reg .f32 %%epu%d;\n", n);
         }
@@ -717,7 +745,6 @@ typedef struct {
     const char *ncols;    /* u32: N */
     const char *tid0;     /* pred: this thread writes per-row results (ROWS) */
     int pass;             /* ROWS: evaluate uniform nodes of this phase; GEMM: 1 */
-    const char *lbl;
 } RowCtx;
 
 static void emit_rowstat(FILE *f, const EpilogueSpec *s, int n) {
@@ -1163,7 +1190,7 @@ void lat_epi_emit_tile(FILE *f, const EpilogueSpec *spec, const EpiTileCtx *ctx)
     P("    mad.lo.u32 %%eplrow, %%eprp, %d, %%eprip; setp.lt.u32 %%epkl, %%eplrow, %d;\n", rows_per_pass, bm);
     P("    add.u32 %%eprow, %s, %%eplrow;\n", ctx->row0);
     P("    setp.lt.u32 %%epkr, %%eprow, %s; and.pred %%epkr, %%epkr, %%epkl;\n", ctx->rows);
-    RowCtx rc = { .row = "%eprow", .row_ok = "%epkr", .ncols = ctx->cols, .tid0 = "%epk0r", .pass = 1, .lbl = L };
+    RowCtx rc = { .row = "%eprow", .row_ok = "%epkr", .ncols = ctx->cols, .tid0 = "%epk0r", .pass = 1 };
     emit_uniform_nodes(f, s, pl, &rc);
     for (int r = 0; r < s->n_reds; r++) emit_reduce_init(f, s, r);
     P("    mov.u32 %%epch, 0;\n%s_ch:\n", L);
@@ -1215,7 +1242,7 @@ size_t lat_epi_rows_smem_bytes(const EpilogueSpec *spec, unsigned ncols) {
 /* Block-wide reduction of every reduction finished in pass p: warp butterfly, one slot per warp
  * in shared memory, then every thread folds the 8 warp values in the order of the hand-written
  * kernels ((w0+w1)+(w2+w3)) + (w4+w5) + (w6+w7), so sums match them bit for bit. */
-static void emit_rows_block_reduce(FILE *f, const EpilogueSpec *s, const EpiPlan *pl, int p, const char *L) {
+static void emit_rows_block_reduce(FILE *f, const EpilogueSpec *s, const EpiPlan *pl, int p) {
     bool any = false;
     for (int r = 0; r < s->n_reds; r++) {
         if (pl->red_pass[r] != p) continue;
@@ -1250,7 +1277,6 @@ static void emit_rows_block_reduce(FILE *f, const EpilogueSpec *s, const EpiPlan
             P("    mov.f32 %%epred%d, %%epacc%d; mov.f32 %%epres%d, %%epacs%d;\n", r, r, r, r);
         }
     }
-    (void)L;
 }
 
 bool lat_epi_emit_rows_module(const EpilogueSpec *s, const char *entry, char **out_ptx, size_t *out_len) {
@@ -1287,7 +1313,7 @@ bool lat_epi_emit_rows_module(const EpilogueSpec *s, const char *entry, char **o
         char L[96];
         snprintf(L, sizeof(L), "%s_p%d", entry, p);
         P("    // ---- pass %d ----\n", p);
-        RowCtx rc = { .row = "%eprow", .row_ok = "%epkr", .ncols = "%epN", .tid0 = "%epk0r", .pass = p, .lbl = L };
+        RowCtx rc = { .row = "%eprow", .row_ok = "%epkr", .ncols = "%epN", .tid0 = "%epk0r", .pass = p };
         P("    setp.lt.u32 %%epkr, %%eprow, %%epM;\n"); /* always true here; rowvec loads test it */
         emit_uniform_nodes(f, s, pl, &rc);
         for (int r = 0; r < s->n_reds; r++) if (pl->red_pass[r] == p) emit_reduce_init(f, s, r);
@@ -1299,7 +1325,7 @@ bool lat_epi_emit_rows_module(const EpilogueSpec *s, const char *entry, char **o
         P("    add.u32 %%epch, %%epch, 1; setp.lt.u32 %%epkt, %%epch, %%epnch; @%%epkt bra %s_ch;\n", L);
         /* No barrier for the stash: every pass maps columns to threads the same way, so each
          * thread only reloads what it staged itself. */
-        emit_rows_block_reduce(f, s, pl, p, L);
+        emit_rows_block_reduce(f, s, pl, p);
     }
     P("%s_exit:\n    ret;\n}\n", entry);
     free(pl);
