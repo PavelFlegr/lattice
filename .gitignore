@@ -16,3 +16,7 @@
 *.out
 __pycache__/
 *.pyc
+
+# learn/ studio local state
+learn/.progress.json
+learn/__pycache__/
