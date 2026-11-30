@@ -58,6 +58,7 @@ const char *lat_op_name(LatOp op) {
         case LAT_OP_ABS:         return "abs.f32";
         case LAT_OP_SQRT:        return "sqrt.f32";
         case LAT_OP_FMA:         return "fma.f32";
+        case LAT_OP_SELECT:      return "select.f32";
         case LAT_OP_CMP:         return "cmp.f32";
         case LAT_OP_MASK_AND:    return "mask.and";
         case LAT_OP_MASK_OR:     return "mask.or";
@@ -488,6 +489,7 @@ static void remap_inst_args(LatInst *in, const int32_t *remap) {
             in->arg0 = remap[in->arg0];
             break;
         case LAT_OP_FMA:
+        case LAT_OP_SELECT:
         case LAT_OP_SAMPLE2D_SHAD:
         case LAT_OP_SAMPLE2D_LOD_CH:
         case LAT_OP_SAMPLE_CUBE_CH:
@@ -528,6 +530,7 @@ static void mark_used(const LatInst *insts, int32_t idx, bool *used) {
             mark_used(insts, in->arg0, used);
             break;
         case LAT_OP_FMA:
+        case LAT_OP_SELECT:
         case LAT_OP_SAMPLE2D_SHAD:
         case LAT_OP_SAMPLE2D_LOD_CH:
         case LAT_OP_SAMPLE_CUBE_CH:
@@ -1089,7 +1092,7 @@ static int lat_inst_deps(const LatInst *in, int32_t deps[3]) {
         case LAT_OP_FRACT: case LAT_OP_EXP: case LAT_OP_DPDX: case LAT_OP_DPDY:
         case LAT_OP_LOAD_SSBO: case LAT_OP_SHARED_LOAD:
             deps[0] = in->arg0; return 1;
-        case LAT_OP_FMA: case LAT_OP_SAMPLE2D_SHAD: case LAT_OP_SAMPLE2D_LOD_CH:
+        case LAT_OP_FMA: case LAT_OP_SELECT: case LAT_OP_SAMPLE2D_SHAD: case LAT_OP_SAMPLE2D_LOD_CH:
         case LAT_OP_SAMPLE_CUBE_CH: case LAT_OP_SAMPLE_ARRAY_CH: case LAT_OP_IMAGE_STORE:
             deps[0] = in->arg0; deps[1] = in->arg1; deps[2] = in->arg2; return 3;
         default:
@@ -1357,7 +1360,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                    in.op == LAT_OP_DPDX || in.op == LAT_OP_DPDY || in.op == LAT_OP_LOAD_SSBO ||
                    in.op == LAT_OP_SHARED_LOAD) {
             in.arg0 = rw_map[remap[in.arg0]];
-        } else if (in.op == LAT_OP_FMA || in.op == LAT_OP_SAMPLE2D_SHAD || in.op == LAT_OP_SAMPLE2D_LOD_CH ||
+        } else if (in.op == LAT_OP_FMA || in.op == LAT_OP_SELECT || in.op == LAT_OP_SAMPLE2D_SHAD || in.op == LAT_OP_SAMPLE2D_LOD_CH ||
                    in.op == LAT_OP_SAMPLE_CUBE_CH || in.op == LAT_OP_SAMPLE_ARRAY_CH ||
                    in.op == LAT_OP_IMAGE_STORE) {
             in.arg0 = rw_map[remap[in.arg0]];
@@ -1614,6 +1617,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 break;
             case LAT_OP_FMA:
+            case LAT_OP_SELECT:
             case LAT_OP_SAMPLE2D_SHAD:
             case LAT_OP_SAMPLE2D_LOD_CH:
             case LAT_OP_SAMPLE_CUBE_CH:

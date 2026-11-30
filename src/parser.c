@@ -312,6 +312,7 @@ static bool parse_stencil_offset(Parser *p, const char *axis, int16_t *out) {
 }
 
 static int32_t parse_expr(Parser *p, LatKernel *k, LocalScope *scope);
+static int32_t parse_bool_pred(Parser *p, LatKernel *k, LocalScope *scope, const char *ctx);
 
 static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
     int line = p->cur.line;
@@ -384,6 +385,19 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
                 int32_t t = emit_inst(p, k, LAT_OP_MAX, x, lo, 0, 0.0f, line);
                 if (t < 0) return -1;
                 return emit_inst(p, k, LAT_OP_MIN, t, hi, 0, 0.0f, line);
+            }
+            if (strcmp(name, "select") == 0) {
+                bool had_paren = (p->cur.kind == TOK_LPAREN);
+                if (had_paren) next_token(p);
+                int32_t cond = parse_bool_pred(p, k, scope, "select");
+                if (had_paren && !expect_tok(p, TOK_RPAREN, "')'")) { p->depth--; return -1; }
+                if (cond < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t tv = parse_expr(p, k, scope);
+                if (tv < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t fv = parse_expr(p, k, scope);
+                p->depth--;
+                if (fv < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                return emit_inst(p, k, LAT_OP_SELECT, cond, tv, fv, 0.0f, line);
             }
             if (strcmp(name, "fma") == 0) {
                 int32_t a = parse_expr(p, k, scope);
@@ -1483,6 +1497,7 @@ static int32_t fuse_value_inst(Parser *p, LatKernel *k, const LatInst *in, const
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
             return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
         case LAT_OP_FMA:
+        case LAT_OP_SELECT:
             return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
         case LAT_OP_CMP: /* arg2 is the compare op */
             return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);

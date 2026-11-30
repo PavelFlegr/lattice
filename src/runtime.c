@@ -138,6 +138,7 @@ static void eval_reference_with_magnitude(const LatModule *mod, int kernel_idx,
                 case LAT_OP_ABS:         vals[i] = fabsf(vals[in->arg0]); break;
                 case LAT_OP_SQRT:        vals[i] = sqrtf(vals[in->arg0]); break;
                 case LAT_OP_FMA:         vals[i] = fmaf(vals[in->arg0], vals[in->arg1], vals[in->arg2]); break;
+                case LAT_OP_SELECT:      { uint32_t mb; memcpy(&mb, &vals[in->arg0], 4); vals[i] = (mb & 0x80000000u) ? vals[in->arg1] : vals[in->arg2]; break; }
                 case LAT_OP_ROUND_SAT:   vals[i] = round_saturate_to_field_type(vals[in->arg0], (LatScalarType)in->arg1); break;
                 case LAT_OP_SIN:         vals[i] = sinf(vals[in->arg0]); break;
                 case LAT_OP_COS:         vals[i] = cosf(vals[in->arg0]); break;

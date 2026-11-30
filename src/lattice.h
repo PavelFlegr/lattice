@@ -84,6 +84,7 @@ typedef enum {
     LAT_OP_ABS,           /* arg0 = val */
     LAT_OP_SQRT,          /* arg0 = val */
     LAT_OP_FMA,           /* arg0 = a, arg1 = b, arg2 = c  =>  a*b + c */
+    LAT_OP_SELECT,        /* arg0 = mask, arg1 = true_val, arg2 = false_val */
     LAT_OP_CMP,           /* arg0 = lhs, arg1 = rhs, arg2 = LatCmpOp => mask */
     LAT_OP_MASK_AND,      /* arg0 = mask_a, arg1 = mask_b */
     LAT_OP_MASK_OR,       /* arg0 = mask_a, arg1 = mask_b */

@@ -1442,6 +1442,14 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
             store_result(cb, low, i, dst, lane, avx2);
             break;
         }
+        case LAT_OP_SELECT: {
+            int m = load_operand(cb, low, in->arg0, bank_off, 13, lane, avx2);
+            int t = load_operand(cb, low, in->arg1, bank_off, 14, lane, avx2);
+            int f = load_operand(cb, low, in->arg2, bank_off, 15, lane, avx2);
+            emit_vblendvps(cb, dst, f, t, m, avx2);
+            store_result(cb, low, i, dst, lane, avx2);
+            break;
+        }
         case LAT_OP_LOAD_UBO:
         case LAT_OP_LOAD_PUSH_CONST:
         case LAT_OP_SAMPLE2D_CH:

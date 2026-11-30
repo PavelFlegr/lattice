@@ -1,0 +1,68 @@
+; ============================================================================
+; Project 3: Pure Algebraic Geometric Graph & Differentiable Shortest-Path Engine
+;   0 while loops, 0 mutable sets, 0 raw loads/stores!
+;   1. Z_2 Symmetric `pairwise` squared Euclidean distances (2x fewer FLOPs!)
+;   2. Inline AVX2 `map` -> sparse weighted graph adjacency matrix (edges < radius^2)
+;   3. Tropical Semiring (min, add) repeated squaring -> exact All-Pairs Shortest Paths!
+;   4. Tropical `contract_grad` -> exact edge-sensitivity subgradient on shortest path!
+;   5. AVX2 Hillis-Steele `scan` -> cumulative distance profile!
+; ============================================================================
+
+(extern printf (fmt ...))
+
+(pairwise      sqdist_sym (M A)            sym sqdist)
+(contract      apsp_step  (D A B)          (min add))
+(contract_grad d_apsp     (dA dB dC A B)   (min add))
+(scan          cum_dist   (out in)         sum)
+
+; 5 waypoints along a curved 2D path: (0,0) -> (3,0) -> (6,0) -> (6,4) -> (9,4)
+(tensor WAYPOINTS
+    0.0 0.0
+    3.0 0.0
+    6.0 0.0
+    6.0 4.0
+    9.0 4.0)
+
+; Query sensitivity of shortest path from node 0 -> node 4 (index 4 in 5x5 matrix)
+(tensor QUERY_0_TO_4
+    0.0 0.0 0.0 0.0 1.0
+    0.0 0.0 0.0 0.0 0.0
+    0.0 0.0 0.0 0.0 0.0
+    0.0 0.0 0.0 0.0 0.0
+    0.0 0.0 0.0 0.0 0.0)
+
+(global D2   256 (align 32))
+(global ADJ  256 (align 32))
+(global SP2  256 (align 32))
+(global SP4  256 (align 32))
+(global DA   256 (align 32))
+(global DB   256 (align 32))
+(global CDF  256 (align 32))
+
+(fn main ()
+    ; 1. Symmetric Z_2 pairwise squared distance matrix (5x5 from 5x2 waypoints)
+    (sqdist_sym D2 WAYPOINTS 5 2)
+    ; 2. Connect only local neighbors within radius 4.5 (d^2 <= 20.25), else INF=1e6
+    (map (ADJ (d2 D2)) 25
+        (select (<= d2 20.25) (sqrt d2) 1000000.0))
+
+    ; 3. Tropical Semiring repeated squaring: ADJ^2 (<=2 hops), ADJ^4 (<=4 hops)
+    ;    Shortest path 0->1 (3) -> 2 (3) -> 3 (4) -> 4 (3) = 13.0!
+    (apsp_step SP2 ADJ ADJ 5 5 5)
+    (apsp_step SP4 SP2 SP2 5 5 5)
+    (let dist_0_4 (f32_to_int (f32_round (at SP4 4))))
+    (assert (== dist_0_4 13))
+
+    ; 4. Differentiable shortest path: which midpoint k* splits 0->4 in SP2 @ SP2?
+    ;    0->2 (6) + 2->4 (7) = 13 -> k* = 2 -> dA[0,2] = 1, dB[2,4] = 1!
+    (d_apsp DA DB QUERY_0_TO_4 SP2 SP2 5 5 5)
+    (assert (== (f32_to_int (at DA 2)) 1))   ; midpoint edge (0 -> 2)
+    (assert (== (f32_to_int (at DB 14)) 1))  ; midpoint edge (2 -> 4)
+
+    ; 5. Cumulative distance profile from node 0 across all 5 waypoints: [0, 3, 6, 10, 13] -> scan = [0, 3, 9, 19, 32]
+    (cum_dist CDF SP4 5)
+    (assert (== (f32_to_int (f32_round (at CDF 4))) 32))
+
+    (printf "PASS pure_graph_geometry: 5-node geometric APSP=13 (0->1->2->3->4), midpoint k*=2 via Tropical grad, CDF=%d\n"
+            (f32_to_int (f32_round (at CDF 4))))
+    (return 0))

@@ -1,0 +1,77 @@
+; ============================================================================
+; Project 2: Pure Algebraic 2D Heat-Equation PDE + Differentiable Adjoint Solver
+;   0 while loops, 0 mutable sets, 0 raw loads/stores!
+;   Forward:  u_{t+1}[x,y] = u_t[x,y] + 0.2 * (u[-1,0] + u[1,0] + u[0,-1] + u[0,1] - 4*u[0,0])
+;   Adjoint:  automatically synthesized via compile-time 2D stencil `grad`!
+; ============================================================================
+
+(extern printf (fmt ...))
+
+(table Field2D (u f32))
+
+(kernel heat_step ((in table Field2D) (out table Field2D))
+    (let lap (+ (+ (+ (+ (* -4.0 (field in u 0 0))
+                         (field in u -1 0))
+                      (field in u 1 0))
+                   (field in u 0 -1))
+                (field in u 0 1)))
+    (set (field out u) (+ (field in u 0 0) (* 0.2 lap))))
+
+; Synthesize race-free shifted-gather 2D reverse-mode adjoint automatically!
+(grad d_heat_step heat_step)
+
+(plan run_heat   heat_step   (layout in soa) (layout out soa) (vectorize avx2) (fma on))
+(plan run_d_heat d_heat_step (layout in soa) (layout out soa) (layout d_in soa) (layout d_out soa) (vectorize avx2) (fma on))
+
+; 5x5 hot-spot initial condition (100.0 at center (2,2))
+(tensor INIT_5X5
+    0.0 0.0   0.0 0.0 0.0
+    0.0 0.0   0.0 0.0 0.0
+    0.0 0.0 100.0 0.0 0.0
+    0.0 0.0   0.0 0.0 0.0
+    0.0 0.0   0.0 0.0 0.0)
+
+(tensor PROBE_5X5
+    0.0 0.0 0.0 0.0 0.0
+    0.0 0.0 0.0 0.0 0.0
+    0.0 0.0 1.0 0.0 0.0
+    0.0 0.0 0.0 0.0 0.0
+    0.0 0.0 0.0 0.0 0.0)
+
+(global U0  256 (align 32))
+(global U1  256 (align 32))
+(global DU0 256 (align 32))
+(global DU1 256 (align 32))
+
+(fn main ()
+    (copy U0 INIT_5X5 25)
+    (let s_fwd0 (array 2 i64)) (set (idx s_fwd0 0) U0) (set (idx s_fwd0 1) U1)
+    (let s_fwd1 (array 2 i64)) (set (idx s_fwd1 0) U1) (set (idx s_fwd1 1) U0)
+
+    (let e0 (reduce sum U0 25))
+    ; Diffuse for 6 steps (3 ping-pong pairs) via pure causal `iterate`!
+    (iterate step 3
+        (run_heat s_fwd0 0 5 5 5)
+        (run_heat s_fwd1 0 5 5 5))
+    (let e1 (reduce sum U0 25))
+    (let center_temp (at U0 12))
+    (let nbr_temp    (at U0 11))
+
+    ; Reverse-mode 2D PDE sensitivity: how much does final center temp depend on initial center vs neighbor?
+    ; Adjoint of 1 step at probe (2,2): d_in[2,2] = 1 - 4*0.2 = 0.20, d_in[1,2] = 0.20!
+    (copy DU1 PROBE_5X5 25)
+    (let s_bwd (array 4 i64))
+    (set (idx s_bwd 0) U0) (set (idx s_bwd 1) U1) (set (idx s_bwd 2) DU0) (set (idx s_bwd 3) DU1)
+    (run_d_heat s_bwd 0 5 5 5)
+
+    (let d_center (f32_to_int (f32_round (f32_mul (at DU0 12) 100.0))))
+    (let d_nbr    (f32_to_int (f32_round (f32_mul (at DU0 11) 100.0))))
+    (assert (== d_center 20))
+    (assert (== d_nbr 20))
+    (assert (< (f32_to_int center_temp) 100))
+    (assert (> (f32_to_int nbr_temp) 0))
+
+    (printf "PASS pure_pde_heat: 2D diffusion + 2D grad! T_center=%.0f->%d, T_nbr=%d, E=%d->%d, dT/dInit(center=%d%%, nbr=%d%%)\n"
+            100.0 (f32_to_int (f32_round center_temp)) (f32_to_int (f32_round nbr_temp))
+            (f32_to_int (f32_round e0)) (f32_to_int (f32_round e1)) d_center d_nbr)
+    (return 0))

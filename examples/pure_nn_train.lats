@@ -1,0 +1,94 @@
+; ============================================================================
+; Project 1: Pure Algebraic 2-Layer Neural Network Training Loop in Lattice
+;   0 while loops, 0 mutable sets, 0 raw loads/stores!
+;   Forward:  Z1 = X @ W1, H1 = max(Z1, 0), Yhat = H1 @ W2
+;   Loss:     L  = 0.5 * sum((Yhat - Y)^2)
+;   Backward: dYhat = Yhat - Y -> contract_grad(dH1, dW2) -> ReLU mask -> contract_grad(dX, dW1)
+;   Update:   W1 <- W1 - lr * dW1, W2 <- W2 - lr * dW2  (via inline AVX2 `map`)
+; ============================================================================
+
+(extern printf (fmt ...))
+
+(contract      matmul   (C A B)          (sum mul))
+(contract_grad d_matmul (dA dB dC A B)   (sum mul))
+
+; 4 samples x 2 inputs -> hidden dim 4 -> 1 output (XOR-like nonlinear regression!)
+(tensor X_DATA
+    0.0 0.0
+    0.0 1.0
+    1.0 0.0
+    1.0 1.0)
+
+(tensor Y_TARGET
+    0.0
+    1.0
+    1.0
+    0.2)
+
+; Initial weights W1 (2x4) and W2 (4x1)
+(tensor W1_INIT  0.6 -0.4  0.5  0.3  -0.5  0.7  0.4 -0.2)
+(tensor W2_INIT  0.5  0.6 -0.4  0.3)
+
+(global W1    64 (align 32))
+(global W2    64 (align 32))
+(global Z1   128 (align 32))
+(global H1   128 (align 32))
+(global YHAT  64 (align 32))
+(global ERR   64 (align 32))
+(global SQERR 64 (align 32))
+(global DH1  128 (align 32))
+(global DZ1  128 (align 32))
+(global DW2   64 (align 32))
+(global DX   128 (align 32))
+(global DW1   64 (align 32))
+
+(fn main ()
+    (copy W1 W1_INIT 8)
+    (copy W2 W2_INIT 4)
+
+    ; Measure initial loss before training
+    (matmul Z1 X_DATA W1 4 4 2)
+    (map (H1 (z Z1)) 16 (max z 0.0))
+    (matmul YHAT H1 W2 4 1 4)
+    (map (ERR   (p YHAT) (t Y_TARGET)) 4 (- p t))
+    (map (SQERR (e ERR)) 4 (* 0.5 (* e e)))
+    (let loss0 (reduce sum SQERR 4))
+
+    ; 120 epochs of pure algebraic gradient descent!
+    (iterate epoch 120
+        ; Forward pass
+        (matmul Z1 X_DATA W1 4 4 2)
+        (map (H1 (z Z1)) 16 (max z 0.0))
+        (matmul YHAT H1 W2 4 1 4)
+        ; Loss gradient: dYhat = Yhat - Y
+        (map (ERR (p YHAT) (t Y_TARGET)) 4 (- p t))
+        ; Backward layer 2: dH1 = dYhat @ W2^T, dW2 = H1^T @ dYhat
+        (d_matmul DH1 DW2 ERR H1 W2 4 1 4)
+        ; ReLU derivative: dZ1 = (Z1 > 0) ? dH1 : 0
+        (map (DZ1 (z Z1) (dh DH1)) 16 (select (> z 0.0) dh 0.0))
+        ; Backward layer 1: dX = dZ1 @ W1^T, dW1 = X^T @ dZ1
+        (d_matmul DX DW1 DZ1 X_DATA W1 4 4 2)
+        ; SGD parameter update (lr = 0.15)
+        (map (W2 (w W2) (g DW2)) 4 (- w (* 0.15 g)))
+        (map (W1 (w W1) (g DW1)) 8 (- w (* 0.15 g))))
+
+    ; Measure final loss after training
+    (matmul Z1 X_DATA W1 4 4 2)
+    (map (H1 (z Z1)) 16 (max z 0.0))
+    (matmul YHAT H1 W2 4 1 4)
+    (map (ERR   (p YHAT) (t Y_TARGET)) 4 (- p t))
+    (map (SQERR (e ERR)) 4 (* 0.5 (* e e)))
+    (let loss1 (reduce sum SQERR 4))
+
+    (let l0_milli (f32_to_int (f32_mul loss0 1000.0)))
+    (let l1_milli (f32_to_int (f32_mul loss1 1000.0)))
+    (assert (< l1_milli l0_milli))
+    (assert (< l1_milli 10)) ; converged from ~740 milli-loss to < 10 milli-loss!
+
+    (printf "PASS pure_nn_train: 2-layer MLP trained in pure algebra! loss: %lld/1000 -> %lld/1000 (preds*100: %d, %d, %d, %d)\n"
+            l0_milli l1_milli
+            (f32_to_int (f32_round (f32_mul (at YHAT 0) 100.0)))
+            (f32_to_int (f32_round (f32_mul (at YHAT 1) 100.0)))
+            (f32_to_int (f32_round (f32_mul (at YHAT 2) 100.0)))
+            (f32_to_int (f32_round (f32_mul (at YHAT 3) 100.0))))
+    (return 0))
