@@ -33,7 +33,7 @@ trap 'rm -rf "$tmp"' EXIT
 echo "==> [1/7] Build (gcc -Wall -Wextra -Werror)"
 make -j"$(nproc)"
 
-echo "==> [2/7] Core test suite (make test, includes examples/p0_opt_bugs_test.lat)"
+echo "==> [2/7] Core test suite (make test, includes regress/run/p0_opt_bugs.lats)"
 make test >"$tmp/make_test.log" 2>&1 || { tail -40 "$tmp/make_test.log"; echo "make test FAILED" >&2; exit 1; }
 echo "    PASS"
 

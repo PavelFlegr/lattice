@@ -1,6 +1,6 @@
 # Lattice `@gpu fn` — Direct PTX 8.0 / 8.4 Kernel Primitives
 
-Lattice exposes low-level NVIDIA GPU kernel primitives directly in `.lats` (and `.lat`) via **`@gpu fn`**, compiled straight from Plane-0 3-address IR (`P0Func`) to PTX 8.0 / 8.4 by [`src/p0_ptx.c`](../src/p0_ptx.c) and launched at runtime via `dlopen("libcuda.so.1")` — with **zero CUDA SDK, zero `nvcc`, and zero LLVM**.
+Lattice exposes low-level NVIDIA GPU kernel primitives directly in `.lats` via **`@gpu fn`**, compiled straight from Plane-0 3-address IR (`P0Func`) to PTX 8.0 / 8.4 by [`src/p0_ptx.c`](../src/p0_ptx.c) and launched at runtime via `dlopen("libcuda.so.1")` — with **zero CUDA SDK, zero `nvcc`, and zero LLVM**.
 
 This lets you write arbitrary tiled Tensor Core kernels (GEMMs, FlashAttention, fused RMSNorm/Softmax, custom reductions, quantizers, etc.) in user-space `.lats` libraries instead of hardcoding domain kernels into the compiler.
 
@@ -10,29 +10,36 @@ This lets you write arbitrary tiled Tensor Core kernels (GEMMs, FlashAttention, 
 
 ### Defining a `@gpu` kernel
 
-In `.lats`:
 ```lisp
+(extern gpu_alloc (bytes))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+
 (fn @gpu my_kernel (d_out d_in n)
     (let gid (+ (* (gpu_ctaid_x) (gpu_ntid_x)) (gpu_tid_x)))
     (if (< gid n)
         (store32 (+ d_out (* gid 4)) (load32 (+ d_in (* gid 4))))))
-```
 
-In `.lat`:
-```c
-@gpu fn my_kernel(d_out, d_in, n) {
-    let gid = gpu_ctaid_x() * gpu_ntid_x() + gpu_tid_x();
-    if gid < n {
-        store32(d_out + gid * 4, load32(d_in + gid * 4));
-    }
-}
+(global HOST 4096)
+
+(fn main ()
+    (iota HOST 1000 0.0 1.0)
+    (let d_in (gpu_alloc 4000))
+    (let d_out (gpu_alloc 4000))
+    (gpu_h2d d_in HOST 4000)
+    (gpu_launch my_kernel 4 1 1 256 1 1 0 d_out d_in 1000)   ; 4 blocks x 256 threads
+    (gpu_sync)
+    (fill HOST 1000 0.0)
+    (gpu_d2h HOST d_out 4000)
+    (return (!= (f32_to_int (load32 (+ HOST 3996))) 999)))   ; HOST[999] copied back
 ```
 
 - **Parameters**: Up to **16** scalar 64-bit parameters (device pointers, integers, or `f32` bit-patterns in the low 32 bits).
-- **Control flow**: Full structured control flow (`if`/`else`, `while`, `for`, `break`, `continue`, `return`) and local variables (`let`, `set`, `array`).
+- **Control flow**: Structured control flow (`if`/`else`, `while`, `break`, `continue`, `return`) and local variables (`let`, `set`, `array`).
 - **Helper inlining**: Regular non-`@gpu` helper `fn`s called from a `@gpu fn` are inlined into the kernel by `p0_inline_calls`.
 - **PTX target auto-selection**: Emits `.version 8.0` / `.target sm_80` (Ampere+) by default, and automatically upgrades to `.version 8.4` / `.target sm_89` (Ada / Blackwell) when FP8 ops (`mma_m16n8k32_fp8_f32` or `cvt_f32x2_to_fp8x2`) are used.
-- **Hosted Linux executables**: `@gpu fn` kernels embed their PTX in `.rodata` and link against Lattice's `libcuda.so.1` driver runtime (same as `target = ptx` plans).
+- **Hosted Linux executables**: `@gpu fn` kernels embed their PTX in `.rodata` and link against Lattice's `libcuda.so.1` driver runtime (same as `(target ptx)` plans).
 
 ### Launching from host code
 
@@ -204,7 +211,7 @@ These are resolved by the generated runtime when declared `(extern ...)`; handle
 | `(gpu_graph_launch g s)` | Replays graph `g` on stream `s` (`0` = current stream). It runs asynchronously; use `gpu_stream_sync`. |
 | `(gpu_graph_destroy g)` | Frees `g`. |
 
-During a capture only stream work may be issued: the synchronous copies, `gpu_sync` and Plane 1/2 `target = ptx` plans (which copy and synchronise) are not capturable and make CUDA report an error. A graph records buffer addresses, so the buffers it uses must stay allocated while it is replayed. Some built-in ops keep a small per-stream scratch buffer (`gpu_linear_ce_f32` with the default scale, `gpu_flash_attn_bwd_bf16`); a later call on the same stream with a larger shape reallocates it, after which a graph captured earlier with that op must be captured again.
+During a capture only stream work may be issued: the synchronous copies, `gpu_sync` and Plane 1/2 `(target ptx)` plans (which copy and synchronise) are not capturable and make CUDA report an error. A graph records buffer addresses, so the buffers it uses must stay allocated while it is replayed. Some built-in ops keep a small per-stream scratch buffer (`gpu_linear_ce_f32` with the default scale, `gpu_flash_attn_bwd_bf16`); a later call on the same stream with a larger shape reallocates it, after which a graph captured earlier with that op must be captured again.
 
 ---
 
