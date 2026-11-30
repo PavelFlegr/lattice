@@ -239,14 +239,74 @@ static void parse_fused_rows(UComp *c) {
     register_fused_kernel(c, name, FUSED_ROWS, spec, 0, 0, lat_epi_param_count(spec) + 2);
 }
 
+/* `(contract name (C A B) (sum mul) ptx_tc_fp8|ptx_tc_fp4)`: a host function `name` (defined by the
+ * generated C runtime, see ptx_gemm_sm120.h for its parameters) that launches a TMA + mbarrier
+ * warp-specialized sm_120a GEMM. The PTX is also embedded like the other PTX contract targets, so
+ * shader_ptr / shader_len still return it. `epilogue` (may be NULL; the record takes ownership) is
+ * fused after the main loop and replaces the C operand. */
+static void emit_sm120_gemm_contract(UComp *c, const char *name, LatSm120GemmKind kind, EpilogueSpec *epilogue) {
+    for (int i = 0; i < c->sm120_gemm_count; i++) {
+        if (strcmp(c->sm120_gemms[i].name, name) == 0) {
+            u_errf(c, "duplicate GEMM contract '%s'", name);
+            lat_epi_free(epilogue);
+            return;
+        }
+    }
+    int fidx = find_or_add_func(c, name, true);
+    if (!c->funcs[fidx].is_extern || c->func_sigs[fidx].declared) {
+        u_errf(c, "GEMM contract '%s' clashes with a function of the same name", name);
+        lat_epi_free(epilogue);
+        return;
+    }
+    LatSm120Gemm gemm = { kind, name, epilogue };
+    if (lat_sm120_gemm_host_param_count(&gemm) > U_MAX_EXTERN_PARAMS) {
+        u_errf(c, "GEMM contract '%s' would take %d arguments; its epilogue may add at most %d",
+               name, lat_sm120_gemm_host_param_count(&gemm),
+               U_MAX_EXTERN_PARAMS - (lat_sm120_gemm_host_param_count(&gemm) - lat_epi_param_count(epilogue)));
+        lat_epi_free(epilogue);
+        return;
+    }
+    char *ptx = NULL;
+    size_t len = 0;
+    if (!lat_sm120_gemm_emit_ptx(&gemm, &ptx, &len)) {
+        u_errf(c, "failed to emit PTX for GEMM contract '%s'", name);
+        lat_epi_free(epilogue);
+        return;
+    }
+    emit_embedded_blob_accessors(c, name, (const uint8_t *)ptx, len, 1, true);
+    free(ptx);
+
+    USm120Gemm *grown = (USm120Gemm *)realloc(c->sm120_gemms, (size_t)(c->sm120_gemm_count + 1) * sizeof(USm120Gemm));
+    if (!grown) { u_err(c, "out of memory"); lat_epi_free(epilogue); return; }
+    c->sm120_gemms = grown;
+    USm120Gemm *rec = &c->sm120_gemms[c->sm120_gemm_count++];
+    snprintf(rec->name, sizeof(rec->name), "%s", name);
+    rec->kind = kind;
+    rec->epilogue = epilogue;
+
+    /* Declare the launcher like a typed extern so calls get their argument count checked.
+     * emit_embedded_blob_accessors may have grown func_sigs: index afresh. */
+    fidx = find_or_add_func(c, name, true);
+    UFuncSig *sig = &c->func_sigs[fidx];
+    sig->param_count = lat_sm120_gemm_host_param_count(&gemm);
+    for (int i = 0; i < sig->param_count; i++) sig->param_kinds[i] = UARG_I64;
+    sig->has_sig = true;
+    sig->declared = true;
+    c->has_gpu_contracts = true;
+}
+
 /* Where a contract's epilogue meets its GPU code generator. @ptx gets the 16x16 tiled kernel with
  * the epilogue applied to each staged tile, callable as name(A, B, M, N, K, <epilogue params>). */
 static void dispatch_contract_epilogue(UComp *c, const char *name, int target, int add_op, int mul_op, EpilogueSpec *epi) {
     if (target == 9 || target == 10) {
-        /* @ptx_tc_fp8 / @ptx_tc_fp4 belong to the sm_120 TMA GEMM (ptx_gemm_sm120.c), which runs `epi`
-         * through lat_epi_emit_tile on its staged accumulator tile. */
-        u_err(c, "an epilogue on @ptx_tc_fp8/@ptx_tc_fp4 needs the sm_120 GEMM generator, which this build does not have yet; use @ptx");
-        lat_epi_free(epi);
+        /* The sm_120 TMA GEMM (ptx_gemm_sm120.c) runs `epi` through lat_epi_emit_tile on its staged
+         * accumulator tile; the record keeps the spec for the runtime launcher */
+        if (add_op != 0 || mul_op != 0) {
+            u_err(c, "@ptx_tc_fp8/@ptx_tc_fp4 Tensor Core lowering requires (sum, mul) semiring");
+            lat_epi_free(epi);
+            return;
+        }
+        emit_sm120_gemm_contract(c, name, target == 9 ? LAT_SM120_GEMM_FP8 : LAT_SM120_GEMM_NVFP4, epi);
         return;
     }
     if (target != 1) {
@@ -328,16 +388,26 @@ static void parse_contract(UComp *c) {
         return;
     }
 
-    if ((target >= 2 && target <= 5) || target >= 9) {
+    if (target == 9 || target == 10) {
+        if (add_op != 0 || mul_op != 0) {
+            u_err(c, "@ptx_tc_fp8/@ptx_tc_fp4 Tensor Core lowering requires (sum, mul) semiring");
+            return;
+        }
+        /* Without an epilogue (with one, dispatch_contract_epilogue got here first) */
+        emit_sm120_gemm_contract(c, name, target == 9 ? LAT_SM120_GEMM_FP8 : LAT_SM120_GEMM_NVFP4, NULL);
+        return;
+    }
+
+    if ((target >= 2 && target <= 5) || target >= 11) {
         uint8_t *buf = NULL;
         size_t len = 0;
         bool ok = false;
-        bool is_txt = (target == 3 || target == 4 || (target >= 9 && target <= 11));
+        bool is_txt = (target == 3 || target == 4 || target == 11);
         if (target == 2) ok = lat_emit_spirv_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 3) ok = lat_emit_wgsl_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 4) ok = lat_emit_metal_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 5) ok = lat_emit_arm64_contract_mem(add_op, mul_op, &buf, &len);
-        else if (target >= 9 && target <= 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
+        else if (target == 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
         else if (target == 12) ok = lat_emit_spirv_coop_contract_mem(&buf, &len);
         else if (target == 13) ok = lat_emit_spirv_rayquery_mem(&buf, &len);
         else if (target == 14) ok = lat_emit_avx512_contract_mem(&buf, &len);

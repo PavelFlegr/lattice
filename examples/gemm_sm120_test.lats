@@ -1,0 +1,385 @@
+; =============================================================================
+; sm_120a TMA + warp-specialized FP8 / NVFP4 GEMM contracts (RTX 50xx; needs libcuda.so.1).
+;
+; Every case runs the contract GEMM and a reference on the same quantized operands and compares
+; all M x N outputs; the process exits nonzero on any mismatch. References:
+;   FP8:   gpu_gemm_fp8_ex (cp.async GEMM, handles any M/N/K).
+;   NVFP4: gpu_gemm_nvfp4_ex on copies zero-padded to multiples of 128 (it only handles those),
+;          quantized from the same f32 data, compared on the unpadded M x N corner.
+; Each output buffer is followed by a guard region that must come back untouched, so a store
+; past M x N is caught too. Covered: aligned/unaligned M and N, K at its minimum (16 / 64) and
+; at 4096, split-K forced off / automatic / forced on, accumulate, bf16 output, per-tensor scales,
+; and enough tiles that each persistent CTA runs several (a stage-ring race only showed up there).
+;
+;   ./lattice compile examples/gemm_sm120_test.lats -o /tmp/gemm_sm120_test && /tmp/gemm_sm120_test
+; =============================================================================
+
+(extern printf (fmt ...))
+(extern calloc (n size))
+(extern free (p))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_f32_to_fp8_rowwise (dst scales src rows cols))
+(extern gpu_gemm_fp8_ex (dC dA dB dSA dSB m_n k_flags))
+(extern gpu_quant_nvfp4 (dQ dS dScale dIn rows cols sr_seed))
+(extern gpu_gemm_nvfp4_ex (dC dAq dBq dSA dSB dStA dStB m_n k_flags))
+
+; gemm_fp8(C, A, B, sA, sB, M, N, K, flags)
+(contract gemm_fp8 (C A B) (sum mul) ptx_tc_fp8)
+; gemm_fp4(C, Aq, Bq, SA, SB, stA, stB, M, N, K, flags)
+(contract gemm_fp4 (C A B) (sum mul) ptx_tc_fp4)
+
+; With an epilogue C goes away and the epilogue's parameters follow flags:
+; gemm_fp8_epi(A, B, sA, sB, M, N, K, flags, bias, y, yb, rowsum_partials)
+(contract gemm_fp8_epi (C A B) (sum mul) ptx_tc_fp8
+    (epilogue
+        (colvec bias f32)
+        (out y f32 (relu (+ x bias)))
+        (out yb bf16 x)
+        (rowreduce rs sum x)))
+; gemm_fp4_epi(Aq, Bq, SA, SB, stA, stB, M, N, K, flags, bias, y, yb, rowsum_partials)
+(contract gemm_fp4_epi (C A B) (sum mul) ptx_tc_fp4
+    (epilogue
+        (colvec bias f32)
+        (out y f32 (relu (+ x bias)))
+        (out yb bf16 x)
+        (rowreduce rs sum x)))
+
+(const BF16_OUT 4)
+(const ACCUMULATE 8)
+(const SCALAR_SCALE 16)
+(const GUARD_WORDS 1024)
+(const SENTINEL 0x7F7F7F7F)
+
+(fn split_k (n) (return (<< n 8)))
+(fn round_up (x m) (return (* (/ (+ x (- m 1)) m) m)))
+
+; Uniform values in [-1, 1) from a 64-bit LCG
+(fn fill_random (buf n seed)
+    (fold (i n) ((s seed))
+        (let s1 (+ (* s 6364136223846793005) 1442695040888963407))
+        (let r (& (>>> s1 33) 65535))
+        (put_f32 buf i (f32_div (f32_from_int (- r 32768)) (f32_from_int 32768)))
+        (next s1))
+    (return 0))
+
+; dst [prow][pcol] (zeroed) gets src [rows][cols] in its top-left corner
+(fn pad_copy (dst src rows cols pcol)
+    (iterate r rows
+        (iterate c cols
+            (put_f32 dst (+ (* r pcol) c) (at_f32 src (+ (* r cols) c)))))
+    (return 0))
+
+(fn upload_f32 (host n)
+    (let d (gpu_alloc (* n 4)))
+    (gpu_h2d d host (* n 4))
+    (return d))
+
+; Device output buffer of `bytes` followed by GUARD_WORDS sentinel words; the output part starts
+; as a copy of `init` (or sentinels when init is 0).
+(fn alloc_out (bytes init)
+    (let words (+ (/ bytes 4) GUARD_WORDS))
+    (let h (calloc words 4))
+    (iterate i words (put_u32 h i SENTINEL))
+    (if (!= init 0) (iterate i (/ bytes 4) (put_u32 h i (at_u32 init i))))
+    (let d (gpu_alloc (* words 4)))
+    (gpu_h2d d h (* words 4))
+    (free h)
+    (return d))
+
+; Initial C for the accumulate cases: the reference [rows][cols] (row stride rs) packed densely as
+; f32, or as bf16 (truncated) for bf16 output
+(fn initial_out (ref rs rows cols is_bf16)
+    (let h (calloc (+ (* rows cols) 1) 4))
+    (iterate r rows
+        (iterate c cols
+            (let bits (at_u32 ref (+ (* r rs) c)))
+            (if (!= is_bf16 0)
+                (put_u16 h (+ (* r cols) c) (>>> bits 16))
+                (put_u32 h (+ (* r cols) c) bits))))
+    (return h))
+
+; Downloads output + guard; returns the number of guard words that changed
+(fn download_out (d host bytes)
+    (gpu_sync)
+    (gpu_d2h host d (+ bytes (* GUARD_WORDS 4)))
+    (let first (/ bytes 4))
+    (fold (i GUARD_WORDS) ((bad 0))
+        (next (+ bad (!= (at_u32 host (+ first i)) SENTINEL))))
+    (return bad))
+
+; Element (r, c) of an f32 or bf16 [rows][stride] matrix, as f32 bits
+(fn out_bits (buf r c stride is_bf16)
+    (if (!= is_bf16 0) (return (<< (at_u16 buf (+ (* r stride) c)) 16)))
+    (return (at_u32 buf (+ (* r stride) c))))
+
+; Elements of got [rows][cols] that differ from factor * ref (ref row stride rs) by more than
+; max|ref| / tol_div + 1e-5 (NaN counts as different)
+(fn count_mismatches (got ref rs rows cols factor tol_div is_bf16)
+    (let tmp (array 2 i64))
+    (fold (i (* rows cols)) ((mag (f32_from_int 0)))
+        (next (f32_max mag (f32_abs (at_f32 ref (+ (* (/ i cols) rs) (% i cols)))))))
+    (let scale (f32_mul mag (f32_from_int factor)))
+    (let tol (f32_add (f32_div scale (f32_from_int tol_div)) (f32_div (f32_from_int 1) (f32_from_int 100000))))
+    (fold (i (* rows cols)) ((bad 0))
+        (let r (/ i cols))
+        (let c (% i cols))
+        (put_u32 tmp 0 (out_bits got r c cols is_bf16))
+        (let want (f32_mul (f32_from_int factor) (at_f32 ref (+ (* r rs) c))))
+        (let diff (f32_abs (f32_sub (at_f32 tmp 0) want)))
+        (next (+ bad (- 1 (f32_lt diff tol)))))
+    (return bad))
+
+(fn report (what m n k flags bad guard)
+    (if (|| (!= bad 0) (!= guard 0))
+        (do
+            (printf "FAIL %s M=%lld N=%lld K=%lld flags=0x%llx: %lld wrong outputs, %lld guard words overwritten\n"
+                    what m n k flags bad guard)
+            (return 1)))
+    (printf "ok   %s M=%lld N=%lld K=%lld flags=0x%llx\n" what m n k flags)
+    (return 0))
+
+; Checks the epilogue outputs of one GEMM against its plain output hc [m][n] (f32, from the same
+; operands): y = relu(C + bias), yb = bf16(C), and the per-128-column-tile row-sum partials
+; rs [m][ceil(n / 128)] add up to the row sums of C. Returns the number of wrong values.
+(fn check_epilogue (what m n k hc hbias dy dyb drs)
+    (let tiles (/ (+ n 127) 128))
+    (let hy (calloc (* m n) 4))
+    (let hyb (calloc (+ (* m n) 2) 2))
+    (let hrs (calloc (* m tiles) 4))
+    (gpu_sync)
+    (gpu_d2h hy dy (* (* m n) 4))
+    (gpu_d2h hyb dyb (* (* m n) 2))
+    (gpu_d2h hrs drs (* (* m tiles) 4))
+    ; expected y on the host, then the usual comparison
+    (let want (calloc (* m n) 4))
+    (iterate r m
+        (iterate c n
+            (put_f32 want (+ (* r n) c)
+                (f32_max (f32_from_int 0) (f32_add (at_f32 hc (+ (* r n) c)) (at_f32 hbias c))))))
+    (let bad_y (count_mismatches hy want n m n 1 100000 0))
+    (let bad_yb (count_mismatches hyb hc n m n 1 100 1))
+    ; row sums: sum of partials vs sum of C, within 1e-4 of the row's sum of |C|
+    (fold (r m) ((bad_rs 0))
+        (fold (c n) ((sum (f32_from_int 0)) (mag (f32_from_int 0)))
+            (let v (at_f32 hc (+ (* r n) c)))
+            (next (f32_add sum v) (f32_add mag (f32_abs v))))
+        (fold (t tiles) ((got (f32_from_int 0)))
+            (next (f32_add got (at_f32 hrs (+ (* r tiles) t)))))
+        (let tol (f32_add (f32_div mag (f32_from_int 10000)) (f32_div (f32_from_int 1) (f32_from_int 100000))))
+        (next (+ bad_rs (- 1 (f32_lt (f32_abs (f32_sub got sum)) tol)))))
+    (free hy) (free hyb) (free hrs) (free want)
+    (let bad (+ bad_y (+ bad_yb bad_rs)))
+    (if (!= bad 0)
+        (do (printf "FAIL %s epilogue M=%lld N=%lld K=%lld: y %lld, yb %lld, row sums %lld wrong\n"
+                    what m n k bad_y bad_yb bad_rs)
+            (return 1)))
+    (printf "ok   %s epilogue M=%lld N=%lld K=%lld\n" what m n k)
+    (return 0))
+
+; Device buffers for one epilogue run: bias [n] (uploaded from hbias), y, yb, rs
+(fn epi_buffers (m n hbias out)
+    (let dbias (upload_f32 hbias n))
+    (put_u64 out 0 dbias)
+    (put_u64 out 1 (gpu_alloc (* (* m n) 4)))
+    (put_u64 out 2 (gpu_alloc (+ (* (* m n) 2) 4)))
+    (put_u64 out 3 (gpu_alloc (* (* m (/ (+ n 127) 128)) 4)))
+    (return 0))
+
+(fn free_epi_buffers (b)
+    (iterate i 4 (gpu_free (at_u64 b i)))
+    (return 0))
+
+; ---------------------------------------------------------------------------- FP8
+
+; One FP8 case: C (f32 or bf16, optionally accumulated onto ref) vs gpu_gemm_fp8_ex
+(fn fp8_case (m n k flags seed)
+    (let ha (calloc (* m k) 4))
+    (let hb (calloc (* n k) 4))
+    (fill_random ha (* m k) seed)
+    (fill_random hb (* n k) (+ seed 77))
+    (let da (upload_f32 ha (* m k)))
+    (let db (upload_f32 hb (* n k)))
+    (let da8 (gpu_alloc (* m k)))
+    (let db8 (gpu_alloc (* n k)))
+    (let dsa (gpu_alloc (* m 4)))
+    (let dsb (gpu_alloc (* n 4)))
+    (gpu_f32_to_fp8_rowwise da8 dsa da m k)
+    (gpu_f32_to_fp8_rowwise db8 dsb db n k)
+
+    (let dref (gpu_alloc (* (* m n) 4)))
+    (gpu_gemm_fp8_ex dref da8 db8 dsa dsb (| (<< m 32) n) (| (<< (& flags SCALAR_SCALE) 32) k))
+    (let href (calloc (* m n) 4))
+    (gpu_sync)
+    (gpu_d2h href dref (* (* m n) 4))
+
+    (let is_bf16 (!= (& flags BF16_OUT) 0))
+    (let accumulate (!= (& flags ACCUMULATE) 0))
+    (let out_bytes (round_up (* (* m n) (- 4 (* 2 is_bf16))) 4))
+    (let init (initial_out href n m n is_bf16))
+    (let dc (alloc_out out_bytes (* accumulate init)))
+    (gemm_fp8 dc da8 db8 dsa dsb m n k flags)
+    (let hc (calloc (+ (/ out_bytes 4) GUARD_WORDS) 4))
+    (let guard (download_out dc hc out_bytes))
+    (let tol_div (- 10000 (* 9900 is_bf16)))
+    (let bad (count_mismatches hc href n m n (+ 1 accumulate) tol_div is_bf16))
+
+    (free ha) (free hb) (free href) (free init) (free hc)
+    (gpu_free da) (gpu_free db) (gpu_free da8) (gpu_free db8)
+    (gpu_free dsa) (gpu_free dsb) (gpu_free dref) (gpu_free dc)
+    (return (report "fp8  " m n k flags bad guard)))
+
+(fn fp8_epi_case (m n k seed)
+    (let ha (calloc (* m k) 4))
+    (let hb (calloc (* n k) 4))
+    (let hbias (calloc n 4))
+    (fill_random ha (* m k) seed)
+    (fill_random hb (* n k) (+ seed 77))
+    (fill_random hbias n (+ seed 5))
+    (let da (upload_f32 ha (* m k)))
+    (let db (upload_f32 hb (* n k)))
+    (let da8 (gpu_alloc (* m k)))
+    (let db8 (gpu_alloc (* n k)))
+    (let dsa (gpu_alloc (* m 4)))
+    (let dsb (gpu_alloc (* n 4)))
+    (gpu_f32_to_fp8_rowwise da8 dsa da m k)
+    (gpu_f32_to_fp8_rowwise db8 dsb db n k)
+    (let dc (gpu_alloc (* (* m n) 4)))
+    (gemm_fp8 dc da8 db8 dsa dsb m n k (split_k 1))
+    (let hc (calloc (* m n) 4))
+    (gpu_sync)
+    (gpu_d2h hc dc (* (* m n) 4))
+    (let b (array 4 i64))
+    (epi_buffers m n hbias b)
+    (gemm_fp8_epi da8 db8 dsa dsb m n k 0 (at_u64 b 0) (at_u64 b 1) (at_u64 b 2) (at_u64 b 3))
+    (let fail (check_epilogue "fp8  " m n k hc hbias (at_u64 b 1) (at_u64 b 2) (at_u64 b 3)))
+    (free_epi_buffers b)
+    (free ha) (free hb) (free hbias) (free hc)
+    (gpu_free da) (gpu_free db) (gpu_free da8) (gpu_free db8) (gpu_free dsa) (gpu_free dsb) (gpu_free dc)
+    (return fail))
+
+; ---------------------------------------------------------------------------- NVFP4
+
+; Quantizes host f32 [rows][cols] to NVFP4: returns the device data buffer [rows][cols/2], whose
+; block scales [rows][cols/16] follow it in the same allocation (at + rows * cols / 2)
+(fn quant_fp4 (host rows cols dscale)
+    (let d (upload_f32 host (* rows cols)))
+    (let q (gpu_alloc (+ (/ (* rows cols) 2) (/ (* rows cols) 16))))
+    (gpu_quant_nvfp4 q (+ q (/ (* rows cols) 2)) dscale d rows cols 0)
+    (gpu_sync)
+    (gpu_free d)
+    (return q))
+
+(fn fp4_case (m n k flags seed)
+    (let mp (round_up m 128))
+    (let np (round_up n 128))
+    (let kp (round_up k 128))
+    (let ha (calloc (* m k) 4))
+    (let hb (calloc (* n k) 4))
+    (fill_random ha (* m k) seed)
+    (fill_random hb (* n k) (+ seed 77))
+    (let hap (calloc (* mp kp) 4))
+    (let hbp (calloc (* np kp) 4))
+    (pad_copy hap ha m k kp)
+    (pad_copy hbp hb n k kp)
+
+    ; Tensor scale absmax / 448 with absmax = 1 (the data is in [-1, 1))
+    (let hs (calloc 1 4))
+    (put_f32 hs 0 (f32_div (f32_from_int 1) (f32_from_int 448)))
+    (let dscale (upload_f32 hs 1))
+    (let qa (quant_fp4 ha m k dscale))
+    (let qb (quant_fp4 hb n k dscale))
+    (let qap (quant_fp4 hap mp kp dscale))
+    (let qbp (quant_fp4 hbp np kp dscale))
+
+    (let dref (gpu_alloc (* (* mp np) 4)))
+    (gpu_gemm_nvfp4_ex dref qap qbp (+ qap (/ (* mp kp) 2)) (+ qbp (/ (* np kp) 2)) dscale dscale
+                       (| (<< mp 32) np) (<< kp 32))
+    (let href (calloc (* mp np) 4))
+    (gpu_sync)
+    (gpu_d2h href dref (* (* mp np) 4))
+
+    (let is_bf16 (!= (& flags BF16_OUT) 0))
+    (let accumulate (!= (& flags ACCUMULATE) 0))
+    (let out_bytes (round_up (* (* m n) (- 4 (* 2 is_bf16))) 4))
+    (let init (initial_out href np m n is_bf16))
+    (let dc (alloc_out out_bytes (* accumulate init)))
+    (gemm_fp4 dc qa qb (+ qa (/ (* m k) 2)) (+ qb (/ (* n k) 2)) dscale dscale m n k flags)
+    (let hc (calloc (+ (/ out_bytes 4) GUARD_WORDS) 4))
+    (let guard (download_out dc hc out_bytes))
+    (let tol_div (- 10000 (* 9900 is_bf16)))
+    (let bad (count_mismatches hc href np m n (+ 1 accumulate) tol_div is_bf16))
+
+    (free ha) (free hb) (free hap) (free hbp) (free hs) (free href) (free init) (free hc)
+    (gpu_free dscale) (gpu_free qa) (gpu_free qb) (gpu_free qap) (gpu_free qbp)
+    (gpu_free dref) (gpu_free dc)
+    (return (report "nvfp4" m n k flags bad guard)))
+
+(fn fp4_epi_case (m n k seed)
+    (let ha (calloc (* m k) 4))
+    (let hb (calloc (* n k) 4))
+    (let hbias (calloc n 4))
+    (fill_random ha (* m k) seed)
+    (fill_random hb (* n k) (+ seed 77))
+    (fill_random hbias n (+ seed 5))
+    (let hs (calloc 1 4))
+    (put_f32 hs 0 (f32_div (f32_from_int 1) (f32_from_int 448)))
+    (let dscale (upload_f32 hs 1))
+    (let qa (quant_fp4 ha m k dscale))
+    (let qb (quant_fp4 hb n k dscale))
+    (let sa (+ qa (/ (* m k) 2)))
+    (let sb (+ qb (/ (* n k) 2)))
+    (let dc (gpu_alloc (* (* m n) 4)))
+    (gemm_fp4 dc qa qb sa sb dscale dscale m n k (split_k 1))
+    (let hc (calloc (* m n) 4))
+    (gpu_sync)
+    (gpu_d2h hc dc (* (* m n) 4))
+    (let b (array 4 i64))
+    (epi_buffers m n hbias b)
+    (gemm_fp4_epi qa qb sa sb dscale dscale m n k 0 (at_u64 b 0) (at_u64 b 1) (at_u64 b 2) (at_u64 b 3))
+    (let fail (check_epilogue "nvfp4" m n k hc hbias (at_u64 b 1) (at_u64 b 2) (at_u64 b 3)))
+    (free_epi_buffers b)
+    (free ha) (free hb) (free hbias) (free hs) (free hc)
+    (gpu_free dscale) (gpu_free qa) (gpu_free qb) (gpu_free dc)
+    (return fail))
+
+(fn main ()
+    (let fails
+        (+ (fp8_case 128 128 16 (split_k 1) 1)                       ; K at its minimum
+        (+ (fp8_case 200 136 48 (split_k 1) 2)                       ; unaligned M, N; partial K tile
+        (+ (fp8_case 130 7 1040 0 3)                                 ; odd N: scalar stores
+        (+ (fp8_case 256 384 4096 (split_k 1) 4)                     ; large K, split-K off
+        (+ (fp8_case 256 384 4096 0 5)                               ; large K, automatic split-K
+        (+ (fp8_case 70 90 2064 (split_k 5) 6)                       ; forced split-K, unaligned
+        (+ (fp8_case 1 1 16 0 7)                                     ; single element
+        (+ (fp8_case 1024 1024 4096 0 12)                            ; several units per persistent CTA
+        (+ (fp8_case 192 160 512 SCALAR_SCALE 8)                     ; per-tensor scales
+        (+ (fp8_case 200 136 512 ACCUMULATE 9)                       ; C += A.B^T
+        (+ (fp8_case 200 136 512 BF16_OUT 10)                        ; bf16 output
+           (fp8_case 77 50 1024 (| BF16_OUT ACCUMULATE) 11)))))))))))))
+    (let fails4
+        (+ (fp4_case 128 128 64 (split_k 1) 21)                      ; K at its minimum
+        (+ (fp4_case 200 136 192 (split_k 1) 22)                     ; unaligned M, N; partial K tile
+        (+ (fp4_case 77 300 320 0 23)                                ; unaligned, half scale word at the end of K
+        (+ (fp4_case 256 256 4096 (split_k 1) 24)                    ; large K, split-K off
+        (+ (fp4_case 256 256 4096 0 25)                              ; large K, automatic split-K
+        (+ (fp4_case 100 129 1536 (split_k 3) 26)                    ; forced split-K, unaligned
+        (+ (fp4_case 3 5 64 0 27)                                    ; tiny
+        (+ (fp4_case 1024 1024 4096 0 31)                            ; several units per persistent CTA
+        (+ (fp4_case 200 136 512 ACCUMULATE 28)                      ; C += A.B^T
+        (+ (fp4_case 200 136 512 BF16_OUT 29)                        ; bf16 output
+           (fp4_case 129 31 256 (| BF16_OUT ACCUMULATE) 30))))))))))))
+    (let fails_epi
+        (+ (fp8_epi_case 200 136 256 51)                             ; unaligned, two column tiles
+        (+ (fp8_epi_case 1100 1030 512 52)                           ; more units than CTAs
+        (+ (fp4_epi_case 77 300 320 53)
+           (fp4_epi_case 1100 1030 512 54)))))
+    (let total (+ fails (+ fails4 fails_epi)))
+    (if (!= total 0)
+        (do (printf "FAIL gemm_sm120_test: %lld failing cases\n" total)
+            (return 1)))
+    (printf "PASS gemm_sm120_test (TMA + mbarrier warp-specialized FP8 and NVFP4 GEMMs)\n")
+    (return 0))

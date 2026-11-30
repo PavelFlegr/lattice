@@ -2174,7 +2174,8 @@ bool lat_emit_metal_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
 
 /* ============================================================================
  * Advanced Hardware Emitters:
- *   - Blackwell sm_120 FP16 / BF16 / FP8 / FP4 Tensor Cores + cp.async + ldmatrix + dp4a
+ *   - FP16 / BF16 Tensor Core + cp.async + ldmatrix smoke kernels and dp4a (kinds 0, 1, 4; FP8 and
+ *     NVFP4 contracts are real GEMMs, see ptx_gemm_sm120.c)
  *   - Vulkan SPIR-V 1.3 Subgroup Scan, SPV_KHR_cooperative_matrix, SPV_KHR_ray_query
  *   - x86-64 AVX-512F 16-wide ZMM EVEX FMA contraction
  * ============================================================================ */
@@ -2211,32 +2212,6 @@ bool lat_emit_ptx_advanced_mem(const char *name, int kind, uint8_t **out_buf, si
             "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
             "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
             "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
-            "  st.global.f32 [%%C], %%d0;\n"
-            "  ret;\n}\n", name);
-    } else if (kind == 2) {
-        /* sm_89/sm_120 FP8 (e4m3) Tensor Core */
-        n = snprintf(buf, sizeof(buf),
-            ".version 8.7\n.target sm_89\n.address_size 64\n"
-            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
-            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C;\n"
-            "  ld.param.u64 %%C, [pC];\n"
-            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
-            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
-            "  mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
-            "  st.global.f32 [%%C], %%d0;\n"
-            "  ret;\n}\n", name);
-    } else if (kind == 3) {
-        /* Blackwell sm_120 NVFP4/MXFP4 (e2m1) Tensor Core + mbarrier */
-        n = snprintf(buf, sizeof(buf),
-            ".version 8.7\n.target sm_120a\n.address_size 64\n"
-            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
-            "  .shared .align 8 .b64 mbar;\n"
-            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C, %%mp;\n"
-            "  ld.param.u64 %%C, [pC]; mov.u64 %%mp, mbar;\n"
-            "  mbarrier.init.shared.b64 [%%mp], 32;\n"
-            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
-            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
-            "  mma.sync.aligned.m16n8k64.row.col.kind::f8f6f4.f32.e2m1.e2m1.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
             "  st.global.f32 [%%C], %%d0;\n"
             "  ret;\n}\n", name);
     } else {

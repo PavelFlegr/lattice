@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -g
 LDFLAGS = -lm -lpthread
 
-SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/macho_emit.c src/runtime.c src/unified_compiler.c src/lats_frontend.c src/cbindgen.c src/p0_opt.c src/p0_x64.c src/p0_ptx.c src/file_io.c src/ptx_epilogue.c
+SRCS = src/main.c src/parser.c src/sema.c src/codegen_x64.c src/codegen_arm64.c src/gpu_emit.c src/elf_emit.c src/coff_emit.c src/macho_emit.c src/runtime.c src/unified_compiler.c src/lats_frontend.c src/cbindgen.c src/p0_opt.c src/p0_x64.c src/p0_ptx.c src/file_io.c src/ptx_gemm_sm120.c src/ptx_epilogue.c
 OBJS = $(SRCS:.c=.o)
 TARGET = lattice
 
@@ -25,7 +25,7 @@ bootstrap-lats: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-src/%.o: src/%.c src/lattice.h src/lattice_sys.h src/p0_ir.h src/file_io.h src/ptx_epilogue.h
+src/%.o: src/%.c src/lattice.h src/lattice_sys.h src/p0_ir.h src/file_io.h src/ptx_epilogue.h src/ptx_gemm_sm120.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/unified_compiler.o: src/p0_build.inc src/alg_emit.inc
@@ -46,11 +46,12 @@ test: $(TARGET)
 	done; \
 	echo "make test: PASS"
 
-# GPU examples (need a CUDA GPU).
+# GPU examples (need a CUDA GPU; gemm_sm120_test.sh an RTX 50xx / sm_120).
 test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	./$(TARGET) compile examples/pure_gpu_typed_mem_test.lats -o "$$dir/gpu_test"; \
 	timeout 120 "$$dir/gpu_test"; \
+	bash examples/gemm_sm120_test.sh; \
 	echo "make test-gpu: PASS"
 
 perf-bench: $(TARGET)

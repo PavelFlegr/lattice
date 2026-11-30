@@ -1,0 +1,88 @@
+; Throughput of the sm_120a TMA GEMM contracts vs the cp.async production GEMMs
+; (gpu_gemm_fp8_ex, gpu_gemm_nvfp4_ex), f32 output, M = 8192, N in {1024, 3072, 4096},
+; K in {1024, 4096}. Each GEMM runs WARMUP + RUNS times per shape; the timings come from the
+; runtime's CUDA-event profiler:
+;
+;   ./lattice compile bench/gemm_sm120_bench.lats -o /tmp/gemm_bench
+;   for n in 1024 3072 4096; do for k in 1024 4096; do
+;       LAT_GPU_PROFILE=1 LAT_GPU_PROFILE_WARMUP=5 /tmp/gemm_bench $n $k; done; done
+;
+; The profile table at exit gives the median per (kernel, grid); TFLOPS = 2 M N K / median. The
+; profiler groups launches by kernel and grid only (and the TMA GEMMs always launch one CTA per
+; SM), hence one shape per process.
+
+(extern printf (fmt ...))
+(extern atoi (s))
+(extern calloc (n size))
+(extern free (p))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_f32_to_fp8_rowwise (dst scales src rows cols))
+(extern gpu_gemm_fp8_ex (dC dA dB dSA dSB m_n k_flags))
+(extern gpu_quant_nvfp4 (dQ dS dScale dIn rows cols sr_seed))
+(extern gpu_gemm_nvfp4_ex (dC dAq dBq dSA dSB dStA dStB m_n k_flags))
+
+(contract bench_fp8 (C A B) (sum mul) ptx_tc_fp8)
+(contract bench_fp4 (C A B) (sum mul) ptx_tc_fp4)
+
+(const WARMUP 5)
+(const RUNS 25)
+
+(fn fill_random (buf n seed)
+    (fold (i n) ((s seed))
+        (let s1 (+ (* s 6364136223846793005) 1442695040888963407))
+        (put_f32 buf i (f32_div (f32_from_int (- (& (>>> s1 33) 65535) 32768)) (f32_from_int 32768)))
+        (next s1))
+    (return 0))
+
+(fn upload_random (n seed)
+    (let h (calloc n 4))
+    (fill_random h n seed)
+    (let d (gpu_alloc (* n 4)))
+    (gpu_h2d d h (* n 4))
+    (free h)
+    (return d))
+
+(fn bench_shape (m n k)
+    (let fa (upload_random (* m k) 1))
+    (let fb (upload_random (* n k) 2))
+    (let dc (gpu_alloc (* (* m n) 4)))
+
+    ; FP8 rowwise
+    (let a8 (gpu_alloc (* m k)))
+    (let b8 (gpu_alloc (* n k)))
+    (let sa (gpu_alloc (* m 4)))
+    (let sb (gpu_alloc (* n 4)))
+    (gpu_f32_to_fp8_rowwise a8 sa fa m k)
+    (gpu_f32_to_fp8_rowwise b8 sb fb n k)
+    (iterate r (+ WARMUP RUNS) (gpu_gemm_fp8_ex dc a8 b8 sa sb (| (<< m 32) n) k))
+    (iterate r (+ WARMUP RUNS) (bench_fp8 dc a8 b8 sa sb m n k 0))
+
+    ; NVFP4 (tensor scale absmax / 448 for data in [-1, 1))
+    (let hs (calloc 1 4))
+    (put_f32 hs 0 (f32_div (f32_from_int 1) (f32_from_int 448)))
+    (let st (gpu_alloc 4))
+    (gpu_h2d st hs 4)
+    (let qa (gpu_alloc (+ (/ (* m k) 2) (/ (* m k) 16))))
+    (let qb (gpu_alloc (+ (/ (* n k) 2) (/ (* n k) 16))))
+    (let qsa (+ qa (/ (* m k) 2)))
+    (let qsb (+ qb (/ (* n k) 2)))
+    (gpu_quant_nvfp4 qa qsa st fa m k 0)
+    (gpu_quant_nvfp4 qb qsb st fb n k 0)
+    (iterate r (+ WARMUP RUNS) (gpu_gemm_nvfp4_ex dc qa qb qsa qsb st st (| (<< m 32) n) (<< k 32)))
+    (iterate r (+ WARMUP RUNS) (bench_fp4 dc qa qb qsa qsb st st m n k 0))
+    (gpu_sync)
+
+    (printf "shape M=%lld N=%lld K=%lld\n" m n k)
+    (free hs)
+    (gpu_free fa) (gpu_free fb) (gpu_free dc) (gpu_free a8) (gpu_free b8) (gpu_free sa) (gpu_free sb)
+    (gpu_free st) (gpu_free qa) (gpu_free qb)
+    (return 0))
+
+(fn main (argc argv)
+    (if (!= argc 3)
+        (do (printf "usage: gemm_bench N K\n") (return 2)))
+    (bench_shape 8192 (atoi (at_u64 argv 1)) (atoi (at_u64 argv 2)))
+    (return 0))

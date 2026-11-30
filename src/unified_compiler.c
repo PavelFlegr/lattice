@@ -4,6 +4,7 @@
 #include "p0_ir.h"
 #include "file_io.h"
 #include "ptx_epilogue.h"
+#include "ptx_gemm_sm120.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -158,6 +159,12 @@ typedef enum {
 #define U_MAX_EXTERN_PARAMS 16
 
 typedef struct {
+    char name[64];
+    LatSm120GemmKind kind;
+    EpilogueSpec *epilogue; /* owned; NULL without an (epilogue ...) clause */
+} USm120Gemm;
+
+typedef struct {
     UArgKind param_kinds[U_MAX_EXTERN_PARAMS];
     int param_count;
     bool has_sig;
@@ -305,6 +312,9 @@ typedef struct {
     bool fn_is_safe;
     bool fn_is_gpu;
     bool has_gpu_contracts;
+    /* `(contract ... ptx_tc_fp8|ptx_tc_fp4)` GEMMs: their PTX and C launchers go into the runtime */
+    USm120Gemm *sm120_gemms;
+    int sm120_gemm_count;
     bool fn_is_main;
     unsigned cpu_features; /* CPU_FEAT_* bits of the instructions emitted so far */
 
@@ -6264,6 +6274,28 @@ static bool emit_fused_kernels(const UComp *c, FILE *rf) {
     return true;
 }
 
+/* PTX module + host launcher of every sm_120 FP8/NVFP4 GEMM contract */
+static bool emit_sm120_gemm_launchers(const UComp *c, FILE *rf) {
+    if (c->sm120_gemm_count == 0) return true;
+    lat_sm120_gemm_emit_runtime_helpers(rf);
+    for (int i = 0; i < c->sm120_gemm_count; i++) {
+        const USm120Gemm *rec = &c->sm120_gemms[i];
+        LatSm120Gemm g = { rec->kind, rec->name, rec->epilogue };
+        char *ptx = NULL;
+        size_t len = 0;
+        if (!lat_sm120_gemm_emit_ptx(&g, &ptx, &len)) {
+            fprintf(stderr, "error: failed to emit PTX for GEMM contract '%s'\n", rec->name);
+            return false;
+        }
+        char sym[96];
+        snprintf(sym, sizeof(sym), "k_ptx_sm120_%s", rec->name);
+        emit_c_str_literal(rf, sym, ptx);
+        free(ptx);
+        lat_sm120_gemm_emit_host_wrapper(rf, &g, sym);
+    }
+    return true;
+}
+
 /* A constructor for the generated runtime that exits with a message naming the missing
  * extensions when the CPU (or, for AVX, the OS) lacks one the program's code uses. */
 static void write_cpu_check_runtime(FILE *rf, unsigned needed) {
@@ -7154,6 +7186,105 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    pthread_once(&g_once, lat_cuda_load);\n"
                         "    LAT_CU_CHK(p_cs(g_ctx), \"cuCtxSetCurrent\");\n"
                         "}\n"
+                        "/* LAT_GPU_PROFILE=1 times every kernel launch with a pair of CUDA events and prints a per-kernel\n"
+                        " * summary (grouped by name and grid) at exit; LAT_GPU_PROFILE_WARMUP=n leaves out the first n launches\n"
+                        " * of each group. Unset, a launch costs one well-predicted branch.\n"
+                        " * Launches recorded into a CUDA graph are not timed. */\n"
+                        "typedef struct { const char *what; unsigned gx, gy, gz; size_t seq; void *start, *stop; } LatProfRec;\n"
+                        "static int g_prof_on = -1;\n"
+                        "static pthread_once_t g_prof_once = PTHREAD_ONCE_INIT;\n"
+                        "static pthread_mutex_t g_prof_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+                        "static LatProfRec *g_prof;\n"
+                        "static size_t g_prof_n, g_prof_cap, g_prof_warmup;\n"
+                        "static int (*p_ev_create)(void **, unsigned);\n"
+                        "static int (*p_ev_record)(void *, void *);\n"
+                        "static int (*p_ev_sync)(void *);\n"
+                        "static int (*p_ev_elapsed)(float *, void *, void *);\n"
+                        "static __thread void *g_capture_stream, *g_stream_before_capture;\n"
+                        "static int lat_prof_cmp_group(const LatProfRec *x, const LatProfRec *y) {\n"
+                        "    int c = __builtin_strcmp(x->what, y->what);\n"
+                        "    if (c) return c;\n"
+                        "    if (x->gx != y->gx) return x->gx < y->gx ? -1 : 1;\n"
+                        "    if (x->gy != y->gy) return x->gy < y->gy ? -1 : 1;\n"
+                        "    return x->gz < y->gz ? -1 : (x->gz > y->gz);\n"
+                        "}\n"
+                        "/* Groups, each in launch order */\n"
+                        "static int lat_prof_cmp_rec(const void *a, const void *b) {\n"
+                        "    const LatProfRec *x = (const LatProfRec *)a, *y = (const LatProfRec *)b;\n"
+                        "    int c = lat_prof_cmp_group(x, y);\n"
+                        "    return c ? c : (x->seq < y->seq ? -1 : (x->seq > y->seq));\n"
+                        "}\n"
+                        "static int lat_prof_cmp_f32(const void *a, const void *b) {\n"
+                        "    float x = *(const float *)a, y = *(const float *)b;\n"
+                        "    return x < y ? -1 : (x > y);\n"
+                        "}\n"
+                        "static void lat_prof_report(void) {\n"
+                        "    pthread_mutex_lock(&g_prof_mu);\n"
+                        "    qsort(g_prof, g_prof_n, sizeof(LatProfRec), lat_prof_cmp_rec);\n"
+                        "    float *us = (float *)malloc((g_prof_n ? g_prof_n : 1) * sizeof(float));\n"
+                        "    if (!us) { pthread_mutex_unlock(&g_prof_mu); return; }\n"
+                        "    fprintf(stderr, \"lattice gpu profile (LAT_GPU_PROFILE): per-launch kernel time from CUDA events\\n\");\n"
+                        "    fprintf(stderr, \"  %-40s %-17s %6s %11s %11s %11s\\n\", \"kernel\", \"grid\", \"calls\", \"median us\", \"min us\", \"mean us\");\n"
+                        "    for (size_t i = 0; i < g_prof_n; ) {\n"
+                        "        size_t j = i, n = 0, skip = g_prof_warmup;\n"
+                        "        double sum = 0.0;\n"
+                        "        while (j < g_prof_n && lat_prof_cmp_group(&g_prof[i], &g_prof[j]) == 0) {\n"
+                        "            float ms = 0.0f;\n"
+                        "            if (skip > 0) { skip--; j++; continue; }\n"
+                        "            if (p_ev_sync(g_prof[j].stop) == 0 && p_ev_elapsed(&ms, g_prof[j].start, g_prof[j].stop) == 0) {\n"
+                        "                us[n++] = ms * 1000.0f;\n"
+                        "                sum += ms * 1000.0;\n"
+                        "            }\n"
+                        "            j++;\n"
+                        "        }\n"
+                        "        if (n > 0) {\n"
+                        "            qsort(us, n, sizeof(float), lat_prof_cmp_f32);\n"
+                        "            char grid[48];\n"
+                        "            snprintf(grid, sizeof(grid), \"%ux%ux%u\", g_prof[i].gx, g_prof[i].gy, g_prof[i].gz);\n"
+                        "            float median = (n & 1) ? us[n / 2] : 0.5f * (us[n / 2 - 1] + us[n / 2]);\n"
+                        "            fprintf(stderr, \"  %-40s %-17s %6zu %11.2f %11.2f %11.2f\\n\", g_prof[i].what, grid, n, median, us[0], sum / (double)n);\n"
+                        "        }\n"
+                        "        i = j;\n"
+                        "    }\n"
+                        "    free(us);\n"
+                        "    pthread_mutex_unlock(&g_prof_mu);\n"
+                        "}\n"
+                        "static void lat_prof_init(void) {\n"
+                        "    const char *e = getenv(\"LAT_GPU_PROFILE\");\n"
+                        "    int on = e && e[0] && !(e[0] == '0' && e[1] == 0);\n"
+                        "    if (on) {\n"
+                        "        p_ev_create  = (int (*)(void **, unsigned))dlsym(g_lib, \"cuEventCreate\");\n"
+                        "        p_ev_record  = (int (*)(void *, void *))dlsym(g_lib, \"cuEventRecord\");\n"
+                        "        p_ev_sync    = (int (*)(void *))dlsym(g_lib, \"cuEventSynchronize\");\n"
+                        "        p_ev_elapsed = (int (*)(float *, void *, void *))dlsym(g_lib, \"cuEventElapsedTime_v2\");\n"
+                        "        if (!p_ev_elapsed) p_ev_elapsed = (int (*)(float *, void *, void *))dlsym(g_lib, \"cuEventElapsedTime\");\n"
+                        "        on = p_ev_create && p_ev_record && p_ev_sync && p_ev_elapsed;\n"
+                        "        const char *w = getenv(\"LAT_GPU_PROFILE_WARMUP\");\n"
+                        "        g_prof_warmup = w ? (size_t)strtoull(w, NULL, 10) : 0;\n"
+                        "        if (on) atexit(lat_prof_report);\n"
+                        "        else fprintf(stderr, \"lattice gpu: LAT_GPU_PROFILE ignored (CUDA event API missing)\\n\");\n"
+                        "    }\n"
+                        "    g_prof_on = on;\n"
+                        "}\n"
+                        "static int lat_cu_launch_kernel(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz,\n"
+                        "                                unsigned bx, unsigned by, unsigned bz, unsigned smem, void **args) {\n"
+                        "    if (__builtin_expect(g_prof_on < 0, 0)) pthread_once(&g_prof_once, lat_prof_init);\n"
+                        "    if (!g_prof_on || g_capture_stream) return p_launch(fn, gx, gy, gz, bx, by, bz, smem, g_cur_stream, args, NULL);\n"
+                        "    void *start = NULL, *stop = NULL;\n"
+                        "    if (p_ev_create(&start, 0) || p_ev_create(&stop, 0)) return p_launch(fn, gx, gy, gz, bx, by, bz, smem, g_cur_stream, args, NULL);\n"
+                        "    p_ev_record(start, g_cur_stream);\n"
+                        "    int rc = p_launch(fn, gx, gy, gz, bx, by, bz, smem, g_cur_stream, args, NULL);\n"
+                        "    p_ev_record(stop, g_cur_stream);\n"
+                        "    pthread_mutex_lock(&g_prof_mu);\n"
+                        "    if (g_prof_n == g_prof_cap) {\n"
+                        "        size_t cap = g_prof_cap ? g_prof_cap * 2 : 1024;\n"
+                        "        LatProfRec *grown = (LatProfRec *)realloc(g_prof, cap * sizeof(LatProfRec));\n"
+                        "        if (grown) { g_prof = grown; g_prof_cap = cap; }\n"
+                        "    }\n"
+                        "    if (g_prof_n < g_prof_cap) g_prof[g_prof_n] = (LatProfRec){ what, gx, gy, gz, g_prof_n, start, stop }, g_prof_n++;\n"
+                        "    pthread_mutex_unlock(&g_prof_mu);\n"
+                        "    return rc;\n"
+                        "}\n"
                         "typedef struct { uint32_t nbufs, nsc, wg, flags; uint64_t rmask, wmask; uint8_t esz[64]; uint32_t nred; uint8_t red_ops[8]; } LatCuMeta;\n"
                         "static void *lat_cuda_get_fn(const char *ptx, const char *entry) {\n"
                         "    lat_cuda_init();\n"
@@ -7220,7 +7351,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    }\n"
                         "    for (int s = 0; s < nsc; s++) { sc_copy[s] = scalars[s]; args[na++] = &sc_copy[s]; }\n"
                         "    args[na++] = &cnt32;\n"
-                        "    LAT_CU_CHK(p_launch(fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel\");\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(entry, fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, args), \"cuLaunchKernel\");\n"
                         "    if (!dev_ptrs) {\n"
                         "        for (int b = 0; b < nbufs; b++) if (m->wmask & (1ULL << b)) LAT_CU_CHK(p_d2ha(streams[b], dbufs[b], bbytes[b], g_cur_stream), \"cuMemcpyDtoHAsync\");\n"
                         "        float *h_partials = NULL;\n"
@@ -7265,9 +7396,9 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    if (smem > 49152 && p_fsetattr) LAT_CU_CHK(p_fsetattr(fn, 8, (int)smem), \"cuFuncSetAttribute(MAX_DYNAMIC_SMEM)\");\n"
                         "    uint64_t copy[16]; void *ptrs[16];\n"
                         "    for (int64_t i = 0; i < nargs; i++) { copy[i] = packed[7 + i]; ptrs[i] = &copy[i]; }\n"
-                        "    LAT_CU_CHK(p_launch(fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(entry, fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,\n"
                         "                        (unsigned)bx, (unsigned)by, (unsigned)bz,\n"
-                        "                        (unsigned)smem, g_cur_stream, ptrs, NULL), \"cuLaunchKernel(@gpu)\");\n"
+                        "                        (unsigned)smem, ptrs), \"cuLaunchKernel(@gpu)\");\n"
                         "}\n"
                         "/* cuMemAlloc rejects 0 bytes; like malloc(0), return a null handle that gpu_free accepts */\n"
                         "uint64_t gpu_alloc(size_t bytes) { if (bytes == 0) return 0; lat_cuda_init(); uint64_t p = 0; LAT_CU_CHK(p_alloc(&p, bytes), \"cuMemAlloc\"); return p; }\n"
@@ -7287,7 +7418,6 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "/* Work launched by this thread goes to g_cur_stream, so while a graph is being captured the\n"
                         " * capture stream is made current (otherwise launches hit the default stream and the capture\n"
                         " * fails with CUDA error 906); gpu_graph_end restores the stream that was current before. */\n"
-                        "static __thread void *g_capture_stream, *g_stream_before_capture;\n"
                         "void gpu_graph_begin(void *s) {\n"
                         "    lat_cuda_init();\n"
                         "    if (!p_gbegin) { fprintf(stderr, \"lattice gpu: cuStreamBeginCapture unavailable\\n\"); exit(1); }\n"
@@ -7335,14 +7465,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    return (unsigned)(((uint64_t)n + per_block - 1u) / per_block); /* n + per_block may not fit u32 */\n"
                         "}\n"
                         "static inline void lat_cu_launch(const char *what, void *fn, unsigned gx, unsigned gy, unsigned bx, unsigned by, void **args) {\n"
-                        "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(what, fn, gx, gy, 1, bx, by, 1, 0, args), what);\n"
                         "}\n"
                         "static inline void lat_cu_launch_z(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, void **args) {\n"
-                        "    LAT_CU_CHK(p_launch(fn, gx, gy, gz, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(what, fn, gx, gy, gz, bx, by, 1, 0, args), what);\n"
                         "}\n"
                         "static inline void lat_cu_launch_z_smem(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned smem, void **args) {\n"
                         "    if (smem > 49152u && p_fsetattr) LAT_CU_CHK(p_fsetattr(fn, 8, (int)smem), \"cuFuncSetAttribute(MAX_DYNAMIC_SMEM)\");\n"
-                        "    LAT_CU_CHK(p_launch(fn, gx, gy, gz, bx, by, 1, smem, g_cur_stream, args, NULL), what);\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(what, fn, gx, gy, gz, bx, by, 1, smem, args), what);\n"
                         "}\n"
                         "/* Device scratch for wrapper temporaries, one buffer per (stream, slot). Work on one stream runs\n"
                         " * in order, so the next call on that stream may reuse the buffer, but streams never share one.\n"
@@ -7451,6 +7581,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
                     if (!emit_gpu_llm_wrappers(c, rf)) ok = false;
                     if (ok && !emit_fused_kernels(c, rf)) ok = false;
+                    if (ok && !emit_sm120_gemm_launchers(c, rf)) ok = false;
                 }
                 if (!lat_close_output(rf, rt_path)) ok = false;
             }
@@ -7470,6 +7601,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                opts->return_thunk ? "+retthunk" : "");
     }
 
+    for (int i = 0; i < c->sm120_gemm_count; i++) lat_epi_free(c->sm120_gemms[i].epilogue);
+    free(c->sm120_gemms);
     free(c->funcs);
     free(c->func_sigs);
     free(c->relocs);
