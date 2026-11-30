@@ -36,6 +36,15 @@ static int p0b_find_loc(const P0Build *b, const char *name) {
     return -1;
 }
 
+/* True if `vreg` is an accumulator of fold level `fd` other than accumulator `self`,
+ * i.e. a value that a `next` could overwrite before reading it. */
+static bool p0b_is_other_fold_acc(const P0Build *b, int fd, int self, int32_t vreg) {
+    for (int j = 0; j < b->fold_acc_cnt[fd]; j++) {
+        if (j != self && b->fold_accs[fd][j] == vreg) return true;
+    }
+    return false;
+}
+
 static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int64_t arr_len) {
     if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; return 0; }
     int idx = b->loc_cnt++;
@@ -1755,7 +1764,17 @@ static void p0b_stmt_inner(P0Build *b) {
         }
         if (b->abort || n != nacc || c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
         next_tok(c);
-        /* Simultaneous register update: all tmp[k] evaluated before writing fold_accs */
+        /* `next` is a simultaneous update: every value is read before any accumulator is
+         * written. p0b_expr on a bare accumulator name returns that accumulator's own vreg,
+         * so `(next b c a)` would otherwise read `b` after the first MOV overwrote `a`.
+         * Snapshot any value that is another accumulator of this fold into a fresh vreg. */
+        for (int k = 0; k < nacc; k++) {
+            if (p0b_is_other_fold_acc(b, fd, k, tmp[k])) {
+                int32_t snapshot = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_MOV, snapshot, tmp[k], -1, 0, 0));
+                tmp[k] = snapshot;
+            }
+        }
         for (int k = 0; k < nacc; k++) {
             p0_emit(b->fn, p0_mk(P0_MOV, b->fold_accs[fd][k], tmp[k], -1, 0, 0));
         }
