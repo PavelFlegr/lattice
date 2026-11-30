@@ -115,10 +115,8 @@ class P:
 
     def primary(self):
         t = self.cur
-        if t.kind == 'chr' and len(t.text) > 4:   # '\x41' / '\101': .lats takes one char after '\'
-            self.adv()
-            b = t.text[2:-1]
-            return str(int(b[1:], 16) if b[0] == 'x' else int(b, 8))
+        if t.kind == 'chr' and len(t.text) > 4:   # '\x41' / '\101'
+            warnings.append(f'line {t.line}: character literal {t.text} kept; .lats may not accept \\x/octal escapes')
         if t.kind in ('num', 'str', 'chr'):
             self.adv()
             return t.text
