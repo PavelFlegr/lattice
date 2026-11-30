@@ -1,0 +1,4 @@
+; expect-error: fe_malformed_binop.lats:4: .lats error: malformed '+'
+; 0.3: (+ a) used to lower to a call of '+'
+(fn main ()
+  (return (+ 1)))

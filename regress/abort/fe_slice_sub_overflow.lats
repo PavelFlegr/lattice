@@ -1,0 +1,9 @@
+; expect-abort: ASSERT FAILED at regress/abort/fe_slice_sub_overflow.lats:8
+; B3: start + len overflowed and passed the bounds check (start = len = 2^62)
+(global B 64 (align 16))
+(fn main ()
+  (let s (struct LatSlice))
+  (slice-init s B 4 u64)
+  (let d (struct LatSlice))
+  (slice-sub d s 0x4000000000000000 0x4000000000000000 8)
+  (return 0))

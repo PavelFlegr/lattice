@@ -1,0 +1,2 @@
+; Imported by run/fe_slices_imported.lats (not a test itself)
+(fn lib_first ((s LatSlice)) (return (slice-at-u32 s 0)))

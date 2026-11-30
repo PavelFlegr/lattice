@@ -1,0 +1,6 @@
+; expect-error: fe_undeclared_call_gpu.lats:4: .lats error: call to undeclared function 'nosuch'
+; 0.3: also in @gpu fns and before the callee would be declared
+(fn @gpu k (p)
+  (let x (nosuch p))
+  (return 0))
+(fn main () (return 0))

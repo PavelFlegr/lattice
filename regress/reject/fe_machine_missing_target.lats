@@ -1,0 +1,7 @@
+; expect-error: fe_machine_missing_target.lats:6: .lats error: machine rule must be (on (State Event) -> Target
+; B7: (on (A E) -> ) used to be skipped; the step fn then returned -1
+(machine M
+  (states A)
+  (events E)
+  (on (A E) -> ))
+(fn main () (return 0))

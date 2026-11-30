@@ -1,0 +1,9 @@
+; expect-abort: ASSERT FAILED at regress/abort/fe_slice_sub_wrong_stride.lats:8
+; B4: the stride of slice-sub must match the slice's element size (it was unchecked)
+(global B 64 (align 16))
+(fn main ()
+  (let s (struct LatSlice))
+  (slice-init s B 8 u32)
+  (let d (struct LatSlice))
+  (slice-sub d s 1 2 8)
+  (return 0))

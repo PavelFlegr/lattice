@@ -1,0 +1,7 @@
+; expect-error: fe_generic_direct_call.lats:7: .lats error: generic-fn 'twice' has no code of its own
+; B1: calling the template rather than a specialization used to fail at link time
+(generic-fn (T) twice (p)
+    (return (* 2 (at_T p 0))))
+(global G 8)
+(fn main ()
+  (return (twice G)))

@@ -1,0 +1,11 @@
+; B2: the default specialization name uses every type argument, so these two no longer collide
+(generic-fn (A B) pick (p)
+    (return (at_B p 0)))
+(specialize pick (u32 u8))
+(specialize pick (u32 u64))
+(global G 64 (align 16))
+(fn main ()
+  (put_u64 G 0 0x1122334455667788)
+  (if (!= (pick_u32_u8 G) 0x88) (return 1))
+  (if (!= (pick_u32_u64 G) 0x1122334455667788) (return 2))
+  (return 0))

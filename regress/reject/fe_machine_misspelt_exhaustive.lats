@@ -1,0 +1,8 @@
+; expect-error: fe_machine_misspelt_exhaustive.lats:6: .lats error: unknown machine clause 'exhaustiv'
+; B7: (exhaustiv) used to be ignored, so the exhaustiveness check silently did not run
+(machine M
+  (states A B)
+  (events Go)
+  (exhaustiv)
+  (on (A Go) -> B))
+(fn main () (return 0))

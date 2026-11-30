@@ -499,6 +499,12 @@ static void copy_str64(char dst[64], const char *src) {
     dst[n] = '\0';
 }
 
+/* P0Module.func_name: the P0 optimizer only knows call targets by index */
+static const char *p0_func_name_cb(const void *ctx, int fidx) {
+    const UComp *c = (const UComp *)ctx;
+    return (fidx >= 0 && fidx < c->func_count) ? c->funcs[fidx].name : NULL;
+}
+
 static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
     for (int i = 0; i < c->func_count; i++) {
         if (strcmp(c->funcs[i].name, name) == 0) return i;
@@ -1392,6 +1398,18 @@ static bool at_fold_next(UComp *c, int fold_depth) {
     bool is_step = c->cur.kind == UTOK_LPAREN;
     c->pos = saved_pos; c->line = saved_line; c->cur = saved_tok;
     return is_step;
+}
+
+/* `iterate i in ...`, `fix s in ...` and `fold i in ...` are loops only when a name
+ * follows the keyword: older programs call or assign fns/locals with these names,
+ * e.g. `fold(x)` or `fix = 1`. Consumes the keyword when it is a loop. */
+static bool accept_loop_kw(UComp *c, const char *kw) {
+    if (c->cur.kind != UTOK_IDENT || strcmp(c->cur.text, kw) != 0) return false;
+    size_t saved_pos = c->pos; int saved_line = c->line; UToken saved_tok = c->cur;
+    next_tok(c);
+    if (c->cur.kind == UTOK_IDENT) return true;
+    c->pos = saved_pos; c->line = saved_line; c->cur = saved_tok;
+    return false;
 }
 
 static void expect_tok(UComp *c, UTokKind k, const char *msg) {
@@ -4192,7 +4210,7 @@ static void parse_stmt(UComp *c) {
         emit_u32(c, (uint32_t)back);
         return;
     }
-    if (accept_kw(c, "iterate")) {
+    if (accept_loop_kw(c, "iterate")) {
         if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in iterate"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -4219,7 +4237,7 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_end, (int32_t)(c->text_len - (j_end + 4)));
         return;
     }
-    if (accept_kw(c, "fix")) {
+    if (accept_loop_kw(c, "fix")) {
         /* Bounded fixed-point convergence combinator: fix step in max_steps until (cond) { body } */
         if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected step name in fix"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
@@ -4254,7 +4272,7 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_conv, (int32_t)(end_p - (j_conv + 4)));
         return;
     }
-    if (accept_kw(c, "fold")) {
+    if (accept_loop_kw(c, "fold")) {
         if (c->fold_depth >= 8 || c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in fold"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -4580,6 +4598,13 @@ static void parse_scoped_stmt(UComp *c) {
 }
 
 static void parse_struct_def(UComp *c) {
+    /* The .lats frontend defines the built-in slice type in every file it lowers (and rejects
+     * a user struct of that name), so an imported file repeats the same definition */
+    if (strcmp(c->cur.text, "LatSlice") == 0 && find_struct(c, "LatSlice") >= 0) {
+        while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) next_tok(c);
+        expect_tok(c, UTOK_RBRACE, "expected '}'");
+        return;
+    }
     if (find_struct(c, c->cur.text) >= 0) { u_errf(c, "duplicate definition of struct '%s'", c->cur.text); return; }
     if (c->struct_count >= c->struct_cap) {
         c->struct_cap = c->struct_cap ? c->struct_cap * 2 : 32;
@@ -4703,11 +4728,14 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
                 char id[64];
                 copy_str64(id, c->cur.text);
                 next_tok(c);
-                if (strcmp(id, "if") == 0 || strcmp(id, "while") == 0 || strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) {
+                /* As in accept_loop_kw: iterate/fix/fold are loops only before a name */
+                bool loop_kw_follows_name = c->cur.kind == UTOK_IDENT;
+                if (strcmp(id, "if") == 0 || strcmp(id, "while") == 0 ||
+                    ((strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) && loop_kw_follows_name)) {
                     cf = true;
                     continue;
                 }
-                if (strcmp(id, "fold") == 0) {
+                if (strcmp(id, "fold") == 0 && loop_kw_follows_name) {
                     lets += 16;
                     cf = true;
                     continue;
@@ -6605,6 +6633,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         c->p0_mod.rodata = c->rodata;
         c->p0_mod.rodata_len = c->rodata_len;
         c->p0_mod.no_simd = c->no_sse;
+        c->p0_mod.func_name = p0_func_name_cb;
+        c->p0_mod.func_name_ctx = c;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);

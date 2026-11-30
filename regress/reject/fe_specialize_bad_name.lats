@@ -1,0 +1,6 @@
+; expect-error: fe_specialize_bad_name.lats:5: .lats error: the specialization name must be an identifier
+; B2: a non-name 4th operand of specialize used to be dropped silently
+(generic-fn (T) first (p)
+    (return (at_T p 0)))
+(specialize first (u32) (first_u32))
+(fn main () (return 0))

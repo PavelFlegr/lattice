@@ -76,7 +76,7 @@
 
     ; --- 2. Bounds-checked typed slices + sub-slicing ---
     (let s32 (struct LatSlice))
-    (slice-init s32 BUF32 4)
+    (slice-init s32 BUF32 4 u32)
     (slice-put-u32 s32 0 10)
     (slice-put-u32 s32 1 20)
     (slice-put-u32 s32 2 30)
@@ -91,7 +91,7 @@
 
     ; Same generic `sum_slice` monomorphized for u64!
     (let s64 (struct LatSlice))
-    (slice-init s64 BUF64 3)
+    (slice-init s64 BUF64 3 u64)
     (slice-put-u64 s64 0 1000)
     (slice-put-u64 s64 1 2000)
     (slice-put-u64 s64 2 3000)

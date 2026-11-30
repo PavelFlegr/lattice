@@ -1,0 +1,5 @@
+; expect-error: fe_malformed_match.lats:4: .lats error: malformed 'match'
+; 0.3
+(fn main ()
+  (match)
+  (return 0))
