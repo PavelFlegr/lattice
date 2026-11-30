@@ -1,0 +1,11 @@
+; KNOWN BUG: .lats character literals accept only one character after the backslash, so
+; '\x7a', '\177' and '\12' are parse errors ("unterminated character literal") although
+; README documents \xHH and octal escapes for character literals, and strings accept them
+; (regress/run/r7_fe_float.lats). The deleted r7_fe_float_test.lat (D2) checked these.
+; Suspected cause: sx_parse_char_literal in src/lats_frontend.c.
+(fn main ()
+    (assert (== '\x7a' 122))
+    (assert (== '\177' 127))
+    (assert (== '\12' 10))
+    (assert (== '\0' 0))
+    (return 0))

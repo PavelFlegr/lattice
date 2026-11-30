@@ -1,0 +1,6 @@
+; expect-error: @safe fn cannot pass an arbitrary value as 'P' argument 1 of 'f'
+(struct P (a i64) (b i64))
+(struct Q (x i64))
+(fn f ((p P)) (set (arrow p b) 1) (return 0))
+(fn @safe g () (let q (struct Q)) (return (f q)))
+(fn main () (return (g)))

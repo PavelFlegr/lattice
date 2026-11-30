@@ -1,0 +1,61 @@
+; What @safe still allows (review 7 B5 and the @safe struct-parameter checks), from the
+; deleted examples/r7_safe_param_test.lat and r7_lower_flags_test.lat: typed struct
+; parameters, stack structs and arrays, struct variables set from another struct variable
+; or a large enough buffer, and globals. The rejected cases are regress/reject/r7_safe_*.
+
+(struct P (a i64) (b i64))
+(struct S (a i64) (arr (array 4 i64)))
+
+(global g_p (struct P))
+(global g_buf 16)
+
+(fn set_a ((p P) v) (set (arrow p a) v) (return 0))
+(fn @safe get_sum ((p P)) (return (+ (arrow p a) (arrow p b))))
+(fn raw_addr (p) (return p))
+
+; Passing a parameter on, a stack struct, a let copy, a buffer and globals
+(fn @safe forward ((p P)) (return (get_sum p)))
+(fn @safe safe_calls ()
+    (let s (struct P))
+    (set (arrow s a) 2)
+    (set (arrow s b) 3)
+    (let t (struct P) s)
+    (let buf (array 16 u8))
+    (set_a buf 7)
+    (let v (struct P) buf)
+    (set (arrow v b) 1)
+    (set_a g_p 10)
+    (set_a g_buf 20)
+    (set (arrow g_p b) 5)
+    (raw_addr 1) ; untyped parameters still take anything
+    (return (+ (forward t) (get_sum buf) (get_sum v) (get_sum g_p) (late s))))
+
+; A callee defined after the call is checked the same way
+(fn @safe late ((p P)) (return (* (arrow p a) 100)))
+
+; Outside @safe an integer address is accepted
+(fn trusted_calls ()
+    (let s (struct P))
+    (set (arrow s b) 0)
+    (let addr (raw_addr s))
+    (set_a addr 4)
+    (return (+ (get_sum addr) (arrow s a))))
+
+(fn @safe safe_get ((s S)) (return (+ (arrow s a) (idx (arrow s arr) 2))))
+(fn @safe safe_mix (i)
+    (let t (struct S))
+    (set (arrow t a) 5)
+    (set (idx (arrow t arr) 2) 3)
+    (let u (struct S) t)
+    (let a (array 4 i64))
+    (set (idx a i) 2)
+    (let buf (array 40 u8))
+    (let v (struct S) buf)
+    (set (arrow v a) 1)
+    (return (+ (safe_get u) (idx a i) (arrow v a))))
+
+(fn main ()
+    (assert (== (safe_calls) (+ 5 8 8 15 200)))
+    (assert (== (trusted_calls) 8))
+    (assert (== (safe_mix 1) 11))
+    (return 0))

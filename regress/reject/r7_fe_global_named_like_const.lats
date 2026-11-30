@@ -1,0 +1,4 @@
+; expect-error: global 'K' has the name of a constant
+(const K 3)
+(global K 16)
+(fn main () (return K))

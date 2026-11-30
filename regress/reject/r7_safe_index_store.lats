@@ -1,0 +1,3 @@
+; expect-error: indexing a pointer of unknown length is not allowed in @safe fn
+(fn @safe w (p) (set (idx p 0) 7) (return 0))
+(fn main () (return (w 0)))

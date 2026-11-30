@@ -1,0 +1,239 @@
+; CPU Plane 1/2 media plans, ported from the deleted examples/video_u8_test.lat,
+; media_batch2_test.lat and media_followup_test.lat (the GPU part of the latter is
+; regress/gpu/media_resident_buffers.lats). Counts are chosen so each plan runs full AVX2
+; vectors plus a scalar tail.
+
+(extern printf (fmt ...))
+
+; u8 widening load (vpmovzxbd) + saturating pack store
+(table YuvPlane (y_in u8) (y_out u8))
+(kernel eq_brightness_u8 ((p table YuvPlane) (gain f32) (bias f32))
+    (set (field p y_out) (+ (* (field p y_in) gain) bias)))
+(plan avx2_eq_u8 eq_brightness_u8 (layout p soa) (vectorize avx2) (fma on))
+
+; non-temporal streaming store (vmovntps + sfence)
+(table FloatBuf (a f32) (b f32))
+(kernel scale_nt ((f table FloatBuf) (k f32))
+    (set (field f b) (* (field f a) k)))
+(plan avx2_scale_nt scale_nt (layout f soa) (vectorize avx2) (stream_store on))
+
+; 2-channel f32 AoS (stereo PCM)
+(table StereoPCM (l f32) (r f32))
+(kernel stereo_gain ((s table StereoPCM) (gl f32) (gr f32))
+    (set (field s l) (* (field s l) gl))
+    (set (field s r) (* (field s r) gr)))
+(plan avx2_stereo_aos stereo_gain (layout s aos) (vectorize avx2))
+
+; 4-channel f32 AoS (RGBA float); g and a must stay untouched
+(table RgbaF32 (r f32) (g f32) (b f32) (a f32))
+(kernel rgba_scale ((p table RgbaF32) (k f32))
+    (set (field p r) (* (field p r) k))
+    (set (field p b) (+ (field p b) 1.0)))
+(plan avx2_rgba_f32 rgba_scale (layout p aos) (vectorize avx2))
+
+; 4-channel u8 AoS (RGBA8)
+(table RgbaU8 (r u8) (g u8) (b u8) (a u8))
+(kernel rgba8_boost ((p table RgbaU8) (gain f32))
+    (set (field p r) (* (field p r) gain))
+    (set (field p g) (+ (field p g) 10.0)))
+(plan avx2_rgba_u8 rgba8_boost (layout p aos) (vectorize avx2))
+
+; parallel = 4 1D plan
+(table ParBuf (x f32) (y f32))
+(kernel par_axpy ((b table ParBuf) (a f32))
+    (set (field b y) (+ (* (field b x) a) 1.0)))
+(plan avx2_par4 par_axpy (layout b soa) (vectorize avx2) (fma on) (parallel 4))
+
+; 2D 3x3 stencil with border clamping, single-threaded and row-parallel
+(table Img2D (src f32) (dst f32))
+(kernel blur3x3 ((img table Img2D))
+    (set (field img dst)
+         (+ (field img src -1 -1) (field img src 0 -1) (field img src 1 -1)
+            (field img src -1  0) (field img src 0  0) (field img src 1  0)
+            (field img src -1  1) (field img src 0  1) (field img src 1  1))))
+(plan avx2_blur3x3 blur3x3 (layout img soa) (vectorize avx2))
+(plan avx2_blur2d_par4 blur3x3 (layout img soa) (vectorize avx2) (parallel 4))
+
+; signed i16 / i32 widening loads and saturating stores
+(table AudioI16 (in_s i16) (out_s i16) (out_i32 i32))
+(kernel gain_i16 ((a table AudioI16) (g f32))
+    (let v (* (field a in_s) g))
+    (set (field a out_s) v)
+    (set (field a out_i32) v))
+(plan avx2_gain_i16 gain_i16 (layout a soa) (vectorize avx2))
+
+; 3-channel packed RGB24 AoS (vpshufb)
+(table Rgb24 (r u8) (g u8) (b u8))
+(kernel rgb24_tint ((p table Rgb24) (gr f32))
+    (set (field p r) (* (field p r) gr))
+    (set (field p b) (+ (field p b) 5.0)))
+(plan avx2_rgb24 rgb24_tint (layout p aos) (vectorize avx2))
+
+(global Y_IN 32 (align 32))
+(global Y_OUT 32 (align 32))
+(global F_IN 128 (align 32))
+(global F_OUT 128 (align 32))
+(global STEREO_BUF 256 (align 32))
+(global RGBA_F32_BUF 256 (align 32))
+(global RGBA_U8_BUF 128 (align 32))
+(global PAR_X 16448 (align 32))
+(global PAR_Y 16448 (align 32))
+(global IMG_SRC 1024 (align 32))
+(global IMG_DST 1024 (align 32))
+(global I16_IN 64 (align 32))
+(global I16_OUT 64 (align 32))
+(global I32_OUT 128 (align 32))
+(global RGB24_BUF 64 (align 32))
+(global IMG2_SRC 4096 (align 32))
+(global IMG2_DST 4096 (align 32))
+
+(fn f32_at (buf i) (return (f32_to_int (at_f32 buf i))))
+
+(fn video_u8 ()
+    (assert (== (clz64 1) 63))
+    (assert (== (ctz64 8) 3))
+    (assert (== (popcnt64 0xF0F0) 8))
+    (assert (== (pext64 0xABCD 0x0F0F) 0xBD))
+    (assert (== (bzhi64 0xFFFF 4) 0x0F))
+
+    ; 19 pixels, gain 2, bias 10: 200 -> 410 saturates to 255
+    (iterate i 19 (put_u8 Y_IN i (* i 13)))
+    (let st (array 2 i64)) (set (idx st 0) Y_IN) (set (idx st 1) Y_OUT)
+    (let sc (array 2 f32)) (set (idx sc 0) 2.0) (set (idx sc 1) 10.0)
+    (avx2_eq_u8 st sc 0 19)
+    (assert (== (at_u8 Y_OUT 0) 10))
+    (assert (== (at_u8 Y_OUT 1) 36))
+    (assert (== (at_u8 Y_OUT 8) 218))
+    (assert (== (at_u8 Y_OUT 10) 255))
+    (assert (== (at_u8 Y_OUT 18) 255))
+
+    (put_f32 F_IN 0 3.0)
+    (put_f32 F_IN 7 7.0)
+    (let fs (array 2 i64)) (set (idx fs 0) F_IN) (set (idx fs 1) F_OUT)
+    (let fsc (array 1 f32)) (set (idx fsc 0) 4.0)
+    (avx2_scale_nt fs fsc 0 16)
+    (assert (== (f32_at F_OUT 0) 12))
+    (assert (== (f32_at F_OUT 7) 28))
+    (return 0))
+
+(fn aos_and_parallel ()
+    ; 19 stereo frames
+    (iterate i 19
+        (put_f32 STEREO_BUF (* i 2) (f32_from_int (+ i 1)))
+        (put_f32 STEREO_BUF (+ (* i 2) 1) (f32_from_int (* (+ i 1) 10))))
+    (let s1 (array 1 i64)) (set (idx s1 0) STEREO_BUF)
+    (let sc1 (array 2 f32)) (set (idx sc1 0) 2.0) (set (idx sc1 1) 3.0)
+    (avx2_stereo_aos s1 sc1 0 19)
+    (assert (== (f32_at STEREO_BUF 0) 2))
+    (assert (== (f32_at STEREO_BUF 1) 30))
+    (assert (== (f32_at STEREO_BUF 14) 16))
+    (assert (== (f32_at STEREO_BUF 15) 240))
+    (assert (== (f32_at STEREO_BUF 36) 38))
+    (assert (== (f32_at STEREO_BUF 37) 570))
+
+    ; 11 RGBA float pixels
+    (iterate i 11
+        (put_f32 RGBA_F32_BUF (* i 4) (f32_from_int (+ i 1)))
+        (put_f32 RGBA_F32_BUF (+ (* i 4) 1) 99.0)
+        (put_f32 RGBA_F32_BUF (+ (* i 4) 2) (f32_from_int (* i 2)))
+        (put_f32 RGBA_F32_BUF (+ (* i 4) 3) 255.0))
+    (let s2 (array 1 i64)) (set (idx s2 0) RGBA_F32_BUF)
+    (let sc2 (array 1 f32)) (set (idx sc2 0) 5.0)
+    (avx2_rgba_f32 s2 sc2 0 11)
+    (assert (== (f32_at RGBA_F32_BUF 0) 5))
+    (assert (== (f32_at RGBA_F32_BUF 1) 99))
+    (assert (== (f32_at RGBA_F32_BUF 2) 1))
+    (assert (== (f32_at RGBA_F32_BUF 3) 255))
+    (assert (== (f32_at RGBA_F32_BUF 28) 40))
+    (assert (== (f32_at RGBA_F32_BUF 30) 15))
+    (assert (== (f32_at RGBA_F32_BUF 40) 55))
+    (assert (== (f32_at RGBA_F32_BUF 42) 21))
+
+    ; 11 RGBA8 pixels
+    (iterate i 11
+        (put_u8 RGBA_U8_BUF (* i 4) (* i 20))
+        (put_u8 RGBA_U8_BUF (+ (* i 4) 1) (* i 10))
+        (put_u8 RGBA_U8_BUF (+ (* i 4) 2) 77)
+        (put_u8 RGBA_U8_BUF (+ (* i 4) 3) 255))
+    (let s3 (array 1 i64)) (set (idx s3 0) RGBA_U8_BUF)
+    (let sc3 (array 1 f32)) (set (idx sc3 0) 2.0)
+    (avx2_rgba_u8 s3 sc3 0 11)
+    (assert (== (at_u8 RGBA_U8_BUF 4) 40))
+    (assert (== (at_u8 RGBA_U8_BUF 5) 20))
+    (assert (== (at_u8 RGBA_U8_BUF 6) 77))
+    (assert (== (at_u8 RGBA_U8_BUF 7) 255))
+    (assert (== (at_u8 RGBA_U8_BUF 28) 255))
+    (assert (== (at_u8 RGBA_U8_BUF 40) 255))
+
+    ; parallel = 4 over 4099 elements
+    (iterate i 4099 (put_f32 PAR_X i (f32_from_int i)))
+    (let s4 (array 2 i64)) (set (idx s4 0) PAR_X) (set (idx s4 1) PAR_Y)
+    (let sc4 (array 1 f32)) (set (idx sc4 0) 3.0)
+    (avx2_par4 s4 sc4 0 4099)
+    (assert (== (f32_at PAR_Y 0) 1))
+    (assert (== (f32_at PAR_Y 1024) 3073))
+    (assert (== (f32_at PAR_Y 2048) 6145))
+    (assert (== (f32_at PAR_Y 4098) 12295))
+    (return 0))
+
+(fn stencils ()
+    ; 12x6 image, stride 16, all 2.0 with 100.0 at (5, 2)
+    (iterate i 96 (put_f32 IMG_SRC i 2.0))
+    (put_f32 IMG_SRC (+ (* 2 16) 5) 100.0)
+    (let s5 (array 2 i64)) (set (idx s5 0) IMG_SRC) (set (idx s5 1) IMG_DST)
+    (avx2_blur3x3 s5 0 12 6 16)
+    (assert (== (f32_at IMG_DST 0) 18))                  ; clamped border
+    (assert (== (f32_at IMG_DST (+ (* 2 16) 5)) 116))
+    (assert (== (f32_at IMG_DST (+ (* 2 16) 4)) 116))
+    (assert (== (f32_at IMG_DST (+ (* 1 16) 1)) 18))
+    (assert (== (f32_at IMG_DST (+ (* 5 16) 11)) 18))
+
+    ; row-parallel: 32x24 image, stride 32, all 1.0 with 50.0 at (10, 12)
+    (iterate i 768 (put_f32 IMG2_SRC i 1.0))
+    (put_f32 IMG2_SRC (+ (* 12 32) 10) 50.0)
+    (let s6 (array 2 i64)) (set (idx s6 0) IMG2_SRC) (set (idx s6 1) IMG2_DST)
+    (avx2_blur2d_par4 s6 0 32 24 32)
+    (assert (== (f32_at IMG2_DST 0) 9))
+    (assert (== (f32_at IMG2_DST (+ (* 12 32) 10)) 58))
+    (assert (== (f32_at IMG2_DST (+ (* 11 32) 9)) 58))
+    (assert (== (f32_at IMG2_DST (+ (* 23 32) 31)) 9))
+    (return 0))
+
+(fn narrow_ints ()
+    ; 11 i16 samples (i - 5) * 4000, gain 2: saturate to i16, exact in i32
+    (iterate i 11 (put_u16 I16_IN i (* (- i 5) 4000)))
+    (let s1 (array 3 i64)) (set (idx s1 0) I16_IN) (set (idx s1 1) I16_OUT) (set (idx s1 2) I32_OUT)
+    (let sc1 (array 1 f32)) (set (idx sc1 0) 2.0)
+    (avx2_gain_i16 s1 sc1 0 11)
+    (assert (== (at_u16 I16_OUT 0) 32768))       ; -32768
+    (assert (== (at_u32 I32_OUT 0) 4294927296))  ; -40000
+    (assert (== (at_u16 I16_OUT 6) 8000))
+    (assert (== (at_u32 I32_OUT 6) 8000))
+    (assert (== (at_u16 I16_OUT 10) 32767))
+
+    ; 11 RGB24 pixels
+    (iterate i 11
+        (put_u8 RGB24_BUF (* i 3) (* i 20))
+        (put_u8 RGB24_BUF (+ (* i 3) 1) 99)
+        (put_u8 RGB24_BUF (+ (* i 3) 2) (* i 10)))
+    (let s2 (array 1 i64)) (set (idx s2 0) RGB24_BUF)
+    (let sc2 (array 1 f32)) (set (idx sc2 0) 2.0)
+    (avx2_rgb24 s2 sc2 0 11)
+    (assert (== (at_u8 RGB24_BUF 3) 40))
+    (assert (== (at_u8 RGB24_BUF 4) 99))
+    (assert (== (at_u8 RGB24_BUF 5) 15))
+    (assert (== (at_u8 RGB24_BUF 21) 255))
+    (assert (== (at_u8 RGB24_BUF 22) 99))
+    (assert (== (at_u8 RGB24_BUF 23) 75))
+    (assert (== (at_u8 RGB24_BUF 30) 255))
+    (assert (== (at_u8 RGB24_BUF 32) 105))
+    (assert (== (at_u8 RGB24_BUF 33) 0))         ; past the last pixel: untouched
+    (return 0))
+
+(fn main ()
+    (video_u8)
+    (aos_and_parallel)
+    (stencils)
+    (narrow_ints)
+    (printf "media_plans: PASS\n")
+    (return 0))

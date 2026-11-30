@@ -1,0 +1,54 @@
+; A multi-file program (Plane 0 + Plane 1/2), from the deleted examples/unified_app.lat
+; and unified_lib.lat (now regress/support/unified_lib.lats): import, sizeof/offsetof,
+; >6 call arguments, a tight loop, and a `where` + `reduce sum` plan called from Plane 0.
+
+(import "../support/unified_lib.lats")
+
+(extern calloc (n sz))
+(extern free (p))
+
+(fn main ()
+    (assert (== (sizeof SimConfig) 16))
+    (assert (== (offsetof SimConfig active_expected) 8))
+    (assert (== (offsetof SimConfig tag) 12))
+
+    (let cfg (struct SimConfig) (calloc 1 (sizeof SimConfig)))
+    (set (arrow cfg count) 1003)
+    (set (arrow cfg active_expected) 501)
+    (set (arrow cfg tag) 77)
+    (assert (== (arrow cfg count) 1003))
+    (assert (== (arrow cfg active_expected) 501))
+    (assert (== (arrow cfg tag) 77))
+
+    (assert (== (sum8 1 2 3 4 5 6 7 8) 36))
+    (assert (== (hot_int_bench 100000) 14999750000))
+
+    ; odd rows: vx 2, mass 5 (active); even rows: vx 0, mass 1
+    (let n (arrow cfg count))
+    (let px (calloc (+ n 8) 4))
+    (let vx (calloc (+ n 8) 4))
+    (let mass (calloc (+ n 8) 4))
+    (iterate i n
+        (put_f32 px i 10.0)
+        (if (== (& i 1) 1)
+            (do (put_f32 vx i 2.0) (put_f32 mass i 5.0))
+            (do (put_f32 vx i 0.0) (put_f32 mass i 1.0))))
+    (let streams (calloc 3 8))
+    (put_u64 streams 0 px)
+    (put_u64 streams 1 vx)
+    (put_u64 streams 2 mass)
+    (let scalars (calloc 3 4))
+    (put_f32 scalars 0 1.5) ; dt: active px becomes 10 + 2 * 1.5 = 13
+    (put_f32 scalars 1 2.0) ; min_mass
+    (put_f32 scalars 2 1.0) ; min_vx
+    (let reductions (calloc 1 4))
+    (sim_avx2 streams scalars reductions n)
+
+    ; 501 active rows * 13 = 6513; inactive rows stay 10
+    (assert (== (f32_to_int (at_f32 reductions 0)) 6513))
+    (iterate i n
+        (assert (== (f32_to_int (at_f32 px i)) (select (== (& i 1) 1) 13 10))))
+
+    (free reductions) (free scalars) (free streams)
+    (free mass) (free vx) (free px) (free cfg)
+    (return 0))

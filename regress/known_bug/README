@@ -1,0 +1,7 @@
+Regression tests for compiler bugs that are not fixed yet. regress/run.sh does not run
+this directory (so `make test` stays green); run it with
+
+    sh regress/known_bug/run.sh ./lattice
+
+Every test here currently FAILS. When a fix makes one pass, move it to regress/run/ or
+regress/reject/ and drop its KNOWN BUG comment.

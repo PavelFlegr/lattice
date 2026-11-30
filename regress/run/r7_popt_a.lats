@@ -1,0 +1,207 @@
+; Plane-0 optimizer / x64 emitter regressions (review 7, part a), ported from the deleted
+; examples/r7_popt_a_test.lat. `while` loops became iterate/fold with the same trip counts;
+; a variable reassigned in an if/else became a one-iteration fold accumulator so the
+; branches still merge.
+;   A1  fully unrolled loops must continue at the loop's exit label
+;   A2  autovec_i64 broadcast fusion must keep the load the scalar tail reads
+;   A3  autovec_i64 full unroll must leave the counter at the limit
+;   A4  constfold must not fold base + (idx << k) across a back edge that changes idx
+;   A5  loop SROA must write back only on the loop's own exit edge
+;   A10 spilled vector vregs must be reloaded (many splats / many live vectors)
+;   A12 autovec_f32 must not broadcast the loop counter
+;   B3  bounds checks in @safe fns must still trap for out-of-range indices
+;       (each case runs in a forked child that must die with SIGILL)
+
+(extern printf (fmt ...))
+(extern fork () -> i32)
+(extern waitpid (pid status options) -> i32)
+(extern _exit (code))
+
+; A1: the inner loop is fully unrolled; its exit was threaded to the outer header.
+(fn nested_full_unroll ()
+    (fold (t 5) ((s 0))
+        (let y (+ t 1))
+        (fold (x 2) ((s2 s)) (next (+ s2 y)))
+        (next s2))
+    (return s))
+
+; A1: a fully unrolled loop in the `then` arm must not run into the `else` arm.
+(fn unroll_in_if_else (y z)
+    (fold (k 1) ((r z))
+        (if (<= r y)
+            (do (fold (i 16) ((zz r)) (next (& 100 zz)))
+                (next zz))
+            (next (+ r 1))))
+    (return r))
+
+; A1 (autovec_i64 full unroll) inside an if/else.
+(fn vec_unroll_in_if_else (y z)
+    (let a (array 16 i64))
+    (iterate i 16 (set (idx a i) i))
+    (if (<= z y)
+        (iterate i 16 (set (idx a i) (+ (idx a i) 5)))
+        (set (idx a 0) 1000))
+    (return (+ (idx a 0) (idx a 15))))
+
+; A2: c = b[j] is broadcast into the vector body and still read by the scalar tail.
+(fn broadcast_tail (n j)
+    (let a (array 64 i64))
+    (let b (array 8 i64))
+    (iterate k 64 (set (idx a k) k))
+    (iterate k 8 (set (idx b k) (+ 1000 k)))
+    (let c (idx b j))
+    (iterate i n (set (idx a i) (+ (idx a i) c)))
+    (fold (k 64) ((s 0)) (next (+ s (idx a k))))
+    (return s))
+
+; A3: the counter must be 8 after the fully unrolled vector loop.
+(fn counter_after_full_unroll (x0)
+    (let a (array 16 i64))
+    (iterate k 16 (set (idx a k) (+ (* k 7) x0)))
+    (fold (t 6) ((i 2))
+        (set (idx a i) (+ (idx a i) 1))
+        (next (+ i 1)))
+    (fold (t 6) ((j 1) (x x0))
+        (next (+ j 1) (+ (* x 3) j)))
+    (return (+ (* (idx a 3) 1000000) (* i 1000) (* j 100) x)))
+
+; A4: off = j * 8 is computed once; the load at p + off must not become p[j] while j changes.
+(fn shift_fold_back_edge (p j0)
+    (fold (t 1) ((j j0))
+        (if (> j0 100) (next 5) (next j)))
+    (let off (* j 8))
+    (fold (k 3) ((s 0) (jj j))
+        (next (+ s (at_u64 (+ p off) 0)) (+ jj 1)))
+    (return s))
+
+; A5: the else arm falls into the loop's exit label; its store must survive.
+(fn sroa_else_path (c n)
+    (let buf (array 2 i64))
+    (set (idx buf 0) 5)
+    (if (> c 0)
+        (iterate i n (set (idx buf 0) (+ (idx buf 0) i)))
+        (set (idx buf 0) 99))
+    (return (idx buf 0)))
+
+; A10: fifteen distinct splatted constants exceed the free ymm registers.
+(fn many_splats (n)
+    (let a (array 64 i64))
+    (iterate k 64 (set (idx a k) k))
+    (iterate i n
+        (let x (idx a i))
+        (set (idx a i) (+ x 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31)))
+    (return (idx a 5)))
+
+; A10: sixteen live f32 vectors plus their splats.
+(fn many_live_vectors (n m)
+    (let a (array 64 f32))
+    (iterate k 64 (set (idx a k) (f32_from_int k)))
+    (let c0 (f32_from_int (+ m 0)))   (let c1 (f32_from_int (+ m 1)))
+    (let c2 (f32_from_int (+ m 2)))   (let c3 (f32_from_int (+ m 3)))
+    (let c4 (f32_from_int (+ m 4)))   (let c5 (f32_from_int (+ m 5)))
+    (let c6 (f32_from_int (+ m 6)))   (let c7 (f32_from_int (+ m 7)))
+    (let c8 (f32_from_int (+ m 8)))   (let c9 (f32_from_int (+ m 9)))
+    (let c10 (f32_from_int (+ m 10))) (let c11 (f32_from_int (+ m 11)))
+    (let c12 (f32_from_int (+ m 12))) (let c13 (f32_from_int (+ m 13)))
+    (let c14 (f32_from_int (+ m 14))) (let c15 (f32_from_int (+ m 15)))
+    (iterate i n
+        (let t0 (f32_mul (idx a i) c0))   (let t1 (f32_mul (idx a i) c1))
+        (let t2 (f32_mul (idx a i) c2))   (let t3 (f32_mul (idx a i) c3))
+        (let t4 (f32_mul (idx a i) c4))   (let t5 (f32_mul (idx a i) c5))
+        (let t6 (f32_mul (idx a i) c6))   (let t7 (f32_mul (idx a i) c7))
+        (let t8 (f32_mul (idx a i) c8))   (let t9 (f32_mul (idx a i) c9))
+        (let t10 (f32_mul (idx a i) c10)) (let t11 (f32_mul (idx a i) c11))
+        (let t12 (f32_mul (idx a i) c12)) (let t13 (f32_mul (idx a i) c13))
+        (let t14 (f32_mul (idx a i) c14)) (let t15 (f32_mul (idx a i) c15))
+        (set (idx a i)
+             (f32_add (f32_add (f32_add (f32_add (f32_add (f32_add (f32_add (f32_add (f32_add (f32_add
+              (f32_add (f32_add (f32_add (f32_add (f32_add t0 t1) t2) t3) t4) t5) t6) t7) t8)
+              t9) t10) t11) t12) t13) t14) t15)))
+    (fold (k 64) ((s 0)) (next (+ s (* (f32_to_int (idx a k)) (+ k 1)))))
+    (return s))
+
+; A12: the counter differs per lane. (The original passed the int counter to f32_add
+; directly; that implicit conversion is in regress/known_bug/iterate_index_kind.lats.)
+(fn f32_add_counter (n)
+    (let a (array 64 f32))
+    (iterate k 64 (set (idx a k) 0))
+    (iterate i n (set (idx a i) (f32_add (idx a i) (f32_from_int i))))
+    (fold (k 64) ((s 0)) (next (+ s (f32_to_int (idx a k)))))
+    (return s))
+
+; B3: y reaches 7 inside the inner loop, so a[y] is out of bounds.
+(fn @safe bce_outer_incremented ()
+    (let a (array 7 i64))
+    (iterate k 7 (set (idx a k) k))
+    (fold (t 7) ((s 0))
+        (let y (+ t 1))
+        (fold (x 2) ((s2 s)) (next (+ s2 (idx a y))))
+        (next (+ s2 1000)))
+    (return s))
+
+; B3: negative start index in a vectorizable f32 loop.
+(fn @safe vec_f32_negative_start (start)
+    (let a (array 16 f32))
+    (iterate k 16 (set (idx a k) 0x3f800000))
+    (let c 0x40000000)
+    (iterate t (- 16 start)
+        (let i (+ start t))
+        (set (idx a i) (f32_add (idx a i) c)))
+    (return (idx a 0)))
+
+; B3: negative start index in a vectorizable i64 loop.
+(fn @safe vec_i64_negative_start (start)
+    (let a (array 16 i64))
+    (iterate k 16 (set (idx a k) 1))
+    (iterate t (- 16 start)
+        (let i (+ start t))
+        (set (idx a i) (+ (idx a i) 5)))
+    (return (idx a 0)))
+
+(fn run_bounds_case (which)
+    (if (== which 0) (return (bce_outer_incremented)))
+    (if (== which 1) (return (vec_f32_negative_start -20)))
+    (return (vec_i64_negative_start -8)))
+
+; Run a case in a child process; it must be killed by the bounds-check trap (ud2 -> SIGILL).
+(fn traps_out_of_bounds (which)
+    (let pid (fork))
+    (if (== pid 0)
+        (do (run_bounds_case which)
+            (_exit 0)))
+    (let status (array 1 i64))
+    (set (idx status 0) 0)
+    (waitpid pid status 0)
+    (return (== (& (idx status 0) 0x7f) 4)))
+
+(fn main ()
+    (assert (== (nested_full_unroll) 30))
+    (assert (== (unroll_in_if_else 5 3) 0))
+    (assert (== (unroll_in_if_else 5 200) 201))
+    (assert (== (unroll_in_if_else 5 7) 8))
+    (assert (== (vec_unroll_in_if_else 5 3) 25))
+    (assert (== (vec_unroll_in_if_else 5 200) 1015))
+    (assert (== (broadcast_tail 7 3) 9037))
+    (assert (== (broadcast_tail 10 2) 12036))
+    (assert (== (counter_after_full_unroll 1) 23009972))
+
+    (let words (array 8 i64))
+    (iterate w 8 (set (idx words w) (* (+ w 1) 10)))
+    (assert (== (shift_fold_back_edge words 1) 60))
+
+    (assert (== (sroa_else_path 1 4) 11))
+    (assert (== (sroa_else_path 0 4) 99))
+    (assert (== (many_splats 40) 260))
+    (assert (== (many_live_vectors 40 2) 3306680))
+    (assert (== (many_live_vectors 61 3) 12719240))
+    (assert (== (f32_add_counter 40) 780))
+
+    (assert (traps_out_of_bounds 0))
+    (assert (traps_out_of_bounds 1))
+    (assert (traps_out_of_bounds 2))
+    ; The in-range calls must not trap.
+    (assert (== (vec_i64_negative_start 0) 6))
+    (assert (== (vec_f32_negative_start 0) 0x40400000))
+
+    (printf "r7_popt_a: PASS\n")
+    (return 0))

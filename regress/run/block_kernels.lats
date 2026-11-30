@@ -1,0 +1,55 @@
+; Register-resident AVX2 block kernels with in-register transpose (block = 8x8 / 4x4,
+; transpose = on), from the deleted examples/codec_gpu_test.lat (its GPU part is
+; regress/gpu/ptx_plan_soa.lats). Every output element is checked.
+
+(table Block8 (r0 f32) (r1 f32) (r2 f32) (r3 f32) (r4 f32) (r5 f32) (r6 f32) (r7 f32))
+
+; 8-point vertical butterfly, then the 8x8 transpose
+(kernel hadamard8_pass ((b table Block8))
+    (let a0 (+ (field b r0) (field b r4)))
+    (let a1 (+ (field b r1) (field b r5)))
+    (let a2 (+ (field b r2) (field b r6)))
+    (let a3 (+ (field b r3) (field b r7)))
+    (let a4 (- (field b r0) (field b r4)))
+    (let a5 (- (field b r1) (field b r5)))
+    (let a6 (- (field b r2) (field b r6)))
+    (let a7 (- (field b r3) (field b r7)))
+    (set (field b r0) a0)
+    (set (field b r1) a1)
+    (set (field b r2) a2)
+    (set (field b r3) a3)
+    (set (field b r4) a4)
+    (set (field b r5) a5)
+    (set (field b r6) a6)
+    (set (field b r7) a7))
+(plan avx2_hadamard8_t hadamard8_pass (block 8x8) (transpose on) (vectorize avx2))
+
+(table Block4 (r0 f32) (r1 f32) (r2 f32) (r3 f32))
+(kernel id4 ((b table Block4))
+    (set (field b r0) (field b r0))
+    (set (field b r1) (field b r1))
+    (set (field b r2) (field b r2))
+    (set (field b r3) (field b r3)))
+(plan avx2_transpose4 id4 (block 4x4) (transpose on) (vectorize avx2))
+
+(global BLK8_IN 256 (align 32))
+(global BLK8_OUT 256 (align 32))
+(global BLK4_IN 64 (align 32))
+(global BLK4_OUT 64 (align 32))
+
+(fn main ()
+    ; in[r][c] = 10r + c. Butterfly rows 0..3 = (10r + c) + (10(r+4) + c) = 20r + 40 + 2c,
+    ; rows 4..7 = -40; transposed: out[c][r]
+    (iterate r 8 (iterate c 8 (put_f32 BLK8_IN (+ (* r 8) c) (f32_from_int (+ (* r 10) c)))))
+    (avx2_hadamard8_t BLK8_IN BLK8_OUT 0 8 8)
+    (iterate c 8
+        (iterate r 8
+            (let want (select (< r 4) (+ (* 20 r) 40 (* 2 c)) -40))
+            (assert (== (f32_to_int (at_f32 BLK8_OUT (+ (* c 8) r))) want))))
+
+    (iterate r 4 (iterate c 4 (put_f32 BLK4_IN (+ (* r 4) c) (f32_from_int (+ (* r 10) c)))))
+    (avx2_transpose4 BLK4_IN BLK4_OUT 0 4 4)
+    (iterate c 4
+        (iterate r 4
+            (assert (== (f32_to_int (at_f32 BLK4_OUT (+ (* c 4) r))) (+ (* r 10) c)))))
+    (return 0))

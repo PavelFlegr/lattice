@@ -1,0 +1,41 @@
+; Persistent GPU device buffers (gpu_alloc / gpu_h2d / gpu_d2h) with a PTX plan called
+; twice on resident device pointers (flags = 1), from the deleted
+; examples/media_followup_test.lat: d_c = (d_a * 2 + 1) * 3 + 1 = 6x + 4.
+
+(extern gpu_alloc (bytes))
+(extern gpu_free (ptr))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+
+(table GpuPipe (x f32) (y f32))
+(kernel gpu_step ((p table GpuPipe) (k f32))
+    (set (field p y) (+ (* (field p x) k) 1.0)))
+(plan rtx_step gpu_step (layout p soa) (target ptx) (workgroup 256))
+
+(global HOST_A 16384 (align 32))
+(global HOST_C 16384 (align 32))
+
+(fn main ()
+    (let n 4096)
+    (iterate i n (put_f32 HOST_A i (f32_from_int i)))
+    (let bytes (* n 4))
+    (let d_a (gpu_alloc bytes))
+    (let d_b (gpu_alloc bytes))
+    (let d_c (gpu_alloc bytes))
+    (assert (&& (!= d_a 0) (!= d_b 0) (!= d_c 0)))
+    (gpu_h2d d_a HOST_A bytes)
+
+    (let ds1 (array 2 i64)) (set (idx ds1 0) d_a) (set (idx ds1 1) d_b)
+    (let k1 (array 1 f32)) (set (idx k1 0) 2.0)
+    (rtx_step ds1 k1 1 n)
+    (let ds2 (array 2 i64)) (set (idx ds2 0) d_b) (set (idx ds2 1) d_c)
+    (let k2 (array 1 f32)) (set (idx k2 0) 3.0)
+    (rtx_step ds2 k2 1 n)
+
+    (gpu_d2h HOST_C d_c bytes)
+    (gpu_free d_a)
+    (gpu_free d_b)
+    (gpu_free d_c)
+    (iterate i n
+        (assert (== (f32_to_int (at_f32 HOST_C i)) (+ (* 6 i) 4))))
+    (return 0))

@@ -1,0 +1,4 @@
+; expect-error: constant 'K' has the name of a global
+(global K 16)
+(enum E K)
+(fn main () (return 0))

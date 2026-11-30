@@ -1,0 +1,6 @@
+; An enum member may follow one at the largest i64 when it restarts from an explicit
+; value (review 7 D5; from the deleted examples/r7_fe_float_test.lat).
+(enum E (A 9223372036854775807) (B 1) C)
+(fn main ()
+    (assert (== A 9223372036854775807))
+    (return (- C 2)))

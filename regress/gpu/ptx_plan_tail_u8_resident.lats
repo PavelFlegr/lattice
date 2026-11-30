@@ -1,0 +1,75 @@
+; PTX plan paths, from the deleted examples/gpu_opt_bench.lat (without its timing):
+;   v4.f32 + ld.global.nc + st.global.cs + fast_math with a count that is not a multiple
+;   of 4, a u8 kernel (cvt.rni.sat.u8.f32), and repeated launches on resident device
+;   buffers (flags = 1) with every output element checked.
+
+(extern gpu_alloc (bytes))
+(extern gpu_free (ptr))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern malloc (n))
+(extern free (p))
+
+(table Triad (a f32) (b f32) (c f32))
+(kernel triad_k ((t table Triad) (scale f32))
+    (set (field t c) (+ (field t a) (* (field t b) scale))))
+(plan rtx_triad triad_k (layout t soa) (target ptx) (workgroup 256) (fma on) (fast_math on) (stream_store on))
+
+(table YuvGpu (y_in u8) (y_out u8))
+(kernel yuv_eq_gpu ((p table YuvGpu) (gain f32) (bias f32))
+    (set (field p y_out) (+ (* (field p y_in) gain) bias)))
+(plan rtx_yuv_u8 yuv_eq_gpu (layout p soa) (target ptx) (workgroup 256) (fma on) (stream_store on))
+
+(global TAIL_A 16448)
+(global TAIL_B 16448)
+(global TAIL_C 16448)
+(global U8_IN 64)
+(global U8_OUT 64)
+
+(fn main ()
+    ; 4099 elements: v4 body plus a 3-element tail
+    (iterate i 4099
+        (put_f32 TAIL_A i (f32_from_int i))
+        (put_f32 TAIL_B i 10.0))
+    (let ts (array 3 i64)) (set (idx ts 0) TAIL_A) (set (idx ts 1) TAIL_B) (set (idx ts 2) TAIL_C)
+    (let tsc (array 1 f32)) (set (idx tsc 0) 3.0)
+    (rtx_triad ts tsc 0 4099)
+    (iterate i 4099 (assert (== (f32_to_int (at_f32 TAIL_C i)) (+ i 30))))
+    (assert (== (at_u32 TAIL_C 4099) 0)) ; past the count: untouched
+
+    ; u8 with saturation
+    (iterate i 19 (put_u8 U8_IN i (* i 13)))
+    (let us (array 2 i64)) (set (idx us 0) U8_IN) (set (idx us 1) U8_OUT)
+    (let usc (array 2 f32)) (set (idx usc 0) 2.0) (set (idx usc 1) 10.0)
+    (rtx_yuv_u8 us usc 0 19)
+    (iterate i 19
+        (let want (+ (* i 26) 10))
+        (assert (== (at_u8 U8_OUT i) (select (> want 255) 255 want))))
+    (assert (== (at_u8 U8_OUT 19) 0))
+
+    ; resident buffers: 1M elements, 3 launches, c = (i % 1024) + 3 * 2
+    (let n 1048576)
+    (let bytes (* n 4))
+    (let d_a (gpu_alloc bytes))
+    (let d_b (gpu_alloc bytes))
+    (let d_c (gpu_alloc bytes))
+    (assert (&& (!= d_a 0) (!= d_b 0) (!= d_c 0)))
+    (let h_a (malloc bytes))
+    (let h_b (malloc bytes))
+    (let h_c (malloc bytes))
+    (iterate i n
+        (put_f32 h_a i (f32_from_int (& i 1023)))
+        (put_f32 h_b i 2.0)
+        (put_f32 h_c i -1.0))
+    (gpu_h2d d_a h_a bytes)
+    (gpu_h2d d_b h_b bytes)
+    (gpu_h2d d_c h_c bytes)
+    (let ds (array 3 i64)) (set (idx ds 0) d_a) (set (idx ds 1) d_b) (set (idx ds 2) d_c)
+    (iterate it 3 (rtx_triad ds tsc 1 n))
+    (gpu_sync)
+    (gpu_d2h h_c d_c bytes)
+    (iterate i n (assert (== (f32_to_int (at_f32 h_c i)) (+ (& i 1023) 6))))
+    (free h_a) (free h_b) (free h_c)
+    (gpu_free d_a) (gpu_free d_b) (gpu_free d_c)
+    (return 0))

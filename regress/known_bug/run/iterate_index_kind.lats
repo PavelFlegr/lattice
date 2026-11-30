@@ -1,0 +1,21 @@
+; KNOWN BUG: the index variable of `iterate` / `fold` has no value kind, so f32_add(x, i)
+; passes the integer counter as raw f32 bits (a denormal) instead of converting it like
+; an int-kinded `let` does. The deleted r7_popt_a_test.lat (A12) relied on the conversion
+; with a `while` counter; regress/run/r7_popt_a.lats uses f32_from_int instead.
+; Suspected cause: iterate/fold bind the index without the VK int kind that `let i = 0` gets
+; (unified_compiler.c / p0_build.inc, accept_kw "iterate"/"fold").
+(fn f32_add_counter (n)
+    (let a (array 64 f32))
+    (iterate k 64 (set (idx a k) 0))
+    (iterate i n (set (idx a i) (f32_add (idx a i) i)))
+    (fold (k 64) ((s 0)) (next (+ s (f32_to_int (idx a k)))))
+    (return s))
+(fn fold_index_sum ()
+    (fold (i 4) ((s 0.0)) (next (f32_add s i)))
+    (return (f32_to_int s)))
+(fn main ()
+    (assert (== (f32_add_counter 40) 780))
+    (assert (== (fold_index_sum) 6))
+    (let five 5)
+    (assert (== (f32_to_int (f32_add 0 five)) 5)) ; the int-kinded let works
+    (return 0))

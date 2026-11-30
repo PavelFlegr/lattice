@@ -1,0 +1,85 @@
+; Front-end float-kind and escape regressions (review 7: C1, C2, D2), ported from the
+; deleted examples/r7_fe_float_test.lat. .lats has no annotated `let`, so C3 (kind
+; scoping of `let n: f64`) has no counterpart here; the compile-error checks of that file
+; are in regress/reject/r7_fe_*.lats.
+
+(extern printf ((fmt ptr) ...) -> i32)
+(extern snprintf ((buf ptr) (n i64) (fmt ptr) ...) -> i32)
+(extern strcmp ((a ptr) (b ptr)) -> i32)
+(extern sqrt ((x f64)) -> f64)
+
+(struct Sample (d f64) (f f32) (pad u32) (hist (array 4 f64)) (fh (array 2 f32)))
+
+(global G (struct Sample))
+(global TABLE 64)
+
+; C1: float literals are f64 bits wherever an f64 is wanted (fields, arrays, f64_* ops)
+(fn f64_literals ()
+    (assert (== (f64_to_int 2.5) 2))
+    (assert (== (f64_to_int (f64_mul (f64_add (f64_from_int 1) 0.5) 10)) 15))
+    (assert (== (+ (f32_to_int 2.5) (f64_to_int 2.5)) 4))
+    (let s (struct Sample))
+    (set (arrow s d) 2.5)
+    (set (arrow s f) 2.5)
+    (assert (== (at_u64 s 0) 0x4004000000000000))
+    (assert (== (at_u32 s 2) 0x40200000))
+    (set (arrow G d) 1.25)
+    (assert (== (at_u64 G 0) 0x3FF4000000000000))
+    (set (idx (arrow s hist) 1) 0.5)
+    (set (idx (arrow s fh) 1) 0.5)
+    (assert (== (at_u64 s 3) 0x3FE0000000000000))
+    (assert (== (at_u32 s 13) 0x3F000000))
+    (let arr (array 3 f64))
+    (set (idx arr 2) 0.1)
+    (assert (== (at_u64 arr 2) 0x3FB999999999999A))
+    (set (idx arr 1) -0.1)
+    (assert (== (at_u64 arr 1) 0xBFB999999999999A))
+    (return 1))
+
+(fn hundredths ((d f64)) (return (f64_to_int (f64_mul d 100))))
+(fn tenths_f32 ((x f32)) (return (f32_to_int (f32_mul x 10))))
+
+; C2: typed float params convert their arguments; f64 fields and arrays keep their kind
+; (extern calls and variadic slots see doubles)
+(fn typed_float_params ()
+    (assert (== (hundredths 2.5) 250))
+    (assert (== (hundredths 3) 300))
+    (assert (== (hundredths (f64_from_int 2)) 200))
+    (assert (== (hundredths (f32_from_int 4)) 400))
+    (assert (== (tenths_f32 1.5) 15))
+    (assert (== (tenths_f32 7) 70))
+    (assert (== (tenths_f32 (f64_from_int 3)) 30))
+    (assert (== (f64_to_int (sqrt (f64_from_int 16))) 4))
+    (assert (== (f64_to_int (sqrt 9)) 3))
+    (let s (struct Sample))
+    (set (arrow s d) (f64_from_int 9))
+    (set (arrow s f) (f32_from_int 4))
+    (assert (== (f64_to_int (sqrt (arrow s d))) 3))
+    (let arr (array 2 f64))
+    (set (idx arr 0) (f64_from_int 25))
+    (assert (== (f64_to_int (sqrt (idx arr 0))) 5))
+    (let buf (array 8 i64))
+    (snprintf buf 64 "%g %g %g %d" (arrow s d) (arrow s f) (idx arr 0) 7)
+    (assert (== (strcmp buf "9 4 25 7") 0))
+    (return 1))
+
+(fn table () (return TABLE))
+
+(fn call_result_index ()
+    (put_u64 TABLE 1 42)
+    (assert (== (idx (table) 1) 42))
+    (return 1))
+
+; D2: \xHH and octal escapes in strings
+(fn escapes ()
+    (let s "\x41\102\0Z\x7e")
+    (assert (&& (== (at_u8 s 0) 65) (== (at_u8 s 1) 66) (== (at_u8 s 2) 0)))
+    (assert (&& (== (at_u8 s 3) 'Z') (== (at_u8 s 4) 126)))
+    (assert (&& (== '\0' 0) (== '\n' 10)))
+    (return 1))
+
+(fn main ()
+    (let passed (+ (f64_literals) (typed_float_params) (call_result_index) (escapes)))
+    (assert (== passed 4))
+    (printf "r7_fe_float: PASS\n")
+    (return 0))

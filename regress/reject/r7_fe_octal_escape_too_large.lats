@@ -1,0 +1,3 @@
+; expect-error: octal escape is larger than
+(extern puts (s))
+(fn main () (puts "a\400") (return 0))

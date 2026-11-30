@@ -1,0 +1,12 @@
+; defmacro hygiene renames the macro's `let x` but not the field name in (arrow p x)
+; (review 7 D4; from the deleted examples/r7_fe_float_test.lat).
+(struct P (x i64) (y i64))
+(defmacro getx (p out) (do (let x (arrow p x)) (set (idx out 0) x)))
+(fn main ()
+    (let r (array 1 i64))
+    (set (idx r 0) 0)
+    (let q (struct P))
+    (set (arrow q x) 5)
+    (set (arrow q y) 9)
+    (getx q r)
+    (return (- (idx r 0) 5)))

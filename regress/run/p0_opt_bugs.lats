@@ -1,0 +1,233 @@
+; Optimizer (p0_opt.c) regression suites, ported from the deleted
+; examples/p0_opt_bugs_test.lat. Each function keeps the shape that triggered the bug;
+; main asserts the results.
+
+(extern printf (fmt ...))
+
+(fn overwrite_ptr (p)
+    (put_u64 p 0 777)
+    (return 0))
+
+; 1. Frame store forwarding: an unforwarded 8/16-bit load must keep the earlier store alive.
+(fn frame_dse_load8 ()
+    (let buf (array 8 u8))
+    (put_u8 buf 0 42)
+    (let v (at_u8 buf 0))
+    (put_u8 buf 0 99)
+    (return v))
+
+(fn frame_dse_load16 ()
+    (let buf (array 8 u8))
+    (put_u16 buf 0 12345)
+    (let v (at_u16 buf 0))
+    (put_u16 buf 0 54321)
+    (return v))
+
+; 2. BB CSE: x + 1 after x is rebound from memory must not reuse the first x + 1.
+(fn bb_cse_impure_invalidation (x ptr)
+    (let a (+ x 1))
+    (let x (at_u64 ptr 0))
+    (let b (+ x 1))
+    (return (+ (* a 1000) b)))
+
+; 3. A derived frame pointer escaping into a call must not be forwarded across it.
+(fn escape_derived_ptr ()
+    (let buf (array 2 i64))
+    (put_u64 buf 1 111)
+    (let p (+ buf 8))
+    (overwrite_ptr p)
+    (return (at_u64 buf 1)))
+
+; 4. Loop SROA: a byte cell updated in a counted loop keeps its 8-bit truncation.
+(fn loop_sroa_narrow_trunc ()
+    (let buf (array 8 u8))
+    (put_u8 buf 0 0)
+    (iterate i 5
+        (let cur (at_u8 buf 0))
+        (put_u8 buf 0 (+ cur 100)))
+    (return (at_u8 buf 0))) ; 500 & 0xFF = 244
+
+; 5. If-conversion to a select with an immediate compare.
+(fn if_convert_select_cmp_imm (x)
+    (fold (k 1) ((v x))
+        (if (> v 1000) (next (- v 500)) (next v)))
+    (return v))
+
+; 6. Multiply by immediate and (x - 7) * c via LEA.
+(fn mul_imm_and_sub_lea (x)
+    (let a (* x 38))
+    (let b (* (- x 7) 16777619))
+    (return (+ a b)))
+
+; 7. Little-endian 32-bit store/load byte idiom.
+(fn le32_load_store_idiom ()
+    (let buf (array 16 u8))
+    (iterate i 4
+        (let v (+ 0x12345678 (* i 0x11111111)))
+        (let off (* i 4))
+        (set (idx buf off) (& v 255))
+        (set (idx buf (+ off 1)) (& (>> v 8) 255))
+        (set (idx buf (+ off 2)) (& (>> v 16) 255))
+        (set (idx buf (+ off 3)) (& (>> v 24) 255)))
+    (fold (i 4) ((sum 0))
+        (let off (* i 4))
+        (let w (| (idx buf off) (<< (idx buf (+ off 1)) 8) (<< (idx buf (+ off 2)) 16) (<< (idx buf (+ off 3)) 24)))
+        (next (+ sum w)))
+    (return sum))
+
+; 8. Load CSE must be invalidated by a store to the same element.
+(fn load_cse_store_invalidation ()
+    (let arr (array 4 i64))
+    (set (idx arr 0) 10)
+    (set (idx arr 1) 20)
+    (let a (idx arr 0))
+    (let a2 (idx arr 0))
+    (set (idx arr 0) 99)
+    (let b (idx arr 0))
+    (return (+ (* a 10000) (* a2 100) b)))
+
+; 9. row * 8 exact multiply and bounds-check elimination in a nested loop.
+(fn exact_mul4_and_nested_bce ()
+    (let grid (array 64 i64))
+    (iterate i 64 (set (idx grid i) (+ i 1)))
+    (fold (yy 6) ((acc 0))
+        (let row (* (+ yy 1) 8))
+        (fold (xx 6) ((racc 0))
+            (let c (+ row (+ xx 1)))
+            (next (+ racc (idx grid (- c 1)) (idx grid (+ c 1)) (idx grid (- c 8)) (idx grid (+ c 8)))))
+        (next (+ acc racc)))
+    (return acc))
+
+; 10. Loop peeling and carry propagation identities (radix-2^16 normalisation).
+(fn peel_and_carry_identities ()
+    (let o (array 16 i64))
+    (iterate i 16 (set (idx o i) (+ (* (- i 7) 70000) 12345)))
+    (iterate i 16
+        (set (idx o i) (+ (idx o i) 65536))
+        (let c (>> (idx o i) 16))
+        (if (< i 15)
+            (set (idx o (+ i 1)) (+ (idx o (+ i 1)) (- c 1)))
+            (set (idx o 0) (+ (idx o 0) (* 38 (- c 1)))))
+        (set (idx o i) (- (idx o i) (<< c 16))))
+    (return (+ (idx o 0) (idx o 7) (idx o 15))))
+
+; 11. 32-byte aligned large stack array and a vectorized sum.
+(fn align32_large_stack_and_vec ()
+    (let buf (array 256 i64))
+    (iterate i 256 (set (idx buf i) (+ (* i 3) 5)))
+    (fold (i 256) ((acc 0)) (next (+ acc (idx buf i))))
+    (return acc))
+
+; 12. Magic-multiplier signed div/rem (negative dividends, pow2 and non-pow2 divisors).
+(fn magic_sdiv_srem (x)
+    (let q100 (/ x 100))
+    (let r100 (% x 100))
+    (let q13 (/ x 13))
+    (let r13 (% x 13))
+    (let q4 (/ x 4))
+    (let r4 (% x 4))
+    (let q1000 (/ x 1000))
+    (let r1000 (% x 1000))
+    (assert (== (+ (* q100 100) r100) x))
+    (assert (== (+ (* q13 13) r13) x))
+    (assert (== (+ (* q4 4) r4) x))
+    (assert (== (+ (* q1000 1000) r1000) x))
+    (return (+ q100 r100 q13 r13 q4 r4 q1000 r1000)))
+
+; 13. The i64 auto-vectorizer must not splat the induction variable for out[i] = i.
+(fn autovec_store_iv (n)
+    (let out (array 32 i64))
+    (iterate i n (set (idx out i) i))
+    (fold (i n) ((s 0)) (next (+ s (idx out i))))
+    (return s))
+
+; 14. Short-circuit && / || jump threading and (v >>> k) == 0 unsigned folding.
+(fn short_circuit_and_or (a b v)
+    (let r (array 1 i64))
+    (set (idx r 0) 0)
+    (if (&& (> a 0) (> b 0)) (set (idx r 0) (+ (idx r 0) 1)))
+    (if (|| (< a 0) (> b 10)) (set (idx r 0) (+ (idx r 0) 2)))
+    (if (== (>>> v 7) 0)
+        (set (idx r 0) (+ (idx r 0) 4))
+        (if (== (>>> v 14) 0)
+            (set (idx r 0) (+ (idx r 0) 8))
+            (set (idx r 0) (+ (idx r 0) 16))))
+    (return (idx r 0)))
+
+; 15. f32 min/max/sqrt helpers and 2-lane f32 SLP on adjacent floats.
+(fn helper_f32_min (a b)
+    (if (f32_lt a b) (return a))
+    (return b))
+(fn helper_f32_max (a b)
+    (if (f32_gt a b) (return a))
+    (return b))
+(fn f32_min_max_sqrt_and_slp2 ()
+    (let buf (array 8 u32))
+    (put_u32 buf 0 0x40400000) ; 3.0
+    (put_u32 buf 1 0x40800000) ; 4.0
+    (put_u32 buf 2 0)
+    (put_u32 buf 3 0)
+    (let px (at_u32 buf 0))
+    (let py (at_u32 buf 1))
+    (let vx (at_u32 buf 2))
+    (let vy (at_u32 buf 3))
+    (let dx (f32_sub px vx))
+    (let dy (f32_sub py vy))
+    (let d2 (f32_add (f32_mul dx dx) (f32_mul dy dy)))
+    (let dist (f32_sqrt d2))
+    (let c1 (helper_f32_max dist 0x3f800000)) ; max(5.0, 1.0) = 5.0
+    (let c2 (helper_f32_min c1 0x41200000))   ; min(5.0, 10.0) = 5.0
+    (put_u32 buf 2 (f32_add px dx))
+    (put_u32 buf 3 (f32_add py dy))
+    (return (+ (* (f32_to_int c2) 100) (* (f32_to_int (at_u32 buf 2)) 10) (f32_to_int (at_u32 buf 3)))))
+
+; 16. IPRA across leaf calls and induction-variable pointer strength reduction (base + i * 24).
+(fn leaf_mix (a b)
+    (return (^ (+ (* a 3) b) 7)))
+(fn ipra_and_iv_sr ()
+    (let arr (array 24 i64))
+    (iterate i 8
+        (let p (+ arr (* i 24)))
+        (put_u64 p 0 (+ i 1))
+        (put_u64 p 1 (* i 2))
+        (put_u64 p 2 (* i 3)))
+    (let k1 11)
+    (let k2 22)
+    (let k3 33)
+    (fold (i 8) ((acc 0))
+        (let p (+ arr (* i 24)))
+        (let v (+ (at_u64 p 0) (at_u64 p 1) (at_u64 p 2)))
+        (next (+ acc (leaf_mix v k1) k2 k3)))
+    (return acc))
+
+(fn main ()
+    (assert (== (frame_dse_load8) 42))
+    (assert (== (frame_dse_load16) 12345))
+    (let mem (array 1 i64))
+    (set (idx mem 0) 20)
+    (assert (== (bb_cse_impure_invalidation 10 mem) 11021))
+    (assert (== (escape_derived_ptr) 777))
+    (assert (== (loop_sroa_narrow_trunc) 244))
+    (assert (== (if_convert_select_cmp_imm 1000) 1000))
+    (assert (== (if_convert_select_cmp_imm 1001) 501))
+    (assert (== (if_convert_select_cmp_imm -50) -50))
+    (assert (== (mul_imm_and_sub_lea 10) (+ 380 (* 3 16777619))))
+    (assert (== (le32_load_store_idiom) (+ 0x12345678 0x23456789 0x3456789A 0x456789AB)))
+    (assert (== (load_cse_store_invalidation) 101099))
+    (assert (== (exact_mul4_and_nested_bce) 4680))
+    (assert (== (peel_and_carry_identities) 107345))
+    (assert (== (align32_large_stack_and_vec) 99200))
+    (assert (== (magic_sdiv_srem 101) (+ 1 1 7 10 25 1 0 101)))
+    (assert (== (magic_sdiv_srem -101) (+ -1 -1 -7 -10 -25 -1 0 -101)))
+    (assert (== (magic_sdiv_srem -100) (+ -1 0 -7 -9 -25 0 0 -100)))
+    (assert (== (magic_sdiv_srem -99) (+ 0 -99 -7 -8 -24 -3 0 -99)))
+    (assert (== (magic_sdiv_srem -8) (+ 0 -8 0 -8 -2 0 0 -8)))
+    (assert (== (autovec_store_iv 20) 190))
+    (assert (== (short_circuit_and_or 1 2 127) 5))
+    (assert (== (short_circuit_and_or -1 2 128) 10))
+    (assert (== (short_circuit_and_or 1 12 16384) 19))
+    (assert (== (short_circuit_and_or 0 5 -1) 16))
+    (assert (== (f32_min_max_sqrt_and_slp2) 568))
+    (assert (== (ipra_and_iv_sr) 1064))
+    (printf "p0_opt_bugs: PASS\n")
+    (return 0))
