@@ -1443,10 +1443,16 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
             break;
         }
         case LAT_OP_SELECT: {
-            int m = load_operand(cb, low, in->arg0, bank_off, 13, lane, avx2);
-            int t = load_operand(cb, low, in->arg1, bank_off, 14, lane, avx2);
+            /* Only xmm14/15 are scratch (13 is allocatable), so a spilled true value is
+             * blended straight from its stack slot instead of being reloaded. */
+            int m = load_operand(cb, low, in->arg0, bank_off, 14, lane, avx2);
             int f = load_operand(cb, low, in->arg2, bank_off, 15, lane, avx2);
-            emit_vblendvps(cb, dst, f, t, m, avx2);
+            if (low->reg_of[in->arg1] >= 0) {
+                emit_vblendvps(cb, dst, f, reg_for_inst(low, in->arg1, bank_off), m, avx2);
+            } else {
+                int32_t off = spill_offset(k->reduce_param_count, low->spill_of[in->arg1], lane, low->spill_count);
+                emit_vblendvps_mem_rbp(cb, dst, f, off, m, avx2);
+            }
             store_result(cb, low, i, dst, lane, avx2);
             break;
         }
@@ -1531,6 +1537,31 @@ static size_t emit_jmp_rel32(CodeBuf *cb) {
     return off;
 }
 
+/* dst = 1.0 when (x + off_x, y + off_y) is inside the width x height grid, else 0.0.
+ * The unclamped (interior AVX2) loop only runs where every LOAD_FIELD offset, these included,
+ * stays inside the grid, so there the answer is always 1.0. */
+static void emit_in_bounds_test_2d(CodeBuf *cb, int dst, int16_t off_x, int16_t off_y, bool clamped) {
+    int one = add_const_f32(cb, 1.0f);
+    emit_vbroadcast_or_vmovss(cb, dst, R11, one * 4, !clamped);
+    if (!clamped) return;
+    size_t outside[2];
+    /* x + off_x, y + off_y as unsigned: a negative coordinate compares above any size */
+    emit_mov_rr(cb, RCX, RBX);
+    if (off_x != 0) emit_add_ri32(cb, RCX, off_x);
+    emit_mov_rm_disp32(cb, RAX, RSP, 0);                /* width */
+    emit_cmp_rr(cb, RCX, RAX);
+    emit8(cb, 0x0F); emit8(cb, 0x83); outside[0] = cb->len; emit32(cb, 0); /* jae outside */
+    emit_mov_rr(cb, RCX, R14);
+    if (off_y != 0) emit_add_ri32(cb, RCX, off_y);
+    emit_mov_rm_disp32(cb, RAX, RSP, 8);                /* height */
+    emit_cmp_rr(cb, RCX, RAX);
+    emit8(cb, 0x0F); emit8(cb, 0x83); outside[1] = cb->len; emit32(cb, 0); /* jae outside */
+    size_t done = emit_jmp_rel32(cb);
+    for (int j = 0; j < 2; j++) patch32(cb, outside[j], (int32_t)((int64_t)cb->len - (int64_t)(outside[j] + 4)));
+    emit_vbitop(cb, 0x57, dst, dst, dst, false);        /* vxorps dst, dst, dst */
+    patch32(cb, done, (int32_t)((int64_t)cb->len - (int64_t)(done + 4)));
+}
+
 /* Emit one instruction inside a 2D stencil loop.
  * R14 = y, R15 = y*stride, RBX = x.
  * [rsp+0]=width, [rsp+8]=height, [rsp+16]=stride, [rsp+24]=tmp_cy_stride.
@@ -1542,6 +1573,12 @@ static void emit_single_inst_2d(CodeBuf *cb, const LatLowered *low, int i, bool 
 
     const LatKernel *k = &low->mod->kernels[low->kernel_idx];
 
+    if (in->op == LAT_OP_LOAD_FIELD && in->in_bounds_test) {
+        int dst = (low->reg_of[i] >= 0) ? low->reg_of[i] : 14;
+        emit_in_bounds_test_2d(cb, dst, in->off_x, in->off_y, clamped);
+        store_result(cb, low, i, dst, 0, avx2);
+        return;
+    }
     if (in->op == LAT_OP_LOAD_FIELD) {
         int dst = (low->reg_of[i] >= 0) ? low->reg_of[i] : 14;
         int pidx = in->arg0;

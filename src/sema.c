@@ -372,6 +372,7 @@ bool lat_verify_and_hash(LatModule *mod) {
             h = fnv_bytes(h, &in->imm_f32, sizeof(in->imm_f32));
             h = fnv_u32(h, (uint32_t)(uint16_t)in->off_x);
             h = fnv_u32(h, (uint32_t)(uint16_t)in->off_y);
+            h = fnv_u32(h, (uint32_t)in->in_bounds_test);
             h = fnv_u32(h, (uint32_t)in->dead);
         }
         k->content_hash = h;
@@ -827,7 +828,10 @@ static void lat_egraph_optimize(LatLowered *out, const LatPlan *pl) {
         } else {
             EgNode n = { in->op, i, -1, -1, 0, true };
             if (in->op == LAT_OP_LOAD_FIELD) {
-                n.a0 = in->arg0; n.a1 = in->arg1;
+                /* in-bounds tests share a field and offset with real loads but are not loads:
+                 * keep them apart by moving them to negative param keys */
+                n.a0 = in->in_bounds_test ? -2 - in->arg0 : in->arg0;
+                n.a1 = in->arg1;
                 n.a2 = ((int32_t)in->off_x << 16) | ((int32_t)in->off_y & 0xFFFF);
                 n.fbits = (uint32_t)i;
             } else if (in->op == LAT_OP_LOAD_SCALAR) {

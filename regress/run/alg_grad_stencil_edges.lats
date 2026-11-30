@@ -1,0 +1,58 @@
+; `grad` of a 2D stencil at the grid edges (review-9 C3): forward loads clamp to the edge, so
+; near the border an input cell can be read by several output cells, or by none at the
+; mirrored offset. The gradient is checked against central differences, which are exact here:
+; inputs and cotangents are small integers and the loss is at most quadratic in each cell.
+(table F (u f32))
+(kernel st ((in table F) (out table F))
+    (set (field out u) (+ (* (field in u 1 0) (field in u 0 -2))
+                          (+ (* 3.0 (field in u -1 1)) (* (field in u 0 0) (field in u 2 1))))))
+(grad d_st st)
+(plan st_avx2 st (layout in soa) (layout out soa) (vectorize avx2))
+(plan st_scalar st (layout in soa) (layout out soa))
+(plan d_st_avx2 d_st (layout in soa) (layout out soa) (layout d_in soa) (layout d_out soa) (vectorize avx2))
+(plan d_st_scalar d_st (layout in soa) (layout out soa) (layout d_in soa) (layout d_out soa))
+
+(global IN 4096 (align 32))
+(global OUT 4096 (align 32))
+(global DIN 4096 (align 32))
+(global DOUT 4096 (align 32))
+
+; loss = sum(DOUT * forward(IN)), all integers
+(fn loss (vec w h)
+    (let s (array 2 i64)) (set (idx s 0) IN) (set (idx s 1) OUT)
+    (if (== vec 1) (st_avx2 s 0 w h w) (st_scalar s 0 w h w))
+    (fold (i (* w h)) ((acc 0))
+        (next (+ acc (* (f32_to_int (at DOUT i)) (f32_to_int (at OUT i))))))
+    (return acc))
+
+; 0 when d_st matches central differences on a w x h grid, else 1000 + the first bad cell
+(fn check_grid (vec w h)
+    (iterate i (* w h)
+        (put_f32 IN i (f32_from_int (- (% (* i 5) 7) 3)))
+        (put_f32 DOUT i (f32_from_int (- (% (* i 3) 5) 2))))
+    (let s (array 4 i64))
+    (set (idx s 0) IN) (set (idx s 1) OUT) (set (idx s 2) DIN) (set (idx s 3) DOUT)
+    (if (== vec 1) (d_st_avx2 s 0 w h w) (d_st_scalar s 0 w h w))
+    (iterate i (* w h)
+        (let v (f32_to_int (at IN i)))
+        (put_f32 IN i (f32_from_int (+ v 1)))
+        (let up (loss vec w h))
+        (put_f32 IN i (f32_from_int (- v 1)))
+        (let down (loss vec w h))
+        (put_f32 IN i (f32_from_int v))
+        (if (!= (* 2 (f32_to_int (at DIN i))) (- up down)) (return (+ 1000 i))))
+    (return 0))
+
+(fn main ()
+    ; 21 x 7 runs the AVX2 interior loop; the small grids are all edge (1-wide grids included)
+    (let sizes (array 10 i64))
+    (set (idx sizes 0) 21) (set (idx sizes 1) 7)
+    (set (idx sizes 2) 5) (set (idx sizes 3) 5)
+    (set (idx sizes 4) 1) (set (idx sizes 5) 4)
+    (set (idx sizes 6) 3) (set (idx sizes 7) 1)
+    (set (idx sizes 8) 2) (set (idx sizes 9) 2)
+    (iterate g 5
+        (iterate vec 2
+            (let r (check_grid vec (idx sizes (* 2 g)) (idx sizes (+ (* 2 g) 1))))
+            (if (!= r 0) (return (+ (* 10000 (+ g 1)) r)))))
+    (return 0))

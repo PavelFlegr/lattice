@@ -1,0 +1,6 @@
+; expect-error: pow with an exponent that depends on a table field
+(table V (a f32) (b f32))
+(kernel pe ((v table V))
+    (set (field v b) (pow 2.0 (field v a))))
+(grad d_pe pe)
+(fn main () (return 0))

@@ -203,6 +203,10 @@ typedef struct {
     int line;
     bool dead;
     bool hoisted; /* loop-invariant value loaded once in prologue */
+    /* LOAD_FIELD in a 2D stencil only: instead of the (clamped) field value, yield 1.0 when
+     * (x + off_x, y + off_y) lies inside the grid and 0.0 otherwise. Reads no memory; `grad`
+     * uses it to undo the forward kernel's edge clamping (see grad_adjoint_of_offset_load). */
+    bool in_bounds_test;
 } LatInst;
 
 typedef struct {
