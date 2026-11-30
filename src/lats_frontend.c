@@ -860,9 +860,12 @@ static void check_recorded_calls(LatsOut *o) {
             /* An imported file may declare it; the backend reports it if not */
             continue;
         } else {
-            snprintf(msg, sizeof(msg),
-                     "call to undeclared function '%s' (define it with (fn ...) or declare it with (extern ...))",
-                     name);
+            /* Existing programs (strata-lattice, for one) call libc without an extern, and a
+             * library file may rely on an extern declared by the file that imports it. So this
+             * stays a warning with the source line: a typo still fails, at link time. */
+            fprintf(stderr, "%s:%d: .lats warning: call to undeclared function '%s' is linked as an extern; "
+                            "declare it with (extern ...) or define it with (fn ...)\n", o->path, line, name);
+            continue;
         }
         fprintf(stderr, "%s:%d: .lats error: %s\n", o->path, line, msg);
         o->err = true;

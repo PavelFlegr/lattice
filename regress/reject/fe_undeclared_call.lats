@@ -1,4 +1,4 @@
-; expect-error: fe_undeclared_call.lats:6: .lats error: call to undeclared function 'nosuch_fn'
+; expect-error: fe_undeclared_call.lats:6: .lats warning: call to undeclared function 'nosuch_fn'
 ; 0.3: an unknown callee used to become an undeclared extern and fail only at link time
 (fn helper () (return 1))
 (fn main ()
