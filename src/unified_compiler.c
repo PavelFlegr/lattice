@@ -3,6 +3,7 @@
 #include "lattice_sys.h"
 #include "p0_ir.h"
 #include "file_io.h"
+#include "ptx_epilogue.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -172,7 +173,19 @@ typedef struct {
     size_t inline_off;
     size_t inline_len;
     int inline_nargs;
+    int fused_kernel; /* > 0: 1 + index into fused_kernels (a launcher this compiler generates) */
 } UFuncSig;
+
+/* GPU kernels the compiler generates from epilogue specs, launched by C wrappers it writes into
+ * the hosted runtime: (fused_rows ...) row kernels and @ptx contracts with an (epilogue ...). */
+typedef enum { FUSED_ROWS, FUSED_PTX_CONTRACT } UFusedKind;
+typedef struct {
+    char name[64];
+    UFusedKind kind;
+    EpilogueSpec *spec;
+    int add_op, mul_op; /* FUSED_PTX_CONTRACT: the semiring */
+    int nargs;          /* arguments of the generated launcher */
+} UFusedKernel;
 
 typedef struct {
     char name[64];
@@ -302,6 +315,10 @@ typedef struct {
     int line_count;
     int line_cap;
     int cur_file_index;
+
+    UFusedKernel *fused_kernels;
+    int fused_count;
+    int fused_cap;
 
     /* Collected Plane 1/2 source chunks (table/kernel/plan) compiled into the same .o */
     char *plane12_src;
@@ -1429,6 +1446,13 @@ static void emit_call_unextended(UComp *c, const char *name, int nargs, uint32_t
     if (sig->has_sig && ((!sig->is_variadic && nargs != sig->param_count) ||
                          (sig->is_variadic && nargs < sig->param_count))) {
         u_err(c, "wrong argument count in function call");
+        return;
+    }
+    if (sig->fused_kernel > 0 && nargs != c->fused_kernels[sig->fused_kernel - 1].nargs) {
+        const UFusedKernel *fk = &c->fused_kernels[sig->fused_kernel - 1];
+        u_errf(c, "%s '%s' takes %d argument(s) (its epilogue parameters in declaration order, then %s), got %d",
+               fk->kind == FUSED_ROWS ? "fused_rows kernel" : "contract", name, fk->nargs,
+               fk->kind == FUSED_ROWS ? "rows, cols" : "after A, B, M, N, K", nargs);
         return;
     }
     if (call_uses_sse(sig, nargs, double_mask)) require_sse(c, name);
@@ -5355,6 +5379,8 @@ static bool parse_file_into(UComp *c, const char *path) {
             c->fn_is_safe = false;
         } else if (accept_kw(c, "contract")) {
             parse_contract(c);
+        } else if (accept_kw(c, "fused_rows")) {
+            parse_fused_rows(c);
         } else if (accept_kw(c, "scan")) {
             parse_scan(c);
         } else if (accept_kw(c, "pairwise")) {
@@ -5494,6 +5520,7 @@ typedef enum {
     GPU_MOD_LLM_OPS,
     GPU_MOD_FP8_OPS,
     GPU_MOD_NVFP4,
+    GPU_MOD_EPI_COMBINE,
     GPU_MOD_COUNT,
 } GpuModuleId;
 
@@ -5510,6 +5537,7 @@ static const struct {
     [GPU_MOD_LLM_OPS] = { lat_emit_ptx_llm_ops, "k_ptx_llm_ops" },
     [GPU_MOD_FP8_OPS] = { lat_emit_ptx_fp8_ops, "k_ptx_fp8_ops" },
     [GPU_MOD_NVFP4] = { lat_emit_ptx_nvfp4, "k_ptx_nvfp4" },
+    [GPU_MOD_EPI_COMBINE] = { lat_epi_emit_combine_module, "k_ptx_epi_combine" },
 };
 
 static const struct {
@@ -6080,6 +6108,31 @@ static const struct {
       "    uint32_t grid = (c32 <= 1024 && r32 > 384) ? 384 : r32;\n"
       "    lat_cu_launch(\"cuLaunchKernel(rmsnorm_bwd_bf16)\", fn, grid, 1, 256, 1, args);\n"
       "}\n" },
+    /* Finish GEMM-epilogue row reductions: out[r] = combine of partials[r * n_tiles .. + n_tiles) */
+    { "gpu_epi_combine_sum", GPU_MOD_EPI_COMBINE,
+      "void gpu_epi_combine_sum(uint64_t d_out, uint64_t d_part, int64_t rows, int64_t n_tiles) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_epi_combine_sum\", rows), t32 = lat_cu_dim(\"gpu_epi_combine_sum\", n_tiles);\n"
+      "    if (r32 == 0 || t32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_epi_combine, \"lat_epi_combine_sum\");\n"
+      "    void *args[4] = { &d_out, &d_part, &r32, &t32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(epi_combine_sum)\", fn, lat_cu_blocks(r32, 8), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_epi_combine_max", GPU_MOD_EPI_COMBINE,
+      "void gpu_epi_combine_max(uint64_t d_out, uint64_t d_part, int64_t rows, int64_t n_tiles) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_epi_combine_max\", rows), t32 = lat_cu_dim(\"gpu_epi_combine_max\", n_tiles);\n"
+      "    if (r32 == 0 || t32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_epi_combine, \"lat_epi_combine_max\");\n"
+      "    void *args[4] = { &d_out, &d_part, &r32, &t32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(epi_combine_max)\", fn, lat_cu_blocks(r32, 8), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_epi_combine_lse", GPU_MOD_EPI_COMBINE,
+      "void gpu_epi_combine_lse(uint64_t d_out, uint64_t d_part, int64_t rows, int64_t n_tiles) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_epi_combine_lse\", rows), t32 = lat_cu_dim(\"gpu_epi_combine_lse\", n_tiles);\n"
+      "    if (r32 == 0 || t32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_epi_combine, \"lat_epi_combine_lse\");\n"
+      "    void *args[4] = { &d_out, &d_part, &r32, &t32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(epi_combine_lse)\", fn, lat_cu_blocks(r32, 8), 1, 256, 1, args);\n"
+      "}\n" },
     { "gpu_absmax_scale_bf16", GPU_MOD_FP8_OPS,
       "void gpu_absmax_scale_bf16(uint64_t d_scale, uint64_t d_in, uint64_t d_pre, int64_t n) {\n"
       "    uint32_t n32 = lat_cu_dim(\"gpu_absmax_scale_bf16\", n);\n"
@@ -6155,6 +6208,58 @@ static bool emit_gpu_llm_wrappers(const UComp *c, FILE *rf) {
             }
             fputs(k_gpu_ops[op].wrapper, rf);
         }
+    }
+    return true;
+}
+
+/* Each generated kernel: its PTX module as a string, then the C launcher the program calls */
+static bool emit_fused_kernels(const UComp *c, FILE *rf) {
+    for (int i = 0; i < c->fused_count; i++) {
+        const UFusedKernel *fk = &c->fused_kernels[i];
+        char sym[96];
+        snprintf(sym, sizeof(sym), "k_ptx_fused_%s", fk->name);
+        char *ptx = NULL;
+        size_t len = 0;
+        bool ok;
+        if (fk->kind == FUSED_ROWS) {
+            ok = lat_epi_emit_rows_module(fk->spec, fk->name, &ptx, &len);
+        } else {
+            FILE *pf = open_memstream(&ptx, &len);
+            ok = pf != NULL;
+            if (pf) {
+                write_ptx_semiring_kernel(pf, fk->name, fk->add_op, fk->mul_op, fk->spec);
+                ok = fclose(pf) == 0;
+            }
+        }
+        if (!ok) {
+            fprintf(stderr, "error: failed to emit PTX for generated kernel %s\n", fk->name);
+            free(ptx);
+            return false;
+        }
+        emit_c_str_literal(rf, sym, ptx);
+        free(ptx);
+        if (fk->kind == FUSED_ROWS) {
+            lat_epi_emit_rows_launcher(rf, fk->spec, fk->name, sym);
+            continue;
+        }
+        /* @ptx contract with an epilogue: 16x16 blocks of 16x16 threads */
+        const EpilogueSpec *epi = fk->spec;
+        int np = lat_epi_param_count(epi);
+        fprintf(rf, "void %s(int64_t a_A, int64_t a_B, int64_t M, int64_t N, int64_t K", fk->name);
+        for (int p = 0; p < np; p++) fprintf(rf, ", int64_t a%d", p);
+        fprintf(rf, ") {\n"
+                    "    uint32_t m32 = lat_cu_dim(\"%s\", M), n32 = lat_cu_dim(\"%s\", N);\n"
+                    "    (void)lat_cu_dim(\"%s\", K);\n"
+                    "    if (m32 == 0 || n32 == 0) return;\n", fk->name, fk->name, fk->name);
+        lat_epi_emit_launcher_checks(rf, epi, fk->name, "n32");
+        lat_epi_emit_launcher_unpack(rf, epi);
+        fprintf(rf, "    uint64_t dA = (uint64_t)a_A, dB = (uint64_t)a_B, m64 = (uint64_t)M, n64 = (uint64_t)N, k64 = (uint64_t)K;\n"
+                    "    void *args[%d] = { &dA, &dB, &m64, &n64, &k64", 5 + np);
+        for (int p = 0; p < np; p++) fprintf(rf, ", &v%d", p);
+        fprintf(rf, " };\n"
+                    "    void *fn = lat_cuda_get_fn(%s, \"%s\");\n"
+                    "    lat_cu_launch(\"cuLaunchKernel(%s)\", fn, lat_cu_blocks(n32, 16), lat_cu_blocks(m32, 16), 16, 16, args);\n"
+                    "}\n", sym, fk->name, fk->name);
     }
     return true;
 }
@@ -7345,6 +7450,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "}\n";
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
                     if (!emit_gpu_llm_wrappers(c, rf)) ok = false;
+                    if (ok && !emit_fused_kernels(c, rf)) ok = false;
                 }
                 if (!lat_close_output(rf, rt_path)) ok = false;
             }

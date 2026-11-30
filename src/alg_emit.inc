@@ -27,6 +27,236 @@ static void emit_embedded_blob_accessors(UComp *c, const char *name, const uint8
     c->funcs[fl].size = c->text_len - ol_off;
 }
 
+/* The @ptx contraction kernel: 16x16 threads, one C element each, K walked through 16x16 shared
+ * tiles. With an epilogue the C parameter goes away: the block stages its 16x16 accumulator tile in
+ * shared memory and the epilogue (ptx_epilogue.c) produces every output from it. */
+static void write_ptx_semiring_kernel(FILE *f, const char *name, int add_op, int mul_op, const EpilogueSpec *epi) {
+    const char *zero_lit = (add_op == 0) ? "0f00000000" :
+                           (add_op == 1) ? "0f7F800000" : "0fFF800000";
+    const char *combine_ptx =
+        (add_op == 0 && mul_op == 0) ? "fma.rn.f32 %facc, %fa, %fb, %facc;" :
+        (add_op == 1 && mul_op == 1) ? "add.f32 %ft, %fa, %fb; min.f32 %facc, %facc, %ft;" :
+        (add_op == 2 && mul_op == 1) ? "add.f32 %ft, %fa, %fb; max.f32 %facc, %facc, %ft;" :
+        (add_op == 2 && mul_op == 0) ? "mul.f32 %ft, %fa, %fb; max.f32 %facc, %facc, %ft;" :
+        (add_op == 1 && mul_op == 0) ? "mul.f32 %ft, %fa, %fb; min.f32 %facc, %facc, %ft;" :
+                                       "add.f32 %ft, %fa, %fb; add.f32 %facc, %facc, %ft;";
+    if (epi) {
+        fprintf(f, ".version 8.7\n.target sm_120a\n.address_size 64\n"
+                   ".visible .entry %s(\n"
+                   "  .param .u64 pA, .param .u64 pB,\n"
+                   "  .param .u64 pM, .param .u64 pN, .param .u64 pK", name);
+        lat_epi_emit_param_decls(f, epi);
+        fprintf(f, "\n) {\n  .shared .align 16 .b8 epi_tile[%d];\n", 16 * 80);
+    } else {
+        fprintf(f, ".version 8.0\n.target sm_80\n.address_size 64\n"
+                   ".visible .entry %s(\n"
+                   "  .param .u64 pC, .param .u64 pA, .param .u64 pB,\n"
+                   "  .param .u64 pM, .param .u64 pN, .param .u64 pK\n"
+                   ") {\n", name);
+    }
+    fprintf(f,
+        "  .shared .align 16 .f32 shA[256];\n"
+        "  .shared .align 16 .f32 shB[256];\n"
+        "  .reg .u32 %%tx, %%ty, %%bx, %%by, %%r, %%c, %%t, %%kk, %%idx, %%sidx;\n"
+        "  .reg .u64 %%C, %%A, %%B, %%M, %%N, %%K, %%off, %%ptr, %%row, %%col, %%tk;\n"
+        "  .reg .f32 %%facc, %%fa, %%fb, %%ft;\n"
+        "  .reg .pred %%p0, %%p1, %%p2;\n");
+    if (epi) lat_epi_emit_prologue(f, epi);
+    else fprintf(f, "  ld.param.u64 %%C, [pC];\n");
+    fprintf(f,
+        "  ld.param.u64 %%A, [pA]; ld.param.u64 %%B, [pB];\n"
+        "  ld.param.u64 %%M, [pM]; ld.param.u64 %%N, [pN]; ld.param.u64 %%K, [pK];\n"
+        "  mov.u32 %%tx, %%tid.x; mov.u32 %%ty, %%tid.y;\n"
+        "  mov.u32 %%bx, %%ctaid.x; mov.u32 %%by, %%ctaid.y;\n"
+        "  mad.lo.u32 %%r, %%by, 16, %%ty;\n"
+        "  mad.lo.u32 %%c, %%bx, 16, %%tx;\n"
+        "  cvt.u64.u32 %%row, %%r; cvt.u64.u32 %%col, %%c;\n"
+        "  mov.f32 %%facc, %s;\n"
+        "  mov.u32 %%t, 0;\n"
+        "L_TILE:\n"
+        "  cvt.u64.u32 %%tk, %%t;\n"
+        "  setp.ge.u64 %%p0, %%tk, %%K;\n"
+        "  @%%p0 bra L_DONE;\n"
+        "  xor.b32 %%idx, %%tx, %%ty;\n"
+        "  mad.lo.u32 %%sidx, %%ty, 16, %%idx;\n"
+        "  shl.b32 %%sidx, %%sidx, 2;\n"
+        "  add.u32 %%idx, %%t, %%tx; cvt.u64.u32 %%tk, %%idx;\n"
+        "  setp.lt.u64 %%p0, %%row, %%M; setp.lt.u64 %%p1, %%tk, %%K; and.pred %%p2, %%p0, %%p1;\n"
+        "  mov.f32 %%fa, %s;\n"
+        "  @!%%p2 bra L_SA;\n"
+        "  mul.lo.u64 %%off, %%row, %%K; add.u64 %%off, %%off, %%tk; shl.b64 %%off, %%off, 2;\n"
+        "  add.u64 %%ptr, %%A, %%off; ld.global.f32 %%fa, [%%ptr];\n"
+        "L_SA:\n"
+        "  mov.u64 %%ptr, shA; cvt.u64.u32 %%off, %%sidx; add.u64 %%ptr, %%ptr, %%off;\n"
+        "  st.shared.f32 [%%ptr], %%fa;\n"
+        "  add.u32 %%idx, %%t, %%ty; cvt.u64.u32 %%tk, %%idx;\n"
+        "  setp.lt.u64 %%p0, %%tk, %%K; setp.lt.u64 %%p1, %%col, %%N; and.pred %%p2, %%p0, %%p1;\n"
+        "  mov.f32 %%fb, %s;\n"
+        "  @!%%p2 bra L_SB;\n"
+        "  mul.lo.u64 %%off, %%tk, %%N; add.u64 %%off, %%off, %%col; shl.b64 %%off, %%off, 2;\n"
+        "  add.u64 %%ptr, %%B, %%off; ld.global.f32 %%fb, [%%ptr];\n"
+        "L_SB:\n"
+        "  mov.u64 %%ptr, shB; cvt.u64.u32 %%off, %%sidx; add.u64 %%ptr, %%ptr, %%off;\n"
+        "  st.shared.f32 [%%ptr], %%fb;\n"
+        "  bar.sync 0;\n"
+        "  mov.u32 %%kk, 0;\n"
+        "L_KK:\n"
+        "  add.u32 %%idx, %%t, %%kk; cvt.u64.u32 %%tk, %%idx;\n"
+        "  setp.ge.u64 %%p0, %%tk, %%K;\n"
+        "  @%%p0 bra L_KK_END;\n"
+        "  xor.b32 %%idx, %%kk, %%ty; mad.lo.u32 %%idx, %%ty, 16, %%idx; shl.b32 %%idx, %%idx, 2;\n"
+        "  mov.u64 %%ptr, shA; cvt.u64.u32 %%off, %%idx; add.u64 %%ptr, %%ptr, %%off; ld.shared.f32 %%fa, [%%ptr];\n"
+        "  xor.b32 %%idx, %%tx, %%kk; mad.lo.u32 %%idx, %%kk, 16, %%idx; shl.b32 %%idx, %%idx, 2;\n"
+        "  mov.u64 %%ptr, shB; cvt.u64.u32 %%off, %%idx; add.u64 %%ptr, %%ptr, %%off; ld.shared.f32 %%fb, [%%ptr];\n"
+        "  %s\n"
+        "  add.u32 %%kk, %%kk, 1;\n"
+        "  setp.lt.u32 %%p0, %%kk, 16;\n"
+        "  @%%p0 bra L_KK;\n"
+        "L_KK_END:\n"
+        "  bar.sync 0;\n"
+        "  add.u32 %%t, %%t, 16;\n"
+        "  bra L_TILE;\n"
+        "L_DONE:\n",
+        zero_lit, zero_lit, zero_lit, combine_ptx);
+    if (!epi) {
+        fprintf(f,
+        "  setp.lt.u64 %%p0, %%row, %%M; setp.lt.u64 %%p1, %%col, %%N; and.pred %%p2, %%p0, %%p1;\n"
+        "  @!%%p2 bra L_RET;\n"
+        "  mul.lo.u64 %%off, %%row, %%N; add.u64 %%off, %%off, %%col; shl.b64 %%off, %%off, 2;\n"
+        "  add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%facc;\n"
+        "L_RET:\n"
+        "  ret;\n"
+        "}\n");
+        return;
+    }
+    /* Stage the tile (80-byte rows: 64 + 16 padding, keeps v4 alignment), then the epilogue */
+    fprintf(f,
+        "  {\n"
+        "  .reg .u32 %%et, %%ea, %%er0, %%ec0, %%eM, %%eN, %%etid;\n"
+        "  mov.u32 %%et, epi_tile; mad.lo.u32 %%ea, %%ty, 80, %%et; mad.lo.u32 %%ea, %%tx, 4, %%ea;\n"
+        "  st.shared.f32 [%%ea], %%facc;\n"
+        "  bar.sync 0;\n"
+        "  shl.b32 %%er0, %%by, 4; shl.b32 %%ec0, %%bx, 4;\n"
+        "  cvt.u32.u64 %%eM, %%M; cvt.u32.u64 %%eN, %%N; mad.lo.u32 %%etid, %%ty, 16, %%tx;\n");
+    EpiTileCtx tile = { .tile_smem = "%et", .tile_rows = 16, .tile_cols = 16, .row_stride_bytes = 80,
+                        .row0 = "%er0", .col0 = "%ec0", .rows = "%eM", .cols = "%eN", .tid = "%etid",
+                        .nthreads = 256, .label_prefix = "L_EPI" };
+    lat_epi_emit_tile(f, epi, &tile);
+    fprintf(f, "  }\n  ret;\n}\n");
+}
+
+/* ---- Epilogue specs in the C-like syntax ----------------------------------------------
+ *   contract name(C, A, B) : (sum, mul) @ptx epilogue ( <clauses> )
+ *   fused_rows name ( <clauses> )
+ * The clauses are the S-expressions of ptx_epilogue.c, copied raw from the source. */
+
+/* The current token is '(': returns the text up to its matching ')' (malloc'd, without the outer
+ * parentheses) and continues after it. Newlines inside advance c->line so later diagnostics keep
+ * their lines; *start_line is the line of the '('. */
+static char *capture_paren_text(UComp *c, int *start_line) {
+    if (c->cur.kind != UTOK_LPAREN) { u_err(c, "expected '(' starting the epilogue clauses"); return NULL; }
+    *start_line = c->cur.line;
+    size_t start = c->pos, i = c->pos;
+    int depth = 1;
+    for (; c->src[i] && depth > 0; i++) {
+        if (c->src[i] == '(') depth++;
+        else if (c->src[i] == ')') depth--;
+        else if (c->src[i] == '\n') c->line++;
+    }
+    if (depth > 0) { u_err(c, "missing ')' at the end of the epilogue clauses"); return NULL; }
+    char *text = strndup(c->src + start, i - 1 - start);
+    c->pos = i;
+    next_tok(c);
+    if (!text) u_err(c, "out of memory");
+    return text;
+}
+
+static EpilogueSpec *parse_epilogue_clauses(UComp *c, EpiContext ctx) {
+    int start_line = c->line;
+    char *text = capture_paren_text(c, &start_line);
+    if (!text) return NULL;
+    char err[256];
+    int err_line = 0;
+    EpilogueSpec *spec = lat_epi_parse(text, ctx, err, sizeof(err), &err_line);
+    free(text);
+    if (!spec && !c->err) {
+        fprintf(stderr, "%s:%d: error: %s: %s\n", c->cur_file, start_line + err_line,
+                ctx == EPI_CTX_ROWS ? "fused_rows" : "epilogue", err);
+        c->err = true;
+    }
+    return spec;
+}
+
+/* Declares the C launcher the hosted runtime will define for a generated kernel */
+static void register_fused_kernel(UComp *c, const char *name, UFusedKind kind, EpilogueSpec *spec,
+                                  int add_op, int mul_op, int nargs) {
+    if (strncmp(name, "gpu_", 4) == 0 || strncmp(name, "lat_", 4) == 0 || strncmp(name, "__", 2) == 0) {
+        u_errf(c, "'%s': generated kernel names may not start with gpu_, lat_ or __ (reserved for the runtime)", name);
+        lat_epi_free(spec);
+        return;
+    }
+    for (int i = 0; i < c->fused_count; i++) {
+        if (strcmp(c->fused_kernels[i].name, name) == 0) {
+            u_errf(c, "'%s' is already defined as a generated GPU kernel", name);
+            lat_epi_free(spec);
+            return;
+        }
+    }
+    if (defines_function(c, name)) {
+        u_errf(c, "'%s' is already defined as a function", name);
+        lat_epi_free(spec);
+        return;
+    }
+    if (c->fused_count >= c->fused_cap) {
+        int ncap = c->fused_cap ? c->fused_cap * 2 : 8;
+        UFusedKernel *grown = (UFusedKernel *)realloc(c->fused_kernels, (size_t)ncap * sizeof(UFusedKernel));
+        if (!grown) { u_err(c, "out of memory"); lat_epi_free(spec); return; }
+        c->fused_kernels = grown;
+        c->fused_cap = ncap;
+    }
+    UFusedKernel *fk = &c->fused_kernels[c->fused_count++];
+    memset(fk, 0, sizeof(*fk));
+    copy_str64(fk->name, name);
+    fk->kind = kind;
+    fk->spec = spec;
+    fk->add_op = add_op;
+    fk->mul_op = mul_op;
+    fk->nargs = nargs;
+    int fidx = find_or_add_func(c, name, true);
+    c->func_sigs[fidx].fused_kernel = c->fused_count;
+    c->has_gpu_contracts = true; /* pulls in the CUDA runtime */
+}
+
+/* fused_rows name ( clauses ): a standalone row kernel, called as
+ * name(<epilogue parameters in declaration order>, rows, cols) */
+static void parse_fused_rows(UComp *c) {
+    if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected a kernel name after fused_rows"); return; }
+    char name[64];
+    copy_str64(name, c->cur.text);
+    next_tok(c);
+    EpilogueSpec *spec = parse_epilogue_clauses(c, EPI_CTX_ROWS);
+    if (!spec) return;
+    register_fused_kernel(c, name, FUSED_ROWS, spec, 0, 0, lat_epi_param_count(spec) + 2);
+}
+
+/* Where a contract's epilogue meets its GPU code generator. @ptx gets the 16x16 tiled kernel with
+ * the epilogue applied to each staged tile, callable as name(A, B, M, N, K, <epilogue params>). */
+static void dispatch_contract_epilogue(UComp *c, const char *name, int target, int add_op, int mul_op, EpilogueSpec *epi) {
+    if (target == 9 || target == 10) {
+        /* @ptx_tc_fp8 / @ptx_tc_fp4 belong to the sm_120 TMA GEMM (ptx_gemm_sm120.c), which runs `epi`
+         * through lat_epi_emit_tile on its staged accumulator tile. */
+        u_err(c, "an epilogue on @ptx_tc_fp8/@ptx_tc_fp4 needs the sm_120 GEMM generator, which this build does not have yet; use @ptx");
+        lat_epi_free(epi);
+        return;
+    }
+    if (target != 1) {
+        u_err(c, "an epilogue needs a GPU contract target: @ptx (or @ptx_tc_fp8/@ptx_tc_fp4 with the sm_120 GEMM)");
+        lat_epi_free(epi);
+        return;
+    }
+    register_fused_kernel(c, name, FUSED_PTX_CONTRACT, epi, add_op, mul_op, 5 + lat_epi_param_count(epi));
+}
+
 /* Native AVX2 / PTX / SPIR-V / WGSL / Metal / ARM64 Semiring Matrix Contraction emitter:
  *   contract name(C, A, B) : (sum|min|max, mul|add) [@ptx|@spirv|@wgsl|@metal|@arm64]
  * Emits a callable x86-64 AVX2 function (or GPU/ARM64 kernel):
@@ -80,11 +310,21 @@ static void parse_contract(UComp *c) {
         else if (accept_kw(c, "arm64_sme")) target = 17;
         else { u_err(c, "unknown contract target after '@'"); return; }
     }
+    EpilogueSpec *epi = NULL;
+    if (accept_kw(c, "epilogue")) {
+        epi = parse_epilogue_clauses(c, EPI_CTX_GEMM);
+        if (!epi) return;
+    }
 
     int add_op = (strcmp(oplus, "sum") == 0) ? 0 : (strcmp(oplus, "min") == 0) ? 1 : (strcmp(oplus, "max") == 0) ? 2 : -1;
     int mul_op = (strcmp(otimes, "mul") == 0) ? 0 : (strcmp(otimes, "add") == 0) ? 1 : -1;
     if (add_op < 0 || mul_op < 0) {
         u_err(c, "unsupported semiring (expected sum|min|max and mul|add)");
+        lat_epi_free(epi);
+        return;
+    }
+    if (epi) {
+        dispatch_contract_epilogue(c, name, target, add_op, mul_op, epi);
         return;
     }
 
@@ -354,90 +594,14 @@ static void parse_contract(UComp *c) {
 
     if (target == 1) {
         /* Emit 16x16 shared-memory-tiled NVIDIA PTX 8.0 semiring contraction kernel! */
-        const char *zero_lit = (add_op == 0) ? "0f00000000" :
-                               (add_op == 1) ? "0f7F800000" : "0fFF800000";
-        const char *combine_ptx =
-            (add_op == 0 && mul_op == 0) ? "fma.rn.f32 %facc, %fa, %fb, %facc;" :
-            (add_op == 1 && mul_op == 1) ? "add.f32 %ft, %fa, %fb; min.f32 %facc, %facc, %ft;" :
-            (add_op == 2 && mul_op == 1) ? "add.f32 %ft, %fa, %fb; max.f32 %facc, %facc, %ft;" :
-            (add_op == 2 && mul_op == 0) ? "mul.f32 %ft, %fa, %fb; max.f32 %facc, %facc, %ft;" :
-            (add_op == 1 && mul_op == 0) ? "mul.f32 %ft, %fa, %fb; min.f32 %facc, %facc, %ft;" :
-                                           "add.f32 %ft, %fa, %fb; add.f32 %facc, %facc, %ft;";
-        char ptx[4096];
-        int plen = snprintf(ptx, sizeof(ptx),
-            ".version 8.0\n.target sm_80\n.address_size 64\n"
-            ".visible .entry %s(\n"
-            "  .param .u64 pC, .param .u64 pA, .param .u64 pB,\n"
-            "  .param .u64 pM, .param .u64 pN, .param .u64 pK\n"
-            ") {\n"
-            "  .shared .align 16 .f32 shA[256];\n"
-            "  .shared .align 16 .f32 shB[256];\n"
-            "  .reg .u32 %%tx, %%ty, %%bx, %%by, %%r, %%c, %%t, %%kk, %%idx, %%sidx;\n"
-            "  .reg .u64 %%C, %%A, %%B, %%M, %%N, %%K, %%off, %%ptr, %%row, %%col, %%tk;\n"
-            "  .reg .f32 %%facc, %%fa, %%fb, %%ft;\n"
-            "  .reg .pred %%p0, %%p1, %%p2;\n"
-            "  ld.param.u64 %%C, [pC]; ld.param.u64 %%A, [pA]; ld.param.u64 %%B, [pB];\n"
-            "  ld.param.u64 %%M, [pM]; ld.param.u64 %%N, [pN]; ld.param.u64 %%K, [pK];\n"
-            "  mov.u32 %%tx, %%tid.x; mov.u32 %%ty, %%tid.y;\n"
-            "  mov.u32 %%bx, %%ctaid.x; mov.u32 %%by, %%ctaid.y;\n"
-            "  mad.lo.u32 %%r, %%by, 16, %%ty;\n"
-            "  mad.lo.u32 %%c, %%bx, 16, %%tx;\n"
-            "  cvt.u64.u32 %%row, %%r; cvt.u64.u32 %%col, %%c;\n"
-            "  mov.f32 %%facc, %s;\n"
-            "  mov.u32 %%t, 0;\n"
-            "L_TILE:\n"
-            "  cvt.u64.u32 %%tk, %%t;\n"
-            "  setp.ge.u64 %%p0, %%tk, %%K;\n"
-            "  @%%p0 bra L_DONE;\n"
-            "  xor.b32 %%idx, %%tx, %%ty;\n"
-            "  mad.lo.u32 %%sidx, %%ty, 16, %%idx;\n"
-            "  shl.b32 %%sidx, %%sidx, 2;\n"
-            "  add.u32 %%idx, %%t, %%tx; cvt.u64.u32 %%tk, %%idx;\n"
-            "  setp.lt.u64 %%p0, %%row, %%M; setp.lt.u64 %%p1, %%tk, %%K; and.pred %%p2, %%p0, %%p1;\n"
-            "  mov.f32 %%fa, %s;\n"
-            "  @!%%p2 bra L_SA;\n"
-            "  mul.lo.u64 %%off, %%row, %%K; add.u64 %%off, %%off, %%tk; shl.b64 %%off, %%off, 2;\n"
-            "  add.u64 %%ptr, %%A, %%off; ld.global.f32 %%fa, [%%ptr];\n"
-            "L_SA:\n"
-            "  mov.u64 %%ptr, shA; cvt.u64.u32 %%off, %%sidx; add.u64 %%ptr, %%ptr, %%off;\n"
-            "  st.shared.f32 [%%ptr], %%fa;\n"
-            "  add.u32 %%idx, %%t, %%ty; cvt.u64.u32 %%tk, %%idx;\n"
-            "  setp.lt.u64 %%p0, %%tk, %%K; setp.lt.u64 %%p1, %%col, %%N; and.pred %%p2, %%p0, %%p1;\n"
-            "  mov.f32 %%fb, %s;\n"
-            "  @!%%p2 bra L_SB;\n"
-            "  mul.lo.u64 %%off, %%tk, %%N; add.u64 %%off, %%off, %%col; shl.b64 %%off, %%off, 2;\n"
-            "  add.u64 %%ptr, %%B, %%off; ld.global.f32 %%fb, [%%ptr];\n"
-            "L_SB:\n"
-            "  mov.u64 %%ptr, shB; cvt.u64.u32 %%off, %%sidx; add.u64 %%ptr, %%ptr, %%off;\n"
-            "  st.shared.f32 [%%ptr], %%fb;\n"
-            "  bar.sync 0;\n"
-            "  mov.u32 %%kk, 0;\n"
-            "L_KK:\n"
-            "  add.u32 %%idx, %%t, %%kk; cvt.u64.u32 %%tk, %%idx;\n"
-            "  setp.ge.u64 %%p0, %%tk, %%K;\n"
-            "  @%%p0 bra L_KK_END;\n"
-            "  xor.b32 %%idx, %%kk, %%ty; mad.lo.u32 %%idx, %%ty, 16, %%idx; shl.b32 %%idx, %%idx, 2;\n"
-            "  mov.u64 %%ptr, shA; cvt.u64.u32 %%off, %%idx; add.u64 %%ptr, %%ptr, %%off; ld.shared.f32 %%fa, [%%ptr];\n"
-            "  xor.b32 %%idx, %%tx, %%kk; mad.lo.u32 %%idx, %%kk, 16, %%idx; shl.b32 %%idx, %%idx, 2;\n"
-            "  mov.u64 %%ptr, shB; cvt.u64.u32 %%off, %%idx; add.u64 %%ptr, %%ptr, %%off; ld.shared.f32 %%fb, [%%ptr];\n"
-            "  %s\n"
-            "  add.u32 %%kk, %%kk, 1;\n"
-            "  setp.lt.u32 %%p0, %%kk, 16;\n"
-            "  @%%p0 bra L_KK;\n"
-            "L_KK_END:\n"
-            "  bar.sync 0;\n"
-            "  add.u32 %%t, %%t, 16;\n"
-            "  bra L_TILE;\n"
-            "L_DONE:\n"
-            "  setp.lt.u64 %%p0, %%row, %%M; setp.lt.u64 %%p1, %%col, %%N; and.pred %%p2, %%p0, %%p1;\n"
-            "  @!%%p2 bra L_RET;\n"
-            "  mul.lo.u64 %%off, %%row, %%N; add.u64 %%off, %%off, %%col; shl.b64 %%off, %%off, 2;\n"
-            "  add.u64 %%ptr, %%C, %%off; st.global.f32 [%%ptr], %%facc;\n"
-            "L_RET:\n"
-            "  ret;\n"
-            "}\n",
-            name, zero_lit, zero_lit, zero_lit, combine_ptx);
-        size_t ptx_ro = add_rodata_str(c, ptx, (size_t)plen);
+        char *ptx = NULL;
+        size_t plen = 0;
+        FILE *pf = open_memstream(&ptx, &plen);
+        if (!pf) { u_err(c, "out of memory"); return; }
+        write_ptx_semiring_kernel(pf, name, add_op, mul_op, NULL);
+        if (fclose(pf) != 0) { u_err(c, "out of memory"); return; }
+        size_t ptx_ro = add_rodata_str(c, ptx, plen);
+        free(ptx);
         size_t ent_ro = add_rodata_str(c, name, strlen(name));
 
         while (c->text_len & 15) emit_b(c, 0x90);

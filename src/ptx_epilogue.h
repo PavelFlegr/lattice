@@ -160,8 +160,10 @@ EpiContext lat_epi_context(const EpilogueSpec *spec);
 int lat_epi_acc(EpilogueSpec *spec);                 /* GEMM: the accumulator element x */
 int lat_epi_const(EpilogueSpec *spec, float value);
 int lat_epi_ncols(EpilogueSpec *spec);               /* (float)N, the row length */
+int lat_epi_col(EpilogueSpec *spec);                 /* (float) column index of the element */
 /* Declares a kernel input. For f32 scalars, colvecs, rowvecs and matrices returns the node that
- * reads it; for u32 scalars and i32 rowvecs returns the input index (they are not values). */
+ * reads it; for u32 scalars and i32 rowvecs returns the input index (u32 scalars are not values;
+ * an i32 rowvec is also readable as a float value through its node, e.g. (== col tgt)). */
 int lat_epi_input(EpilogueSpec *spec, const char *name, EpiInputKind kind, EpiDtype dtype);
 int lat_epi_op(EpilogueSpec *spec, EpiOp op, int a, int b, int c, int d);
 /* Declares an output; opts may be NULL (f32/bf16 plain store, fp8/nvfp4 fixed defaults). */
@@ -199,6 +201,13 @@ size_t lat_epi_rows_smem_bytes(const EpilogueSpec *spec, unsigned ncols);
  * f32 scalars arrive as their IEEE bits in the low 32 bits (Lattice passes floats as bits).
  * It validates shapes and fails with a message instead of dropping tails. */
 void lat_epi_emit_rows_launcher(FILE *f, const EpilogueSpec *spec, const char *entry, const char *ptx_symbol);
+
+/* Pieces of a C launcher for any kernel carrying an epilogue. Its 64-bit arguments a0..a<n-1> (in
+ * lat_epi_param order) become v0..v<n-1> of the kernel's parameter types; the checks reject null
+ * inputs, a missing tensor/rowwise scale pointer, and N (C variable `ncols_var`) that is not a
+ * multiple of 16 when there is an nvfp4 output. They call the runtime's lat_cu_bad_args. */
+void lat_epi_emit_launcher_checks(FILE *f, const EpilogueSpec *spec, const char *entry, const char *ncols_var);
+void lat_epi_emit_launcher_unpack(FILE *f, const EpilogueSpec *spec);
 
 /* PTX module with the row-reduction combine kernels for GEMM partials:
  *   lat_epi_combine_{sum,max,lse}(.u64 out[M], .u64 partials, .u32 rows, .u32 n_col_tiles)

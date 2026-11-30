@@ -39,7 +39,7 @@ enum {
     SMEM_LIMIT_SM120 = 101376,   /* opt-in dynamic shared memory per block on sm_120 */
 };
 
-typedef enum { NODE_ACC, NODE_CONST, NODE_NCOLS, NODE_INPUT, NODE_ROWSTAT, NODE_OP } NodeKind;
+typedef enum { NODE_ACC, NODE_CONST, NODE_NCOLS, NODE_COL, NODE_INPUT, NODE_ROWSTAT, NODE_OP } NodeKind;
 
 typedef struct {
     NodeKind kind;
@@ -95,7 +95,7 @@ struct EpilogueSpec {
     int n_reds;
     EpiParamDecl params[EPI_MAX_PARAMS];
     int n_params;
-    int acc_node, ncols_node;
+    int acc_node, ncols_node, col_node;
     char err[256];
 };
 
@@ -133,6 +133,7 @@ EpilogueSpec *lat_epi_new(EpiContext ctx) {
     s->ctx = ctx;
     s->acc_node = -1;
     s->ncols_node = -1;
+    s->col_node = -1;
     return s;
 }
 
@@ -199,6 +200,14 @@ int lat_epi_ncols(EpilogueSpec *s) {
     return s->ncols_node;
 }
 
+int lat_epi_col(EpilogueSpec *s) {
+    if (s->col_node < 0) {
+        EpiNode n = { .kind = NODE_COL, .varying = true };
+        s->col_node = add_node(s, n);
+    }
+    return s->col_node;
+}
+
 int lat_epi_input(EpilogueSpec *s, const char *name, EpiInputKind kind, EpiDtype dtype) {
     if (!valid_name(name)) return epi_fail(s, "invalid input name '%s'", name ? name : "");
     if (name_taken(s, name)) return epi_fail(s, "name '%s' is declared twice", name);
@@ -222,10 +231,12 @@ int lat_epi_input(EpilogueSpec *s, const char *name, EpiInputKind kind, EpiDtype
                           kind == EPI_IN_ROWVEC ? "per-row vector [M]" : "matrix [M x N]");
     if (in->param < 0) return -1;
     int index = s->n_inputs++;
-    if (dtype == EPI_DT_U32 || dtype == EPI_DT_I32) return index;
+    if (dtype == EPI_DT_U32) return index;
+    /* i32 rowvecs are column indices for pick, and also usable as (float) values, e.g. (== col tgt) */
     EpiNode n = { .kind = NODE_INPUT, .input = index, .varying = kind == EPI_IN_COLVEC || kind == EPI_IN_MATRIX };
     in->node = add_node(s, n);
-    return in->node;
+    if (in->node < 0) return -1;
+    return dtype == EPI_DT_I32 ? index : in->node;
 }
 
 static int op_arity(EpiOp op) {
@@ -433,7 +444,7 @@ bool lat_epi_is_linear(const EpilogueSpec *spec) {
  * (AdamW updates w in place), so re-reading it in a later pass would see the new value. */
 static bool stashable(const EpilogueSpec *s, int n) {
     const EpiNode *nd = &s->nodes[n];
-    return !(nd->kind == NODE_INPUT && s->inputs[nd->input].kind == EPI_IN_COLVEC);
+    return !(nd->kind == NODE_INPUT && s->inputs[nd->input].kind == EPI_IN_COLVEC) && nd->kind != NODE_COL;
 }
 
 static void mark_uniform(const EpilogueSpec *s, EpiPlan *pl, int n) {
@@ -700,6 +711,7 @@ static void emit_uniform_nodes(FILE *f, const EpilogueSpec *s, const EpiPlan *pl
         switch (nd->kind) {
         case NODE_CONST:
         case NODE_ACC:
+        case NODE_COL:
             break;
         case NODE_NCOLS:
             P("    cvt.rn.f32.u32 %%epu%d, %s;\n", n, rc->ncols);
@@ -714,6 +726,8 @@ static void emit_uniform_nodes(FILE *f, const EpilogueSpec *s, const EpiPlan *pl
             P("    mul.wide.u32 %%epa0, %s, %d; add.u64 %%epa0, %s, %%epa0;\n", rc->row, dtype_size(in->dtype), preg(s, in->param, buf));
             if (in->dtype == EPI_DT_BF16)
                 P("    @%s ld.global.nc.b16 %%eph0, [%%epa0]; @%s cvt.f32.bf16 %%epu%d, %%eph0;\n", rc->row_ok, rc->row_ok, n);
+            else if (in->dtype == EPI_DT_I32)
+                P("    @%s ld.global.nc.s32 %%epr1, [%%epa0]; @%s cvt.rn.f32.s32 %%epu%d, %%epr1;\n", rc->row_ok, rc->row_ok, n);
             else
                 P("    @%s ld.global.nc.f32 %%epu%d, [%%epa0];\n", rc->row_ok, n);
             break;
@@ -1050,6 +1064,9 @@ static void emit_fragment(FILE *f, const EpilogueSpec *s, const EpiPlan *pl, con
         case NODE_ACC:
             for (int k = 0; k < 4; k++) P("    mov.f32 %s, %s;\n", r[k], fc->acc[k]);
             break;
+        case NODE_COL:
+            for (int k = 0; k < 4; k++) P("    add.u32 %%epr1, %s, %d; cvt.rn.f32.u32 %s, %%epr1;\n", fc->col, k, r[k]);
+            break;
         case NODE_INPUT:
             emit_matrix_load(f, s, n, fc, loads++);
             break;
@@ -1265,40 +1282,49 @@ bool lat_epi_emit_rows_module(const EpilogueSpec *s, const char *entry, char **o
     return true;
 }
 
-void lat_epi_emit_rows_launcher(FILE *f, const EpilogueSpec *s, const char *entry, const char *ptx_symbol) {
-    EpiPlan *pl = (EpiPlan *)malloc(sizeof(EpiPlan));
-    if (!pl) return;
-    plan_spec(s, pl);
-    P("void %s(", entry);
-    for (int i = 0; i < s->n_params; i++) P("%s int64_t a%d", i ? "," : "", i);
-    P("%s int64_t rows, int64_t cols) {\n", s->n_params ? "," : "");
-    P("    uint32_t r32 = lat_cu_dim(\"%s\", rows), c32 = lat_cu_dim(\"%s\", cols);\n"
-      "    if (r32 == 0 || c32 == 0) return;\n"
-      "    if (r32 > 0x7FFFFFFFu) lat_cu_bad_args(\"%s\", \"more than 2^31-1 rows\");\n"
-      "    if (c32 %% 4u) lat_cu_bad_args(\"%s\", \"cols must be a multiple of 4\");\n", entry, entry, entry, entry);
+void lat_epi_emit_launcher_checks(FILE *f, const EpilogueSpec *s, const char *entry, const char *ncols_var) {
     for (int o = 0; o < s->n_outs; o++) {
-        if (s->outs[o].fmt == EPI_FMT_NVFP4)
-            P("    if (c32 %% 16u) lat_cu_bad_args(\"%s\", \"cols must be a multiple of 16 for the nvfp4 output '%s' (1x16 blocks)\");\n",
-              entry, s->outs[o].name);
-        if (s->outs[o].fmt == EPI_FMT_NVFP4 && s->outs[o].o.scale_mode == EPI_SCALE_TENSOR)
-            P("    if (a%d == 0) lat_cu_bad_args(\"%s\", \"the nvfp4 output '%s' reads its tensor scale: pass a non-null scale pointer\");\n",
-              s->outs[o].param + 2, entry, s->outs[o].name);
-        if (s->outs[o].fmt == EPI_FMT_FP8 && s->outs[o].o.scale_mode != EPI_SCALE_FIXED)
-            P("    if (a%d == 0 && a%d != 0) lat_cu_bad_args(\"%s\", \"the fp8 output '%s' needs its scale pointer\");\n",
-              s->outs[o].param + 1, s->outs[o].param, entry, s->outs[o].name);
+        const EpiOutput *out = &s->outs[o];
+        if (out->fmt == EPI_FMT_NVFP4)
+            P("    if (%s %% 16u) lat_cu_bad_args(\"%s\", \"cols must be a multiple of 16 for the nvfp4 output '%s' (1x16 blocks)\");\n",
+              ncols_var, entry, out->name);
+        if (out->fmt == EPI_FMT_NVFP4 && out->o.scale_mode == EPI_SCALE_TENSOR)
+            P("    if (a%d != 0 && a%d == 0) lat_cu_bad_args(\"%s\", \"the nvfp4 output '%s' reads its tensor scale: pass a non-null scale pointer\");\n",
+              out->param, out->param + 2, entry, out->name);
+        if (out->fmt == EPI_FMT_FP8 && out->o.scale_mode != EPI_SCALE_FIXED)
+            P("    if (a%d != 0 && a%d == 0) lat_cu_bad_args(\"%s\", \"the fp8 output '%s' needs its scale pointer\");\n",
+              out->param, out->param + 1, entry, out->name);
     }
     for (int i = 0; i < s->n_inputs; i++) {
         if (s->inputs[i].kind != EPI_IN_SCALAR)
             P("    if (a%d == 0) lat_cu_bad_args(\"%s\", \"input '%s' is a null pointer\");\n", s->inputs[i].param, entry, s->inputs[i].name);
     }
-    P("    size_t smem = (size_t)%d * c32 * 4u;\n", pl->n_stash);
-    P("    if (smem > %du) lat_cu_bad_args(\"%s\", \"rows too long: the kernel stages %d value(s) of 4*cols bytes in shared memory (max %d bytes)\");\n",
-      SMEM_LIMIT_SM120, entry, pl->n_stash, SMEM_LIMIT_SM120);
+}
+
+void lat_epi_emit_launcher_unpack(FILE *f, const EpilogueSpec *s) {
     for (int i = 0; i < s->n_params; i++) {
         if (s->params[i].type == EPI_PARAM_PTR) P("    uint64_t v%d = (uint64_t)a%d;\n", i, i);
         else if (s->params[i].type == EPI_PARAM_U32) P("    uint32_t v%d = (uint32_t)a%d;\n", i, i);
         else P("    uint32_t b%d = (uint32_t)a%d; float v%d; __builtin_memcpy(&v%d, &b%d, 4);\n", i, i, i, i, i);
     }
+}
+
+void lat_epi_emit_rows_launcher(FILE *f, const EpilogueSpec *s, const char *entry, const char *ptx_symbol) {
+    EpiPlan *pl = (EpiPlan *)malloc(sizeof(EpiPlan));
+    if (!pl) return;
+    plan_spec(s, pl);
+    P("void %s(", entry);
+    for (int i = 0; i < s->n_params; i++) P("%sint64_t a%d", i ? ", " : "", i);
+    P("%sint64_t rows, int64_t cols) {\n", s->n_params ? ", " : "");
+    P("    uint32_t r32 = lat_cu_dim(\"%s\", rows), c32 = lat_cu_dim(\"%s\", cols);\n"
+      "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (r32 > 0x7FFFFFFFu) lat_cu_bad_args(\"%s\", \"more than 2^31-1 rows\");\n"
+      "    if (c32 %% 4u) lat_cu_bad_args(\"%s\", \"cols must be a multiple of 4\");\n", entry, entry, entry, entry);
+    lat_epi_emit_launcher_checks(f, s, entry, "c32");
+    P("    size_t smem = (size_t)%d * c32 * 4u;\n", pl->n_stash);
+    P("    if (smem > %du) lat_cu_bad_args(\"%s\", \"rows too long: the kernel stages %d value(s) of 4*cols bytes in shared memory (max %d bytes)\");\n",
+      SMEM_LIMIT_SM120, entry, pl->n_stash, SMEM_LIMIT_SM120);
+    lat_epi_emit_launcher_unpack(f, s);
     P("    void *args[%d] = { ", s->n_params + 2);
     for (int i = 0; i < s->n_params; i++) P("&v%d, ", i);
     P("&r32, &c32 };\n");
@@ -1379,7 +1405,7 @@ bool lat_epi_emit_combine_module(char **out_ptx, size_t *out_len) {
  *       nvfp4: (dscale <num>|tensor) rht16 | (rht16 flag) (sr seed)
  *   (rowout name expr) (pick name expr idx)
  *   (rowreduce name sum|sumsq|max|absmax|lse expr)
- * Expressions: numbers, x (GEMM accumulator), ncols, declared names, and
+ * Expressions: numbers, x (GEMM accumulator), ncols, col (column index), declared names, and
  *   (+ a b ...) (- a b) (- a) (* a b ...) (/ a b) (div_fast a b) (max a b ...) (min a b ...)
  *   (fma a b c) (neg a) (abs a) (sqrt a) (rsqrt a) (rcp a) (exp a) (log a) (tanh a) (bf16 a)
  *   (relu a) (sq a) (softcap c a) (select (< a b) then else) with < <= > >= == != */
@@ -1479,7 +1505,7 @@ static const NameEntry *scope_find(const Scope *sc, const char *name) {
 }
 
 static bool scope_add(Scope *sc, const SNode *at, const char *name, NameKind kind, int id) {
-    if (scope_find(sc, name) || strcmp(name, "ncols") == 0 || (sc->spec->ctx == EPI_CTX_GEMM && strcmp(name, "x") == 0)) {
+    if (scope_find(sc, name) || strcmp(name, "ncols") == 0 || strcmp(name, "col") == 0 || (sc->spec->ctx == EPI_CTX_GEMM && strcmp(name, "x") == 0)) {
         sfail(sc->p, at->line, "'%s' is already defined", name);
         return false;
     }
@@ -1530,6 +1556,7 @@ static int parse_expr(Scope *sc, const SNode *n) {
         const NameEntry *e = scope_find(sc, n->atom);
         if (e) {
             if (e->kind == NAME_VALUE) return e->id;
+            if (e->kind == NAME_INDEX) return s->inputs[e->id].node;
             if (e->kind == NAME_GEMM_REDUCE)
                 sfail(sc->p, n->line, "'%s' is a row reduction of a GEMM epilogue: it spans several CTAs, so its value only exists after the combine step", n->atom);
             else
@@ -1538,6 +1565,7 @@ static int parse_expr(Scope *sc, const SNode *n) {
         }
         if (strcmp(n->atom, "x") == 0 && s->ctx == EPI_CTX_GEMM) return check_spec(sc, n, lat_epi_acc(s));
         if (strcmp(n->atom, "ncols") == 0) return check_spec(sc, n, lat_epi_ncols(s));
+        if (strcmp(n->atom, "col") == 0) return check_spec(sc, n, lat_epi_col(s));
         sfail(sc->p, n->line, "unknown name '%s'%s", n->atom,
               s->ctx == EPI_CTX_ROWS && strcmp(n->atom, "x") == 0 ? " (fused row kernels have no accumulator: declare (in x ...))" : "");
         return -1;
