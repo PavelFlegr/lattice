@@ -1,0 +1,40 @@
+; K = 0 contractions (review-9 C7): C must be the semiring zero (an empty sum/min/max), not
+; left untouched, and contract_grad with min/max must not write dA/dB (they have no elements;
+; it used to route the gradient to "best k = 0", out of bounds).
+(contract c_sum (C A B) (sum mul))
+(contract c_min (C A B) (min add))
+(contract c_max (C A B) (max add))
+(contract_grad g_min (dA dB dC A B) (min add))
+(contract_grad g_max (dA dB dC A B) (max add))
+(global C 512 (align 32))
+(global A 64 (align 32))
+(global B 64 (align 32))
+(global DA 64 (align 32))
+(global DB 64 (align 32))
+(global DC 512 (align 32))
+
+; M = 3, N = 9 (an 8-wide vector block plus a scalar column), K = 0
+(fn c_is (which want_bits)
+    (fill C 27 99.0)
+    (if (== which 0) (c_sum C A B 3 9 0))
+    (if (== which 1) (c_min C A B 3 9 0))
+    (if (== which 2) (c_max C A B 3 9 0))
+    (iterate i 27 (if (!= (at_u32 C i) want_bits) (return 0)))
+    (return 1))
+
+(fn grad_leaves_sentinels (which)
+    (fill DA 4 7.0)
+    (fill DB 4 7.0)
+    (fill DC 27 1.0)
+    (if (== which 0) (g_min DA DB DC A B 3 9 0) (g_max DA DB DC A B 3 9 0))
+    (iterate i 4
+        (if (|| (!= (f32_to_int (at DA i)) 7) (!= (f32_to_int (at DB i)) 7)) (return 0)))
+    (return 1))
+
+(fn main ()
+    (if (== (c_is 0 0) 0) (return 1))
+    (if (== (c_is 1 0x7F800000) 0) (return 2))
+    (if (== (c_is 2 0xFF800000) 0) (return 3))
+    (if (== (grad_leaves_sentinels 0) 0) (return 4))
+    (if (== (grad_leaves_sentinels 1) 0) (return 5))
+    (return 0))

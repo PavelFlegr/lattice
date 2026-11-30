@@ -509,13 +509,12 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x41); emit_b(c, 0x56);
     emit_b(c, 0x41); emit_b(c, 0x57);
 
-    /* Guard: if M <= 0 || N <= 0 || K <= 0 -> done */
+    /* Guard: if M <= 0 || N <= 0 -> done. K <= 0 still writes C: an empty sum/min/max is
+     * the semiring zero, which is what every other contract target stores. */
     emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
     emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_done1 = c->text_len; emit_u32(c, 0);
     emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xC0); /* test r8, r8 */
     emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_done2 = c->text_len; emit_u32(c, 0);
-    emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xC9); /* test r9, r9 */
-    emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_done3 = c->text_len; emit_u32(c, 0);
 
     /* Semiring zero in ymm4 */
     if (add_op == 0) {
@@ -550,6 +549,8 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x49); emit_b(c, 0xC1); emit_b(c, 0xE6); emit_b(c, 2); /* shl r14, 2 */
     emit_b(c, 0x49); emit_b(c, 0x01); emit_b(c, 0xD6); /* add r14, rdx (B_ptr = B + j*4) */
     emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xCB); /* mov r11, r9 (k_rem = K) */
+    emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xDB); /* test r11, r11 */
+    emit_b(c, 0x7E); size_t k_vec_loop_skip = c->text_len; emit_b(c, 0); /* jle past the k loop (K <= 0) */
 
     size_t k_vec_loop = c->text_len;
     emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0x08); /* vbroadcastss ymm1, [rax] */
@@ -564,6 +565,7 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xFE); /* add r14, r15 */
     emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xCB); /* dec r11 */
     emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(k_vec_loop - (c->text_len + 1))); /* jnz k_vec_loop */
+    c->text[k_vec_loop_skip] = (uint8_t)(int8_t)(c->text_len - (k_vec_loop_skip + 1));
 
     emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xD0); /* mov rax, r10 */
     emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE0); emit_b(c, 2); /* shl rax, 2 */
@@ -584,6 +586,8 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x49); emit_b(c, 0xC1); emit_b(c, 0xE6); emit_b(c, 2); /* shl r14, 2 */
     emit_b(c, 0x49); emit_b(c, 0x01); emit_b(c, 0xD6); /* add r14, rdx */
     emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xCB); /* mov r11, r9 */
+    emit_b(c, 0x4D); emit_b(c, 0x85); emit_b(c, 0xDB); /* test r11, r11 */
+    emit_b(c, 0x7E); size_t k_tail_loop_skip = c->text_len; emit_b(c, 0); /* jle past the k loop (K <= 0) */
 
     size_t k_tail_loop = c->text_len;
     emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x10); emit_b(c, 0x08); /* vmovss xmm1, [rax] */
@@ -598,6 +602,7 @@ static void parse_contract(UComp *c) {
     emit_b(c, 0x4D); emit_b(c, 0x01); emit_b(c, 0xFE);
     emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xCB);
     emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(k_tail_loop - (c->text_len + 1)));
+    c->text[k_tail_loop_skip] = (uint8_t)(int8_t)(c->text_len - (k_tail_loop_skip + 1));
 
     emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0xD0);
     emit_b(c, 0x48); emit_b(c, 0xC1); emit_b(c, 0xE0); emit_b(c, 2);
@@ -621,7 +626,6 @@ static void parse_contract(UComp *c) {
     size_t done = c->text_len;
     patch_i32(c, j_done1, (int32_t)(done - (j_done1 + 4)));
     patch_i32(c, j_done2, (int32_t)(done - (j_done2 + 4)));
-    patch_i32(c, j_done3, (int32_t)(done - (j_done3 + 4)));
     emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77); /* vzeroupper */
     emit_b(c, 0x41); emit_b(c, 0x5F);
     emit_b(c, 0x41); emit_b(c, 0x5E);
@@ -1219,6 +1223,10 @@ static void parse_contract_grad(UComp *c) {
         emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)(k_loop - (c->text_len + 4)));
         patch_i32(c, j_k_done, (int32_t)(c->text_len - (j_k_done + 4)));
 
+        /* With K <= 0 there is no winning k (and dA/dB have no elements): route nothing */
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xED); /* test rbp, rbp */
+        emit_b(c, 0x0F); emit_b(c, 0x8E); size_t j_no_k = c->text_len; emit_u32(c, 0); /* jle */
+
         /* Route dc (xmm0) to dA[i*K + best_k] and dB[best_k*N + j] */
         emit_b(c, 0x4D); emit_b(c, 0x89); emit_b(c, 0xE0);
         emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0xAF); emit_b(c, 0xC5);
@@ -1236,6 +1244,7 @@ static void parse_contract_grad(UComp *c) {
         emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x10); emit_b(c, 0x14); emit_b(c, 0x8F);
         emit_b(c, 0xC5); emit_b(c, 0xEA); emit_b(c, 0x58); emit_b(c, 0xD0);
         emit_b(c, 0xC4); emit_b(c, 0xA1); emit_b(c, 0x7A); emit_b(c, 0x11); emit_b(c, 0x14); emit_b(c, 0x8F);
+        patch_i32(c, j_no_k, (int32_t)(c->text_len - (j_no_k + 4)));
     }
 
     emit_b(c, 0x49); emit_b(c, 0xFF); emit_b(c, 0xC5); /* inc r13 (j++) */
