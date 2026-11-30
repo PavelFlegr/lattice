@@ -487,6 +487,12 @@ static void copy_str64(char dst[64], const char *src) {
     dst[n] = '\0';
 }
 
+/* P0Module.func_name: the P0 optimizer only knows call targets by index */
+static const char *p0_func_name_cb(const void *ctx, int fidx) {
+    const UComp *c = (const UComp *)ctx;
+    return (fidx >= 0 && fidx < c->func_count) ? c->funcs[fidx].name : NULL;
+}
+
 static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
     for (int i = 0; i < c->func_count; i++) {
         if (strcmp(c->funcs[i].name, name) == 0) return i;
@@ -6339,6 +6345,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         c->p0_mod.rodata = c->rodata;
         c->p0_mod.rodata_len = c->rodata_len;
         c->p0_mod.no_simd = c->no_sse;
+        c->p0_mod.func_name = p0_func_name_cb;
+        c->p0_mod.func_name_ctx = c;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);

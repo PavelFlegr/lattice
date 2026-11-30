@@ -376,8 +376,9 @@ static void p0_report_gpu_call_left(const P0Module *mod, const P0Func *fn, const
     else if ((int)call->imm != cal->param_count) why = "the argument count does not match its parameters";
     else if (call->imm > 8) why = "it takes more than 8 arguments";
     else why = "it is recursive or nested too deeply (or too large) to inline";
+    const char *callee = cal ? cal->name : mod->func_name ? mod->func_name(mod->func_name_ctx, call->aux) : NULL;
     fprintf(stderr, "error: @gpu fn '%s' calls '%s', which cannot be inlined: %s\n",
-            fn->name, cal ? cal->name : "?", why);
+            fn->name, callee ? callee : "?", why);
 }
 
 /* PTX has no calls, so @gpu fns inline helpers regardless of the CPU size heuristics. The
