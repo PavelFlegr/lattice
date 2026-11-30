@@ -26,9 +26,12 @@ for d in $dirs; do
         else
             if ! "$lattice" compile "$t" -o "$tmp/bin" >"$tmp/out" 2>&1; then
                 echo "FAIL $name: compile failed:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))
-            elif ! timeout 60 "$tmp/bin" >"$tmp/out" 2>&1; then
-                echo "FAIL $name: exit $?:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))
-            else pass=$((pass+1)); fi
+            else
+                timeout 60 "$tmp/bin" >"$tmp/out" 2>&1; status=$?
+                if [ "$status" -ne 0 ]; then
+                    echo "FAIL $name: exit $status:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))
+                else pass=$((pass+1)); fi
+            fi
         fi
     done
 done
