@@ -5925,7 +5925,8 @@ static void p0b_stmt_inner(P0Build *b) {
         int32_t lim = p0b_expr(b);
         if (b->abort) { b->depth--; return; }
         if (b->loc_cnt >= 128) { b->abort = true; b->depth--; return; }
-        int32_t iv = p0_new_vreg(b->fn, false);
+        int saved_loc_cnt = b->loc_cnt;
+        int32_t iv = p0_new_vreg(b->fn, true);
         int lidx = b->loc_cnt++;
         memset(&b->locs[lidx], 0, sizeof(b->locs[lidx]));
         copy_str64(b->locs[lidx].name, iname);
@@ -5952,6 +5953,7 @@ static void p0b_stmt_inner(P0Build *b) {
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
         b->loop_depth--;
+        b->loc_cnt = saved_loc_cnt;
         b->depth--;
         return;
     }
@@ -5964,7 +5966,8 @@ static void p0b_stmt_inner(P0Build *b) {
         int32_t lim = p0b_expr(b);
         if (b->abort || !accept_kw(c, "until")) { b->abort = true; b->depth--; return; }
         if (b->loc_cnt >= 128) { b->abort = true; b->depth--; return; }
-        int32_t iv = p0_new_vreg(b->fn, false);
+        int saved_loc_cnt = b->loc_cnt;
+        int32_t iv = p0_new_vreg(b->fn, true);
         int lidx = b->loc_cnt++;
         memset(&b->locs[lidx], 0, sizeof(b->locs[lidx]));
         copy_str64(b->locs[lidx].name, iname);
@@ -5981,7 +5984,7 @@ static void p0b_stmt_inner(P0Build *b) {
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, iv, lim, 0, p0_cbr_aux(P0_CC_GE, l_exit)));
         int32_t cond = p0b_expr(b);
-        if (b->abort) { b->loop_depth--; b->depth--; return; }
+        if (b->abort) { b->loop_depth--; b->loc_cnt = saved_loc_cnt; b->depth--; return; }
         p0_emit(b->fn, p0_mk(P0_CBR_NONZERO, -1, cond, -1, 0, l_exit));
         p0b_block(b);
         int32_t one = p0_new_vreg(b->fn, false);
@@ -5992,6 +5995,7 @@ static void p0b_stmt_inner(P0Build *b) {
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
         b->loop_depth--;
+        b->loc_cnt = saved_loc_cnt;
         b->depth--;
         return;
     }
