@@ -1,0 +1,6 @@
+; expect-error: fe_malformed_map.lats:5: .lats error: malformed 'map'
+; 0.3
+(global O 64)
+(fn main ()
+  (map (O) 4 1)
+  (return 0))

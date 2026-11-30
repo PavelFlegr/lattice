@@ -1,0 +1,9 @@
+; expect-error: fe_undeclared_in_machine.lats:7: .lats warning: call to undeclared function 'notify'
+; 0.3: machine rule effects are fn bodies too
+(machine M
+  (states A B)
+  (events Go)
+  (on (A Go) -> B
+      (notify reg))
+  (on (B Go) -> A))
+(fn main () (return 0))

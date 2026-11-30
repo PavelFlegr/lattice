@@ -1,0 +1,9 @@
+; expect-error: fe_match_wildcard_not_last.lats:6: .lats error: the wildcard arm '_' must be the last match arm
+; B8: arms after `_` broke the lowered output ("expected expression" at a wrong line)
+(data Opt None (Some v))
+(fn f (o)
+  (match Opt o
+    (_ (return 1))
+    ((Some v) (return 2)))
+  (return 0))
+(fn main () (return 0))

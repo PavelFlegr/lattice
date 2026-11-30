@@ -689,7 +689,8 @@ static void parse_scan(UComp *c) {
     snprintf(op_name, sizeof(op_name), "%s", c->cur.text);
     next_tok(c);
 
-    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=spirv_subgrp */
+    /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=spirv_subgrp.
+     * Both SPIR-V scans run as ONE 256-invocation workgroup with PushConstant { u32 N }. */
     int target = 0;
     if (at_combinator_target(c)) {
         next_tok(c);

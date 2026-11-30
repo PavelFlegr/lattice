@@ -1,0 +1,43 @@
+; Without fast_math a Plane-1/2 kernel must evaluate float add/mul in source order
+; (review-9 C6).
+;  sum:  ((x + y) + z) + w with (1, 1e8, -1e8, 1) is 1 in f32 (1 + 1e8 rounds to 1e8);
+;        a rebalanced (x + y) + (z + w) or (w + z) + (y + x) gives 0.
+;  prod: ((a * b) * c) * d with (1e-30, 1e-30, 1e30, 1e30) underflows to 0 in order;
+;        a rebalanced (a * b) * (c * d) is 0 * inf = NaN.
+(table Quad (x f32) (y f32) (z f32) (w f32) (sum f32))
+(kernel chain_sum ((q table Quad))
+    (let x (field q x)) (let y (field q y)) (let z (field q z)) (let w (field q w))
+    (set (field q sum) (+ (+ (+ x y) z) w)))
+(kernel chain_prod ((q table Quad))
+    (let x (field q x)) (let y (field q y)) (let z (field q z)) (let w (field q w))
+    (set (field q sum) (* (* (* x y) z) w)))
+(plan sum_avx2 chain_sum (layout q soa) (vectorize avx2))
+(plan sum_scalar chain_sum (layout q soa))
+(plan prod_avx2 chain_prod (layout q soa) (vectorize avx2))
+
+(tensor ONES 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)
+(tensor BIG 100000000.0 100000000.0 100000000.0 100000000.0 100000000.0 100000000.0 100000000.0 100000000.0)
+(tensor NEG_BIG -100000000.0 -100000000.0 -100000000.0 -100000000.0 -100000000.0 -100000000.0 -100000000.0 -100000000.0)
+(tensor TINY 1e-30 1e-30 1e-30 1e-30 1e-30 1e-30 1e-30 1e-30)
+(tensor HUGE 1e30 1e30 1e30 1e30 1e30 1e30 1e30 1e30)
+(global X 64 (align 32))
+(global Y 64 (align 32))
+(global Z 64 (align 32))
+(global W 64 (align 32))
+(global OUT 64 (align 32))
+
+(fn main ()
+    (let q (array 5 i64))
+    (set (idx q 0) X) (set (idx q 1) Y) (set (idx q 2) Z) (set (idx q 3) W) (set (idx q 4) OUT)
+
+    (copy X ONES 8) (copy Y BIG 8) (copy Z NEG_BIG 8) (copy W ONES 8)
+    (sum_avx2 q 0 0 8)
+    (if (!= (f32_to_int (at OUT 0)) 1) (return 1))
+    (if (!= (f32_to_int (at OUT 7)) 1) (return 2))
+    (sum_scalar q 0 0 8)
+    (if (!= (f32_to_int (at OUT 3)) 1) (return 3))
+
+    (copy X TINY 8) (copy Y TINY 8) (copy Z HUGE 8) (copy W HUGE 8)
+    (prod_avx2 q 0 0 8)
+    (if (!= (f32_to_int (at OUT 0)) 0) (return 4))
+    (return 0))

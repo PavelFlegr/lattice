@@ -1,0 +1,7 @@
+; expect-error: fe_machine_reg_binding.lats:6: .lats error: a payload binding named 'reg'
+; B5: rule code reaches the MMIO base through `reg`; a payload binding must not hide it
+(machine M
+  (states (S x))
+  (events (E y))
+  (on ((S reg) (E y)) -> (S y)))
+(fn main () (return 0))

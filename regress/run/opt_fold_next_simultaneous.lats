@@ -1,0 +1,17 @@
+; `next` updates all fold accumulators simultaneously: (next b c a) rotates (a b c).
+; Each value must be read before any accumulator is written (review-9 A1).
+(fn rotate (n)
+    (fold (i n) ((a 1) (b 2) (c 3))
+        (next b c a))
+    (return (+ (* a 100) (+ (* b 10) c))))
+(fn swap (n)
+    (fold (i n) ((a 1) (b 2))
+        (next b a))
+    (return (+ (* a 10) b)))
+(fn main ()
+    (if (!= (rotate 1) 231) (return 1))
+    (if (!= (rotate 2) 312) (return 2))
+    (if (!= (rotate 3) 123) (return 3))
+    (if (!= (swap 1) 21) (return 4))
+    (if (!= (swap 2) 12) (return 5))
+    (return 0))

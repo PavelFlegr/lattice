@@ -1,0 +1,7 @@
+; expect-error: fe_machine_duplicate_binding.lats:6: .lats error: pattern binds 'x' twice
+; B9: the state and event patterns of one rule share a scope
+(machine M
+  (states (S x))
+  (events (E y))
+  (on ((S x) (E x)) -> (S x)))
+(fn main () (return 0))

@@ -77,7 +77,9 @@ void p0_mod_free(P0Module *m) {
     memset(m, 0, sizeof(*m));
 }
 
-static bool p0_op_is_pure(P0Op op) {
+/* No side effect and cannot trap, so the instruction may run speculatively (if-conversion,
+ * eager select arms). Divisions by a register, memory access, calls and branches are not. */
+bool p0_op_is_pure(P0Op op) {
     switch (op) {
         case P0_CONST: case P0_MOV:
         case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64: case P0_SMULH64:
@@ -376,8 +378,9 @@ static void p0_report_gpu_call_left(const P0Module *mod, const P0Func *fn, const
     else if ((int)call->imm != cal->param_count) why = "the argument count does not match its parameters";
     else if (call->imm > 8) why = "it takes more than 8 arguments";
     else why = "it is recursive or nested too deeply (or too large) to inline";
+    const char *callee = cal ? cal->name : mod->func_name ? mod->func_name(mod->func_name_ctx, call->aux) : NULL;
     fprintf(stderr, "error: @gpu fn '%s' calls '%s', which cannot be inlined: %s\n",
-            fn->name, cal ? cal->name : "?", why);
+            fn->name, callee ? callee : "?", why);
 }
 
 /* PTX has no calls, so @gpu fns inline helpers regardless of the CPU size heuristics. The
@@ -6609,6 +6612,140 @@ static bool p0_inst_uses_vreg(const P0Inst *in, int32_t v) {
     return false;
 }
 
+/* An associative reduction tree inside one basic block: `nodes` are the instructions
+ * (sorted by position, the last one is the root), `leaf_vreg` the operands that are not
+ * themselves tree nodes, and `leaf_reader` the node that originally read each leaf. */
+#define P0_TREE_MAX_NODES  128
+#define P0_TREE_MAX_LEAVES (P0_TREE_MAX_NODES + 1)
+typedef struct {
+    int     nodes[P0_TREE_MAX_NODES];
+    int     nn;
+    int32_t leaf_vreg[P0_TREE_MAX_LEAVES];
+    int     leaf_reader[P0_TREE_MAX_LEAVES];
+    int     nl;
+} P0AssocTree;
+
+static bool p0_tree_add_leaf(P0AssocTree *t, int32_t vreg, int reader) {
+    if (t->nl >= P0_TREE_MAX_LEAVES) return false;
+    t->leaf_vreg[t->nl] = vreg;
+    t->leaf_reader[t->nl] = reader;
+    t->nl++;
+    return true;
+}
+
+/* An operand can be folded into the tree when it is the single-def, single-use, non-local
+ * result of an earlier `op` instruction in the same block that no other tree has claimed. */
+static int p0_tree_child_inst(const P0Func *fn, int32_t v, int reader, P0Op op, int bb_start,
+                              const int *defs, const int *uses, const int *def_at, const bool *visited) {
+    if (defs[v] != 1 || uses[v] != 1 || fn->vreg_is_local[v]) return -1;
+    int d = def_at[v];
+    if (d < bb_start || d >= reader || fn->insts[d].op != op || visited[d - bb_start]) return -1;
+    return d;
+}
+
+/* Collect the maximal `op` tree rooted at instruction `root`. Fails (returns false) for trees
+ * that are too large or too small to be worth rebalancing. */
+static bool p0_tree_collect(const P0Func *fn, int root, P0Op op, int bb_start, int bb_end,
+                            const int *defs, const int *uses, const int *def_at,
+                            const bool *visited, P0AssocTree *t) {
+    int nv = fn->vreg_count;
+    /* Every pushed instruction becomes a node, so the work list never holds more than
+     * P0_TREE_MAX_NODES entries once the node limit is enforced at push time. */
+    int work[P0_TREE_MAX_NODES];
+    int sp = 0;
+    t->nn = 0; t->nl = 0;
+    work[sp++] = root;
+    while (sp > 0) {
+        int cur = work[--sp];
+        if (cur < bb_start || cur >= bb_end || fn->insts[cur].dead) return false;
+        t->nodes[t->nn++] = cur;
+        int32_t srcs[2] = { fn->insts[cur].src0, fn->insts[cur].src1 };
+        for (int k = 0; k < 2; k++) {
+            int32_t v = srcs[k];
+            if (v < 0 || v >= nv) return false;
+            int child = p0_tree_child_inst(fn, v, cur, op, bb_start, defs, uses, def_at, visited);
+            if (child >= 0) {
+                if (t->nn + sp >= P0_TREE_MAX_NODES) return false;
+                work[sp++] = child;
+            } else if (!p0_tree_add_leaf(t, v, cur)) {
+                return false;
+            }
+        }
+    }
+    if (t->nl < 4 || t->nn != t->nl - 1) return false;
+    /* Insertion sort: the rebuild assigns operands in program order. */
+    for (int i = 1; i < t->nn; i++) {
+        int key = t->nodes[i], j = i - 1;
+        while (j >= 0 && t->nodes[j] > key) { t->nodes[j + 1] = t->nodes[j]; j--; }
+        t->nodes[j + 1] = key;
+    }
+    return true;
+}
+
+/* The rebuild may read a leaf at any node position between the first node and the root.
+ * That is only correct if the leaf holds the same value over that whole span. A leaf with a
+ * single definition placed before its original reader is fine (the rebuild never reads it
+ * before that definition); any other write inside the span (a loop-carried variable updated
+ * in place, a re-assigned local) would make an earlier or later read see a different value. */
+static bool p0_tree_leaves_stable(const P0Func *fn, const P0AssocTree *t, const int *defs) {
+    int first = t->nodes[0], root = t->nodes[t->nn - 1];
+    for (int l = 0; l < t->nl; l++) {
+        int32_t v = t->leaf_vreg[l];
+        for (int i = first; i < root; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead || in->dst != v) continue;
+            if (defs[v] == 1 && i < t->leaf_reader[l]) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Re-pair the tree's operands into a balanced shape: each node, in program order, combines
+ * the two shallowest values already available at its position. The new operands are planned
+ * first and written only if every node got two, so a failed plan leaves the code untouched. */
+static bool p0_tree_rebuild_balanced(P0Func *fn, const P0AssocTree *t, const int *defs,
+                                     const int *def_at, int bb_start, int bb_end) {
+    enum { MAX_VALUES = P0_TREE_MAX_LEAVES + P0_TREE_MAX_NODES };
+    int32_t val_vreg[MAX_VALUES];
+    int     val_ready_at[MAX_VALUES];   /* position of the defining instruction, -1 = block entry */
+    int     val_height[MAX_VALUES];
+    bool    val_used[MAX_VALUES];
+    int32_t new_src0[P0_TREE_MAX_NODES], new_src1[P0_TREE_MAX_NODES];
+    int nvals = t->nl;
+    for (int i = 0; i < t->nl; i++) {
+        int32_t v = t->leaf_vreg[i];
+        bool defined_here = defs[v] == 1 && def_at[v] >= bb_start && def_at[v] < bb_end;
+        val_vreg[i] = v;
+        val_ready_at[i] = defined_here ? def_at[v] : -1;
+        val_height[i] = 0;
+        val_used[i] = false;
+    }
+    for (int ni = 0; ni < t->nn; ni++) {
+        int pos = t->nodes[ni];
+        int b1 = -1, b2 = -1;
+        for (int a = 0; a < nvals; a++) {
+            if (val_used[a] || val_ready_at[a] >= pos) continue;
+            if (b1 < 0 || val_height[a] < val_height[b1]) { b2 = b1; b1 = a; }
+            else if (b2 < 0 || val_height[a] < val_height[b2]) { b2 = a; }
+        }
+        if (b1 < 0 || b2 < 0) return false;
+        val_used[b1] = true; val_used[b2] = true;
+        new_src0[ni] = val_vreg[b1];
+        new_src1[ni] = val_vreg[b2];
+        val_vreg[nvals] = fn->insts[pos].dst;
+        val_ready_at[nvals] = pos;
+        val_height[nvals] = (val_height[b1] > val_height[b2] ? val_height[b1] : val_height[b2]) + 1;
+        val_used[nvals] = false;
+        nvals++;
+    }
+    for (int ni = 0; ni < t->nn; ni++) {
+        fn->insts[t->nodes[ni]].src0 = new_src0[ni];
+        fn->insts[t->nodes[ni]].src1 = new_src1[ni];
+    }
+    return true;
+}
+
 static void p0_pass_algebraic_and_mulx(P0Func *fn) {
     int n = fn->inst_count;
     int nv = fn->vreg_count;
@@ -6662,63 +6799,11 @@ static void p0_pass_algebraic_and_mulx(P0Func *fn) {
                 if (fn->insts[r].dead || visited[r - bb_start]) continue;
                 P0Op op = fn->insts[r].op;
                 if (!p0_is_assoc_binop(op)) continue;
-                int nodes[128], leaves[129];
-                int nn = 0, nl = 0, st[128], sp = 0;
-                st[sp++] = r;
-                bool abort_t = false;
-                while (sp > 0) {
-                    int cur = st[--sp];
-                    if (cur < bb_start || cur >= bb_end || fn->insts[cur].dead) { abort_t = true; break; }
-                    if (cur != r && (fn->insts[cur].op != op || visited[cur - bb_start] ||
-                                     fn->insts[cur].dst < 0 || defs[fn->insts[cur].dst] != 1 ||
-                                     uses[fn->insts[cur].dst] != 1)) {
-                        if (nl >= 129) { abort_t = true; break; }
-                        leaves[nl++] = fn->insts[cur].dst;
-                    } else {
-                        if (nn >= 128) { abort_t = true; break; }
-                        nodes[nn++] = cur;
-                        int32_t s0 = fn->insts[cur].src0, s1 = fn->insts[cur].src1;
-                        if (s0 < 0 || s1 < 0 || s0 >= nv || s1 >= nv) { abort_t = true; break; }
-                        int d0 = (defs[s0] == 1 && !fn->vreg_is_local[s0]) ? def_at[s0] : -1;
-                        int d1 = (defs[s1] == 1 && !fn->vreg_is_local[s1]) ? def_at[s1] : -1;
-                        if (d0 >= bb_start && d0 < cur && fn->insts[d0].op == op && uses[s0] == 1 && !visited[d0 - bb_start]) st[sp++] = d0;
-                        else { if (nl >= 129) { abort_t = true; break; } leaves[nl++] = s0; }
-                        if (d1 >= bb_start && d1 < cur && fn->insts[d1].op == op && uses[s1] == 1 && !visited[d1 - bb_start]) st[sp++] = d1;
-                        else { if (nl >= 129) { abort_t = true; break; } leaves[nl++] = s1; }
-                    }
-                }
-                if (abort_t || nl < 4 || nn != nl - 1) continue;
-                for (int i = 1; i < nn; i++) {
-                    int key = nodes[i], j = i - 1;
-                    while (j >= 0 && nodes[j] > key) { nodes[j + 1] = nodes[j]; j--; }
-                    nodes[j + 1] = key;
-                }
-                for (int i = 0; i < nn; i++) visited[nodes[i] - bb_start] = true;
-                int32_t av_v[256]; int av_pos[256], av_h[256]; bool av_u[256];
-                int na = nl;
-                for (int i = 0; i < nl; i++) {
-                    av_v[i] = leaves[i];
-                    av_pos[i] = (defs[leaves[i]] == 1 && def_at[leaves[i]] >= bb_start && def_at[leaves[i]] < bb_end) ? def_at[leaves[i]] : -1;
-                    av_h[i] = 0; av_u[i] = false;
-                }
-                for (int ni = 0; ni < nn; ni++) {
-                    int dst_i = nodes[ni];
-                    int b1 = -1, b2 = -1;
-                    for (int a = 0; a < na; a++) {
-                        if (av_u[a] || av_pos[a] >= dst_i) continue;
-                        if (b1 < 0 || av_h[a] < av_h[b1]) { b2 = b1; b1 = a; }
-                        else if (b2 < 0 || av_h[a] < av_h[b2]) { b2 = a; }
-                    }
-                    if (b1 < 0 || b2 < 0) break;
-                    av_u[b1] = true; av_u[b2] = true;
-                    fn->insts[dst_i].src0 = av_v[b1];
-                    fn->insts[dst_i].src1 = av_v[b2];
-                    av_v[na] = fn->insts[dst_i].dst;
-                    av_pos[na] = dst_i;
-                    av_h[na] = (av_h[b1] > av_h[b2] ? av_h[b1] : av_h[b2]) + 1;
-                    av_u[na] = false;
-                    na++;
-                }
+                P0AssocTree tree;
+                if (!p0_tree_collect(fn, r, op, bb_start, bb_end, defs, uses, def_at, visited, &tree)) continue;
+                if (!p0_tree_leaves_stable(fn, &tree, defs)) continue;
+                if (!p0_tree_rebuild_balanced(fn, &tree, defs, def_at, bb_start, bb_end)) continue;
+                for (int i = 0; i < tree.nn; i++) visited[tree.nodes[i] - bb_start] = true;
             }
         }
 

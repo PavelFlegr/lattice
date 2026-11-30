@@ -1,0 +1,23 @@
+; B3/B4/B11: typed slices, sub-slices with and without stride, side-effecting operands,
+; and LatSlice usable as a parameter type in a file with no other slice form use first
+(global B 64 (align 16))
+(global COUNTER 8 (align 8))
+(fn slice_len_of ((s LatSlice)) (return (slice-len s)))
+(fn bump () (put_u64 COUNTER 0 (+ (at_u64 COUNTER 0) 1)) (return (at_u64 COUNTER 0)))
+(fn main ()
+  (let s (struct LatSlice))
+  (slice-init s B 8 u32)
+  (iterate i 8 (slice-put-u32 s i (* i 10)))
+  (let d (struct LatSlice))
+  (slice-sub d s 2 3)
+  (if (!= (slice_len_of d) 3) (return 1))
+  (if (!= (slice-at-u32 d 0) 20) (return 2))
+  (if (!= (slice-at-u32 d 2) 40) (return 3))
+  (let e (struct LatSlice))
+  (slice-sub e s 8 0 4)
+  (if (!= (slice-len e) 0) (return 4))
+  ; index operand with a call: evaluated exactly once
+  (put_u64 COUNTER 0 0)
+  (if (!= (slice-at-u32 s (bump)) 10) (return 5))
+  (if (!= (at_u64 COUNTER 0) 1) (return 6))
+  (return 0))
