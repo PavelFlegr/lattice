@@ -1,0 +1,27 @@
+; gather/scatter indices are unsigned 32-bit (rodata_u32): an index >= 2^31 must address
+; src + 4 * index, not be sign-extended to a negative offset (review-9 C9). A sparse 9 GiB
+; mapping makes index 2^31 + 3 a valid element; only two of its pages are touched.
+(extern mmap (addr len prot flags fd off))
+(extern munmap (addr len))
+(rodata_u32 IDX 0x80000003 1 0x80000003 2 0 0x80000003 3 1 0x80000003)
+
+(fn main ()
+    ; PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+    (let len 9663676416)
+    (let src (mmap 0 len 3 0x4022 -1 0))
+    (if (== src -1) (return 0)) ; no room for the reservation: nothing to test here
+    (let dst (mmap 0 4096 3 0x22 -1 0))
+    (put_f32 src 0x80000003 (f32_from_int 77))
+    (iterate i 4 (put_f32 src i (f32_from_int (+ i 10))))
+    ; 9 indices: one 8-wide vector block plus a scalar tail
+    (gather dst src IDX 9)
+    (iterate i 9
+        (let k (at_u32 IDX i))
+        (let want (select (== k 0x80000003) 77 (+ k 10)))
+        (if (!= (f32_to_int (at dst i)) want) (return (+ 1 i))))
+    ; scatter back to the high index
+    (put_f32 dst 0 (f32_from_int 55))
+    (scatter src dst IDX 1)
+    (if (!= (f32_to_int (at src 0x80000003)) 55) (return 20))
+    (munmap src len)
+    (return 0))

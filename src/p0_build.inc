@@ -1037,6 +1037,8 @@ static int32_t p0b_primary(P0Build *b) {
                 if (user_fn && user_fn->is_gpu && !b->fn->is_gpu) { b->abort = true; b->depth--; return -1; }
                 /* @safe cannot call @system; the direct path reports it */
                 if (b->fn->is_safe && user_fn && user_fn->is_system) { b->abort = true; b->depth--; return -1; }
+                /* ... nor raw-pointer algebraic builtins (gather, fill, ...); the direct path reports it */
+                if (b->fn->is_safe && !user_fn && raw_buffer_builtin(name)) { b->abort = true; b->depth--; return -1; }
                 /* Direct function call (up to 8 i64 args) */
                 int fidx = find_or_add_func(c, name, true);
                 c->func_sigs[fidx].called = true;

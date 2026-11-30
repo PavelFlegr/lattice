@@ -1,0 +1,6 @@
+; expect-error: unsafe operation 'fill' not allowed in @safe fn
+; lattice-flags: --safe-default
+(global DST 16 (align 32))
+(fn main ()
+    (fill DST 1000 1.0)
+    (return 0))

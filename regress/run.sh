@@ -4,6 +4,7 @@
 #   regress/gpu/*.lats     same, but need a CUDA GPU; run only with --gpu.
 #   regress/reject/*.lats  must fail to compile, with stderr containing the text after
 #                          "; expect-error: " on the file's first line.
+# A line "; lattice-flags: ..." in the first five lines adds compile options (e.g. --safe-default).
 # Usage: regress/run.sh [--gpu] [path/to/lattice]
 set -u
 dirs="run reject"
@@ -16,15 +17,16 @@ for d in $dirs; do
     for t in "$here/$d"/*.lats; do
         [ -e "$t" ] || continue
         name=$d/$(basename "$t" .lats)
+        flags=$(head -n 5 "$t" | sed -n 's/^; lattice-flags: //p')
         if [ "$d" = reject ]; then
             want=$(head -n 1 "$t" | sed -n 's/^; expect-error: //p')
             if [ -z "$want" ]; then echo "FAIL $name: first line lacks '; expect-error: '"; fail=$((fail+1)); continue; fi
-            if "$lattice" compile "$t" -o "$tmp/bin" >"$tmp/out" 2>&1; then
+            if "$lattice" compile "$t" -o "$tmp/bin" $flags >"$tmp/out" 2>&1; then
                 echo "FAIL $name: compiled, expected error: $want"; fail=$((fail+1))
             elif grep -qF -- "$want" "$tmp/out"; then pass=$((pass+1))
             else echo "FAIL $name: error lacks '$want':"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1)); fi
         else
-            if ! "$lattice" compile "$t" -o "$tmp/bin" >"$tmp/out" 2>&1; then
+            if ! "$lattice" compile "$t" -o "$tmp/bin" $flags >"$tmp/out" 2>&1; then
                 echo "FAIL $name: compile failed:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))
             elif ! timeout 60 "$tmp/bin" >"$tmp/out" 2>&1; then
                 echo "FAIL $name: exit $?:"; sed 's/^/    /' "$tmp/out"; fail=$((fail+1))

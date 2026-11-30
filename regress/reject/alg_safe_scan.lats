@@ -1,0 +1,7 @@
+; expect-error: @safe fn cannot call 'sc': its arguments are raw buffer pointers
+; lattice-flags: --safe-default
+(global B 64 (align 32))
+(scan sc (out in) sum)
+(fn main ()
+    (sc B B 1000)
+    (return 0))

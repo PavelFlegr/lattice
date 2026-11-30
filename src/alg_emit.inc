@@ -27,6 +27,21 @@ static void emit_embedded_blob_accessors(UComp *c, const char *name, const uint8
     c->funcs[fl].size = c->text_len - ol_off;
 }
 
+/* Is cur the `@target` suffix of a contract/scan? An `@` that starts the next declaration's
+ * attribute (`@align(32)` of a following global, `@safe fn`, ...) is left alone. */
+static bool at_combinator_target(UComp *c) {
+    if (c->cur.kind != UTOK_AT) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    next_tok(c);
+    static const char *const k_decl_attrs[] = { "align", "safe", "trusted", "system", "gpu" };
+    bool is_decl_attr = false;
+    for (size_t i = 0; i < sizeof(k_decl_attrs) / sizeof(k_decl_attrs[0]); i++) {
+        if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, k_decl_attrs[i]) == 0) is_decl_attr = true;
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    return !is_decl_attr;
+}
+
 /* Native AVX2 / PTX / SPIR-V / WGSL / Metal / ARM64 Semiring Matrix Contraction emitter:
  *   contract name(C, A, B) : (sum|min|max, mul|add) [@ptx|@spirv|@wgsl|@metal|@arm64]
  * Emits a callable x86-64 AVX2 function (or GPU/ARM64 kernel):
@@ -59,7 +74,7 @@ static void parse_contract(UComp *c) {
      *         7..11=ptx_tc_{fp16,bf16,fp8,fp4}/ptx_dp4a, 12=spirv_coop, 13=spirv_rt,
      *         14=avx512, 15=arm64_sve, 16=arm64_dotprod, 17=arm64_sme */
     int target = 0;
-    if (c->cur.kind == UTOK_AT) {
+    if (at_combinator_target(c)) {
         next_tok(c);
         if (accept_kw(c, "ptx")) target = 1;
         else if (accept_kw(c, "spirv")) target = 2;
@@ -661,7 +676,7 @@ static void parse_scan(UComp *c) {
 
     /* Target: 0=x64, 1=ptx, 2=spirv, 3=wgsl, 4=metal, 5=arm64, 6=spirv_subgrp */
     int target = 0;
-    if (c->cur.kind == UTOK_AT) {
+    if (at_combinator_target(c)) {
         next_tok(c);
         if (accept_kw(c, "ptx")) target = 1;
         else if (accept_kw(c, "spirv")) target = 2;
@@ -1573,7 +1588,9 @@ static void emit_algebraic_builtins(UComp *c) {
     /* Sparse Algebra Builtins: gather (AVX2 vpgatherdps), scatter, compact (stream compaction)
      * plus Hardware State Machine MMIO (mmio_read32 / mmio_write32 with mfence)! */
     if ((fi = find_extern_func(c, "__lat_alg_gather")) >= 0) {
-        /* gather(float *dst [rdi], const float *src [rsi], const int32_t *idx [rdx], int64_t N [rcx]) */
+        /* gather(float *dst [rdi], const float *src [rsi], const uint32_t *idx [rdx], int64_t N [rcx])
+         * Indices are unsigned 32-bit (rodata_u32): vpgatherdps would sign-extend those >= 2^31
+         * into reads before src, so they are zero-extended to qwords for vgatherqps. */
         c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
@@ -1581,10 +1598,14 @@ static void emit_algebraic_builtins(UComp *c) {
         size_t vl = c->text_len;
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xF9); emit_b(c, 8); /* cmp rcx, 8 */
         emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
-        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x0A); /* vmovdqu ymm1, [rdx] */
-        emit_b(c, 0xC5); emit_b(c, 0xED); emit_b(c, 0x76); emit_b(c, 0xD2); /* vpcmpeqd ymm2, ymm2, ymm2 (all-1s mask) */
-        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x6D); emit_b(c, 0x92); emit_b(c, 0x04); emit_b(c, 0x8E); /* vpgatherdps ymm0, [rsi+ymm1*4], ymm2 */
-        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07); /* vmovups [rdi], ymm0 */
+        for (int half = 0; half < 2; half++) {
+            emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x35);          /* vpmovzxdq ymm1, [rdx + 16*half] */
+            if (half) { emit_b(c, 0x4A); emit_b(c, 16); } else emit_b(c, 0x0A);
+            emit_b(c, 0xC5); emit_b(c, 0xE9); emit_b(c, 0x76); emit_b(c, 0xD2);          /* vpcmpeqd xmm2, xmm2, xmm2 (all-1s mask) */
+            emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x6D); emit_b(c, 0x93); emit_b(c, 0x04); emit_b(c, 0x8E); /* vgatherqps xmm0, [rsi+ymm1*4], xmm2 */
+            emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x11);                            /* vmovups [rdi + 16*half], xmm0 */
+            if (half) { emit_b(c, 0x47); emit_b(c, 16); } else emit_b(c, 0x07);
+        }
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 32);
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xE9); emit_b(c, 8);
@@ -1593,7 +1614,7 @@ static void emit_algebraic_builtins(UComp *c) {
         size_t tl = c->text_len;
         emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
         emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
-        emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x02); /* movsxd rax, dword [rdx] */
+        emit_b(c, 0x8B); emit_b(c, 0x02); /* mov eax, dword [rdx] (zero-extends the u32 index) */
         emit_b(c, 0x8B); emit_b(c, 0x04); emit_b(c, 0x86); /* mov eax, [rsi+rax*4] */
         emit_b(c, 0x89); emit_b(c, 0x07); /* mov [rdi], eax */
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 4);
@@ -1607,14 +1628,14 @@ static void emit_algebraic_builtins(UComp *c) {
         c->funcs[fi].size = c->text_len - s;
     }
     if ((fi = find_extern_func(c, "__lat_alg_scatter")) >= 0) {
-        /* scatter(float *dst [rdi], const float *src [rsi], const int32_t *idx [rdx], int64_t N [rcx]) */
+        /* scatter(float *dst [rdi], const float *src [rsi], const uint32_t *idx [rdx], int64_t N [rcx]) */
         while (c->text_len & 15) emit_b(c, 0x90);
         size_t s = c->text_len;
         c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
         size_t tl = c->text_len;
         emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9);
         emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
-        emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x02); /* movsxd rax, dword [rdx] */
+        emit_b(c, 0x8B); emit_b(c, 0x02); /* mov eax, dword [rdx] (zero-extends the u32 index) */
         emit_b(c, 0x44); emit_b(c, 0x8B); emit_b(c, 0x06); /* mov r8d, [rsi] */
         emit_b(c, 0x44); emit_b(c, 0x89); emit_b(c, 0x04); emit_b(c, 0x87); /* mov [rdi+rax*4], r8d */
         emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 4);

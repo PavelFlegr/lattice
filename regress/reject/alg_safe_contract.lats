@@ -1,0 +1,8 @@
+; expect-error: @safe fn cannot call 'mm': its arguments are raw buffer pointers
+; lattice-flags: --safe-default
+; called before it is declared, so the check happens after parsing
+(global C 64 (align 32))
+(fn main ()
+    (mm C C C 4 4 4)
+    (return 0))
+(contract mm (C A B) (sum mul))

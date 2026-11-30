@@ -1,0 +1,9 @@
+; expect-error: unsafe operation 'gather' not allowed in @safe fn
+; lattice-flags: --safe-default
+; review-9 C9: algebraic builtins take raw pointers and counts, so @safe code may not call them.
+(global SRC 64 (align 32))
+(global DST 64 (align 32))
+(rodata_u32 IDX 0 1 2294967296 3)
+(fn main ()
+    (gather DST SRC IDX 4)
+    (return 0))

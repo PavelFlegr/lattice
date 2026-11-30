@@ -168,6 +168,7 @@ typedef struct {
     bool called;     /* a call was emitted (possibly before any declaration) */
     int safe_call_line; /* > 0: first call from a @safe fn (checked if this turns out to be a plan) */
     int safe_call_file; /* index into imported[] of that call */
+    bool takes_raw_buffers; /* a contract/scan/pairwise/contract_grad: (C, A, B, sizes) pointers */
     bool can_inline;
     size_t inline_off;
     size_t inline_len;
@@ -995,6 +996,28 @@ static void require_unsafe(UComp *c, const char *op) {
         u_err(c, msg);
     }
 }
+
+/* The builtins (as the .lats frontend spells their calls) that read or write memory through
+ * raw pointer + count arguments the compiler cannot check, with their source names. */
+static const char *raw_buffer_builtin(const char *callee) {
+    static const char *const k_builtins[][2] = {
+        { "__lat_alg_gather", "gather" }, { "__lat_alg_scatter", "scatter" },
+        { "__lat_alg_compact", "compact" }, { "__lat_alg_iota", "iota" },
+        { "__lat_alg_fill", "fill" }, { "__lat_alg_copy", "copy" }, { "__lat_alg_at", "at" },
+        { "__lat_alg_reduce_sum", "reduce" }, { "__lat_alg_reduce_min", "reduce" },
+        { "__lat_alg_reduce_max", "reduce" },
+        { "__lat_mmio_read32", "mmio-read" }, { "__lat_mmio_write32", "mmio-write" },
+        { "f16_to_f32", "f16_to_f32" }, { "f32_to_f16", "f32_to_f16" },
+        { "vaesenc256", "vaesenc256" }, { "vaesdec256", "vaesdec256" },
+        { "vpclmul256", "vpclmul256" }, { "adx_add128", "adx_add128" },
+    };
+    for (size_t i = 0; i < sizeof(k_builtins) / sizeof(k_builtins[0]); i++) {
+        if (strcmp(callee, k_builtins[i][0]) == 0) return k_builtins[i][1];
+    }
+    return NULL;
+}
+
+static void parse_buffer_combinator(UComp *c, void (*parse)(UComp *));
 
 static void require_sse(UComp *c, const char *op) {
     if (c->no_sse) {
@@ -3285,6 +3308,10 @@ static void parse_primary_operand(UComp *c) {
                 u_errf(c, "@safe fn cannot call @system fn '%s' (call it from a @trusted or @system fn)", name);
                 return;
             }
+            if (c->fn_is_safe && !user_fn && raw_buffer_builtin(name)) {
+                require_unsafe(c, raw_buffer_builtin(name));
+                return;
+            }
             int nargs = 0;
             /* Copy: argument expressions may add funcs and realloc func_sigs. The index is
              * taken first because adding this one can realloc it too. */
@@ -5360,13 +5387,13 @@ static bool parse_file_into(UComp *c, const char *path) {
             parse_fn(c);
             c->fn_is_safe = false;
         } else if (accept_kw(c, "contract")) {
-            parse_contract(c);
+            parse_buffer_combinator(c, parse_contract);
         } else if (accept_kw(c, "scan")) {
-            parse_scan(c);
+            parse_buffer_combinator(c, parse_scan);
         } else if (accept_kw(c, "pairwise")) {
-            parse_pairwise(c);
+            parse_buffer_combinator(c, parse_pairwise);
         } else if (accept_kw(c, "contract_grad")) {
-            parse_contract_grad(c);
+            parse_buffer_combinator(c, parse_contract_grad);
         } else if (accept_kw(c, "table") || accept_kw(c, "kernel") ||
                    accept_kw(c, "pipeline") || accept_kw(c, "plan") || accept_kw(c, "grad")) {
             capture_plane12_item(c, item_start, item_line);
@@ -5393,6 +5420,30 @@ static void emit_lea_rdi_func(UComp *c, int fidx) {
     emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x3D);
     add_reloc(c, c->text_len, fidx, R_X86_64_PC32, -4);
     emit_u32(c, 0);
+}
+
+/* contract/scan/pairwise/contract_grad declare a function taking raw buffer pointers and
+ * sizes. It may be called before it is declared, so @safe callers are checked at the end
+ * (check_safe_combinator_calls), like plans. */
+static void parse_buffer_combinator(UComp *c, void (*parse)(UComp *)) {
+    char name[64];
+    copy_str64(name, c->cur.kind == UTOK_IDENT ? c->cur.text : "");
+    parse(c);
+    for (int i = 0; i < c->func_count; i++) {
+        if (strcmp(c->funcs[i].name, name) == 0) c->func_sigs[i].takes_raw_buffers = true;
+    }
+}
+
+static bool check_safe_combinator_calls(const UComp *c) {
+    for (int i = 0; i < c->func_count; i++) {
+        const UFuncSig *sig = &c->func_sigs[i];
+        if (!sig->takes_raw_buffers || sig->safe_call_line <= 0) continue;
+        fprintf(stderr, "%s:%d: error: @safe fn cannot call '%s': its arguments are raw buffer "
+                "pointers and sizes (call it from a @trusted fn)\n",
+                c->imported[sig->safe_call_file], sig->safe_call_line, c->funcs[i].name);
+        return false;
+    }
+    return true;
 }
 
 /* A plan's table (and reduce) arguments are raw buffer pointers plus a count the compiler
@@ -6404,6 +6455,10 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     }
     p0_mod_free(&c->p0_mod);
     emit_algebraic_builtins(c);
+    if (!check_safe_combinator_calls(c)) {
+        free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+        return false;
+    }
 
     /* Compile all Plane 1/2 plans directly into the SAME .text section as Plane 0! */
     if (c->plane12_len > 0) {
