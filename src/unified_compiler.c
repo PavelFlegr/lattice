@@ -4022,6 +4022,41 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_end, (int32_t)(c->text_len - (j_end + 4)));
         return;
     }
+    if (accept_kw(c, "fix")) {
+        /* Bounded fixed-point convergence combinator: fix step in max_steps until (cond) { body } */
+        if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected step name in fix"); return; }
+        char iname[64]; copy_str64(iname, c->cur.text);
+        next_tok(c);
+        if (!accept_kw(c, "in")) { u_err(c, "expected 'in' in fix"); return; }
+        parse_expr(c);
+        int lim_idx = add_local(c, "__lat_fix_lim", -1);
+        emit_store_local(c, lim_idx);
+        if (!accept_kw(c, "until")) { u_err(c, "expected 'until' in fix"); return; }
+        int idx_loc = add_local(c, iname, -1);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_store_local(c, idx_loc);
+        size_t top = c->text_len;
+        emit_load_local(c, idx_loc);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC1);
+        emit_load_local(c, lim_idx);
+        emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1);
+        emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_end = c->text_len; emit_u32(c, 0);
+        /* Exit early if `until` condition is true (non-zero) */
+        parse_expr(c);
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
+        emit_b(c, 0x0F); emit_b(c, 0x85); size_t j_conv = c->text_len; emit_u32(c, 0); /* jnz done */
+        c->parse_depth++;
+        parse_block(c);
+        c->parse_depth--;
+        emit_load_local(c, idx_loc);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC0);
+        emit_store_local(c, idx_loc);
+        emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)((int64_t)top - (int64_t)(c->text_len + 4)));
+        size_t end_p = c->text_len;
+        patch_i32(c, j_end, (int32_t)(end_p - (j_end + 4)));
+        patch_i32(c, j_conv, (int32_t)(end_p - (j_conv + 4)));
+        return;
+    }
 
     /* Stream-array initialization for lifted map: arr[i] = expr */
     if (c->cur.kind == UTOK_IDENT) {
@@ -5908,6 +5943,46 @@ static void p0b_stmt_inner(P0Build *b) {
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, iv, lim, 0, p0_cbr_aux(P0_CC_GE, l_exit)));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_body));
+        p0b_block(b);
+        int32_t one = p0_new_vreg(b->fn, false);
+        int32_t next_i = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, one, -1, -1, 1, 0));
+        p0_emit(b->fn, p0_mk(P0_ADD, next_i, iv, one, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_MOV, iv, next_i, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
+        b->loop_depth--;
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "fix")) {
+        if (b->loop_depth >= 32 || c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        char iname[64]; copy_str64(iname, c->cur.text);
+        next_tok(c);
+        if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
+        int32_t lim = p0b_expr(b);
+        if (b->abort || !accept_kw(c, "until")) { b->abort = true; b->depth--; return; }
+        if (b->loc_cnt >= 128) { b->abort = true; b->depth--; return; }
+        int32_t iv = p0_new_vreg(b->fn, false);
+        int lidx = b->loc_cnt++;
+        memset(&b->locs[lidx], 0, sizeof(b->locs[lidx]));
+        copy_str64(b->locs[lidx].name, iname);
+        b->locs[lidx].vreg = iv;
+        b->locs[lidx].struct_idx = -1;
+        int32_t z = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, z, -1, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_MOV, iv, z, -1, 0, 0));
+        int32_t l_top = p0_new_label(b->fn);
+        int32_t l_exit = p0_new_label(b->fn);
+        b->loop_cont[b->loop_depth] = l_top;
+        b->loop_brk[b->loop_depth] = l_exit;
+        b->loop_depth++;
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, iv, lim, 0, p0_cbr_aux(P0_CC_GE, l_exit)));
+        int32_t cond = p0b_expr(b);
+        if (b->abort) { b->loop_depth--; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_CBR_NONZERO, -1, cond, -1, 0, l_exit));
         p0b_block(b);
         int32_t one = p0_new_vreg(b->fn, false);
         int32_t next_i = p0_new_vreg(b->fn, false);
@@ -9446,6 +9521,107 @@ static void emit_algebraic_builtins(UComp *c) {
         emit_b(c, 0x66); emit_b(c, 0x4C); emit_b(c, 0x0F); emit_b(c, 0x38); emit_b(c, 0xF6); emit_b(c, 0x4A); emit_b(c, 8); /* adcx r9, [rdx+8] */
         emit_b(c, 0x4C); emit_b(c, 0x89); emit_b(c, 0x4F); emit_b(c, 8); /* mov [rdi+8], r9 */
         emit_b(c, 0x0F); emit_b(c, 0x92); emit_b(c, 0xC0); /* setc al */
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    /* Sparse Algebra Builtins: gather (AVX2 vpgatherdps), scatter, compact (stream compaction)
+     * plus Hardware State Machine MMIO (mmio_read32 / mmio_write32 with mfence)! */
+    if ((fi = find_extern_func(c, "__lat_alg_gather")) >= 0) {
+        /* gather(float *dst [rdi], const float *src [rsi], const int32_t *idx [rdx], int64_t N [rcx]) */
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xF9); emit_b(c, 8); /* cmp rcx, 8 */
+        emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFE); emit_b(c, 0x6F); emit_b(c, 0x0A); /* vmovdqu ymm1, [rdx] */
+        emit_b(c, 0xC5); emit_b(c, 0xED); emit_b(c, 0x76); emit_b(c, 0xD2); /* vpcmpeqd ymm2, ymm2, ymm2 (all-1s mask) */
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x6D); emit_b(c, 0x92); emit_b(c, 0x04); emit_b(c, 0x8E); /* vpgatherdps ymm0, [rsi+ymm1*4], ymm2 */
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07); /* vmovups [rdi], ymm0 */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xE9); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jt] = (uint8_t)(int8_t)(c->text_len - (jt + 1));
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x02); /* movsxd rax, dword [rdx] */
+        emit_b(c, 0x8B); emit_b(c, 0x04); emit_b(c, 0x86); /* mov eax, [rsi+rax*4] */
+        emit_b(c, 0x89); emit_b(c, 0x07); /* mov [rdi], eax */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC9);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_alg_scatter")) >= 0) {
+        /* scatter(float *dst [rdi], const float *src [rsi], const int32_t *idx [rdx], int64_t N [rcx]) */
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0x48); emit_b(c, 0x63); emit_b(c, 0x02); /* movsxd rax, dword [rdx] */
+        emit_b(c, 0x44); emit_b(c, 0x8B); emit_b(c, 0x06); /* mov r8d, [rsi] */
+        emit_b(c, 0x44); emit_b(c, 0x89); emit_b(c, 0x04); emit_b(c, 0x87); /* mov [rdi+rax*4], r8d */
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC9);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_alg_compact")) >= 0) {
+        /* compact(float *dst [rdi], const float *src [rsi], const uint32_t *mask [rdx], int64_t N [rcx]) -> count [rax] */
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x31); emit_b(c, 0xC0); /* xor eax, eax (out_count = 0) */
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0x44); emit_b(c, 0x8B); emit_b(c, 0x02); /* mov r8d, [rdx] */
+        emit_b(c, 0x45); emit_b(c, 0x85); emit_b(c, 0xC0); /* test r8d, r8d */
+        emit_b(c, 0x74); size_t jskip = c->text_len; emit_b(c, 0);
+        emit_b(c, 0x44); emit_b(c, 0x8B); emit_b(c, 0x0E); /* mov r9d, [rsi] */
+        emit_b(c, 0x44); emit_b(c, 0x89); emit_b(c, 0x0C); emit_b(c, 0x87); /* mov [rdi+rax*4], r9d */
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC0); /* inc rax */
+        c->text[jskip] = (uint8_t)(int8_t)(c->text_len - (jskip + 1));
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC2); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC9);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_mmio_write32")) >= 0) {
+        /* Hardware MMIO ordered 32-bit register write: mov [rdi+rsi], edx; mfence */
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x89); emit_b(c, 0x14); emit_b(c, 0x37); /* mov [rdi+rsi], edx */
+        emit_b(c, 0x0F); emit_b(c, 0xAE); emit_b(c, 0xF0); /* mfence */
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_mmio_read32")) >= 0) {
+        /* Hardware MMIO ordered 32-bit register read: mfence; mov eax, [rdi+rsi] */
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x0F); emit_b(c, 0xAE); emit_b(c, 0xF0); /* mfence */
+        emit_b(c, 0x8B); emit_b(c, 0x04); emit_b(c, 0x37); /* mov eax, [rdi+rsi] */
         emit_ret_or_thunk(c);
         c->funcs[fi].size = c->text_len - s;
     }

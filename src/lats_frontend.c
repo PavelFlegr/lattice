@@ -464,6 +464,7 @@ typedef struct {
     int line;          /* 1-based line currently being written */
     int depth;         /* current AST recursion depth in emit_expr / emit_stmt */
     bool line_empty;   /* nothing written on `line` yet, so no separator is needed */
+    bool in_machine;   /* true only while lowering a hardware (machine ...) transition */
     bool err;
 } LatsOut;
 
@@ -585,6 +586,45 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
     if (strcmp(op, "dot") == 0 && n->count == 3) {
         emit_expr(o, n->items[1]);
         fprintf(o->out, ".%s", lats_atom(o, n->items[2]));
+        return;
+    }
+    if (strcmp(op, "gather") == 0 && n->count == 5) {
+        fprintf(o->out, "__lat_alg_gather(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[4]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "scatter") == 0 && n->count == 5) {
+        fprintf(o->out, "__lat_alg_scatter(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[4]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "compact") == 0 && n->count == 5) {
+        fprintf(o->out, "__lat_alg_compact(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[4]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "mmio-read") == 0 && n->count == 3) {
+        if (!o->in_machine) { lats_error(o, n, "%s", "mmio-read is only allowed inside a hardware (machine ...) transition"); return; }
+        fprintf(o->out, "__lat_mmio_read32(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "mmio-write") == 0 && n->count == 4) {
+        if (!o->in_machine) { lats_error(o, n, "%s", "mmio-write is only allowed inside a hardware (machine ...) transition"); return; }
+        fprintf(o->out, "__lat_mmio_write32(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ")");
         return;
     }
     if (strcmp(op, "at") == 0 && n->count == 3) {
@@ -797,6 +837,16 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         emit_expr(o, n->items[2]);
         fprintf(o->out, " {");
         for (int i = 3; i < n->count; i++) emit_stmt(o, n->items[i]);
+        emit_block_close(o);
+        return;
+    }
+    if (strcmp(op, "fix") == 0 && n->count >= 4 && n->items[1]->kind == SX_ATOM) {
+        fprintf(o->out, "fix %s in ", sx_txt(n->items[1]));
+        emit_expr(o, n->items[2]);
+        fprintf(o->out, " until ");
+        emit_expr(o, n->items[3]);
+        fprintf(o->out, " {");
+        for (int i = 4; i < n->count; i++) emit_stmt(o, n->items[i]);
         emit_block_close(o);
         return;
     }
@@ -1069,6 +1119,51 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             }
         }
         emit_block_close(o);
+    } else if (strcmp(hd, "machine") == 0 && top->count >= 4 && top->items[1]->kind == SX_ATOM) {
+        /* First-class Hardware State Machine (Coalgebra):
+         *   (machine Name
+         *     (states S0 S1 ...)
+         *     (events E0 E1 ...)
+         *     (on (FromState Event) -> NextState effect...))
+         * Emits typed state/event constants + zero-overhead native `Name_step(state, event, arg, reg)`
+         * with scoped MMIO (`mmio-read` / `mmio-write` + mfence) and protocol enforcement (-1 on invalid transition). */
+        const char *mname = sx_txt(top->items[1]);
+        for (int i = 2; i < top->count; i++) {
+            const SxNode *cl = top->items[i];
+            if (cl->kind != SX_LIST || cl->count < 2 || cl->items[0]->kind != SX_ATOM) continue;
+            if (sx_is_atom(cl->items[0], "states") || sx_is_atom(cl->items[0], "events")) {
+                for (int k = 1; k < cl->count; k++) {
+                    fprintf(o->out, "const %s_%s = %d\n", mname, sx_txt(cl->items[k]), k - 1);
+                }
+            }
+        }
+        fprintf(o->out, "fn %s_step(state, event, arg, reg) {\n", mname);
+        o->in_machine = true;
+        for (int i = 2; i < top->count; i++) {
+            const SxNode *cl = top->items[i];
+            if (cl->kind != SX_LIST || cl->count < 4 || !sx_is_atom(cl->items[0], "on")) continue;
+            const SxNode *pat = cl->items[1];
+            if (pat->kind != SX_LIST || pat->count != 2 || !sx_is_atom(cl->items[2], "->")) {
+                lats_error(o, cl, "%s", "machine rule must be (on (State Event) -> NextState effects...)");
+                o->in_machine = false;
+                return false;
+            }
+            fprintf(o->out, "if state == %s_%s && event == %s_%s {\n",
+                    mname, sx_txt(pat->items[0]), mname, sx_txt(pat->items[1]));
+            for (int e = 4; e < cl->count; e++) {
+                emit_stmt(o, cl->items[e]);
+                fprintf(o->out, "\n");
+            }
+            fprintf(o->out, "return ");
+            if (cl->items[3]->kind == SX_ATOM) {
+                fprintf(o->out, "%s_%s", mname, sx_txt(cl->items[3]));
+            } else {
+                emit_expr(o, cl->items[3]);
+            }
+            fprintf(o->out, "\n}\n");
+        }
+        o->in_machine = false;
+        fprintf(o->out, "return -1\n}");
     } else if (strcmp(hd, "tensor") == 0 && top->count >= 3) {
         fprintf(o->out, "rodata_u32 %s = [", sx_txt(top->items[1]));
         for (int i = 2; i < top->count; i++) {

@@ -1,0 +1,89 @@
+; ============================================================================
+; Pure Algebra + Coalgebra Test:
+;   1. Hardware State Machine (`machine ApicTimer`) with scoped MMIO + mfence
+;      and protocol enforcement (illegal transitions rejected with -1!)
+;   2. Fixed-Point Convergence (`fix` stopping early as soon as Newton-Raphson converges!)
+;   3. Sparse Algebra: AVX2 `vpgatherdps` (`gather`), `scatter`, and stream `compact`!
+; ============================================================================
+
+(extern printf (fmt ...))
+
+; 1. First-class Hardware State Machine (Coalgebra)
+(machine ApicTimer
+    (states Idle Armed Firing)
+    (events Arm Poll Ack)
+    (on (Idle   Arm)  -> Armed
+        (mmio-write reg 0 arg)
+        (mmio-write reg 4 1))
+    (on (Armed  Poll) -> (select (== (mmio-read reg 0) 0) ApicTimer_Firing ApicTimer_Armed)
+        (mmio-write reg 0 (- (mmio-read reg 0) 1)))
+    (on (Firing Ack)  -> Idle
+        (mmio-write reg 4 0)
+        (mmio-write reg 8 (+ (mmio-read reg 8) 1))))
+
+(tensor     SRC_DATA  10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0 90.0 100.0)
+(rodata_u32 GATH_IDX  9 0 5 2 7 1 8 3 4 6)
+(rodata_u32 SCAT_IDX  3 1 0 2)
+(tensor     SCAT_VAL  44.0 22.0 11.0 33.0)
+(rodata_u32 COMP_MSK  0 1 0 1 1 0 0 1 0 1) ; keeps indices 1,3,4,7,9 -> [20,40,50,80,100]
+
+(global MMIO_BANK  64 (align 32)) ; simulated APIC MMIO register bank [0=CNT, 4=ARMED, 8=ACKS]
+(global GATH_OUT   64 (align 32))
+(global SCAT_OUT   64 (align 32))
+(global COMP_OUT   64 (align 32))
+(global NR_X       32 (align 32)) ; Newton-Raphson state for sqrt(25.0)
+(global NR_ERR     32 (align 32))
+
+(fn main ()
+    ; --- 1. Hardware State Machine (`ApicTimer`) ---
+    (fill MMIO_BANK 16 0.0)
+    (let s0 ApicTimer_Idle)
+    ; Illegal transition: Ack while Idle -> rejected (-1)!
+    (assert (== (ApicTimer_step s0 ApicTimer_Ack 0 MMIO_BANK) -1))
+    ; Valid transition: Idle --(Arm 2)--> Armed (writes CNT=2, ARMED=1 with mfence)
+    (let s1 (ApicTimer_step s0 ApicTimer_Arm 2 MMIO_BANK))
+    (assert (== s1 ApicTimer_Armed))
+    (assert (== (at MMIO_BANK 0) 2))
+    (assert (== (at MMIO_BANK 1) 1))
+    ; Illegal transition: double-Arm while Armed -> rejected (-1)!
+    (assert (== (ApicTimer_step s1 ApicTimer_Arm 5 MMIO_BANK) -1))
+    ; Poll ticks CNT: 2 -> 1 (still Armed), then 1 -> 0 (transitions to Firing!)
+    (let s2 (ApicTimer_step s1 ApicTimer_Poll 0 MMIO_BANK))
+    (assert (== s2 ApicTimer_Armed))
+    (let s3 (ApicTimer_step s2 ApicTimer_Poll 0 MMIO_BANK))
+    (assert (== s3 ApicTimer_Firing))
+    ; Ack clears ARMED=0, increments ACKS=1, returns to Idle!
+    (let s4 (ApicTimer_step s3 ApicTimer_Ack 0 MMIO_BANK))
+    (assert (== s4 ApicTimer_Idle))
+    (assert (== (at MMIO_BANK 1) 0))
+    (assert (== (at MMIO_BANK 2) 1))
+
+    ; --- 2. Fixed-Point Convergence (`fix`): Newton-Raphson sqrt(25.0) = 5.0 ---
+    ; Starts at x=1.0, max 50 steps, exits early as soon as |x*x - 25| < 0.001!
+    (fill NR_X 1 1.0)
+    (fill NR_ERR 1 24.0)
+    (fix step 50 (< (f32_to_int (f32_mul (at NR_ERR 0) 1000.0)) 1)
+        (map (NR_X   (x NR_X)) 1 (* 0.5 (+ x (/ 25.0 x))))
+        (map (NR_ERR (x NR_X)) 1 (abs (- (* x x) 25.0))))
+    (assert (== (f32_to_int (f32_round (at NR_X 0))) 5))
+
+    ; --- 3. Sparse Algebra: AVX2 `vpgatherdps` (`gather`), `scatter`, `compact` ---
+    (gather GATH_OUT SRC_DATA GATH_IDX 10)
+    (assert (== (f32_to_int (at GATH_OUT 0)) 100)) ; idx 9 -> 100
+    (assert (== (f32_to_int (at GATH_OUT 1)) 10))  ; idx 0 -> 10
+    (assert (== (f32_to_int (at GATH_OUT 9)) 70))  ; idx 6 -> 70
+
+    (scatter SCAT_OUT SCAT_VAL SCAT_IDX 4)
+    (assert (== (f32_to_int (at SCAT_OUT 0)) 11))
+    (assert (== (f32_to_int (at SCAT_OUT 1)) 22))
+    (assert (== (f32_to_int (at SCAT_OUT 2)) 33))
+    (assert (== (f32_to_int (at SCAT_OUT 3)) 44))
+
+    (let n_kept (compact COMP_OUT SRC_DATA COMP_MSK 10))
+    (assert (== n_kept 5))
+    (assert (== (f32_to_int (at COMP_OUT 0)) 20))
+    (assert (== (f32_to_int (at COMP_OUT 2)) 50))
+    (assert (== (f32_to_int (at COMP_OUT 4)) 100))
+
+    (printf "PASS pure_coalgebra_test (Hardware FSM ApicTimer + scoped MMIO + fix Newton-Raphson sqrt(25)=5 + AVX2 gather/scatter/compact(n=%lld)!)\n" n_kept)
+    (return 0))
