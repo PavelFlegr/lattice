@@ -1,0 +1,2 @@
+; expect-error: unterminated '('
+(fn main ( (return 0))

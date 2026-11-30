@@ -44,6 +44,7 @@ test: $(TARGET)
 	    ./$(TARGET) compile "examples/$$t.lats" -o "$$dir/$$t"; \
 	    "$$dir/$$t"; \
 	done; \
+	sh regress/run.sh ./$(TARGET); \
 	echo "make test: PASS"
 
 # GPU examples (need a CUDA GPU).
@@ -51,6 +52,7 @@ test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	./$(TARGET) compile examples/pure_gpu_typed_mem_test.lats -o "$$dir/gpu_test"; \
 	timeout 120 "$$dir/gpu_test"; \
+	sh regress/run.sh --gpu ./$(TARGET); \
 	echo "make test-gpu: PASS"
 
 perf-bench: $(TARGET)
