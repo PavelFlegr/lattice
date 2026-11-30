@@ -2091,11 +2091,6 @@ static UValKind var_kind(const UVarInfo *v) {
     return (v->assigned == VK_ZERO || v->assigned == v->declared) ? v->declared : VK_RAW;
 }
 
-/* Kind a value assigned to the variable is converted to: its float annotation, if any */
-static UValKind store_kind_of_var(const UVarInfo *v) {
-    return (v && v->annotated && is_float_kind(v->declared)) ? v->declared : VK_RAW;
-}
-
 static UValKind int_constant_kind(int64_t v, bool is_bit_pattern) {
     if (v == 0) return VK_ZERO;
     /* Beyond 2^53 a decimal constant is far more likely an f64 bit pattern than a count */
@@ -2538,16 +2533,6 @@ static void parse_primary_operand(UComp *c) {
             /* A function the program defines wins over a builtin of the same name */
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
-            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
-                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
-                u_err(c, "raw pointer load is forbidden; use at, map, reduce, scan, contract, or pairwise");
-                return;
-            }
-            if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
-                strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
-                u_err(c, "raw pointer store is forbidden; use tensor, iota, fill, copy, map, scan, contract, or pairwise");
-                return;
-            }
             /* Branchless select(cond, if_true, if_false) -> cmovne */
             if (strcmp(name, "select") == 0) {
                 parse_expr(c); emit_push_reg(c, GPR_RAX); /* cond */
@@ -4037,32 +4022,8 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_end, (int32_t)(c->text_len - (j_end + 4)));
         return;
     }
-    if (accept_kw(c, "while")) {
-        u_err(c, "'while' is forbidden; use map, reduce, scan, contract, pairwise, stencil, or iterate");
-        return;
-    }
-    if (accept_kw(c, "break")) {
-        if (c->loop_depth <= 0) { u_err(c, "break outside loop"); return; }
-        ULoop *lp = &c->loops[c->loop_depth - 1];
-        if (lp->break_count >= lp->break_cap) {
-            lp->break_cap = lp->break_cap ? lp->break_cap * 2 : 64;
-            lp->break_patches = (size_t *)realloc(lp->break_patches, (size_t)lp->break_cap * sizeof(size_t));
-        }
-        emit_b(c, 0xE9);
-        lp->break_patches[lp->break_count++] = c->text_len;
-        emit_u32(c, 0);
-        return;
-    }
-    if (accept_kw(c, "continue")) {
-        if (c->loop_depth <= 0) { u_err(c, "continue outside loop"); return; }
-        ULoop *lp = &c->loops[c->loop_depth - 1];
-        emit_b(c, 0xE9);
-        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
-        emit_u32(c, (uint32_t)back);
-        return;
-    }
 
-    /* Assignments: x = expr, p->field = expr, p->arr[i] = expr, p->arr[i]->field = expr, arr[i] = expr */
+    /* Stream-array initialization for lifted map: arr[i] = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t saved_pos = c->pos;
         int saved_line = c->line;
@@ -4071,87 +4032,6 @@ static void parse_stmt(UComp *c) {
         copy_str64(name, c->cur.text);
         next_tok(c);
 
-        if (c->cur.kind == UTOK_EQ) {
-            if (strncmp(name, "__lat_", 6) != 0) {
-                u_err(c, "mutable reassignment is forbidden; bind with 'let' or use map/reduce/scan/contract/pairwise/iterate");
-                return;
-            }
-            next_tok(c);
-            int lidx = find_local_idx(c, name);
-            if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
-            /* `t = s` would only repoint t at s's storage */
-            if (c->locals[lidx].is_aggregate) {
-                u_err(c, "cannot assign a whole struct or array; assign its members or use memcpy");
-                return;
-            }
-            if (c->fn_is_safe && c->locals[lidx].arr_len > 0) {
-                u_errf(c, "@safe fn cannot reassign array '%s'", name);
-                return;
-            }
-            require_safe_struct_value(c, c->locals[lidx].struct_idx, name);
-            /* Fast-path direct in-place RMW on register local: `x = x <op> imm/reg` (1 instruction!) */
-            if (c->locals[lidx].reg >= 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, name) == 0) {
-                size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
-                int lreg = c->locals[lidx].reg;
-                next_tok(c);
-                UTokKind op = c->cur.kind;
-                if (op == UTOK_PLUS || op == UTOK_MINUS || op == UTOK_AMP || op == UTOK_PIPE ||
-                    op == UTOK_CARET || op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
-                    next_tok(c);
-                    /* Check imm32 RHS (only if not followed by any binary/postfix op) */
-                    int32_t imm = 0;
-                    if (try_parse_imm32(c, &imm, 7) &&
-                        c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
-                        c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
-                        c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
-                        c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
-                        if (op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
-                            if (imm >= 0 && imm < 64) {
-                                if (imm > 0) {
-                                    uint8_t sub = (op == UTOK_SHL) ? 0xE0 : (op == UTOK_USHR) ? 0xE8 : 0xF8;
-                                    emit_rex(c, 1, 0, 0, lreg >> 3);
-                                    emit_b(c, 0xC1); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)imm);
-                                }
-                                return;
-                            }
-                        } else {
-                            uint8_t sub = (op == UTOK_PLUS) ? 0xC0 : (op == UTOK_MINUS) ? 0xE8 :
-                                          (op == UTOK_AMP)  ? 0xE0 : (op == UTOK_PIPE)  ? 0xC8 : 0xF0;
-                            emit_rex(c, 1, 0, 0, lreg >> 3);
-                            if (imm >= -128 && imm <= 127) {
-                                emit_b(c, 0x83); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)(int8_t)imm);
-                            } else {
-                                emit_b(c, 0x81); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_u32(c, (uint32_t)imm);
-                            }
-                            return;
-                        }
-                    } else if (c->cur.kind == UTOK_IDENT &&
-                               op != UTOK_SHL && op != UTOK_SHR && op != UTOK_USHR) {
-                        int ridx = find_local_idx(c, c->cur.text);
-                        if (ridx >= 0 && c->locals[ridx].reg >= 0) {
-                            int rreg = c->locals[ridx].reg;
-                            next_tok(c);
-                            if (!next_is_higher_prec(c->cur.kind, 7) &&
-                                c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
-                                c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
-                                c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
-                                c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
-                                uint8_t opc = (op == UTOK_PLUS) ? 0x01 : (op == UTOK_MINUS) ? 0x29 :
-                                              (op == UTOK_AMP)  ? 0x21 : (op == UTOK_PIPE)  ? 0x09 : 0x31;
-                                emit_rex(c, 1, rreg >> 3, 0, lreg >> 3);
-                                emit_b(c, opc);
-                                emit_b(c, (uint8_t)(0xC0 | ((rreg & 7) << 3) | (lreg & 7)));
-                                return;
-                            }
-                        }
-                    }
-                }
-                c->pos = sp; c->line = sl; c->cur = st;
-            }
-            parse_expr_as_kind(c, store_kind_of_var(find_var_info(c, name)));
-            emit_store_local(c, lidx);
-            return;
-        }
         if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
             int lidx = find_local_idx(c, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
@@ -4376,12 +4256,8 @@ static void parse_struct_def(UComp *c) {
 }
 
 static bool is_pure_leaf_builtin(const char *name) {
-    return strcmp(name, "if") == 0 || strcmp(name, "while") == 0 ||
+    return strcmp(name, "if") == 0 || strcmp(name, "iterate") == 0 ||
            strcmp(name, "return") == 0 ||
-           strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
-           strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
-           strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
-           strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0 ||
            strcmp(name, "select") == 0 || strcmp(name, "sizeof") == 0 ||
            strcmp(name, "offsetof") == 0 || strcmp(name, "add32") == 0 ||
            strcmp(name, "sub32") == 0 || strcmp(name, "not32") == 0 ||
@@ -4425,7 +4301,7 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
                 char id[64];
                 copy_str64(id, c->cur.text);
                 next_tok(c);
-                if (strcmp(id, "if") == 0 || strcmp(id, "while") == 0) {
+                if (strcmp(id, "if") == 0 || strcmp(id, "iterate") == 0) {
                     cf = true;
                     continue;
                 }
@@ -4630,12 +4506,7 @@ static int32_t p0b_primary(P0Build *b) {
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
             /* Builtins supported directly in Plane-0 IR */
-            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
-                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
-                strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
-                strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
-                b->abort = true; b->depth--; return -1;
-            } else if (strcmp(name, "rol32") == 0 || strcmp(name, "ror32") == 0 ||
+            if (strcmp(name, "rol32") == 0 || strcmp(name, "ror32") == 0 ||
                        strcmp(name, "rol64") == 0 || strcmp(name, "ror64") == 0 ||
                        strcmp(name, "crc32q") == 0) {
                 int32_t a0 = p0b_expr(b);
@@ -6050,24 +5921,6 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "while")) {
-        b->abort = true; b->depth--; return;
-    }
-
-    if (accept_kw(c, "break")) {
-        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
-        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_brk[b->loop_depth - 1]));
-        b->depth--;
-        return;
-    }
-
-    if (accept_kw(c, "continue")) {
-        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
-        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_cont[b->loop_depth - 1]));
-        b->depth--;
-        return;
-    }
-
     if (accept_kw(c, "switch")) {
         int32_t disc = p0b_expr(b);
         if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; b->depth--; return; }
@@ -6139,25 +5992,11 @@ static void p0b_stmt_inner(P0Build *b) {
         b->abort = true; b->depth--; return;
     }
 
-    /* Assignments: x = expr, arr[i] = expr, p->field = expr, p->arr[i]->field = expr */
+    /* Stream-array initialization for lifted map: arr[i] = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
         char name[64]; copy_str64(name, c->cur.text); next_tok(c);
 
-        if (c->cur.kind == UTOK_EQ) {
-            if (strncmp(name, "__lat_", 6) != 0) { b->abort = true; b->depth--; return; }
-            int lidx = p0b_find_loc(b, name);
-            /* The direct path reports undefined names and whole-aggregate assignments */
-            if (lidx < 0 || b->locs[lidx].is_aggregate) { b->abort = true; b->depth--; return; }
-            /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
-            bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
-            if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
-            next_tok(c);
-            int32_t val = p0b_expr_as_kind(b, store_kind_of_var(find_var_info(c, name)));
-            p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
-            b->depth--;
-            return;
-        }
         if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
             int lidx = p0b_find_loc(b, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
