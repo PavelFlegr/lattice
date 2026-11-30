@@ -3327,9 +3327,13 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                 "    mul.wide.u32 %%rd6, %%r0, %%r2; mul.lo.u64 %%rd6, %%rd6, %%rd5; add.u64 %%rd1, %%rd1, %%rd6;\n"
                 "    mul.wide.u32 %%rd6, %%r1, %%r2; mul.lo.u64 %%rd6, %%rd6, %%rd5; add.u64 %%rd2, %%rd2, %%rd6;\n"
                 "    mul.wide.u32 %%rd6, %%r0, %%r1; selp.u32 %%r37, 1, 2, %%p10; shl.b64 %%rd6, %%rd6, %%r37; mul.lo.u64 %%rd6, %%rd6, %%rd5; add.u64 %%rd0, %%rd0, %%rd6;\n"
+                /* Each batch has its own scales: one scalar pair (flag 16) at sA[b], sB[b], or
+                 * per-row sA[b*M + m] and per-column sB[b*N + n] */
                 "    shl.b64 %%rd6, %%rd5, 2;\n"
                 "    @%%p12 add.u64 %%rd_sa, %%rd_sa, %%rd6;\n"
                 "    @%%p12 add.u64 %%rd_sb, %%rd_sb, %%rd6;\n"
+                "    @!%%p12 mul.wide.u32 %%rd6, %%r0, 4; @!%%p12 mul.lo.u64 %%rd6, %%rd6, %%rd5; @!%%p12 add.u64 %%rd_sa, %%rd_sa, %%rd6;\n"
+                "    @!%%p12 mul.wide.u32 %%rd6, %%r1, 4; @!%%p12 mul.lo.u64 %%rd6, %%rd6, %%rd5; @!%%p12 add.u64 %%rd_sb, %%rd_sb, %%rd6;\n"
                 "L_%s_NOBATCH:\n",
                 pfx, pfx, pfx
             );
