@@ -2,6 +2,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* 64-bit FNV-1a content hash for semantic graph nodes */
@@ -76,6 +77,19 @@ const char *lat_op_name(LatOp op) {
         case LAT_OP_DPDX:        return "dpdx.f32";
         case LAT_OP_DPDY:        return "dpdy.f32";
         case LAT_OP_LOAD_SSBO:   return "load.ssbo";
+        case LAT_OP_STORE_SSBO:  return "store.ssbo";
+        case LAT_OP_SHARED_LOAD: return "shared.load";
+        case LAT_OP_SHARED_STORE:return "shared.store";
+        case LAT_OP_BARRIER:     return "barrier";
+        case LAT_OP_SAMPLE_CUBE_CH:  return "sample.cube.ch";
+        case LAT_OP_SAMPLE_ARRAY_CH: return "sample.array.ch";
+        case LAT_OP_IMAGE_LOAD_CH:   return "image.load.ch";
+        case LAT_OP_IMAGE_STORE:     return "image.store";
+        case LAT_OP_BIT_AND:     return "bit.and";
+        case LAT_OP_BIT_OR:      return "bit.or";
+        case LAT_OP_BIT_XOR:     return "bit.xor";
+        case LAT_OP_BIT_SHL:     return "bit.shl";
+        case LAT_OP_BIT_SHR:     return "bit.shr";
     }
     return "unknown";
 }
@@ -337,7 +351,10 @@ bool lat_verify_and_hash(LatModule *mod) {
                 h = fnv_bytes(h, &mod->tables[k->params[p].table_idx].content_hash, 8);
             } else if (k->params[p].kind == LAT_PARAM_SAMPLER2D ||
                        k->params[p].kind == LAT_PARAM_SAMPLER2D_SHADOW ||
-                       k->params[p].kind == LAT_PARAM_SSBO) {
+                       k->params[p].kind == LAT_PARAM_SSBO ||
+                       k->params[p].kind == LAT_PARAM_SAMPLER_CUBE ||
+                       k->params[p].kind == LAT_PARAM_SAMPLER_2D_ARRAY ||
+                       k->params[p].kind == LAT_PARAM_IMAGE2D) {
                 h = fnv_u32(h, (uint32_t)k->params[p].desc_set);
                 h = fnv_u32(h, (uint32_t)k->params[p].binding);
             } else if (k->params[p].kind == LAT_PARAM_REDUCE) {
@@ -446,7 +463,10 @@ bool lat_verify_and_hash(LatModule *mod) {
 }
 
 static bool inst_produces_value(LatOp op) {
-    return op != LAT_OP_STORE_FIELD && op != LAT_OP_EMIT_REDUCE && op != LAT_OP_DISCARD;
+    return op != LAT_OP_STORE_FIELD && op != LAT_OP_EMIT_REDUCE && op != LAT_OP_DISCARD &&
+           op != LAT_OP_STORE_SSBO && op != LAT_OP_SHARED_STORE && op != LAT_OP_BARRIER &&
+           op != LAT_OP_IMAGE_STORE && op != LAT_OP_SHARED_LOAD && op != LAT_OP_LOAD_SSBO &&
+           op != LAT_OP_IMAGE_LOAD_CH;
 }
 
 static void remap_inst_args(LatInst *in, const int32_t *remap) {
@@ -455,18 +475,24 @@ static void remap_inst_args(LatInst *in, const int32_t *remap) {
         case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_CMP:
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
         case LAT_OP_SAMPLE2D_CH: case LAT_OP_POW:
+        case LAT_OP_STORE_SSBO: case LAT_OP_SHARED_STORE: case LAT_OP_IMAGE_LOAD_CH:
+        case LAT_OP_BIT_AND: case LAT_OP_BIT_OR: case LAT_OP_BIT_XOR:
+        case LAT_OP_BIT_SHL: case LAT_OP_BIT_SHR:
             in->arg0 = remap[in->arg0];
             in->arg1 = remap[in->arg1];
             break;
         case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
         case LAT_OP_DISCARD:
         case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
-        case LAT_OP_DPDX: case LAT_OP_DPDY: case LAT_OP_LOAD_SSBO:
+        case LAT_OP_DPDX: case LAT_OP_DPDY: case LAT_OP_LOAD_SSBO: case LAT_OP_SHARED_LOAD:
             in->arg0 = remap[in->arg0];
             break;
         case LAT_OP_FMA:
         case LAT_OP_SAMPLE2D_SHAD:
         case LAT_OP_SAMPLE2D_LOD_CH:
+        case LAT_OP_SAMPLE_CUBE_CH:
+        case LAT_OP_SAMPLE_ARRAY_CH:
+        case LAT_OP_IMAGE_STORE:
             in->arg0 = remap[in->arg0];
             in->arg1 = remap[in->arg1];
             in->arg2 = remap[in->arg2];
@@ -489,18 +515,24 @@ static void mark_used(const LatInst *insts, int32_t idx, bool *used) {
         case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_CMP:
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
         case LAT_OP_SAMPLE2D_CH: case LAT_OP_POW:
+        case LAT_OP_STORE_SSBO: case LAT_OP_SHARED_STORE: case LAT_OP_IMAGE_LOAD_CH:
+        case LAT_OP_BIT_AND: case LAT_OP_BIT_OR: case LAT_OP_BIT_XOR:
+        case LAT_OP_BIT_SHL: case LAT_OP_BIT_SHR:
             mark_used(insts, in->arg0, used);
             mark_used(insts, in->arg1, used);
             break;
         case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
         case LAT_OP_DISCARD:
         case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
-        case LAT_OP_DPDX: case LAT_OP_DPDY: case LAT_OP_LOAD_SSBO:
+        case LAT_OP_DPDX: case LAT_OP_DPDY: case LAT_OP_LOAD_SSBO: case LAT_OP_SHARED_LOAD:
             mark_used(insts, in->arg0, used);
             break;
         case LAT_OP_FMA:
         case LAT_OP_SAMPLE2D_SHAD:
         case LAT_OP_SAMPLE2D_LOD_CH:
+        case LAT_OP_SAMPLE_CUBE_CH:
+        case LAT_OP_SAMPLE_ARRAY_CH:
+        case LAT_OP_IMAGE_STORE:
             mark_used(insts, in->arg0, used);
             mark_used(insts, in->arg1, used);
             mark_used(insts, in->arg2, used);
@@ -522,6 +554,638 @@ static void mark_used(const LatInst *insts, int32_t idx, bool *used) {
  * 4. Stream-table assignment + GPR hoisting for top-6 hot stream pointers
  * 5. LICM register pinning for loop-invariant values + linear-scan regalloc for body
  */
+/* ============================================================================
+ * Bounded E-Graph Algebraic Optimizer for Plane-1/2 SSA Kernels
+ *
+ * Saturates algebraic equivalences (commutativity, constant folding, identities,
+ * FMA, and under fast_math: distributive factoring, common-denominator division
+ * factoring, and constant reassociation) in <100 us, then extracts the
+ * minimum-cost SSA DAG.
+ * ============================================================================ */
+#define EG_MAX_NODES 4096
+#define EG_HASH_CAP  8192
+
+typedef struct {
+    LatOp op;
+    int32_t a0, a1, a2; /* canonical e-class ids (or -1) for algebraic ops; orig inst idx for opaque */
+    uint32_t fbits;     /* raw IEEE-754 bits for LAT_OP_CONST_F32 */
+    bool is_opaque;
+} EgNode;
+
+typedef struct {
+    EgNode nodes[EG_MAX_NODES];
+    int32_t parent[EG_MAX_NODES];   /* union-find over e-classes (indexed by node/class id) */
+    int32_t node_ec[EG_MAX_NODES];  /* e-class id owning each node */
+    int32_t hash_tab[EG_HASH_CAP];  /* open-addressed hash-cons table -> node id (or -1) */
+    int node_count;
+    int32_t ec_cost[EG_MAX_NODES];
+    int32_t ec_best[EG_MAX_NODES];
+    int32_t extracted[EG_MAX_NODES];
+    uint8_t visiting[EG_MAX_NODES];
+} EgState;
+
+static int32_t eg_find(EgState *eg, int32_t x) {
+    while (eg->parent[x] != x) {
+        eg->parent[x] = eg->parent[eg->parent[x]];
+        x = eg->parent[x];
+    }
+    return x;
+}
+
+static bool eg_is_algebraic(LatOp op) {
+    switch (op) {
+        case LAT_OP_CONST_F32:
+        case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
+        case LAT_OP_FMA: case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+        case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_POW:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int32_t eg_op_cost(const EgNode *n) {
+    if (n->is_opaque) return 1;
+    switch (n->op) {
+        case LAT_OP_CONST_F32: return 1;
+        case LAT_OP_NEG: case LAT_OP_ABS:
+        case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL:
+        case LAT_OP_MIN: case LAT_OP_MAX: return 2;
+        case LAT_OP_FMA: return 3;
+        case LAT_OP_DIV: case LAT_OP_SQRT: return 14;
+        case LAT_OP_POW: return 20;
+        default: return 4;
+    }
+}
+
+static uint32_t eg_node_hash(const EgNode *n) {
+    uint32_t h = (uint32_t)n->op * 2654435761u;
+    h ^= (uint32_t)(n->a0 + 17) * 2246822519u;
+    h ^= (uint32_t)(n->a1 + 31) * 3266489917u;
+    h ^= (uint32_t)(n->a2 + 53) * 668265263u;
+    if (!(n->is_opaque && (n->op == LAT_OP_LOAD_FIELD || n->op == LAT_OP_LOAD_SCALAR ||
+                           n->op == LAT_OP_LOAD_UBO || n->op == LAT_OP_LOAD_PUSH_CONST))) {
+        h ^= n->fbits * 374761393u;
+    }
+    if (n->is_opaque) h ^= 0x9E3779B9u;
+    return h & (EG_HASH_CAP - 1);
+}
+
+static bool eg_node_eq(const EgNode *a, const EgNode *b) {
+    if (a->op != b->op || a->is_opaque != b->is_opaque) return false;
+    if (a->is_opaque && (a->op == LAT_OP_LOAD_FIELD || a->op == LAT_OP_LOAD_SCALAR ||
+                         a->op == LAT_OP_LOAD_UBO || a->op == LAT_OP_LOAD_PUSH_CONST)) {
+        /* Deduplicate identical pure loads by (a0, a1, a2); fbits holds representative orig_idx */
+        return a->a0 == b->a0 && a->a1 == b->a1 && a->a2 == b->a2;
+    }
+    return a->a0 == b->a0 && a->a1 == b->a1 && a->a2 == b->a2 && a->fbits == b->fbits;
+}
+
+static int32_t eg_add_node(EgState *eg, EgNode n) {
+    if (!n.is_opaque) {
+        if (n.a0 >= 0) n.a0 = eg_find(eg, n.a0);
+        if (n.a1 >= 0) n.a1 = eg_find(eg, n.a1);
+        if (n.a2 >= 0) n.a2 = eg_find(eg, n.a2);
+        if (n.op == LAT_OP_ADD || n.op == LAT_OP_MUL || n.op == LAT_OP_MIN || n.op == LAT_OP_MAX) {
+            if (n.a0 > n.a1) { int32_t t = n.a0; n.a0 = n.a1; n.a1 = t; }
+        }
+    }
+    uint32_t h = eg_node_hash(&n);
+    for (uint32_t probe = 0; probe < EG_HASH_CAP; probe++) {
+        uint32_t slot = (h + probe) & (EG_HASH_CAP - 1);
+        int32_t idx = eg->hash_tab[slot];
+        if (idx < 0) {
+            if (eg->node_count >= EG_MAX_NODES) return -1;
+            int32_t id = eg->node_count++;
+            eg->nodes[id] = n;
+            eg->parent[id] = id;
+            eg->node_ec[id] = id;
+            eg->hash_tab[slot] = id;
+            return id;
+        }
+        if (eg_node_eq(&eg->nodes[idx], &n)) {
+            return eg_find(eg, eg->node_ec[idx]);
+        }
+    }
+    return -1;
+}
+
+static int32_t eg_add_const(EgState *eg, float v) {
+    EgNode n = { LAT_OP_CONST_F32, -1, -1, -1, 0, false };
+    memcpy(&n.fbits, &v, 4);
+    return eg_add_node(eg, n);
+}
+
+static int32_t eg_add_op(EgState *eg, LatOp op, int32_t a0, int32_t a1, int32_t a2) {
+    EgNode n = { op, a0, a1, a2, 0, false };
+    return eg_add_node(eg, n);
+}
+
+static bool eg_union(EgState *eg, int32_t a, int32_t b) {
+    if (a < 0 || b < 0) return false;
+    a = eg_find(eg, a);
+    b = eg_find(eg, b);
+    if (a == b) return false;
+    if (a < b) eg->parent[b] = a;
+    else eg->parent[a] = b;
+    return true;
+}
+
+static void eg_rebuild(EgState *eg) {
+    memset(eg->hash_tab, -1, sizeof(eg->hash_tab));
+    for (int i = 0; i < eg->node_count; i++) {
+        EgNode *n = &eg->nodes[i];
+        eg->node_ec[i] = eg_find(eg, eg->node_ec[i]);
+        if (!n->is_opaque) {
+            if (n->a0 >= 0) n->a0 = eg_find(eg, n->a0);
+            if (n->a1 >= 0) n->a1 = eg_find(eg, n->a1);
+            if (n->a2 >= 0) n->a2 = eg_find(eg, n->a2);
+            if (n->op == LAT_OP_ADD || n->op == LAT_OP_MUL || n->op == LAT_OP_MIN || n->op == LAT_OP_MAX) {
+                if (n->a0 > n->a1) { int32_t t = n->a0; n->a0 = n->a1; n->a1 = t; }
+            }
+        }
+        uint32_t h = eg_node_hash(n);
+        for (uint32_t probe = 0; probe < EG_HASH_CAP; probe++) {
+            uint32_t slot = (h + probe) & (EG_HASH_CAP - 1);
+            int32_t ex = eg->hash_tab[slot];
+            if (ex < 0) { eg->hash_tab[slot] = i; break; }
+            if (eg_node_eq(&eg->nodes[ex], n)) {
+                eg_union(eg, eg->node_ec[ex], eg->node_ec[i]);
+                break;
+            }
+        }
+    }
+}
+
+static bool eg_get_const(const EgState *eg, int32_t ec, float *out_v) {
+    for (int i = 0; i < eg->node_count; i++) {
+        if (!eg->nodes[i].is_opaque && eg->nodes[i].op == LAT_OP_CONST_F32 &&
+            eg->node_ec[i] == ec) {
+            memcpy(out_v, &eg->nodes[i].fbits, 4);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int32_t eg_extract_ec(EgState *eg, int32_t ec, const LatInst *orig,
+                             LatInst *dst, int *dst_cnt, bool *ok) {
+    ec = eg_find(eg, ec);
+    if (eg->extracted[ec] >= 0) return eg->extracted[ec];
+    if (eg->visiting[ec]) { *ok = false; return -1; }
+    int32_t bn = eg->ec_best[ec];
+    if (bn < 0) { *ok = false; return -1; }
+    eg->visiting[ec] = 1;
+    const EgNode *n = &eg->nodes[bn];
+    LatInst out_in;
+    memset(&out_in, 0, sizeof(out_in));
+    if (n->is_opaque) {
+        bool is_pure_ld = (n->op == LAT_OP_LOAD_FIELD || n->op == LAT_OP_LOAD_SCALAR ||
+                           n->op == LAT_OP_LOAD_UBO || n->op == LAT_OP_LOAD_PUSH_CONST);
+        out_in = orig[is_pure_ld ? (int32_t)n->fbits : n->a0];
+        if (out_in.op == LAT_OP_LOAD_FIELD || out_in.op == LAT_OP_LOAD_UBO ||
+            out_in.op == LAT_OP_LOAD_PUSH_CONST || out_in.op == LAT_OP_LOAD_SCALAR ||
+            out_in.op == LAT_OP_BARRIER) {
+            /* leaf */
+        } else if (out_in.op == LAT_OP_ROUND_SAT || out_in.op == LAT_OP_SIN || out_in.op == LAT_OP_COS ||
+                   out_in.op == LAT_OP_FLOOR || out_in.op == LAT_OP_FRACT || out_in.op == LAT_OP_EXP ||
+                   out_in.op == LAT_OP_DPDX || out_in.op == LAT_OP_DPDY ||
+                   out_in.op == LAT_OP_LOAD_SSBO || out_in.op == LAT_OP_SHARED_LOAD) {
+            out_in.arg0 = eg_extract_ec(eg, n->a1, orig, dst, dst_cnt, ok);
+        } else if (out_in.op == LAT_OP_CMP || out_in.op == LAT_OP_MASK_AND || out_in.op == LAT_OP_MASK_OR ||
+                   out_in.op == LAT_OP_SAMPLE2D_CH || out_in.op == LAT_OP_IMAGE_LOAD_CH ||
+                   out_in.op == LAT_OP_BIT_AND || out_in.op == LAT_OP_BIT_OR || out_in.op == LAT_OP_BIT_XOR ||
+                   out_in.op == LAT_OP_BIT_SHL || out_in.op == LAT_OP_BIT_SHR) {
+            out_in.arg0 = eg_extract_ec(eg, n->a1, orig, dst, dst_cnt, ok);
+            out_in.arg1 = eg_extract_ec(eg, n->a2, orig, dst, dst_cnt, ok);
+        } else {
+            /* 3-arg opaque (SAMPLE2D_SHAD, SAMPLE2D_LOD_CH, SAMPLE_CUBE_CH, SAMPLE_ARRAY_CH):
+             * not rewritten by E-graph; fall back cleanly. */
+            *ok = false;
+            eg->visiting[ec] = 0;
+            return -1;
+        }
+    } else {
+        out_in.op = n->op;
+        if (n->op == LAT_OP_CONST_F32) {
+            memcpy(&out_in.imm_f32, &n->fbits, 4);
+        } else {
+            if (n->a0 >= 0) out_in.arg0 = eg_extract_ec(eg, n->a0, orig, dst, dst_cnt, ok);
+            if (n->a1 >= 0) out_in.arg1 = eg_extract_ec(eg, n->a1, orig, dst, dst_cnt, ok);
+            if (n->a2 >= 0) out_in.arg2 = eg_extract_ec(eg, n->a2, orig, dst, dst_cnt, ok);
+        }
+    }
+    eg->visiting[ec] = 0;
+    if (!*ok || *dst_cnt >= LAT_MAX_INSTS) { *ok = false; return -1; }
+    int32_t pos = (*dst_cnt)++;
+    dst[pos] = out_in;
+    eg->extracted[ec] = pos;
+    return pos;
+}
+
+static void lat_egraph_optimize(LatLowered *out, const LatPlan *pl) {
+    /* Only run when there are algebraic ops worth optimizing and no 3-arg opaque sampler ops */
+    bool has_alg = false;
+    for (int i = 0; i < out->inst_count; i++) {
+        LatOp op = out->insts[i].op;
+        if (op == LAT_OP_SAMPLE2D_SHAD || op == LAT_OP_SAMPLE2D_LOD_CH ||
+            op == LAT_OP_SAMPLE_CUBE_CH || op == LAT_OP_SAMPLE_ARRAY_CH) return;
+        if (eg_is_algebraic(op) && op != LAT_OP_CONST_F32) has_alg = true;
+    }
+    if (!has_alg || out->inst_count > 1024) return;
+
+    EgState *eg = (EgState *)malloc(sizeof(EgState));
+    if (!eg) return;
+    eg->node_count = 0;
+    memset(eg->hash_tab, -1, sizeof(eg->hash_tab));
+
+    int32_t inst_ec[LAT_MAX_INSTS];
+    for (int i = 0; i < out->inst_count; i++) inst_ec[i] = -1;
+
+    /* 1. Populate E-graph from SSA instructions */
+    for (int i = 0; i < out->inst_count; i++) {
+        const LatInst *in = &out->insts[i];
+        if (in->dead) continue;
+        if (in->op == LAT_OP_STORE_FIELD || in->op == LAT_OP_EMIT_REDUCE || in->op == LAT_OP_DISCARD ||
+            in->op == LAT_OP_STORE_SSBO || in->op == LAT_OP_SHARED_STORE ||
+            in->op == LAT_OP_BARRIER || in->op == LAT_OP_IMAGE_STORE) {
+            continue; /* roots handled during extraction */
+        }
+        if (eg_is_algebraic(in->op)) {
+            if (in->op == LAT_OP_CONST_F32) {
+                inst_ec[i] = eg_add_const(eg, in->imm_f32);
+            } else if (in->op == LAT_OP_NEG || in->op == LAT_OP_ABS || in->op == LAT_OP_SQRT) {
+                inst_ec[i] = eg_add_op(eg, in->op, inst_ec[in->arg0], -1, -1);
+            } else if (in->op == LAT_OP_FMA) {
+                inst_ec[i] = eg_add_op(eg, in->op, inst_ec[in->arg0], inst_ec[in->arg1], inst_ec[in->arg2]);
+            } else {
+                inst_ec[i] = eg_add_op(eg, in->op, inst_ec[in->arg0], inst_ec[in->arg1], -1);
+            }
+        } else {
+            EgNode n = { in->op, i, -1, -1, 0, true };
+            if (in->op == LAT_OP_LOAD_FIELD) {
+                n.a0 = in->arg0; n.a1 = in->arg1;
+                n.a2 = ((int32_t)in->off_x << 16) | ((int32_t)in->off_y & 0xFFFF);
+                n.fbits = (uint32_t)i;
+            } else if (in->op == LAT_OP_LOAD_SCALAR) {
+                n.a0 = in->arg0; n.a1 = -1; n.a2 = -1; n.fbits = (uint32_t)i;
+            } else if (in->op == LAT_OP_LOAD_UBO || in->op == LAT_OP_LOAD_PUSH_CONST) {
+                n.a0 = in->arg0; n.a1 = in->arg1; n.a2 = -1; n.fbits = (uint32_t)i;
+            } else if (in->op == LAT_OP_ROUND_SAT || in->op == LAT_OP_SIN || in->op == LAT_OP_COS ||
+                in->op == LAT_OP_FLOOR || in->op == LAT_OP_FRACT || in->op == LAT_OP_EXP ||
+                in->op == LAT_OP_DPDX || in->op == LAT_OP_DPDY ||
+                in->op == LAT_OP_LOAD_SSBO || in->op == LAT_OP_SHARED_LOAD) {
+                n.a1 = inst_ec[in->arg0];
+            } else if (in->op == LAT_OP_CMP || in->op == LAT_OP_MASK_AND || in->op == LAT_OP_MASK_OR ||
+                       in->op == LAT_OP_SAMPLE2D_CH || in->op == LAT_OP_IMAGE_LOAD_CH ||
+                       in->op == LAT_OP_BIT_AND || in->op == LAT_OP_BIT_OR || in->op == LAT_OP_BIT_XOR ||
+                       in->op == LAT_OP_BIT_SHL || in->op == LAT_OP_BIT_SHR) {
+                n.a1 = inst_ec[in->arg0];
+                n.a2 = inst_ec[in->arg1];
+            }
+            inst_ec[i] = eg_add_node(eg, n);
+        }
+        if (inst_ec[i] < 0) { free(eg); return; }
+    }
+
+    /* 2. Bounded equality saturation (up to 3 rounds) */
+    for (int iter = 0; iter < 3; iter++) {
+        bool changed = false;
+        int snap = eg->node_count;
+        for (int i = 0; i < snap && eg->node_count < EG_MAX_NODES - 32; i++) {
+            EgNode n = eg->nodes[i];
+            if (n.is_opaque) continue;
+            int32_t ec = eg_find(eg, eg->node_ec[i]);
+            float c0 = 0.0f, c1 = 0.0f;
+            bool has_c0 = (n.a0 >= 0) && eg_get_const(eg, eg_find(eg, n.a0), &c0);
+            bool has_c1 = (n.a1 >= 0) && eg_get_const(eg, eg_find(eg, n.a1), &c1);
+
+            /* Constant folding */
+            if (n.op == LAT_OP_NEG && has_c0) { changed |= eg_union(eg, ec, eg_add_const(eg, -c0)); continue; }
+            if (n.op == LAT_OP_ABS && has_c0) { changed |= eg_union(eg, ec, eg_add_const(eg, fabsf(c0))); continue; }
+            if (n.op == LAT_OP_SQRT && has_c0 && c0 >= 0.0f) { changed |= eg_union(eg, ec, eg_add_const(eg, sqrtf(c0))); continue; }
+            if (has_c0 && has_c1) {
+                if (n.op == LAT_OP_ADD) { changed |= eg_union(eg, ec, eg_add_const(eg, c0 + c1)); continue; }
+                if (n.op == LAT_OP_SUB) { changed |= eg_union(eg, ec, eg_add_const(eg, c0 - c1)); continue; }
+                if (n.op == LAT_OP_MUL) { changed |= eg_union(eg, ec, eg_add_const(eg, c0 * c1)); continue; }
+                if (n.op == LAT_OP_DIV && c1 != 0.0f) { changed |= eg_union(eg, ec, eg_add_const(eg, c0 / c1)); continue; }
+                if (n.op == LAT_OP_MIN) { changed |= eg_union(eg, ec, eg_add_const(eg, c0 < c1 ? c0 : c1)); continue; }
+                if (n.op == LAT_OP_MAX) { changed |= eg_union(eg, ec, eg_add_const(eg, c0 > c1 ? c0 : c1)); continue; }
+            }
+
+            /* Exact algebraic identities */
+            if (n.op == LAT_OP_NEG) {
+                for (int j = 0; j < snap; j++) {
+                    if (!eg->nodes[j].is_opaque && eg->node_ec[j] == n.a0 && eg->nodes[j].op == LAT_OP_NEG) {
+                        changed |= eg_union(eg, ec, eg->nodes[j].a0);
+                    }
+                }
+            } else if (n.op == LAT_OP_ABS) {
+                for (int j = 0; j < snap; j++) {
+                    if (!eg->nodes[j].is_opaque && eg->node_ec[j] == n.a0 &&
+                        (eg->nodes[j].op == LAT_OP_ABS || eg->nodes[j].op == LAT_OP_NEG)) {
+                        changed |= eg_union(eg, ec, (eg->nodes[j].op == LAT_OP_ABS) ? n.a0 : eg_add_op(eg, LAT_OP_ABS, eg->nodes[j].a0, -1, -1));
+                    }
+                }
+            } else if (n.op == LAT_OP_MIN || n.op == LAT_OP_MAX) {
+                if (n.a0 == n.a1) changed |= eg_union(eg, ec, n.a0);
+            } else if (n.op == LAT_OP_MUL) {
+                if (has_c0 && c0 == 1.0f) changed |= eg_union(eg, ec, n.a1);
+                if (has_c1 && c1 == 1.0f) changed |= eg_union(eg, ec, n.a0);
+                if (has_c0 && c0 == -1.0f) changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_NEG, n.a1, -1, -1));
+                if (has_c1 && c1 == -1.0f) changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_NEG, n.a0, -1, -1));
+                if (pl->fast_math && ((has_c0 && c0 == 0.0f) || (has_c1 && c1 == 0.0f))) {
+                    changed |= eg_union(eg, ec, eg_add_const(eg, 0.0f));
+                }
+            } else if (n.op == LAT_OP_DIV) {
+                if (has_c1 && c1 == 1.0f) changed |= eg_union(eg, ec, n.a0);
+                if (pl->fast_math && has_c1 && c1 != 0.0f) {
+                    float inv = 1.0f / c1;
+                    if (isfinite(inv) && fabsf(inv) >= FLT_MIN) {
+                        changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_MUL, n.a0, eg_add_const(eg, inv), -1));
+                    }
+                }
+            } else if (n.op == LAT_OP_POW) {
+                if (has_c1 && c1 == 1.0f) changed |= eg_union(eg, ec, n.a0);
+                else if (has_c1 && c1 == 2.0f) changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_MUL, n.a0, n.a0, -1));
+                else if (has_c1 && c1 == 0.0f) changed |= eg_union(eg, ec, eg_add_const(eg, 1.0f));
+            } else if (n.op == LAT_OP_SUB && pl->fast_math) {
+                if (has_c1 && c1 == 0.0f) changed |= eg_union(eg, ec, n.a0);
+                if (has_c0 && c0 == 0.0f) changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_NEG, n.a1, -1, -1));
+                if (n.a0 == n.a1) changed |= eg_union(eg, ec, eg_add_const(eg, 0.0f));
+                /* Common denominator: a/d - b/d == (a - b)/d */
+                for (int j = 0; j < snap; j++) {
+                    if (eg->nodes[j].is_opaque || eg->nodes[j].op != LAT_OP_DIV || eg->node_ec[j] != n.a0) continue;
+                    for (int m = 0; m < snap; m++) {
+                        if (eg->nodes[m].is_opaque || eg->nodes[m].op != LAT_OP_DIV || eg->node_ec[m] != n.a1) continue;
+                        if (eg->nodes[j].a1 == eg->nodes[m].a1) {
+                            int32_t num = eg_add_op(eg, LAT_OP_SUB, eg->nodes[j].a0, eg->nodes[m].a0, -1);
+                            changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_DIV, num, eg->nodes[j].a1, -1));
+                        }
+                    }
+                }
+            } else if (n.op == LAT_OP_ADD) {
+                if (pl->fast_math) {
+                    if (has_c0 && c0 == 0.0f) changed |= eg_union(eg, ec, n.a1);
+                    if (has_c1 && c1 == 0.0f) changed |= eg_union(eg, ec, n.a0);
+                }
+                /* FMA equivalence: ADD(MUL(a,b), c) == FMA(a,b,c) */
+                if (pl->fma) {
+                    for (int j = 0; j < snap; j++) {
+                        if (eg->nodes[j].is_opaque || eg->nodes[j].op != LAT_OP_MUL) continue;
+                        if (eg->node_ec[j] == n.a0) {
+                            changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_FMA, eg->nodes[j].a0, eg->nodes[j].a1, n.a1));
+                        } else if (eg->node_ec[j] == n.a1) {
+                            changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_FMA, eg->nodes[j].a0, eg->nodes[j].a1, n.a0));
+                        }
+                    }
+                }
+                if (pl->fast_math) {
+                    /* Distributive factoring: a*b + a*c == a * (b + c) */
+                    for (int j = 0; j < snap; j++) {
+                        if (eg->nodes[j].is_opaque || eg->nodes[j].op != LAT_OP_MUL || eg->node_ec[j] != n.a0) continue;
+                        for (int m = 0; m < snap; m++) {
+                            if (eg->nodes[m].is_opaque || eg->nodes[m].op != LAT_OP_MUL || eg->node_ec[m] != n.a1) continue;
+                            int32_t common = -1, x = -1, y = -1;
+                            if (eg->nodes[j].a0 == eg->nodes[m].a0) { common = eg->nodes[j].a0; x = eg->nodes[j].a1; y = eg->nodes[m].a1; }
+                            else if (eg->nodes[j].a0 == eg->nodes[m].a1) { common = eg->nodes[j].a0; x = eg->nodes[j].a1; y = eg->nodes[m].a0; }
+                            else if (eg->nodes[j].a1 == eg->nodes[m].a0) { common = eg->nodes[j].a1; x = eg->nodes[j].a0; y = eg->nodes[m].a1; }
+                            else if (eg->nodes[j].a1 == eg->nodes[m].a1) { common = eg->nodes[j].a1; x = eg->nodes[j].a0; y = eg->nodes[m].a0; }
+                            if (common >= 0) {
+                                int32_t s = eg_add_op(eg, LAT_OP_ADD, x, y, -1);
+                                changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_MUL, common, s, -1));
+                            }
+                        }
+                    }
+                    /* Common denominator: a/d + b/d == (a + b)/d */
+                    for (int j = 0; j < snap; j++) {
+                        if (eg->nodes[j].is_opaque || eg->nodes[j].op != LAT_OP_DIV || eg->node_ec[j] != n.a0) continue;
+                        for (int m = 0; m < snap; m++) {
+                            if (eg->nodes[m].is_opaque || eg->nodes[m].op != LAT_OP_DIV || eg->node_ec[m] != n.a1) continue;
+                            if (eg->nodes[j].a1 == eg->nodes[m].a1) {
+                                int32_t num = eg_add_op(eg, LAT_OP_ADD, eg->nodes[j].a0, eg->nodes[m].a0, -1);
+                                changed |= eg_union(eg, ec, eg_add_op(eg, LAT_OP_DIV, num, eg->nodes[j].a1, -1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eg_rebuild(eg);
+        if (!changed) break;
+    }
+
+    /* 3. Bottom-up minimum-cost extraction */
+    const int32_t INF = 100000000;
+    for (int i = 0; i < eg->node_count; i++) {
+        eg->ec_cost[i] = INF;
+        eg->ec_best[i] = -1;
+        eg->extracted[i] = -1;
+        eg->visiting[i] = 0;
+    }
+    for (int pass = 0; pass < 32; pass++) {
+        bool improved = false;
+        for (int i = 0; i < eg->node_count; i++) {
+            const EgNode *n = &eg->nodes[i];
+            int32_t ec = eg_find(eg, eg->node_ec[i]);
+            int32_t c = eg_op_cost(n);
+            if (n->is_opaque) {
+                if (!(n->op == LAT_OP_LOAD_FIELD || n->op == LAT_OP_LOAD_SCALAR ||
+                      n->op == LAT_OP_LOAD_UBO || n->op == LAT_OP_LOAD_PUSH_CONST)) {
+                    if (n->a1 >= 0) {
+                        int32_t c1 = eg->ec_cost[eg_find(eg, n->a1)];
+                        if (c1 >= INF) continue;
+                        c += c1;
+                    }
+                    if (n->a2 >= 0) {
+                        int32_t c2 = eg->ec_cost[eg_find(eg, n->a2)];
+                        if (c2 >= INF) continue;
+                        c += c2;
+                    }
+                }
+            } else {
+                if (n->a0 >= 0) { int32_t ca = eg->ec_cost[eg_find(eg, n->a0)]; if (ca >= INF) continue; c += ca; }
+                if (n->a1 >= 0) { int32_t cb = eg->ec_cost[eg_find(eg, n->a1)]; if (cb >= INF) continue; c += cb; }
+                if (n->a2 >= 0) { int32_t cc = eg->ec_cost[eg_find(eg, n->a2)]; if (cc >= INF) continue; c += cc; }
+            }
+            if (c < eg->ec_cost[ec]) {
+                eg->ec_cost[ec] = c;
+                eg->ec_best[ec] = i;
+                improved = true;
+            }
+        }
+        if (!improved) break;
+    }
+
+    /* 4. Reconstruct minimal SSA DAG for all roots */
+    LatInst next_insts[LAT_MAX_INSTS];
+    int next_cnt = 0;
+    bool ok = true;
+    int32_t new_where = -1;
+    if (out->where_inst >= 0) {
+        new_where = eg_extract_ec(eg, inst_ec[out->where_inst], out->insts, next_insts, &next_cnt, &ok);
+    }
+    for (int i = 0; i < out->inst_count && ok; i++) {
+        LatInst in = out->insts[i];
+        if (in.dead) continue;
+        if (in.op == LAT_OP_STORE_FIELD || in.op == LAT_OP_EMIT_REDUCE) {
+            in.arg2 = eg_extract_ec(eg, inst_ec[in.arg2], out->insts, next_insts, &next_cnt, &ok);
+            if (!ok || next_cnt >= LAT_MAX_INSTS) { ok = false; break; }
+            next_insts[next_cnt++] = in;
+        } else if (in.op == LAT_OP_DISCARD) {
+            in.arg0 = eg_extract_ec(eg, inst_ec[in.arg0], out->insts, next_insts, &next_cnt, &ok);
+            if (!ok || next_cnt >= LAT_MAX_INSTS) { ok = false; break; }
+            next_insts[next_cnt++] = in;
+        } else if (in.op == LAT_OP_STORE_SSBO || in.op == LAT_OP_SHARED_STORE) {
+            in.arg0 = eg_extract_ec(eg, inst_ec[in.arg0], out->insts, next_insts, &next_cnt, &ok);
+            in.arg1 = eg_extract_ec(eg, inst_ec[in.arg1], out->insts, next_insts, &next_cnt, &ok);
+            if (!ok || next_cnt >= LAT_MAX_INSTS) { ok = false; break; }
+            next_insts[next_cnt++] = in;
+        } else if (in.op == LAT_OP_IMAGE_STORE) {
+            in.arg0 = eg_extract_ec(eg, inst_ec[in.arg0], out->insts, next_insts, &next_cnt, &ok);
+            in.arg1 = eg_extract_ec(eg, inst_ec[in.arg1], out->insts, next_insts, &next_cnt, &ok);
+            in.arg2 = eg_extract_ec(eg, inst_ec[in.arg2], out->insts, next_insts, &next_cnt, &ok);
+            if (!ok || next_cnt >= LAT_MAX_INSTS) { ok = false; break; }
+            next_insts[next_cnt++] = in;
+        } else if (in.op == LAT_OP_BARRIER) {
+            if (next_cnt >= LAT_MAX_INSTS) { ok = false; break; }
+            next_insts[next_cnt++] = in;
+        }
+    }
+
+    if (ok && next_cnt > 0) {
+        memcpy(out->insts, next_insts, (size_t)next_cnt * sizeof(LatInst));
+        out->inst_count = next_cnt;
+        out->where_inst = new_where;
+    }
+    free(eg);
+}
+
+static int lat_op_latency(LatOp op) {
+    switch (op) {
+        case LAT_OP_CONST_F32: case LAT_OP_LOAD_SCALAR: return 1;
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_CMP:
+        case LAT_OP_MASK_AND: case LAT_OP_MASK_OR: return 2;
+        case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL:
+        case LAT_OP_MIN: case LAT_OP_MAX: return 3;
+        case LAT_OP_FMA: case LAT_OP_ROUND_SAT: return 4;
+        case LAT_OP_LOAD_FIELD: case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST: return 5;
+        case LAT_OP_DIV: case LAT_OP_SQRT: return 14;
+        case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_EXP: case LAT_OP_POW: return 20;
+        default: return 4;
+    }
+}
+
+/* Extract up to 3 SSA value dependencies of instruction `in` (returns count 0..3) */
+static int lat_inst_deps(const LatInst *in, int32_t deps[3]) {
+    switch (in->op) {
+        case LAT_OP_LOAD_FIELD: case LAT_OP_LOAD_UBO: case LAT_OP_LOAD_PUSH_CONST:
+        case LAT_OP_CONST_F32:  case LAT_OP_LOAD_SCALAR: case LAT_OP_BARRIER:
+            return 0;
+        case LAT_OP_STORE_FIELD: case LAT_OP_EMIT_REDUCE:
+            deps[0] = in->arg2; return 1;
+        case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
+        case LAT_OP_DISCARD: case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR:
+        case LAT_OP_FRACT: case LAT_OP_EXP: case LAT_OP_DPDX: case LAT_OP_DPDY:
+        case LAT_OP_LOAD_SSBO: case LAT_OP_SHARED_LOAD:
+            deps[0] = in->arg0; return 1;
+        case LAT_OP_FMA: case LAT_OP_SAMPLE2D_SHAD: case LAT_OP_SAMPLE2D_LOD_CH:
+        case LAT_OP_SAMPLE_CUBE_CH: case LAT_OP_SAMPLE_ARRAY_CH: case LAT_OP_IMAGE_STORE:
+            deps[0] = in->arg0; deps[1] = in->arg1; deps[2] = in->arg2; return 3;
+        default:
+            deps[0] = in->arg0; deps[1] = in->arg1; return 2;
+    }
+}
+
+/* Critical-path DAG list scheduler for pure Plane-1/2 SSA prefixes:
+ * schedules high-latency paths (div/sqrt/loads) earliest to hide latency and
+ * keep live ranges compact before register allocation. */
+static void lat_dag_schedule(LatLowered *out) {
+    int n = out->inst_count;
+    if (n <= 3 || n > 512) return;
+    int n_pure = 0;
+    for (int i = 0; i < n; i++) {
+        LatOp op = out->insts[i].op;
+        if (op == LAT_OP_BARRIER || op == LAT_OP_SHARED_LOAD || op == LAT_OP_SHARED_STORE ||
+            op == LAT_OP_STORE_SSBO || op == LAT_OP_IMAGE_STORE || op == LAT_OP_DISCARD) {
+            return; /* preserve strict side-effect / barrier ordering */
+        }
+        if (op == LAT_OP_STORE_FIELD || op == LAT_OP_EMIT_REDUCE) break;
+        n_pure++;
+    }
+    if (n_pure <= 3) return;
+
+    int height[512];
+    int rem_deps[512];
+    bool placed[512];
+    for (int i = 0; i < n_pure; i++) {
+        height[i] = out->insts[i].dead ? 0 : lat_op_latency(out->insts[i].op);
+        rem_deps[i] = 0;
+        placed[i] = out->insts[i].dead;
+    }
+    /* Compute critical-path height bottom-up (original order is already topological) */
+    for (int i = n_pure - 1; i >= 0; i--) {
+        if (out->insts[i].dead) continue;
+        int32_t deps[3];
+        int nd = lat_inst_deps(&out->insts[i], deps);
+        for (int k = 0; k < nd; k++) {
+            int d = deps[k];
+            if (d >= 0 && d < n_pure && !out->insts[d].dead) {
+                /* Deduplicate identical deps (e.g. x * x) */
+                bool dup = false;
+                for (int p = 0; p < k; p++) if (deps[p] == d) dup = true;
+                if (!dup) rem_deps[i]++;
+                int cand_h = lat_op_latency(out->insts[d].op) + height[i];
+                if (cand_h > height[d]) height[d] = cand_h;
+            }
+        }
+    }
+
+    LatInst sched[LAT_MAX_INSTS];
+    int32_t pos_map[LAT_MAX_INSTS];
+    for (int i = 0; i < n; i++) pos_map[i] = i;
+    int w = 0;
+
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i < n_pure; i++) {
+            if (placed[i] || rem_deps[i] != 0) continue;
+            if (best < 0 || height[i] > height[best]) best = i;
+        }
+        if (best < 0) break;
+        placed[best] = true;
+        pos_map[best] = w;
+        sched[w++] = out->insts[best];
+        /* Decrement remaining dep count for consumers of `best` */
+        for (int j = best + 1; j < n_pure; j++) {
+            if (placed[j]) continue;
+            int32_t deps[3];
+            int nd = lat_inst_deps(&out->insts[j], deps);
+            for (int k = 0; k < nd; k++) {
+                if (deps[k] == best) {
+                    rem_deps[j]--;
+                    break;
+                }
+            }
+        }
+    }
+    /* Append dead pure instructions (preserving total count) and trailing stores */
+    for (int i = 0; i < n_pure; i++) {
+        if (out->insts[i].dead) {
+            pos_map[i] = w;
+            sched[w++] = out->insts[i];
+        }
+    }
+    for (int i = n_pure; i < n; i++) {
+        pos_map[i] = w;
+        sched[w++] = out->insts[i];
+    }
+    if (w != n) return;
+    for (int i = 0; i < n; i++) remap_inst_args(&sched[i], pos_map);
+    if (out->where_inst >= 0) out->where_inst = pos_map[out->where_inst];
+    memcpy(out->insts, sched, (size_t)n * sizeof(LatInst));
+}
+
 bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLowered *out) {
     memset(out, 0, sizeof(*out));
     out->mod = mod;
@@ -592,7 +1256,7 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         /* Remap args through CSE remap + topological rw_map */
         if (in.op == LAT_OP_LOAD_FIELD || in.op == LAT_OP_LOAD_UBO ||
             in.op == LAT_OP_LOAD_PUSH_CONST ||
-            in.op == LAT_OP_CONST_F32 || in.op == LAT_OP_LOAD_SCALAR) {
+            in.op == LAT_OP_CONST_F32 || in.op == LAT_OP_LOAD_SCALAR || in.op == LAT_OP_BARRIER) {
             /* no SSA value args */
         } else if (in.op == LAT_OP_STORE_FIELD || in.op == LAT_OP_EMIT_REDUCE) {
             in.arg2 = rw_map[remap[in.arg2]];
@@ -600,9 +1264,12 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
                    in.op == LAT_OP_ROUND_SAT || in.op == LAT_OP_DISCARD ||
                    in.op == LAT_OP_SIN || in.op == LAT_OP_COS || in.op == LAT_OP_FLOOR ||
                    in.op == LAT_OP_FRACT || in.op == LAT_OP_EXP ||
-                   in.op == LAT_OP_DPDX || in.op == LAT_OP_DPDY || in.op == LAT_OP_LOAD_SSBO) {
+                   in.op == LAT_OP_DPDX || in.op == LAT_OP_DPDY || in.op == LAT_OP_LOAD_SSBO ||
+                   in.op == LAT_OP_SHARED_LOAD) {
             in.arg0 = rw_map[remap[in.arg0]];
-        } else if (in.op == LAT_OP_FMA || in.op == LAT_OP_SAMPLE2D_SHAD || in.op == LAT_OP_SAMPLE2D_LOD_CH) {
+        } else if (in.op == LAT_OP_FMA || in.op == LAT_OP_SAMPLE2D_SHAD || in.op == LAT_OP_SAMPLE2D_LOD_CH ||
+                   in.op == LAT_OP_SAMPLE_CUBE_CH || in.op == LAT_OP_SAMPLE_ARRAY_CH ||
+                   in.op == LAT_OP_IMAGE_STORE) {
             in.arg0 = rw_map[remap[in.arg0]];
             in.arg1 = rw_map[remap[in.arg1]];
             in.arg2 = rw_map[remap[in.arg2]];
@@ -697,6 +1364,9 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
     out->inst_count = rw_cnt;
     if (out->where_inst >= 0) out->where_inst = rw_map[out->where_inst];
 
+    /* 1c. Bounded E-graph equality saturation & minimum-cost extraction */
+    lat_egraph_optimize(out, pl);
+
     /* 2. FMA fusion */
     if (pl->fma) {
         for (int i = 0; i < out->inst_count; i++) {
@@ -729,7 +1399,11 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         if (out->insts[i].dead) continue;
         if (out->insts[i].op == LAT_OP_STORE_FIELD ||
             out->insts[i].op == LAT_OP_EMIT_REDUCE ||
-            out->insts[i].op == LAT_OP_DISCARD) {
+            out->insts[i].op == LAT_OP_DISCARD ||
+            out->insts[i].op == LAT_OP_STORE_SSBO ||
+            out->insts[i].op == LAT_OP_SHARED_STORE ||
+            out->insts[i].op == LAT_OP_BARRIER ||
+            out->insts[i].op == LAT_OP_IMAGE_STORE) {
             mark_used(out->insts, i, used);
         }
     }
@@ -759,6 +1433,9 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
         if (out->where_inst >= 0) out->where_inst = pos_map[out->where_inst];
         memcpy(out->insts, reordered, (size_t)w * sizeof(LatInst));
     }
+
+    /* 3c. Critical-path DAG list scheduling */
+    lat_dag_schedule(out);
 
     /* 4. Stream-table assignment + GPR hoisting for hot stream base pointers */
     int stream_idx = 0;
@@ -833,18 +1510,24 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
             case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_CMP:
             case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
             case LAT_OP_SAMPLE2D_CH: case LAT_OP_POW:
+            case LAT_OP_STORE_SSBO: case LAT_OP_SHARED_STORE: case LAT_OP_IMAGE_LOAD_CH:
+            case LAT_OP_BIT_AND: case LAT_OP_BIT_OR: case LAT_OP_BIT_XOR:
+            case LAT_OP_BIT_SHL: case LAT_OP_BIT_SHR:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 if (i > last_use[in->arg1]) last_use[in->arg1] = i;
                 break;
             case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT: case LAT_OP_ROUND_SAT:
             case LAT_OP_DISCARD:
             case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
-            case LAT_OP_DPDX: case LAT_OP_DPDY: case LAT_OP_LOAD_SSBO:
+            case LAT_OP_DPDX: case LAT_OP_DPDY: case LAT_OP_LOAD_SSBO: case LAT_OP_SHARED_LOAD:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 break;
             case LAT_OP_FMA:
             case LAT_OP_SAMPLE2D_SHAD:
             case LAT_OP_SAMPLE2D_LOD_CH:
+            case LAT_OP_SAMPLE_CUBE_CH:
+            case LAT_OP_SAMPLE_ARRAY_CH:
+            case LAT_OP_IMAGE_STORE:
                 if (i > last_use[in->arg0]) last_use[in->arg0] = i;
                 if (i > last_use[in->arg1]) last_use[in->arg1] = i;
                 if (i > last_use[in->arg2]) last_use[in->arg2] = i;

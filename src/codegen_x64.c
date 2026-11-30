@@ -1457,6 +1457,19 @@ static void emit_single_inst(CodeBuf *cb, const LatLowered *low, int i,
         case LAT_OP_DPDX:
         case LAT_OP_DPDY:
         case LAT_OP_LOAD_SSBO:
+        case LAT_OP_STORE_SSBO:
+        case LAT_OP_SHARED_LOAD:
+        case LAT_OP_SHARED_STORE:
+        case LAT_OP_BARRIER:
+        case LAT_OP_SAMPLE_CUBE_CH:
+        case LAT_OP_SAMPLE_ARRAY_CH:
+        case LAT_OP_IMAGE_LOAD_CH:
+        case LAT_OP_IMAGE_STORE:
+        case LAT_OP_BIT_AND:
+        case LAT_OP_BIT_OR:
+        case LAT_OP_BIT_XOR:
+        case LAT_OP_BIT_SHL:
+        case LAT_OP_BIT_SHR:
             break;
     }
 }

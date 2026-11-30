@@ -33,8 +33,11 @@ typedef enum {
     P0_SUB32,       /* dst = (uint32_t)(src0 - src1) (zero-extended to 64-bit) */
     P0_MUL,         /* dst = src0 * src1 */
     P0_UMULH64,     /* dst = ((u128)src0 * (u128)src1) >> 64 */
+    P0_SMULH64,     /* dst = ((i128)src0 * (i128)src1) >> 64 */
     P0_SDIV,        /* dst = src0 / src1 */
     P0_SREM,        /* dst = src0 % src1 */
+    P0_UDIV,        /* dst = (u64)src0 / (u64)src1 */
+    P0_UREM,        /* dst = (u64)src0 % (u64)src1 */
     P0_SDIV_IMM,    /* dst = src0 / imm (imm >= 2) */
     P0_SREM_IMM,    /* dst = src0 % imm (imm >= 2) */
     P0_AND,         /* dst = src0 & src1 */
@@ -82,6 +85,7 @@ typedef enum {
     P0_F32_LT,      /* dst = f32_lt(src0, src1) ? 1 : 0 (NaN-safe) */
     P0_F32_GT,      /* dst = f32_gt(src0, src1) ? 1 : 0 (NaN-safe) */
     P0_F32_NEG,     /* dst = src0 ^ 0x80000000 (32-bit zero-extended) */
+    P0_F32_ABS,     /* dst = src0 & 0x7FFFFFFF (32-bit zero-extended) */
     P0_F32_SQRT,    /* dst = sqrtss(src0) */
     P0_F32_FROM_INT,/* dst = f32_from_int(src0) */
     P0_F32_TO_INT,  /* dst = f32_to_int(src0) */
@@ -146,9 +150,21 @@ typedef enum {
     P0_VU32_ROL_MASK,  /* dst(xmm) = 128-bit byte-rotate-left mask for imm (8 or 16) */
     P0_VAES_ENC,       /* dst(xmm) = vaesenc(src0, src1) */
     P0_VAES_ENCLAST,   /* dst(xmm) = vaesenclast(src0, src1) */
+    P0_VAES_DEC,       /* dst(xmm) = vaesdec(src0, src1) */
+    P0_VAES_DECLAST,   /* dst(xmm) = vaesdeclast(src0, src1) */
     P0_VPCLMUL,        /* dst(xmm) = vpclmulqdq(src0, src1, imm) */
+    P0_VI32_ALU,       /* dst(ymm) = i32x8/u8x32 binop(src0, src1); aux selects op */
+    P0_VI32_SPLAT,     /* dst(ymm) = vpbroadcastd(src0) */
+    P0_VI32_SHIFT_IMM, /* dst(ymm) = vpslld/vpsrld/vpsrad(src0, imm); aux=0/1/2 */
+    P0_VF64_ALU,       /* dst(ymm) = f64x4 binop(src0, src1); aux=0..5 (add/sub/mul/div/min/max) */
+    P0_VF64_SPLAT,     /* dst(ymm) = vbroadcastsd(src0) */
+    P0_VF64_FMADD,     /* dst(ymm) = vfmadd231pd(src0, src1, src2) */
+    P0_VF64_SQRT,      /* dst(ymm) = vsqrtpd(src0) */
+    P0_VCVT_UNARY,     /* dst(ymm/xmm) = unary cvt(src0); aux=0:dq2ps, 1:ttps2dq, 2:zxbw, 3:aesimc */
+    P0_VSHA256,        /* dst(xmm) = sha256msg1/msg2/rnds2(src0, src1[, src2]); aux=0/1/2 */
     /* Scalar/mask AVX2 primitives (produce scalar f32 or GP i64, not a YMM vector) */
     P0_VF32_HSUM,            /* dst(f32) = horizontal sum of 8 f32 lanes in src0(ymm) */
+    P0_VF32_MOVEMASK,        /* dst(gp)  = vmovmskps(src0(ymm)) */
     P0_SIMD_COPY,            /* vmovdqu [src0], [src1]; aux = 16 or 32 bytes */
     P0_SIMD_CMPEQ_U8X32,     /* dst(gp) = vpmovmskb(cmp([src0], splat(src1))); aux=0:eq, 1:gt_i8 */
     P0_SIMD_CMPEQ_MEM_U8X32, /* dst(gp) = vpmovmskb(vpcmpeqb([src0], [src1])); aux=0:eq, 1:neq */
@@ -191,6 +207,8 @@ typedef enum {
     P0_GPU_CVT,     /* dst = bf16/f16/fp8 conversion(src0, src1); aux = kind */
     P0_GPU_LDMATRIX,/* ldmatrix.sync.aligned.m8n8.{x4,x4.trans,x2,x2.trans}(src0=dst_local, src1=smem) */
     P0_GPU_MMA,     /* mma.sync.aligned.{m16n8k16_bf16,m16n8k16_f16,m16n8k32_fp8}(call_args[0..3]=d,a,b,c) */
+    P0_GPU_LD_CACHE,/* dst = ld.global.{nc.u32,nc.u64,ca.u32,cs.u32} [src0]; aux=0..3 */
+    P0_GPU_F64,     /* dst = fp64 op(src0[, src1[, src2]]); aux=0..13 */
 } P0Op;
 
 typedef enum {

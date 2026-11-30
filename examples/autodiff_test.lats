@@ -1,0 +1,70 @@
+; Compile-time Reverse-Mode Autodiff (grad) in pure .lats!
+; Forward: out = k * sqrt(x^2 + y^2) + x / (y + 1)
+; At (x=3, y=4, k=2, d_out=1):
+;   d_x = 2*(3/5) + 1/5     = 1.40
+;   d_y = 2*(4/5) - 3/25    = 1.48
+
+(extern printf (fmt ...))
+
+(table Spring
+    (x f32)
+    (y f32)
+    (out f32))
+
+(kernel energy ((s table Spring) (k f32))
+    (let r (sqrt (+ (* (field s x) (field s x)) (* (field s y) (field s y)))))
+    (let frac (/ (field s x) (+ (field s y) 1.0)))
+    (set (field s out) (+ (* k r) frac)))
+
+; Synthesize reverse-mode adjoint kernel automatically!
+(grad energy_grad energy)
+
+(plan energy_fwd energy (layout s soa) (vectorize avx2) (fma on))
+(plan energy_grad_avx2 energy_grad (layout s soa) (layout d_s soa) (vectorize avx2) (fma on))
+
+(global GX   1024 (align 32))
+(global GY   1024 (align 32))
+(global GO   1024 (align 32))
+(global GDX  1024 (align 32))
+(global GDY  1024 (align 32))
+(global GDO  1024 (align 32))
+
+(fn main ()
+    (let i 0)
+    (while (< i 64)
+        (store32 (+ GX (* i 4)) 3.0)
+        (store32 (+ GY (* i 4)) 4.0)
+        (store32 (+ GDO (* i 4)) 1.0)
+        (set i (+ i 1)))
+
+    (let sc (array 1 u32))
+    (store32 sc 2.0)
+
+    (let fwd_s (array 3 i64))
+    (set (idx fwd_s 0) GX)
+    (set (idx fwd_s 1) GY)
+    (set (idx fwd_s 2) GO)
+    (energy_fwd fwd_s sc 0 64)
+
+    (let bwd_s (array 6 i64))
+    (set (idx bwd_s 0) GX)
+    (set (idx bwd_s 1) GY)
+    (set (idx bwd_s 2) GO)
+    (set (idx bwd_s 3) GDX)
+    (set (idx bwd_s 4) GDY)
+    (set (idx bwd_s 5) GDO)
+    (energy_grad_avx2 bwd_s sc 0 64)
+
+    (let out_milli (f32_to_int (f32_mul (load32 GO) 1000.0)))
+    (let dx_milli  (f32_to_int (f32_mul (load32 GDX) 1000.0)))
+    (let dy_milli  (f32_to_int (f32_mul (load32 GDY) 1000.0)))
+
+    (assert (== out_milli 10600))
+    (assert (== dx_milli 1400))
+    (assert (== dy_milli 1480))
+
+    (printf "PASS autodiff_test (.lats grad -> AVX2): out=%.3f, d_x=%.3f (1.400), d_y=%.3f (1.480)\n"
+            (f64_from_f32 (load32 GO))
+            (f64_from_f32 (load32 GDX))
+            (f64_from_f32 (load32 GDY)))
+    (return 0))

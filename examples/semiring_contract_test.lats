@@ -1,0 +1,163 @@
+; Native AVX2 Semiring Matrix Contractions in pure .lats!
+;   1. (sum, mul) -> AVX2 FMA GEMM (exercises 8-wide YMM loop + scalar tail on 10x10!)
+;   2. (min, add) -> Tropical Semiring = All-Pairs Shortest Paths (Floyd-Warshall by squaring!)
+;   3. (max, add) -> Max-Plus Semiring = Longest Path / Dynamic Programming
+;   4. (max, mul) -> Viterbi Semiring  = Highest-Probability HMM Path
+
+(extern printf (fmt ...))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+
+(contract matmul        (C A B) (sum mul))
+(contract shortest_path (D A B) (min add))
+(contract longest_path  (D A B) (max add))
+(contract viterbi_step  (V A B) (max mul))
+(contract gpu_matmul        (C A B) (sum mul) ptx)
+(contract gpu_shortest_path (D A B) (min add) ptx)
+(contract spv_matmul        (C A B) (sum mul) spirv)
+(contract spv_tropical      (D A B) (min add) spirv)
+(contract wgsl_matmul       (C A B) (sum mul) wgsl)
+(contract metal_tropical    (D A B) (min add) metal)
+(contract arm64_matmul      (C A B) (sum mul) arm64)
+
+(global MAT_A 1024 (align 32))
+(global MAT_B 1024 (align 32))
+(global MAT_C 1024 (align 32))
+(global MAT_D 1024 (align 32))
+
+(fn main ()
+    ; 1. (sum, mul) AVX2 FMA GEMM on 10x10: A = 2*I, B[k,j] = k + j -> C[i,j] = 2*(i + j)
+    (let i 0)
+    (while (< i 10)
+        (let j 0)
+        (while (< j 10)
+            (let idx_ij (+ (* i 10) j))
+            (store32 (+ MAT_A (* idx_ij 4)) (select (== i j) 2.0 0.0))
+            (store32 (+ MAT_B (* idx_ij 4)) (f32_from_int (+ i j)))
+            (set j (+ j 1)))
+        (set i (+ i 1)))
+    (matmul MAT_C MAT_A MAT_B 10 10 10)
+    (assert (== (f32_to_int (load32 (+ MAT_C (* 0 4)))) 0))
+    (assert (== (f32_to_int (load32 (+ MAT_C (* 17 4)))) 16)) ; i=1,j=7 -> 2*(1+7)=16
+    (assert (== (f32_to_int (load32 (+ MAT_C (* 99 4)))) 36)) ; i=9,j=9 (tail!) -> 2*(9+9)=36
+
+    ; 2. (min, add) Tropical Semiring: 4-node graph shortest paths
+    ;    Edges: 0->1 (3), 1->2 (2), 2->3 (4), 0->3 (20), self-loops = 0, missing = 1e9
+    (set i 0)
+    (while (< i 16)
+        (store32 (+ MAT_A (* i 4)) 1000000.0)
+        (set i (+ i 1)))
+    (store32 (+ MAT_A (* 0 4))  0.0)  ; 0->0
+    (store32 (+ MAT_A (* 5 4))  0.0)  ; 1->1
+    (store32 (+ MAT_A (* 10 4)) 0.0)  ; 2->2
+    (store32 (+ MAT_A (* 15 4)) 0.0)  ; 3->3
+    (store32 (+ MAT_A (* 1 4))  3.0)  ; 0->1 = 3
+    (store32 (+ MAT_A (* 6 4))  2.0)  ; 1->2 = 2
+    (store32 (+ MAT_A (* 11 4)) 4.0)  ; 2->3 = 4
+    (store32 (+ MAT_A (* 3 4)) 20.0)  ; 0->3 = 20
+    (shortest_path MAT_C MAT_A MAT_A 4 4 4) ; up to 2 hops
+    (shortest_path MAT_D MAT_C MAT_C 4 4 4) ; up to 4 hops -> 0->1->2->3 = 9!
+    (assert (== (f32_to_int (load32 (+ MAT_D (* 3 4)))) 9))
+    (assert (== (f32_to_int (load32 (+ MAT_D (* 2 4)))) 5)) ; 0->1->2 = 5
+
+    ; 3. (max, add) Max-Plus Semiring: 2-hop max-weight path
+    ;    0->1 (10), 1->2 (5) => 0->2 = 15; 0->3 (20), 3->2 (1) => 0->2 = 21!
+    (set i 0)
+    (while (< i 16)
+        (store32 (+ MAT_A (* i 4)) -1000000.0)
+        (set i (+ i 1)))
+    (store32 (+ MAT_A (* 1 4))  10.0) ; 0->1
+    (store32 (+ MAT_A (* 6 4))   5.0) ; 1->2
+    (store32 (+ MAT_A (* 3 4))  20.0) ; 0->3
+    (store32 (+ MAT_A (* 14 4))  1.0) ; 3->2
+    (longest_path MAT_C MAT_A MAT_A 4 4 4)
+    (assert (== (f32_to_int (load32 (+ MAT_C (* 2 4)))) 21))
+
+    ; 4. (max, mul) Viterbi Semiring: highest-probability 2-step transition
+    ;    0->1 (0.5), 1->2 (0.8) => 0.40; 0->3 (0.9), 3->2 (0.6) => 0.54!
+    (set i 0)
+    (while (< i 16)
+        (store32 (+ MAT_A (* i 4)) 0.0)
+        (set i (+ i 1)))
+    (store32 (+ MAT_A (* 1 4))  0.5)
+    (store32 (+ MAT_A (* 6 4))  0.8)
+    (store32 (+ MAT_A (* 3 4))  0.9)
+    (store32 (+ MAT_A (* 14 4)) 0.6)
+    (viterbi_step MAT_C MAT_A MAT_A 4 4 4)
+    (assert (== (f32_to_int (f32_round (f32_mul (load32 (+ MAT_C (* 2 4))) 100.0))) 54))
+
+    ; 5. LIVE RTX GPU 16x16 shared-memory-tiled PTX Semiring Contractions!
+    ;    5a. GPU GEMM on 10x10 (matches CPU AVX2!)
+    (set i 0)
+    (while (< i 10)
+        (let j 0)
+        (while (< j 10)
+            (let idx_ij (+ (* i 10) j))
+            (store32 (+ MAT_A (* idx_ij 4)) (select (== i j) 2.0 0.0))
+            (store32 (+ MAT_B (* idx_ij 4)) (f32_from_int (+ i j)))
+            (set j (+ j 1)))
+        (set i (+ i 1)))
+    (let dA (gpu_alloc 512))
+    (let dB (gpu_alloc 512))
+    (let dC (gpu_alloc 512))
+    (let dD (gpu_alloc 512))
+    (gpu_h2d dA MAT_A 400)
+    (gpu_h2d dB MAT_B 400)
+    (gpu_matmul dC dA dB 10 10 10)
+    (gpu_sync)
+    (gpu_d2h MAT_D dC 400)
+    (assert (== (f32_to_int (load32 (+ MAT_D (* 17 4)))) 16))
+    (assert (== (f32_to_int (load32 (+ MAT_D (* 99 4)))) 36))
+
+    ;    5b. GPU Tropical Semiring (min, add) chained on VRAM: D2 = A*A, D4 = D2*D2 -> 0->3 = 9!
+    (set i 0)
+    (while (< i 16)
+        (store32 (+ MAT_A (* i 4)) 1000000.0)
+        (set i (+ i 1)))
+    (store32 (+ MAT_A (* 0 4))  0.0)
+    (store32 (+ MAT_A (* 5 4))  0.0)
+    (store32 (+ MAT_A (* 10 4)) 0.0)
+    (store32 (+ MAT_A (* 15 4)) 0.0)
+    (store32 (+ MAT_A (* 1 4))  3.0)
+    (store32 (+ MAT_A (* 6 4))  2.0)
+    (store32 (+ MAT_A (* 11 4)) 4.0)
+    (store32 (+ MAT_A (* 3 4)) 20.0)
+    (gpu_h2d dA MAT_A 64)
+    (gpu_shortest_path dC dA dA 4 4 4)
+    (gpu_shortest_path dD dC dC 4 4 4)
+    (gpu_sync)
+    (gpu_d2h MAT_D dD 64)
+    (gpu_free dA) (gpu_free dB) (gpu_free dC) (gpu_free dD)
+    (assert (== (f32_to_int (load32 (+ MAT_D (* 3 4)))) 9))
+    (assert (== (f32_to_int (load32 (+ MAT_D (* 2 4)))) 5))
+
+    ; 6. Embedded Vulkan SPIR-V, WebGPU WGSL, Apple Metal MSL, and ARM64 NEON contractions
+    (let p_gemm (spirv_ptr spv_matmul))
+    (let n_gemm (spirv_len spv_matmul))
+    (let p_trop (spirv_ptr spv_tropical))
+    (let n_trop (spirv_len spv_tropical))
+    (assert (&& (!= p_gemm 0) (&& (> n_gemm 100) (== (& n_gemm 3) 0))))
+    (assert (== (load32 p_gemm) 0x07230203))
+    (assert (&& (!= p_trop 0) (&& (> n_trop 100) (== (& n_trop 3) 0))))
+    (assert (== (load32 p_trop) 0x07230203))
+
+    (let p_wgsl (shader_ptr wgsl_matmul))
+    (let n_wgsl (shader_len wgsl_matmul))
+    (assert (&& (!= p_wgsl 0) (&& (> n_wgsl 200) (== (load8 p_wgsl) 115)))) ; 's' of "struct"
+
+    (let p_mtl (shader_ptr metal_tropical))
+    (let n_mtl (shader_len metal_tropical))
+    (assert (&& (!= p_mtl 0) (&& (> n_mtl 200) (== (load8 p_mtl) 35)))) ; '#' of "#include"
+
+    (let p_arm (shader_ptr arm64_matmul))
+    (let n_arm (shader_len arm64_matmul))
+    (assert (&& (!= p_arm 0) (&& (> n_arm 100) (== (& n_arm 3) 0))))
+    (assert (== (& (load32 p_arm) 0x9F00001F) 0x10000006)) ; adr x6, cpool
+    (assert (== (load32 (+ p_arm (- n_arm 8))) 0xD65F03C0)) ; ret before 4B cpool
+
+    (printf "PASS semiring_contract_test (x64 AVX2 + RTX PTX + SPIR-V %lldB + WGSL %lldB + Metal %lldB + ARM64 %lldB)\n"
+            n_gemm n_wgsl n_mtl n_arm)
+    (return 0))

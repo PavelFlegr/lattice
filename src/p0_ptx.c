@@ -293,6 +293,7 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
     fprintf(f, "    .reg .b32 %%rt<8>;\n");
     fprintf(f, "    .reg .b16 %%ht<4>;\n");
     fprintf(f, "    .reg .f32 %%ft<8>;\n");
+    fprintf(f, "    .reg .f64 %%dt<4>;\n");
     fprintf(f, "    .reg .f32 %%mc<4>;\n");
     fprintf(f, "    .reg .f32 %%md<4>;\n");
     fprintf(f, "    .reg .pred %%p<4>;\n\n");
@@ -339,11 +340,23 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
             case P0_MUL:
                 fprintf(f, "    mul.lo.s64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
                 break;
+            case P0_UMULH64:
+                fprintf(f, "    mul.hi.u64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
+                break;
+            case P0_SMULH64:
+                fprintf(f, "    mul.hi.s64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
+                break;
             case P0_SDIV:
                 fprintf(f, "    div.s64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
                 break;
             case P0_SREM:
                 fprintf(f, "    rem.s64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
+                break;
+            case P0_UDIV:
+                fprintf(f, "    div.u64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
+                break;
+            case P0_UREM:
+                fprintf(f, "    rem.u64 %%v%d, %%v%d, %%v%d;\n", in->dst, in->src0, in->src1);
                 break;
             case P0_SDIV_IMM:
                 fprintf(f, "    div.s64 %%v%d, %%v%d, %" PRId64 ";\n", in->dst, in->src0, in->imm);
@@ -713,8 +726,14 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                     } else {
                         fprintf(f, "    bar.sync %" PRId64 ";\n", in->imm);
                     }
-                } else {
+                } else if (in->aux == 1) {
                     fprintf(f, "    cvt.u32.u64 %%rt0, %%v%d; bar.warp.sync %%rt0;\n", in->src0);
+                } else if (in->aux == 2) {
+                    fprintf(f, "    membar.cta;\n");
+                } else if (in->aux == 3) {
+                    fprintf(f, "    membar.gl;\n");
+                } else {
+                    fprintf(f, "    membar.sys;\n");
                 }
                 break;
 
@@ -789,36 +808,112 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 break;
             }
             case P0_GPU_BALLOT:
-                fprintf(f,
-                        "    cvt.u32.u64 %%rt0, %%v%d;\n"
-                        "    setp.ne.u64 %%p0, %%v%d, 0;\n"
-                        "    vote.sync.ballot.b32 %%rt1, %%p0, %%rt0;\n"
-                        "    cvt.u64.u32 %%v%d, %%rt1;\n",
-                        in->src0, in->src1, in->dst);
+                if (in->aux == 0) {
+                    fprintf(f,
+                            "    cvt.u32.u64 %%rt0, %%v%d;\n"
+                            "    setp.ne.u64 %%p0, %%v%d, 0;\n"
+                            "    vote.sync.ballot.b32 %%rt1, %%p0, %%rt0;\n"
+                            "    cvt.u64.u32 %%v%d, %%rt1;\n",
+                            in->src0, in->src1, in->dst);
+                } else {
+                    const char *vop = (in->aux == 1) ? "all" : "any";
+                    fprintf(f,
+                            "    cvt.u32.u64 %%rt0, %%v%d;\n"
+                            "    setp.ne.u64 %%p0, %%v%d, 0;\n"
+                            "    vote.sync.%s.pred %%p1, %%p0, %%rt0;\n"
+                            "    selp.u64 %%v%d, 1, 0, %%p1;\n",
+                            in->src0, in->src1, vop, in->dst);
+                }
                 break;
 
             case P0_GPU_ATOMIC:
-                if (in->aux == 0) {
+                if (in->aux == 0 || in->aux == 12) {
+                    const char *sp = (in->aux == 12) ? "shared" : "global";
                     fprintf(f,
                             "    cvt.u32.u64 %%rt0, %%v%d; mov.b32 %%ft0, %%rt0;\n"
-                            "    atom.global.add.f32 %%ft1, [%%v%d], %%ft0;\n"
+                            "    atom.%s.add.f32 %%ft1, [%%v%d], %%ft0;\n"
                             "    mov.b32 %%rt0, %%ft1; cvt.u64.u32 %%v%d, %%rt0;\n",
-                            in->src1, in->src0, in->dst);
-                } else if (in->aux == 1 || in->aux == 3 || in->aux == 4 || in->aux == 5) {
-                    const char *aop = (in->aux == 1) ? "add.u32" :
-                                      (in->aux == 3) ? "min.u32" :
-                                      (in->aux == 4) ? "max.u32" : "exch.b32";
+                            in->src1, sp, in->src0, in->dst);
+                } else if (in->aux == 1 || in->aux == 3 || in->aux == 4 || in->aux == 5 ||
+                           in->aux == 11 || in->aux == 13 || in->aux == 14 || in->aux == 15) {
+                    bool is_sh = (in->aux >= 11);
+                    const char *sp = is_sh ? "shared" : "global";
+                    int k = is_sh ? (in->aux - 10) : in->aux;
+                    const char *aop = (k == 1) ? "add.u32" :
+                                      (k == 3) ? "min.u32" :
+                                      (k == 4) ? "max.u32" : "exch.b32";
                     fprintf(f,
                             "    cvt.u32.u64 %%rt0, %%v%d;\n"
-                            "    atom.global.%s %%rt1, [%%v%d], %%rt0;\n"
+                            "    atom.%s.%s %%rt1, [%%v%d], %%rt0;\n"
                             "    cvt.u64.u32 %%v%d, %%rt1;\n",
-                            in->src1, aop, in->src0, in->dst);
-                } else {
+                            in->src1, sp, aop, in->src0, in->dst);
+                } else if (in->aux == 2 || in->aux == 16) {
+                    const char *sp = (in->aux == 16) ? "shared" : "global";
                     fprintf(f,
                             "    cvt.u32.u64 %%rt0, %%v%d; cvt.u32.u64 %%rt1, %%v%d;\n"
-                            "    atom.global.cas.b32 %%rt2, [%%v%d], %%rt0, %%rt1;\n"
+                            "    atom.%s.cas.b32 %%rt2, [%%v%d], %%rt0, %%rt1;\n"
                             "    cvt.u64.u32 %%v%d, %%rt2;\n",
-                            in->src1, in->src2, in->src0, in->dst);
+                            in->src1, in->src2, sp, in->src0, in->dst);
+                } else if (in->aux >= 6 && in->aux <= 9) {
+                    const char *aop = (in->aux == 6) ? "add.u64" :
+                                      (in->aux == 7) ? "min.u64" :
+                                      (in->aux == 8) ? "max.u64" : "exch.b64";
+                    fprintf(f, "    atom.global.%s %%v%d, [%%v%d], %%v%d;\n",
+                            aop, in->dst, in->src0, in->src1);
+                } else {
+                    fprintf(f, "    atom.global.cas.b64 %%v%d, [%%v%d], %%v%d, %%v%d;\n",
+                            in->dst, in->src0, in->src1, in->src2);
+                }
+                break;
+
+            case P0_GPU_LD_CACHE:
+                if (in->aux == 1) {
+                    fprintf(f, "    ld.global.nc.u64 %%v%d, [%%v%d];\n", in->dst, in->src0);
+                } else {
+                    const char *cop = (in->aux == 0) ? "nc" : (in->aux == 2) ? "ca" : "cs";
+                    fprintf(f, "    ld.global.%s.u32 %%rt0, [%%v%d]; cvt.u64.u32 %%v%d, %%rt0;\n",
+                            cop, in->src0, in->dst);
+                }
+                break;
+
+            case P0_GPU_F64:
+                if (in->aux <= 5) {
+                    const char *op = (in->aux == 0) ? "add.f64" : (in->aux == 1) ? "sub.f64" :
+                                     (in->aux == 2) ? "mul.f64" : (in->aux == 3) ? "div.rn.f64" :
+                                     (in->aux == 4) ? "min.f64" : "max.f64";
+                    fprintf(f,
+                            "    mov.b64 %%dt0, %%v%d; mov.b64 %%dt1, %%v%d;\n"
+                            "    %s %%dt2, %%dt0, %%dt1;\n"
+                            "    mov.b64 %%v%d, %%dt2;\n",
+                            in->src0, in->src1, op, in->dst);
+                } else if (in->aux == 6) {
+                    fprintf(f,
+                            "    mov.b64 %%dt0, %%v%d; mov.b64 %%dt1, %%v%d; mov.b64 %%dt2, %%v%d;\n"
+                            "    fma.rn.f64 %%dt3, %%dt0, %%dt1, %%dt2;\n"
+                            "    mov.b64 %%v%d, %%dt3;\n",
+                            in->src0, in->src1, in->src2, in->dst);
+                } else if (in->aux >= 7 && in->aux <= 9) {
+                    const char *op = (in->aux == 7) ? "sqrt.rn.f64" :
+                                     (in->aux == 8) ? "abs.f64" : "neg.f64";
+                    fprintf(f,
+                            "    mov.b64 %%dt0, %%v%d; %s %%dt1, %%dt0; mov.b64 %%v%d, %%dt1;\n",
+                            in->src0, op, in->dst);
+                } else if (in->aux == 10) {
+                    fprintf(f,
+                            "    cvt.u32.u64 %%rt0, %%v%d; mov.b32 %%ft0, %%rt0;\n"
+                            "    cvt.f64.f32 %%dt0, %%ft0; mov.b64 %%v%d, %%dt0;\n",
+                            in->src0, in->dst);
+                } else if (in->aux == 11) {
+                    fprintf(f,
+                            "    mov.b64 %%dt0, %%v%d; cvt.rn.f32.f64 %%ft0, %%dt0;\n"
+                            "    mov.b32 %%rt0, %%ft0; cvt.u64.u32 %%v%d, %%rt0;\n",
+                            in->src0, in->dst);
+                } else if (in->aux == 12) {
+                    fprintf(f, "    cvt.rn.f64.s64 %%dt0, %%v%d; mov.b64 %%v%d, %%dt0;\n",
+                            in->src0, in->dst);
+                } else {
+                    fprintf(f, "    mov.b64 %%dt0, %%v%d; cvt.rzi.s64.f64 %%v%d, %%dt0;\n",
+                            in->src0, in->dst);
                 }
                 break;
 

@@ -1,0 +1,112 @@
+; Native 8-wide AVX2 Hillis-Steele Prefix-Scan over Associative Monoids in pure .lats!
+;   (scan prefix_sum (out in) sum) -> out[i] = in[0] + ... + in[i]
+;   (scan prefix_min (out in) min) -> out[i] = min(in[0..i])
+;   (scan prefix_max (out in) max) -> out[i] = max(in[0..i])
+
+(extern printf (fmt ...))
+(extern gpu_alloc (bytes))
+(extern gpu_free (p))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+
+(scan prefix_sum (out in) sum)
+(scan prefix_min (out in) min)
+(scan prefix_max (out in) max)
+(scan gpu_prefix_sum (out in) sum ptx)
+(scan gpu_prefix_min (out in) min ptx)
+(scan spv_prefix_sum (out in) sum spirv)
+(scan wgsl_prefix_min (out in) min wgsl)
+(scan metal_prefix_max (out in) max metal)
+(scan arm64_prefix_sum (out in) sum arm64)
+
+(global IN_BUF  2048 (align 32))
+(global OUT_BUF 2048 (align 32))
+
+(fn main ()
+    ; 1. Prefix sum over 19 elements [1, 2, ..., 19] (2 full 8-wide AVX2 blocks + 3-elem tail!)
+    ;    out[i] = (i+1)*(i+2)/2 -> out[7]=36, out[15]=136, out[18]=190
+    (let i 0)
+    (while (< i 19)
+        (store32 (+ IN_BUF (* i 4)) (f32_from_int (+ i 1)))
+        (set i (+ i 1)))
+    (prefix_sum OUT_BUF IN_BUF 19)
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 0 4)))) 1))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 3 4)))) 10))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 7 4)))) 36))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 15 4)))) 136))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 18 4)))) 190))
+
+    ; 2. Prefix min over [20, 19, ..., 2] -> monotonically decreasing: out[18] == 2
+    (set i 0)
+    (while (< i 19)
+        (store32 (+ IN_BUF (* i 4)) (f32_from_int (- 20 i)))
+        (set i (+ i 1)))
+    (store32 (+ IN_BUF (* 5 4)) -7.0) ; inject minimum at index 5 -> all i >= 5 must be -7!
+    (prefix_min OUT_BUF IN_BUF 19)
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 4 4)))) 16))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 5 4)))) -7))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 18 4)))) -7))
+
+    ; 3. In-place prefix max over [1..19] with peak 99 at index 9 -> out[8]=9, out[9..18]=99!
+    (set i 0)
+    (while (< i 19)
+        (store32 (+ IN_BUF (* i 4)) (f32_from_int (+ i 1)))
+        (set i (+ i 1)))
+    (store32 (+ IN_BUF (* 9 4)) 99.0)
+    (prefix_max IN_BUF IN_BUF 19)
+    (assert (== (f32_to_int (load32 (+ IN_BUF (* 8 4)))) 9))
+    (assert (== (f32_to_int (load32 (+ IN_BUF (* 9 4)))) 99))
+    (assert (== (f32_to_int (load32 (+ IN_BUF (* 18 4)))) 99))
+
+    ; 4. LIVE RTX GPU parallel warp-shuffle scan over 300 elements (crosses 256-thread chunk carry!)
+    ;    sum(1..300) = 300*301/2 = 45150
+    (set i 0)
+    (while (< i 300)
+        (store32 (+ IN_BUF (* i 4)) (f32_from_int (+ i 1)))
+        (set i (+ i 1)))
+    (let d_in  (gpu_alloc 1200))
+    (let d_out (gpu_alloc 1200))
+    (gpu_h2d d_in IN_BUF 1200)
+    (gpu_prefix_sum d_out d_in 300)
+    (gpu_sync)
+    (gpu_d2h OUT_BUF d_out 1200)
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 0 4)))) 1))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 31 4)))) 528))     ; warp 0 end
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 255 4)))) 32896))  ; chunk 0 end
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 299 4)))) 45150))  ; chunk 1 end (with carry!)
+
+    ; 5. LIVE RTX GPU prefix min over 300 elements with -42 at index 100
+    (store32 (+ IN_BUF (* 100 4)) -42.0)
+    (gpu_h2d d_in IN_BUF 1200)
+    (gpu_prefix_min d_out d_in 300)
+    (gpu_sync)
+    (gpu_d2h OUT_BUF d_out 1200)
+    (gpu_free d_in) (gpu_free d_out)
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 99 4)))) 1))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 100 4)))) -42))
+    (assert (== (f32_to_int (load32 (+ OUT_BUF (* 299 4)))) -42))
+
+    ; 6. Embedded SPIR-V, WGSL, Metal MSL, and ARM64 NEON scans
+    (let p_spv (spirv_ptr spv_prefix_sum))
+    (let n_spv (spirv_len spv_prefix_sum))
+    (assert (&& (!= p_spv 0) (&& (> n_spv 200) (== (& n_spv 3) 0))))
+    (assert (== (load32 p_spv) 0x07230203))
+
+    (let p_wgsl (shader_ptr wgsl_prefix_min))
+    (let n_wgsl (shader_len wgsl_prefix_min))
+    (assert (&& (!= p_wgsl 0) (&& (> n_wgsl 200) (== (load8 p_wgsl) 115))))
+
+    (let p_mtl (shader_ptr metal_prefix_max))
+    (let n_mtl (shader_len metal_prefix_max))
+    (assert (&& (!= p_mtl 0) (&& (> n_mtl 200) (== (load8 p_mtl) 35))))
+
+    (let p_arm (shader_ptr arm64_prefix_sum))
+    (let n_arm (shader_len arm64_prefix_sum))
+    (assert (&& (!= p_arm 0) (&& (> n_arm 80) (== (& n_arm 3) 0))))
+    (assert (== (& (load32 p_arm) 0x9F00001F) 0x10000006)) ; adr x6, cpool
+    (assert (== (load32 (+ p_arm (- n_arm 8))) 0xD65F03C0)) ; ret before 4B cpool
+
+    (printf "PASS scan_monoid_test (x64 AVX2 + RTX PTX + SPIR-V %lldB + WGSL %lldB + Metal %lldB + ARM64 %lldB)\n"
+            n_spv n_wgsl n_mtl n_arm)
+    (return 0))

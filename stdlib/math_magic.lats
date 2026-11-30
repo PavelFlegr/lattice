@@ -1,0 +1,115 @@
+; =============================================================================
+; Lattice Math Magic Library (stdlib/math_magic.lats)
+;   1. 3D Geometric Algebra (Cl_{3,0}): Bivector wedge product & Rotors (R v R~)
+;   2. Differential Algebra: 2nd-order Truncated Taylor Jets (f, f', f'')
+;   3. Finite-Group Factorization: Radix-2 Cooley-Tukey FFT Butterfly
+; =============================================================================
+
+; ---- 1. 3D Geometric Algebra (Cl_{3,0}) ----
+(struct GaVec3
+    (x f32)
+    (y f32)
+    (z f32))
+
+(struct GaRotor3
+    (s  f32)   ; scalar
+    (xy f32)   ; e1 ^ e2 bivector
+    (xz f32)   ; e1 ^ e3 bivector
+    (yz f32))  ; e2 ^ e3 bivector
+
+; Exterior wedge product: out = a ^ b (oriented plane bivector, scalar=0)
+(fn ga_wedge3 ((a GaVec3) (b GaVec3) (out GaRotor3))
+    (set (arrow out s)  0.0)
+    (set (arrow out xy) (f32_sub (f32_mul (arrow a x) (arrow b y)) (f32_mul (arrow a y) (arrow b x))))
+    (set (arrow out xz) (f32_sub (f32_mul (arrow a x) (arrow b z)) (f32_mul (arrow a z) (arrow b x))))
+    (set (arrow out yz) (f32_sub (f32_mul (arrow a y) (arrow b z)) (f32_mul (arrow a z) (arrow b y))))
+    (return 0))
+
+; Build 3D rotor rotating by angle theta around unit axis (ax, ay, az):
+;   R = cos(theta/2) - sin(theta/2) * (az*e12 - ay*e13 + ax*e23)
+(fn ga_rotor_from_axis ((ax f32) (ay f32) (az f32) (half_cos f32) (half_sin f32) (out GaRotor3))
+    (set (arrow out s)  half_cos)
+    (set (arrow out xy) (f32_neg (f32_mul half_sin az)))
+    (set (arrow out xz) (f32_mul half_sin ay))
+    (set (arrow out yz) (f32_neg (f32_mul half_sin ax)))
+    (return 0))
+
+; Sandwich product: out = R v R~ (exact 3D rotation in Cl_{3,0}, zero gimbal lock)
+(fn ga_rotor_apply ((r GaRotor3) (v GaVec3) (out GaVec3))
+    (let rs  (arrow r s))
+    (let rxy (arrow r xy))
+    (let rxz (arrow r xz))
+    (let ryz (arrow r yz))
+    (let vx  (arrow v x))
+    (let vy  (arrow v y))
+    (let vz  (arrow v z))
+
+    ; First product: q = R * v = (qx*e1 + qy*e2 + qz*e3) + qxyz*e123
+    (let qx   (f32_add (f32_add (f32_mul rs vx) (f32_mul rxy vy)) (f32_mul rxz vz)))
+    (let qy   (f32_add (f32_sub (f32_mul rs vy) (f32_mul rxy vx)) (f32_mul ryz vz)))
+    (let qz   (f32_sub (f32_sub (f32_mul rs vz) (f32_mul rxz vx)) (f32_mul ryz vy)))
+    (let qxyz (f32_add (f32_sub (f32_mul rxy vz) (f32_mul rxz vy)) (f32_mul ryz vx)))
+
+    ; Second product: q * R~ (grade-1 vector part)
+    (set (arrow out x) (f32_add (f32_add (f32_add (f32_mul rs qx) (f32_mul rxy qy)) (f32_mul rxz qz)) (f32_mul ryz qxyz)))
+    (set (arrow out y) (f32_sub (f32_add (f32_sub (f32_mul rs qy) (f32_mul rxy qx)) (f32_mul ryz qz)) (f32_mul rxz qxyz)))
+    (set (arrow out z) (f32_add (f32_sub (f32_sub (f32_mul rs qz) (f32_mul rxz qx)) (f32_mul ryz qy)) (f32_mul rxy qxyz)))
+    (return 0))
+
+; ---- 2. Differential Algebra: 2nd-Order Truncated Taylor Jets ----
+; Represents f(t) = v + d1*t + (d2/2)*t^2  (carries exact f, f', f'' in one pass!)
+(struct Jet2
+    (v  f32)
+    (d1 f32)
+    (d2 f32))
+
+(fn jet2_add ((a Jet2) (b Jet2) (out Jet2))
+    (set (arrow out v)  (f32_add (arrow a v)  (arrow b v)))
+    (set (arrow out d1) (f32_add (arrow a d1) (arrow b d1)))
+    (set (arrow out d2) (f32_add (arrow a d2) (arrow b d2)))
+    (return 0))
+
+(fn jet2_mul ((a Jet2) (b Jet2) (out Jet2))
+    (let av  (arrow a v))  (let ad1 (arrow a d1)) (let ad2 (arrow a d2))
+    (let bv  (arrow b v))  (let bd1 (arrow b d1)) (let bd2 (arrow b d2))
+    ; (ab)'  = a'b + ab'
+    ; (ab)'' = a''b + 2a'b' + ab''
+    (set (arrow out v)  (f32_mul av bv))
+    (set (arrow out d1) (f32_add (f32_mul ad1 bv) (f32_mul av bd1)))
+    (let t1 (f32_mul ad2 bv))
+    (let t2 (f32_mul 2.0 (f32_mul ad1 bd1)))
+    (let t3 (f32_mul av bd2))
+    (set (arrow out d2) (f32_add (f32_add t1 t2) t3))
+    (return 0))
+
+(fn jet2_sqrt ((a Jet2) (out Jet2))
+    (let s   (f32_sqrt (arrow a v)))
+    (let ad1 (arrow a d1))
+    (let ad2 (arrow a d2))
+    ; (sqrt a)'  = a' / (2s)
+    ; (sqrt a)'' = (a'' - 2*(s')^2) / (2s)
+    (let two_s (f32_mul 2.0 s))
+    (let sd1   (f32_div ad1 two_s))
+    (let sd2   (f32_div (f32_sub ad2 (f32_mul 2.0 (f32_mul sd1 sd1))) two_s))
+    (set (arrow out v)  s)
+    (set (arrow out d1) sd1)
+    (set (arrow out d2) sd2)
+    (return 0))
+
+; ---- 3. Cooley-Tukey Radix-2 FFT Butterfly ----
+(struct ComplexF32
+    (re f32)
+    (im f32))
+
+(fn fft_butterfly ((a ComplexF32) (b ComplexF32) (w ComplexF32)
+                   (out_a ComplexF32) (out_b ComplexF32))
+    (let ar (arrow a re)) (let ai (arrow a im))
+    (let br (arrow b re)) (let bi (arrow b im))
+    (let wr (arrow w re)) (let wi (arrow w im))
+    (let tr (f32_sub (f32_mul wr br) (f32_mul wi bi)))
+    (let ti (f32_add (f32_mul wr bi) (f32_mul wi br)))
+    (set (arrow out_a re) (f32_add ar tr))
+    (set (arrow out_a im) (f32_add ai ti))
+    (set (arrow out_b re) (f32_sub ar tr))
+    (set (arrow out_b im) (f32_sub ai ti))
+    (return 0))

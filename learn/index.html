@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lattice (.lats) Interactive Learning Studio</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --bg-panel: #161b22;
+    --bg-elev: #1f2630;
+    --border: #2d3542;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-dim: rgba(88, 166, 255, 0.14);
+    --green: #3fb950;
+    --green-dim: rgba(63, 185, 80, 0.16);
+    --red: #f85149;
+    --red-dim: rgba(248, 81, 73, 0.15);
+    --yellow: #d29922;
+    --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text); font-family: var(--sans);
+    font-size: 14px;
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 270px 1fr;
+    grid-template-rows: 52px 1fr;
+    height: 100vh;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px;
+    letter-spacing: -0.01em;
+  }
+  .brand-badge {
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 2px 7px; border-radius: 999px;
+    background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(88,166,255,0.3);
+  }
+  .header-right { display: flex; align-items: center; gap: 14px; }
+  .progress-wrap { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+  .progress-bar {
+    width: 130px; height: 7px; border-radius: 999px; background: var(--bg-elev);
+    overflow: hidden; border: 1px solid var(--border);
+  }
+  .progress-fill { height: 100%; background: var(--green); width: 0%; transition: width 0.25s ease; }
+
+  aside {
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+    padding: 12px 10px;
+  }
+  .track-label {
+    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); padding: 10px 10px 5px;
+  }
+  .lesson-item {
+    display: flex; align-items: center; gap: 8px;
+    width: 100%; text-align: left;
+    padding: 8px 10px; margin-bottom: 2px;
+    border: 1px solid transparent; border-radius: 7px;
+    background: transparent; color: var(--text);
+    cursor: pointer; font-size: 13px; line-height: 1.3;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .lesson-item:hover { background: var(--bg-elev); }
+  .lesson-item.active {
+    background: var(--accent-dim); border-color: rgba(88,166,255,0.35); color: #fff;
+  }
+  .dot {
+    width: 16px; height: 16px; flex-shrink: 0; border-radius: 50%;
+    border: 1.5px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 700;
+  }
+  .dot.done { background: var(--green); border-color: var(--green); color: #0b110d; }
+
+  main {
+    display: grid;
+    grid-template-columns: 380px 1fr;
+    min-height: 0;
+  }
+  .guide {
+    border-right: 1px solid var(--border);
+    padding: 18px 20px;
+    overflow-y: auto;
+    background: var(--bg);
+  }
+  .guide h2 { margin: 0 0 6px; font-size: 18px; letter-spacing: -0.01em; }
+  .guide .summary { color: var(--muted); margin: 0 0 16px; line-height: 1.5; }
+  .guide-body { line-height: 1.65; color: #cfd7e0; }
+  .guide-body ul { padding-left: 18px; margin: 10px 0 14px; }
+  .guide-body li { margin-bottom: 6px; }
+  .guide-body code {
+    font-family: var(--mono); font-size: 12.5px;
+    background: var(--bg-elev); padding: 1.5px 5px; border-radius: 4px;
+    border: 1px solid var(--border); color: #a5d6ff;
+  }
+  .hint-box {
+    margin-top: 14px; padding: 10px 12px; border-radius: 7px;
+    background: rgba(210, 153, 34, 0.1); border: 1px solid rgba(210, 153, 34, 0.35);
+    color: #f0d080; font-size: 13px; line-height: 1.5;
+  }
+  .guide-actions {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+
+  .workspace {
+    display: grid;
+    grid-template-rows: 44px 1fr 220px;
+    min-height: 0;
+  }
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+  }
+  .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; }
+  .paren-status {
+    font-family: var(--mono); font-size: 11.5px; padding: 2px 8px; border-radius: 5px;
+    background: var(--bg-elev); color: var(--muted);
+  }
+  .paren-status.err { background: var(--red-dim); color: var(--red); }
+
+  button.btn {
+    font-family: var(--sans); font-size: 12.5px; font-weight: 600;
+    padding: 6px 12px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--bg-elev); color: var(--text);
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button.btn:hover { background: #293240; }
+  button.btn-primary {
+    background: #238636; border-color: #2ea043; color: #fff;
+  }
+  button.btn-primary:hover { background: #2ea043; }
+  button.btn-next {
+    background: var(--accent); border-color: var(--accent); color: #0b1117;
+  }
+  button.btn-next:hover { background: #79b8ff; }
+
+  .editor-wrap {
+    display: grid; grid-template-columns: 44px 1fr;
+    min-height: 0; overflow: hidden; background: #0a0e14;
+  }
+  .gutter {
+    padding: 14px 8px 14px 0; text-align: right;
+    font-family: var(--mono); font-size: 13.5px; line-height: 1.55;
+    color: #484f58; background: #0d1117; border-right: 1px solid #1e2530;
+    user-select: none; overflow: hidden;
+  }
+  textarea#editor {
+    width: 100%; height: 100%; resize: none; border: none; outline: none;
+    padding: 14px 16px;
+    background: transparent; color: #e6edf3;
+    font-family: var(--mono); font-size: 13.5px; line-height: 1.55;
+    tab-size: 4; white-space: pre; overflow: auto;
+  }
+
+  .console {
+    display: flex; flex-direction: column;
+    border-top: 1px solid var(--border);
+    background: #0d1117;
+    min-height: 0;
+  }
+  .console-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 14px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .pill {
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px;
+  }
+  .pill.idle { background: var(--bg-elev); color: var(--muted); }
+  .pill.pass { background: var(--green-dim); color: var(--green); }
+  .pill.fail { background: var(--red-dim); color: var(--red); }
+  .timings { font-family: var(--mono); color: var(--muted); font-size: 11.5px; }
+  .console-out {
+    flex: 1; overflow-y: auto; padding: 10px 14px; margin: 0;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .out-err { color: #ff7b72; }
+  .out-ok { color: #7ee787; }
+  .out-meta { color: var(--muted); font-size: 11.5px; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span>Lattice Learning Studio</span>
+      <span class="brand-badge">.lats S-expressions</span>
+    </div>
+    <div class="header-right">
+      <div class="progress-wrap">
+        <span id="progressText">0 / 12 completed</span>
+        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+      </div>
+    </div>
+  </header>
+
+  <aside id="sidebar"></aside>
+
+  <main>
+    <section class="guide">
+      <h2 id="lessonTitle">Loading...</h2>
+      <p class="summary" id="lessonSummary"></p>
+      <div class="guide-body" id="lessonConcept"></div>
+      <div id="hintsContainer"></div>
+      <div class="guide-actions" id="guideActions">
+        <button class="btn" id="btnHint">Show Hint</button>
+        <button class="btn" id="btnSolution">Load Solution</button>
+        <button class="btn" id="btnReset">Reset Starter</button>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <span style="font-family:var(--mono);font-size:12px;color:var(--muted)" id="fileName">lesson.lats</span>
+          <span class="paren-status" id="parenStatus">() balanced</span>
+        </div>
+        <div class="toolbar-right">
+          <button class="btn btn-next" id="btnNext" style="display:none">Next Lesson →</button>
+          <button class="btn btn-primary" id="btnRun">▶ Compile &amp; Run (Ctrl+Enter)</button>
+        </div>
+      </div>
+
+      <div class="editor-wrap">
+        <div class="gutter" id="gutter">1</div>
+        <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      </div>
+
+      <div class="console">
+        <div class="console-bar">
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="pill idle" id="statusPill">READY</span>
+            <span class="timings" id="timings">Press Ctrl+Enter to compile with ./lattice</span>
+          </div>
+        </div>
+        <pre class="console-out" id="consoleOut">Edit the .lats code above and press Ctrl+Enter to compile &amp; run.</pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const state = {
+  lessons: [],
+  playgroundCode: "",
+  playgroundStarter: "",
+  currentId: null,
+  hintIndex: 0,
+  saveTimer: null,
+};
+
+const el = (id) => document.getElementById(id);
+const editor = el("editor");
+const gutter = el("gutter");
+
+function updateGutter() {
+  const lines = editor.value.split("\n").length;
+  let s = "";
+  for (let i = 1; i <= lines; i++) s += i + "\n";
+  gutter.textContent = s;
+  checkParens();
+}
+
+function checkParens() {
+  const txt = editor.value;
+  let depth = 0, inStr = false, inComment = false, esc = false;
+  for (let i = 0; i < txt.length; i++) {
+    const c = txt[i];
+    if (inComment) { if (c === "\n") inComment = false; continue; }
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (c === "\\") { esc = true; continue; }
+      if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === ";") { inComment = true; continue; }
+    if (c === '"') { inStr = true; continue; }
+    if (c === "(") depth++;
+    else if (c === ")") depth--;
+  }
+  const st = el("parenStatus");
+  if (depth === 0 && !inStr) {
+    st.textContent = "() balanced";
+    st.className = "paren-status";
+  } else if (inStr) {
+    st.textContent = 'unclosed "string"';
+    st.className = "paren-status err";
+  } else if (depth > 0) {
+    st.textContent = `missing ${depth} ')'`;
+    st.className = "paren-status err";
+  } else {
+    st.textContent = `${-depth} extra ')'`;
+    st.className = "paren-status err";
+  }
+}
+
+editor.addEventListener("scroll", () => { gutter.scrollTop = editor.scrollTop; });
+editor.addEventListener("input", () => {
+  updateGutter();
+  saveCurrentCode();
+});
+editor.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    runCode();
+    return;
+  }
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const s = editor.selectionStart, end = editor.selectionEnd;
+    editor.value = editor.value.slice(0, s) + "    " + editor.value.slice(end);
+    editor.selectionStart = editor.selectionEnd = s + 4;
+    updateGutter();
+    saveCurrentCode();
+  }
+});
+
+function saveCurrentCode() {
+  const id = state.currentId;
+  if (!id) return;
+  if (id === "__playground__") {
+    state.playgroundCode = editor.value;
+  } else {
+    const l = state.lessons.find((x) => x.id === id);
+    if (l) l.code = editor.value;
+  }
+  clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(() => {
+    fetch("/api/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, code: editor.value }),
+    });
+  }, 400);
+}
+
+function renderSidebar() {
+  const sb = el("sidebar");
+  sb.innerHTML = "";
+  const tracks = [];
+  for (const l of state.lessons) {
+    if (!tracks.includes(l.track)) tracks.push(l.track);
+  }
+  for (const tr of tracks) {
+    const lbl = document.createElement("div");
+    lbl.className = "track-label";
+    lbl.textContent = tr;
+    sb.appendChild(lbl);
+    for (const l of state.lessons.filter((x) => x.track === tr)) {
+      const btn = document.createElement("button");
+      btn.className = "lesson-item" + (state.currentId === l.id ? " active" : "");
+      btn.innerHTML = `<span class="dot ${l.completed ? "done" : ""}">${l.completed ? "✓" : ""}</span><span>${l.title}</span>`;
+      btn.onclick = () => selectLesson(l.id);
+      sb.appendChild(btn);
+    }
+  }
+  const pgLbl = document.createElement("div");
+  pgLbl.className = "track-label";
+  pgLbl.textContent = "Sandbox";
+  sb.appendChild(pgLbl);
+  const pgBtn = document.createElement("button");
+  pgBtn.className = "lesson-item" + (state.currentId === "__playground__" ? " active" : "");
+  pgBtn.innerHTML = `<span class="dot">λ</span><span>Freeform Playground</span>`;
+  pgBtn.onclick = () => selectLesson("__playground__");
+  sb.appendChild(pgBtn);
+
+  const done = state.lessons.filter((x) => x.completed).length;
+  el("progressText").textContent = `${done} / ${state.lessons.length} completed`;
+  el("progressFill").style.width = `${(done / Math.max(1, state.lessons.length)) * 100}%`;
+}
+
+function selectLesson(id) {
+  state.currentId = id;
+  state.hintIndex = 0;
+  el("hintsContainer").innerHTML = "";
+  el("btnNext").style.display = "none";
+  el("statusPill").className = "pill idle";
+  el("statusPill").textContent = "READY";
+  el("timings").textContent = "Press Ctrl+Enter to compile with ./lattice";
+  el("consoleOut").textContent = "Press Ctrl+Enter to compile & run.";
+
+  if (id === "__playground__") {
+    el("lessonTitle").textContent = "Freeform .lats Playground";
+    el("lessonSummary").textContent = "Experiment with any Lattice .lats feature — macros, structs, AVX2 SIMD, dataflow plans, or embedded SPIR-V.";
+    el("lessonConcept").innerHTML = "<p>Everything compiles directly through <code>./lattice compile</code> into a native x86-64 binary in ~1 ms.</p>";
+    el("fileName").textContent = "playground.lats";
+    el("btnHint").style.display = "none";
+    el("btnSolution").style.display = "none";
+    editor.value = state.playgroundCode;
+  } else {
+    const l = state.lessons.find((x) => x.id === id);
+    el("lessonTitle").textContent = l.title;
+    el("lessonSummary").textContent = l.summary;
+    el("lessonConcept").innerHTML = l.concept;
+    el("fileName").textContent = `${l.id}.lats`;
+    el("btnHint").style.display = "inline-block";
+    el("btnHint").textContent = `Show Hint (0/${l.hints.length})`;
+    el("btnSolution").style.display = "inline-block";
+    editor.value = l.code;
+  }
+  updateGutter();
+  renderSidebar();
+}
+
+async function runCode() {
+  const id = state.currentId;
+  const code = editor.value;
+  el("statusPill").className = "pill idle";
+  el("statusPill").textContent = "COMPILING...";
+  el("btnRun").disabled = true;
+
+  try {
+    const resp = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, code }),
+    });
+    const res = await resp.json();
+    const out = el("consoleOut");
+    out.innerHTML = "";
+
+    if (res.compile_log) {
+      const meta = document.createElement("div");
+      meta.className = "out-meta";
+      meta.textContent = res.compile_log;
+      out.appendChild(meta);
+    }
+
+    if (!res.compiled) {
+      el("statusPill").className = "pill fail";
+      el("statusPill").textContent = "COMPILE ERROR";
+      el("timings").textContent = `compile: ${res.compile_ms} ms`;
+      const err = document.createElement("div");
+      err.className = "out-err";
+      err.textContent = res.stderr || res.stdout || "Compilation failed.";
+      out.appendChild(err);
+    } else if (res.passed) {
+      el("statusPill").className = "pill pass";
+      el("statusPill").textContent = "PASS";
+      el("timings").textContent = `compile: ${res.compile_ms} ms  •  run: ${res.run_ms} ms`;
+      const ok = document.createElement("div");
+      ok.className = "out-ok";
+      ok.textContent = res.stdout || "(exited with code 0)";
+      out.appendChild(ok);
+
+      if (res.completed) {
+        const doneSet = new Set(res.completed);
+        for (const l of state.lessons) l.completed = doneSet.has(l.id);
+        renderSidebar();
+      }
+      const idx = state.lessons.findIndex((x) => x.id === id);
+      if (idx >= 0 && idx + 1 < state.lessons.length) {
+        el("btnNext").style.display = "inline-block";
+        el("btnNext").onclick = () => selectLesson(state.lessons[idx + 1].id);
+      }
+    } else {
+      el("statusPill").className = "pill fail";
+      el("statusPill").textContent = `RUNTIME FAIL (exit ${res.exit_code})`;
+      el("timings").textContent = `compile: ${res.compile_ms} ms  •  run: ${res.run_ms} ms`;
+      if (res.stdout) {
+        const s = document.createElement("div");
+        s.textContent = res.stdout;
+        out.appendChild(s);
+      }
+      const err = document.createElement("div");
+      err.className = "out-err";
+      err.textContent = res.stderr || `Assertion failed or non-zero exit (${res.exit_code}).`;
+      out.appendChild(err);
+    }
+  } catch (e) {
+    el("statusPill").className = "pill fail";
+    el("statusPill").textContent = "SERVER ERROR";
+    el("consoleOut").textContent = String(e);
+  } finally {
+    el("btnRun").disabled = false;
+  }
+}
+
+el("btnRun").onclick = runCode;
+
+el("btnHint").onclick = () => {
+  const l = state.lessons.find((x) => x.id === state.currentId);
+  if (!l || state.hintIndex >= l.hints.length) return;
+  const box = document.createElement("div");
+  box.className = "hint-box";
+  box.innerHTML = `<strong>Hint ${state.hintIndex + 1}:</strong> ${l.hints[state.hintIndex]}`;
+  el("hintsContainer").appendChild(box);
+  state.hintIndex++;
+  el("btnHint").textContent = state.hintIndex < l.hints.length
+    ? `Show Hint (${state.hintIndex}/${l.hints.length})`
+    : "All Hints Shown";
+};
+
+el("btnSolution").onclick = async () => {
+  const id = state.currentId;
+  if (!id || id === "__playground__") return;
+  const resp = await fetch(`/api/solution?id=${encodeURIComponent(id)}`);
+  const data = await resp.json();
+  if (data.solution) {
+    editor.value = data.solution;
+    updateGutter();
+    saveCurrentCode();
+  }
+};
+
+el("btnReset").onclick = async () => {
+  const id = state.currentId;
+  if (!id) return;
+  const resp = await fetch("/api/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  });
+  const data = await resp.json();
+  if (data.code !== undefined) {
+    editor.value = data.code;
+    updateGutter();
+  }
+};
+
+(async function init() {
+  const resp = await fetch("/api/lessons");
+  const data = await resp.json();
+  state.lessons = data.lessons;
+  state.playgroundCode = data.playground_code;
+  state.playgroundStarter = data.playground_starter;
+  const firstUnfinished = state.lessons.find((x) => !x.completed) || state.lessons[0];
+  selectLesson(firstUnfinished.id);
+})();
+</script>
+</body>
+</html>

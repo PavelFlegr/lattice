@@ -523,3 +523,204 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out) {
     free(b.words);
     return true;
 }
+
+static uint32_t a64_mul_x(int rd, int rn, int rm) {
+    return 0x9B007C00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static uint32_t a64_lsl_x_imm(int rd, int rm, int shift) {
+    /* orr xd, xzr, xm, lsl #shift */
+    return 0xAA0003E0u | ((uint32_t)rm << 16) | (((uint32_t)shift & 0x3Fu) << 10) | (uint32_t)rd;
+}
+static uint32_t a64_ext_16b(int rd, int rn, int rm, int imm4) {
+    return 0x6E000000u | ((uint32_t)rm << 16) | (((uint32_t)imm4 & 0xFu) << 11) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static void emit_neon_semiring_step(ArmBuf *b, int add_op, int mul_op, bool vec) {
+    if (vec) {
+        if (add_op == 0 && mul_op == 0) {
+            ab_emit(b, 0x4E20CC00u | (2u << 16) | (1u << 5) | 0u); /* fmla v0.4s, v1.4s, v2.4s */
+        } else {
+            uint32_t mop = (mul_op == 0) ? 0x6E20DC00u : 0x4E20D400u; /* fmul / fadd v3.4s, v1.4s, v2.4s */
+            ab_emit(b, mop | (2u << 16) | (1u << 5) | 3u);
+            uint32_t aop = (add_op == 0) ? 0x4E20D400u : (add_op == 1) ? 0x4EA0F400u : 0x4E20F400u;
+            ab_emit(b, aop | (3u << 16) | (0u << 5) | 0u); /* fadd/fmin/fmax v0.4s, v0.4s, v3.4s */
+        }
+    } else {
+        if (add_op == 0 && mul_op == 0) {
+            ab_emit(b, 0x1F000000u | (2u << 16) | (0u << 10) | (1u << 5) | 0u); /* fmadd s0, s1, s2, s0 */
+        } else {
+            uint32_t mop = (mul_op == 0) ? 0x1E200800u : 0x1E202800u; /* fmul / fadd s3, s1, s2 */
+            ab_emit(b, mop | (2u << 16) | (1u << 5) | 3u);
+            uint32_t aop = (add_op == 0) ? 0x1E202800u : (add_op == 1) ? 0x1E205800u : 0x1E204800u;
+            ab_emit(b, aop | (3u << 16) | (0u << 5) | 0u); /* fadd/fmin/fmax s0, s0, s3 */
+        }
+    }
+}
+
+/* Direct AArch64 + NEON 128-bit semiring contraction:
+ * AAPCS64: void fn(float *C [x0], const float *A [x1], const float *B [x2], int64_t M [x3], int64_t N [x4], int64_t K [x5]) */
+bool lat_emit_arm64_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes) {
+    ArmBuf b;
+    ab_init(&b);
+    if (b.oom) return false;
+    uint32_t zbits = (add_op == 0) ? 0x00000000u : (add_op == 1) ? 0x7F800000u : 0xFF800000u;
+    float zf; memcpy(&zf, &zbits, 4);
+    (void)ab_add_f32(&b, zf);
+
+    size_t adr_idx = b.len;
+    ab_emit(&b, 0); /* adr x6, cpool */
+    ab_emit(&b, 0x927EF48Au); /* and x10, x4, #~3 */
+    ab_emit(&b, a64_lsl_x_imm(14, 4, 2)); /* x14 = N * 4 (B row stride) */
+    ab_emit(&b, 0xD2800007u); /* movz x7, #0 (i = 0) */
+
+    /* Row loop: while (i < M) */
+    ab_emit(&b, a64_cmp_x(7, 3));
+    size_t skip_i = b.len; ab_emit(&b, 0);
+    size_t top_i = b.len;
+
+    ab_emit(&b, a64_mul_x(11, 7, 4)); /* x11 = i * N */
+    ab_emit(&b, a64_add_x_lsl(11, 0, 11, 2)); /* x11 = C + i*N*4 */
+    ab_emit(&b, a64_mul_x(12, 7, 5)); /* x12 = i * K */
+    ab_emit(&b, a64_add_x_lsl(12, 1, 12, 2)); /* x12 = A + i*K*4 */
+
+    /* Vector column loop: j = 0; while (j < (N & ~3)) */
+    ab_emit(&b, 0xD2800008u); /* movz x8, #0 (j = 0) */
+    ab_emit(&b, a64_cmp_x(8, 10));
+    size_t skip_jv = b.len; ab_emit(&b, 0);
+    size_t top_jv = b.len;
+
+    ab_emit(&b, a64_ld1r_4s(0, 6)); /* v0.4s = semiring zero */
+    ab_emit(&b, a64_add_x_lsl(13, 2, 8, 2)); /* x13 = B + j*4 */
+    ab_emit(&b, 0xD2800009u); /* movz x9, #0 (k = 0) */
+    ab_emit(&b, a64_cmp_x(9, 5));
+    size_t skip_kv = b.len; ab_emit(&b, 0);
+    size_t top_kv = b.len;
+    ab_emit(&b, a64_add_x_lsl(15, 12, 9, 2)); /* x15 = A_row + k*4 */
+    ab_emit(&b, a64_ld1r_4s(1, 15)); /* v1.4s = bcast(A[i,k]) */
+    ab_emit(&b, 0x3DC00000u | (13u << 5) | 2u); /* ldr q2, [x13] */
+    emit_neon_semiring_step(&b, add_op, mul_op, true);
+    ab_emit(&b, a64_add_x_lsl(13, 13, 14, 0)); /* x13 += N*4 */
+    ab_emit(&b, a64_add_x_imm(9, 9, 1));
+    ab_emit(&b, a64_cmp_x(9, 5));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_kv - (int32_t)b.len));
+    if (!b.oom) b.words[skip_kv] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_kv);
+
+    ab_emit(&b, a64_add_x_lsl(15, 11, 8, 2)); /* x15 = C_row + j*4 */
+    ab_emit(&b, 0x3D800000u | (15u << 5) | 0u); /* str q0, [x15] */
+    ab_emit(&b, a64_add_x_imm(8, 8, 4));
+    ab_emit(&b, a64_cmp_x(8, 10));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_jv - (int32_t)b.len));
+    if (!b.oom) b.words[skip_jv] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_jv);
+
+    /* Scalar column tail: while (j < N) */
+    ab_emit(&b, a64_cmp_x(8, 4));
+    size_t skip_js = b.len; ab_emit(&b, 0);
+    size_t top_js = b.len;
+
+    ab_emit(&b, 0xBD400000u | (6u << 5) | 0u); /* ldr s0, [x6] */
+    ab_emit(&b, a64_add_x_lsl(13, 2, 8, 2)); /* x13 = B + j*4 */
+    ab_emit(&b, 0xD2800009u); /* movz x9, #0 (k = 0) */
+    ab_emit(&b, a64_cmp_x(9, 5));
+    size_t skip_ks = b.len; ab_emit(&b, 0);
+    size_t top_ks = b.len;
+    ab_emit(&b, a64_add_x_lsl(15, 12, 9, 2));
+    ab_emit(&b, 0xBD400000u | (15u << 5) | 1u); /* ldr s1, [x15] */
+    ab_emit(&b, 0xBD400000u | (13u << 5) | 2u); /* ldr s2, [x13] */
+    emit_neon_semiring_step(&b, add_op, mul_op, false);
+    ab_emit(&b, a64_add_x_lsl(13, 13, 14, 0));
+    ab_emit(&b, a64_add_x_imm(9, 9, 1));
+    ab_emit(&b, a64_cmp_x(9, 5));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_ks - (int32_t)b.len));
+    if (!b.oom) b.words[skip_ks] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_ks);
+
+    ab_emit(&b, a64_add_x_lsl(15, 11, 8, 2));
+    ab_emit(&b, 0xBD000000u | (15u << 5) | 0u); /* str s0, [x15] */
+    ab_emit(&b, a64_add_x_imm(8, 8, 1));
+    ab_emit(&b, a64_cmp_x(8, 4));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_js - (int32_t)b.len));
+    if (!b.oom) b.words[skip_js] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_js);
+
+    ab_emit(&b, a64_add_x_imm(7, 7, 1));
+    ab_emit(&b, a64_cmp_x(7, 3));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_i - (int32_t)b.len));
+    if (!b.oom) b.words[skip_i] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_i);
+
+    ab_emit(&b, 0xD65F03C0u); /* ret */
+    size_t cpool_idx = b.len;
+    if (!b.oom) b.words[adr_idx] = a64_adr(6, (int32_t)((cpool_idx - adr_idx) * 4));
+    for (int i = 0; i < b.const_count; i++) ab_emit(&b, b.consts[i]);
+
+    if (b.oom) { free(b.words); return false; }
+    *out_bytes = b.len * 4;
+    *out_buf = (uint8_t *)malloc(*out_bytes);
+    if (!*out_buf) { free(b.words); return false; }
+    memcpy(*out_buf, b.words, *out_bytes);
+    free(b.words);
+    return true;
+}
+
+/* Direct AArch64 + NEON 128-bit Hillis-Steele inclusive prefix scan:
+ * AAPCS64: void fn(float *out [x0], const float *in [x1], int64_t N [x2]) */
+bool lat_emit_arm64_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
+    ArmBuf b;
+    ab_init(&b);
+    if (b.oom) return false;
+    uint32_t zbits = (op == 0) ? 0x00000000u : (op == 1) ? 0x7F800000u : 0xFF800000u;
+    float zf; memcpy(&zf, &zbits, 4);
+    (void)ab_add_f32(&b, zf);
+
+    uint32_t vop = (op == 0) ? 0x4E20D400u : (op == 1) ? 0x4EA0F400u : 0x4E20F400u; /* fadd/fmin/fmax .4s */
+    uint32_t sop = (op == 0) ? 0x1E202800u : (op == 1) ? 0x1E205800u : 0x1E204800u; /* fadd/fmin/fmax s */
+
+    size_t adr_idx = b.len;
+    ab_emit(&b, 0); /* adr x6, cpool */
+    ab_emit(&b, a64_ld1r_4s(0, 6)); /* v0.4s = running carry */
+    ab_emit(&b, a64_ld1r_4s(3, 6)); /* v3.4s = monoid identity */
+    ab_emit(&b, 0xD2800004u); /* movz x4, #0 (i = 0) */
+    ab_emit(&b, 0x927EF445u); /* and x5, x2, #~3 */
+
+    /* 4-wide NEON Hillis-Steele loop */
+    ab_emit(&b, a64_cmp_x(4, 5));
+    size_t skip_v = b.len; ab_emit(&b, 0);
+    size_t top_v = b.len;
+    ab_emit(&b, a64_add_x_lsl(7, 1, 4, 2));
+    ab_emit(&b, 0x3DC00000u | (7u << 5) | 1u); /* ldr q1, [x7] */
+    ab_emit(&b, a64_ext_16b(2, 3, 1, 12));     /* v2 = [id, a0, a1, a2] */
+    ab_emit(&b, vop | (2u << 16) | (1u << 5) | 1u);
+    ab_emit(&b, a64_ext_16b(2, 3, 1, 8));      /* v2 = [id, id, a0, a0⊕a1] */
+    ab_emit(&b, vop | (2u << 16) | (1u << 5) | 1u);
+    ab_emit(&b, vop | (0u << 16) | (1u << 5) | 1u); /* v1 = v1 ⊕ carry */
+    ab_emit(&b, a64_add_x_lsl(7, 0, 4, 2));
+    ab_emit(&b, 0x3D800000u | (7u << 5) | 1u); /* str q1, [x7] */
+    ab_emit(&b, 0x4E1C0400u | (1u << 5) | 0u); /* dup v0.4s, v1.s[3] */
+    ab_emit(&b, a64_add_x_imm(4, 4, 4));
+    ab_emit(&b, a64_cmp_x(4, 5));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_v - (int32_t)b.len));
+    if (!b.oom) b.words[skip_v] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_v);
+
+    /* Scalar tail loop: while (i < N) */
+    ab_emit(&b, a64_cmp_x(4, 2));
+    size_t skip_s = b.len; ab_emit(&b, 0);
+    size_t top_s = b.len;
+    ab_emit(&b, a64_add_x_lsl(7, 1, 4, 2));
+    ab_emit(&b, 0xBD400000u | (7u << 5) | 1u); /* ldr s1, [x7] */
+    ab_emit(&b, sop | (1u << 16) | (0u << 5) | 0u); /* s0 = s0 ⊕ s1 */
+    ab_emit(&b, a64_add_x_lsl(7, 0, 4, 2));
+    ab_emit(&b, 0xBD000000u | (7u << 5) | 0u); /* str s0, [x7] */
+    ab_emit(&b, a64_add_x_imm(4, 4, 1));
+    ab_emit(&b, a64_cmp_x(4, 2));
+    ab_emit(&b, a64_b_cond(0xB, (int32_t)top_s - (int32_t)b.len));
+    if (!b.oom) b.words[skip_s] = a64_b_cond(0xA, (int32_t)b.len - (int32_t)skip_s);
+
+    ab_emit(&b, 0xD65F03C0u); /* ret */
+    size_t cpool_idx = b.len;
+    if (!b.oom) b.words[adr_idx] = a64_adr(6, (int32_t)((cpool_idx - adr_idx) * 4));
+    for (int i = 0; i < b.const_count; i++) ab_emit(&b, b.consts[i]);
+
+    if (b.oom) { free(b.words); return false; }
+    *out_bytes = b.len * 4;
+    *out_buf = (uint8_t *)malloc(*out_bytes);
+    if (!*out_buf) { free(b.words); return false; }
+    memcpy(*out_buf, b.words, *out_bytes);
+    free(b.words);
+    return true;
+}

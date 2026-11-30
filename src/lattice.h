@@ -42,7 +42,10 @@ typedef enum {
     LAT_PARAM_SAMPLER2D        = 4, /* Combined 2D image sampler (sampler2D) */
     LAT_PARAM_SAMPLER2D_SHADOW = 5, /* Combined 2D shadow comparison sampler (sampler2DShadow) */
     LAT_PARAM_PUSH_CONST       = 6, /* PushConstant struct block (packed into SPIR-V PushConstant) */
-    LAT_PARAM_SSBO             = 7, /* Read-only f32 Storage Buffer (vertex/fragment/compute SSBO) */
+    LAT_PARAM_SSBO             = 7, /* f32 Storage Buffer (vertex/fragment/compute SSBO) */
+    LAT_PARAM_SAMPLER_CUBE     = 8, /* Combined cubemap sampler (samplerCube) */
+    LAT_PARAM_SAMPLER_2D_ARRAY = 9, /* Combined 2D array sampler (sampler2DArray) */
+    LAT_PARAM_IMAGE2D          = 10,/* Storage 2D image (image2D rgba32f) */
 } LatParamKind;
 
 typedef enum {
@@ -103,6 +106,19 @@ typedef enum {
     LAT_OP_DPDX,          /* arg0 = val (SPIR-V OpDPdx, fragment-only) */
     LAT_OP_DPDY,          /* arg0 = val (SPIR-V OpDPdy, fragment-only) */
     LAT_OP_LOAD_SSBO,     /* arg0 = idx_inst, arg1 = ssbo_param_idx */
+    LAT_OP_STORE_SSBO,    /* arg0 = idx_inst, arg1 = val_inst, arg2 = ssbo_param_idx */
+    LAT_OP_SHARED_LOAD,   /* arg0 = idx_inst (compute Workgroup shared f32[1024]) */
+    LAT_OP_SHARED_STORE,  /* arg0 = idx_inst, arg1 = val_inst */
+    LAT_OP_BARRIER,       /* compute OpControlBarrier (Workgroup) */
+    LAT_OP_SAMPLE_CUBE_CH,/* arg0 = x, arg1 = y, arg2 = z, off_x = param_idx, off_y = ch (0..3) */
+    LAT_OP_SAMPLE_ARRAY_CH,/* arg0 = u, arg1 = v, arg2 = layer, off_x = param_idx, off_y = ch (0..3) */
+    LAT_OP_IMAGE_LOAD_CH, /* arg0 = x, arg1 = y, arg2 = ch (0..3), off_x = param_idx */
+    LAT_OP_IMAGE_STORE,   /* arg0 = x, arg1 = y, arg2 = r_inst (g/b/a in next 3 or off_x=param, val=r) */
+    LAT_OP_BIT_AND,       /* arg0 = a, arg1 = b (u32 bitwise and -> f32) */
+    LAT_OP_BIT_OR,        /* arg0 = a, arg1 = b (u32 bitwise or -> f32) */
+    LAT_OP_BIT_XOR,       /* arg0 = a, arg1 = b (u32 bitwise xor -> f32) */
+    LAT_OP_BIT_SHL,       /* arg0 = a, arg1 = b (u32 shift left -> f32) */
+    LAT_OP_BIT_SHR,       /* arg0 = a, arg1 = b (u32 shift right -> f32) */
 } LatOp;
 
 typedef enum {
@@ -404,6 +420,14 @@ bool lat_compile_arm64(const LatLowered *low, LatCompiled *out);
 /* gpu_emit.c (direct zero-dependency SPIR-V, PTX, WGSL, GLSL, MSL, HLSL emitter) */
 bool lat_emit_spirv(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);
 bool lat_emit_spirv_mem(const LatLowered *low, uint8_t **out_buf, size_t *out_bytes, double *out_us);
+bool lat_emit_spirv_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_spirv_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_wgsl_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_wgsl_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_metal_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_metal_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_arm64_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_arm64_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes);
 bool lat_emit_ptx(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);
 bool lat_emit_ptx_mem(const LatLowered *low, char **out_buf, size_t *out_len);
 bool lat_emit_ptx_gemm_bf16(char **out_buf, size_t *out_len);

@@ -80,7 +80,7 @@ void p0_mod_free(P0Module *m) {
 static bool p0_op_is_pure(P0Op op) {
     switch (op) {
         case P0_CONST: case P0_MOV:
-        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64:
+        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64: case P0_SMULH64:
         case P0_AND: case P0_ANDN: case P0_OR: case P0_XOR:
         case P0_SHL: case P0_ASHR: case P0_LSHR:
         case P0_ADD_IMM: case P0_ADD3_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SDIV_IMM: case P0_SREM_IMM:
@@ -93,12 +93,16 @@ static bool p0_op_is_pure(P0Op op) {
         case P0_CMP: case P0_CMP_IMM:
         case P0_F32_ADD: case P0_F32_SUB: case P0_F32_MUL: case P0_F32_DIV:
         case P0_F32_MIN: case P0_F32_MAX:
-        case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG: case P0_F32_SQRT:
+        case P0_F32_LT: case P0_F32_GT: case P0_F32_NEG: case P0_F32_ABS: case P0_F32_SQRT:
         case P0_F32_FROM_INT: case P0_F32_TO_INT:
-        case P0_GPU_SREG: case P0_GPU_FMA: case P0_GPU_MATH: case P0_GPU_CVT:
+        case P0_GPU_SREG: case P0_GPU_FMA: case P0_GPU_MATH: case P0_GPU_CVT: case P0_GPU_F64:
         case P0_VF32_SPLAT: case P0_VF32_ADD: case P0_VF32_SUB: case P0_VF32_MUL: case P0_VF32_FMADD: case P0_VF32_DIV:
-        case P0_VF32_MIN: case P0_VF32_MAX: case P0_VF32_SQRT: case P0_VF32_CMP: case P0_VF32_BLENDV: case P0_VF32_HSUM:
-        case P0_VAES_ENC: case P0_VAES_ENCLAST: case P0_VPCLMUL:
+        case P0_VF32_MIN: case P0_VF32_MAX: case P0_VF32_SQRT: case P0_VF32_CMP: case P0_VF32_BLENDV:
+        case P0_VF32_HSUM: case P0_VF32_MOVEMASK:
+        case P0_VAES_ENC: case P0_VAES_ENCLAST: case P0_VAES_DEC: case P0_VAES_DECLAST: case P0_VPCLMUL:
+        case P0_VI32_ALU: case P0_VI32_SPLAT: case P0_VI32_SHIFT_IMM:
+        case P0_VF64_ALU: case P0_VF64_SPLAT: case P0_VF64_FMADD: case P0_VF64_SQRT:
+        case P0_VCVT_UNARY: case P0_VSHA256:
         case P0_VF32X2_PACK: case P0_VF32X2_SPLAT: case P0_VF32X2_ADD: case P0_VF32X2_SUB:
         case P0_VF32X2_MUL: case P0_VF32X2_DIV: case P0_VF32X2_HADD:
         case P0_VI64_SPLAT: case P0_VI64_ADD: case P0_VI64_SUB: case P0_VI64_MUL:
@@ -4266,7 +4270,7 @@ static bool p0_cse_is_load(P0Op op) {
 
 static bool p0_cse_eligible(P0Op op) {
     switch (op) {
-        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64:
+        case P0_ADD: case P0_SUB: case P0_ADD32: case P0_SUB32: case P0_MUL: case P0_UMULH64: case P0_SMULH64:
         case P0_AND: case P0_ANDN: case P0_OR: case P0_XOR: case P0_SHL: case P0_LSHR: case P0_ASHR:
         case P0_ADD_IMM: case P0_SUB_IMM: case P0_MUL_IMM: case P0_SHL_IMM: case P0_LSHR_IMM: case P0_ASHR_IMM:
         case P0_AND_IMM: case P0_OR_IMM: case P0_XOR_IMM: case P0_LEA_FRAME:

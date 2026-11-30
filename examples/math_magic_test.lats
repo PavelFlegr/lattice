@@ -1,0 +1,121 @@
+; Math Magic End-to-End Test:
+;   1. Reverse-mode grad of a `reduce sum` MSE loss functional (AVX2 + E-graph + DAG scheduler)
+;   2. 2nd-order nested autodiff: grad of grad (f(x)=x^3 -> f'(2)=12, f''(2)=12)
+;   3. 3D Geometric Algebra (Cl_{3,0}) Rotor sandwich product R v R~ (90 deg around Z)
+;   4. 2nd-order Truncated Taylor Jet: sqrt(x^2 + 16) at x=3 -> (5.0, 0.6, 0.128)
+;   5. Radix-2 Cooley-Tukey FFT butterfly
+
+(import "../stdlib/math_magic.lats")
+(extern printf (fmt ...))
+
+; --- 1. Differentiable `reduce sum` MSE loss ---
+(table Sample (pred f32) (target f32))
+(kernel mse_loss ((s table Sample) (loss reduce sum))
+    (let diff (- (field s pred) (field s target)))
+    (emit loss (* diff diff)))
+(grad mse_grad mse_loss)
+(plan mse_grad_avx2 mse_grad (layout s soa) (layout d_s soa) (vectorize avx2) (fma on) (fast_math on))
+
+; --- 2. 2nd-order nested AD: f(x) = x^3 -> f'(x) = 3x^2 -> f''(x) = 6x ---
+(table Poly (x f32) (out f32))
+(kernel cubic ((p table Poly))
+    (set (field p out) (* (* (field p x) (field p x)) (field p x))))
+(grad cubic_d1 cubic)
+(grad cubic_d2 cubic_d1)
+(plan cubic_d1_avx2 cubic_d1 (layout p soa) (layout d_p soa) (vectorize avx2) (fast_math on))
+(plan cubic_d2_avx2 cubic_d2 (layout p soa) (layout d_p soa) (layout d_d_p soa) (vectorize avx2) (fast_math on))
+
+(global BUF0 256 (align 32))
+(global BUF1 256 (align 32))
+(global BUF2 256 (align 32))
+(global BUF3 256 (align 32))
+(global BUF4 256 (align 32))
+(global BUF5 256 (align 32))
+(global BUF6 256 (align 32))
+(global BUF7 256 (align 32))
+
+(fn main ()
+    ; 1. MSE reduce-sum grad: pred=5, target=2 -> d_pred = 2*(5-2) = 6, d_target = -6
+    (let i 0)
+    (while (< i 16)
+        (store32 (+ BUF0 (* i 4)) 5.0)
+        (store32 (+ BUF1 (* i 4)) 2.0)
+        (set i (+ i 1)))
+    (let ms (array 4 i64))
+    (set (idx ms 0) BUF0)
+    (set (idx ms 1) BUF1)
+    (set (idx ms 2) BUF2)
+    (set (idx ms 3) BUF3)
+    (mse_grad_avx2 ms 0 0 16)
+    (assert (== (f32_to_int (f32_mul (load32 BUF2) 100.0)) 600))
+    (assert (== (f32_to_int (f32_mul (load32 BUF3) 100.0)) -600))
+
+    ; 2. 2nd-order nested grad of x^3 at x=2:
+    ;    cubic_d1(p, d_p): reads p.x=2, d_p.out=1 -> writes d_p.x = 12
+    ;    cubic_d2(p, d_p, d_p2, d_d_p): reads p.x=2, d_p.out=1, d_d_p.x=1 -> writes d_p2.x = 12 (6*2)
+    (set i 0)
+    (while (< i 16)
+        (store32 (+ BUF0 (* i 4)) 2.0) ; p.x = 2
+        (store32 (+ BUF1 (* i 4)) 0.0) ; p.out
+        (store32 (+ BUF2 (* i 4)) 0.0) ; d_p.x
+        (store32 (+ BUF3 (* i 4)) 1.0) ; d_p.out = 1
+        (store32 (+ BUF4 (* i 4)) 0.0) ; d_p2.x  (receives f''(x)!)
+        (store32 (+ BUF5 (* i 4)) 0.0) ; d_p2.out
+        (store32 (+ BUF6 (* i 4)) 1.0) ; d_d_p.x = 1 (seed for 2nd deriv)
+        (store32 (+ BUF7 (* i 4)) 0.0) ; d_d_p.out
+        (set i (+ i 1)))
+    (let cs1 (array 4 i64))
+    (set (idx cs1 0) BUF0) (set (idx cs1 1) BUF1)
+    (set (idx cs1 2) BUF2) (set (idx cs1 3) BUF3)
+    (cubic_d1_avx2 cs1 0 0 16)
+    (assert (== (f32_to_int (load32 BUF2)) 12))
+
+    (let cs2 (array 8 i64))
+    (set (idx cs2 0) BUF0) (set (idx cs2 1) BUF1)
+    (set (idx cs2 2) BUF2) (set (idx cs2 3) BUF3)
+    (set (idx cs2 4) BUF4) (set (idx cs2 5) BUF5)
+    (set (idx cs2 6) BUF6) (set (idx cs2 7) BUF7)
+    (cubic_d2_avx2 cs2 0 0 16)
+    (assert (== (f32_to_int (load32 BUF4)) 12))
+
+    ; 3. 3D Geometric Algebra Rotor: rotate (1,0,0) by 90 deg around Z -> (0,1,0)
+    (let r (struct GaRotor3))
+    (let v (struct GaVec3))
+    (let vo (struct GaVec3))
+    (set (arrow v x) 1.0) (set (arrow v y) 0.0) (set (arrow v z) 0.0)
+    (let s45 (f32_div 1.0 (f32_sqrt 2.0)))
+    (ga_rotor_from_axis 0.0 0.0 1.0 s45 s45 r)
+    (ga_rotor_apply r v vo)
+    (assert (== (f32_to_int (f32_round (f32_mul (arrow vo x) 1000.0))) 0))
+    (assert (== (f32_to_int (f32_round (f32_mul (arrow vo y) 1000.0))) 1000))
+    (assert (== (f32_to_int (f32_round (f32_mul (arrow vo z) 1000.0))) 0))
+
+    ; 4. 2nd-order Taylor Jet: f(x) = sqrt(x^2 + 16) at x=3 -> v=5.0, d1=0.6, d2=0.128
+    (let jx (struct Jet2))
+    (let j16 (struct Jet2))
+    (let jx2 (struct Jet2))
+    (let jsum (struct Jet2))
+    (let jout (struct Jet2))
+    (set (arrow jx v) 3.0) (set (arrow jx d1) 1.0) (set (arrow jx d2) 0.0)
+    (set (arrow j16 v) 16.0) (set (arrow j16 d1) 0.0) (set (arrow j16 d2) 0.0)
+    (jet2_mul jx jx jx2)
+    (jet2_add jx2 j16 jsum)
+    (jet2_sqrt jsum jout)
+    (assert (== (f32_to_int (f32_round (f32_mul (arrow jout v) 1000.0))) 5000))
+    (assert (== (f32_to_int (f32_round (f32_mul (arrow jout d1) 1000.0))) 600))
+    (assert (== (f32_to_int (f32_round (f32_mul (arrow jout d2) 1000.0))) 128))
+
+    ; 5. FFT Butterfly: a=(1,0), b=(2,0), w=(0,-1) -> out_a=(1,-2), out_b=(1,2)
+    (let ca (struct ComplexF32)) (let cb (struct ComplexF32)) (let cw (struct ComplexF32))
+    (let oa (struct ComplexF32)) (let ob (struct ComplexF32))
+    (set (arrow ca re) 1.0) (set (arrow ca im) 0.0)
+    (set (arrow cb re) 2.0) (set (arrow cb im) 0.0)
+    (set (arrow cw re) 0.0) (set (arrow cw im) -1.0)
+    (fft_butterfly ca cb cw oa ob)
+    (assert (== (f32_to_int (arrow oa re)) 1))
+    (assert (== (f32_to_int (arrow oa im)) -2))
+    (assert (== (f32_to_int (arrow ob re)) 1))
+    (assert (== (f32_to_int (arrow ob im)) 2))
+
+    (printf "PASS math_magic_test (reduce-sum grad + 2nd-order Hessian grad + GA3 rotor + Jet2 + FFT)\n")
+    (return 0))

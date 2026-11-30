@@ -493,6 +493,90 @@ static int32_t parse_primary(Parser *p, LatKernel *k, LocalScope *scope) {
                 if (idx_expr < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
                 return emit_inst(p, k, LAT_OP_LOAD_SSBO, idx_expr, pidx, 0, 0.0f, line);
             }
+            if (strcmp(name, "shared_load") == 0) {
+                int32_t idx_expr = parse_expr(p, k, scope);
+                p->depth--;
+                if (idx_expr < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                return emit_inst(p, k, LAT_OP_SHARED_LOAD, idx_expr, 0, 0, 0.0f, line);
+            }
+            if (strcmp(name, "bit_and") == 0 || strcmp(name, "bit_or") == 0 ||
+                strcmp(name, "bit_xor") == 0 || strcmp(name, "bit_shl") == 0 ||
+                strcmp(name, "bit_shr") == 0) {
+                int32_t a = parse_expr(p, k, scope);
+                if (a < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t b = parse_expr(p, k, scope);
+                p->depth--;
+                if (b < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                LatOp bop = (strcmp(name, "bit_and") == 0) ? LAT_OP_BIT_AND :
+                            (strcmp(name, "bit_or") == 0)  ? LAT_OP_BIT_OR  :
+                            (strcmp(name, "bit_xor") == 0) ? LAT_OP_BIT_XOR :
+                            (strcmp(name, "bit_shl") == 0) ? LAT_OP_BIT_SHL : LAT_OP_BIT_SHR;
+                return emit_inst(p, k, bop, a, b, 0, 0.0f, line);
+            }
+            if (strcmp(name, "sample_cube") == 0 || strcmp(name, "sample_array") == 0) {
+                bool is_cube = (name[7] == 'c');
+                char sname[LAT_MAX_NAME];
+                if (!expect_ident(p, sname, is_cube ? "samplerCube parameter" : "sampler2DArray parameter")) { p->depth--; return -1; }
+                int pidx = find_param(k, sname);
+                LatParamKind want = is_cube ? LAT_PARAM_SAMPLER_CUBE : LAT_PARAM_SAMPLER_2D_ARRAY;
+                if (pidx < 0 || k->params[pidx].kind != want) {
+                    p->depth--;
+                    lat_add_diag(p->mod, line, 1, "'%s' is not a %s parameter", sname, is_cube ? "samplerCube" : "sampler2DArray");
+                    return -1;
+                }
+                if (!expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t c0 = parse_expr(p, k, scope);
+                if (c0 < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t c1 = parse_expr(p, k, scope);
+                if (c1 < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t c2 = parse_expr(p, k, scope);
+                p->depth--;
+                if (c2 < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                int ch = 0;
+                if (p->cur.kind == TOK_DOT) {
+                    next_token(p);
+                    char swz[LAT_MAX_NAME];
+                    if (!expect_ident(p, swz, "channel (r|g|b|a)")) return -1;
+                    if (strcmp(swz, "r") == 0 || strcmp(swz, "x") == 0) ch = 0;
+                    else if (strcmp(swz, "g") == 0 || strcmp(swz, "y") == 0) ch = 1;
+                    else if (strcmp(swz, "b") == 0 || strcmp(swz, "z") == 0) ch = 2;
+                    else if (strcmp(swz, "a") == 0 || strcmp(swz, "w") == 0) ch = 3;
+                    else { lat_add_diag(p->mod, line, 1, "unknown channel '.%s'", swz); return -1; }
+                }
+                int32_t idx = emit_inst(p, k, is_cube ? LAT_OP_SAMPLE_CUBE_CH : LAT_OP_SAMPLE_ARRAY_CH, c0, c1, c2, 0.0f, line);
+                if (idx >= 0) { k->insts[idx].off_x = (int16_t)pidx; k->insts[idx].off_y = (int16_t)ch; }
+                return idx;
+            }
+            if (strcmp(name, "image_load") == 0) {
+                char iname[LAT_MAX_NAME];
+                if (!expect_ident(p, iname, "image2D parameter")) { p->depth--; return -1; }
+                int pidx = find_param(k, iname);
+                if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_IMAGE2D) {
+                    p->depth--;
+                    lat_add_diag(p->mod, line, 1, "'%s' is not an image2D parameter", iname);
+                    return -1;
+                }
+                if (!expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t ix = parse_expr(p, k, scope);
+                if (ix < 0 || !expect_tok(p, TOK_COMMA, "','")) { p->depth--; return -1; }
+                int32_t iy = parse_expr(p, k, scope);
+                p->depth--;
+                if (iy < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return -1;
+                int ch = 0;
+                if (p->cur.kind == TOK_DOT) {
+                    next_token(p);
+                    char swz[LAT_MAX_NAME];
+                    if (!expect_ident(p, swz, "channel (r|g|b|a)")) return -1;
+                    if (strcmp(swz, "r") == 0 || strcmp(swz, "x") == 0) ch = 0;
+                    else if (strcmp(swz, "g") == 0 || strcmp(swz, "y") == 0) ch = 1;
+                    else if (strcmp(swz, "b") == 0 || strcmp(swz, "z") == 0) ch = 2;
+                    else if (strcmp(swz, "a") == 0 || strcmp(swz, "w") == 0) ch = 3;
+                    else { lat_add_diag(p->mod, line, 1, "unknown channel '.%s'", swz); return -1; }
+                }
+                int32_t idx = emit_inst(p, k, LAT_OP_IMAGE_LOAD_CH, ix, iy, ch, 0.0f, line);
+                if (idx >= 0) k->insts[idx].off_x = (int16_t)pidx;
+                return idx;
+            }
             if (strcmp(name, "sample_shadow") == 0) {
                 char sname[LAT_MAX_NAME];
                 if (!expect_ident(p, sname, "sampler2DShadow parameter")) { p->depth--; return -1; }
@@ -831,6 +915,18 @@ static bool parse_param_list(Parser *p, LatKernel *k, const char *owner_kind) {
             pm->kind = LAT_PARAM_SSBO;
             k->ssbo_param_count++;
             if (!parse_optional_binding(p, pm)) return false;
+        } else if (accept_kw(p, "samplerCube")) {
+            pm->kind = LAT_PARAM_SAMPLER_CUBE;
+            k->sampler_param_count++;
+            if (!parse_optional_binding(p, pm)) return false;
+        } else if (accept_kw(p, "sampler2DArray")) {
+            pm->kind = LAT_PARAM_SAMPLER_2D_ARRAY;
+            k->sampler_param_count++;
+            if (!parse_optional_binding(p, pm)) return false;
+        } else if (accept_kw(p, "image2D")) {
+            pm->kind = LAT_PARAM_IMAGE2D;
+            k->sampler_param_count++;
+            if (!parse_optional_binding(p, pm)) return false;
         } else if (accept_kw(p, "push_constant")) {
             char tname[LAT_MAX_NAME];
             if (!expect_ident(p, tname, "push_constant table type name")) return false;
@@ -985,6 +1081,54 @@ static bool parse_kernel(Parser *p) {
             if (pred < 0) return false;
             if (emit_inst(p, k, LAT_OP_DISCARD, pred, 0, 0, 0.0f, line) < 0) return false;
             k->has_discard = true;
+        } else if (accept_kw(p, "barrier")) {
+            int line = p->cur.line;
+            if (!expect_tok(p, TOK_LPAREN, "'('") || !expect_tok(p, TOK_RPAREN, "')'")) return false;
+            if (emit_inst(p, k, LAT_OP_BARRIER, 0, 0, 0, 0.0f, line) < 0) return false;
+        } else if (accept_kw(p, "shared_store")) {
+            int line = p->cur.line;
+            if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+            int32_t idx_e = parse_expr(p, k, &scope);
+            if (idx_e < 0 || !expect_tok(p, TOK_COMMA, "','")) return false;
+            int32_t val_e = parse_expr(p, k, &scope);
+            if (val_e < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return false;
+            if (emit_inst(p, k, LAT_OP_SHARED_STORE, idx_e, val_e, 0, 0.0f, line) < 0) return false;
+        } else if (accept_kw(p, "ssbo_store")) {
+            int line = p->cur.line;
+            if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+            char bname[LAT_MAX_NAME];
+            if (!expect_ident(p, bname, "ssbo parameter")) return false;
+            int pidx = find_param(k, bname);
+            if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_SSBO) {
+                lat_add_diag(p->mod, line, 1, "'%s' is not an ssbo parameter", bname);
+                return false;
+            }
+            if (!expect_tok(p, TOK_COMMA, "','")) return false;
+            int32_t idx_e = parse_expr(p, k, &scope);
+            if (idx_e < 0 || !expect_tok(p, TOK_COMMA, "','")) return false;
+            int32_t val_e = parse_expr(p, k, &scope);
+            if (val_e < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return false;
+            if (emit_inst(p, k, LAT_OP_STORE_SSBO, idx_e, val_e, pidx, 0.0f, line) < 0) return false;
+        } else if (accept_kw(p, "image_store")) {
+            int line = p->cur.line;
+            if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+            char iname[LAT_MAX_NAME];
+            if (!expect_ident(p, iname, "image2D parameter")) return false;
+            int pidx = find_param(k, iname);
+            if (pidx < 0 || k->params[pidx].kind != LAT_PARAM_IMAGE2D) {
+                lat_add_diag(p->mod, line, 1, "'%s' is not an image2D parameter", iname);
+                return false;
+            }
+            if (!expect_tok(p, TOK_COMMA, "','")) return false;
+            int32_t ix = parse_expr(p, k, &scope);
+            if (ix < 0 || !expect_tok(p, TOK_COMMA, "','")) return false;
+            int32_t iy = parse_expr(p, k, &scope);
+            if (iy < 0 || !expect_tok(p, TOK_COMMA, "','")) return false;
+            int32_t val = parse_expr(p, k, &scope);
+            if (val < 0 || !expect_tok(p, TOK_RPAREN, "')'")) return false;
+            int32_t st = emit_inst(p, k, LAT_OP_IMAGE_STORE, ix, iy, val, 0.0f, line);
+            if (st < 0) return false;
+            k->insts[st].off_x = (int16_t)pidx;
         } else if (accept_kw(p, "let")) {
             char vname[LAT_MAX_NAME];
             int line = p->cur.line;
@@ -1314,8 +1458,18 @@ static int32_t fuse_value_inst(Parser *p, LatKernel *k, const LatInst *in, const
             return emit_inst(p, k, in->op, imap[in->arg0], 0, 0, 0.0f, line);
         case LAT_OP_LOAD_SSBO:
             return emit_inst(p, k, in->op, imap[in->arg0], arg_map[in->arg1], 0, 0.0f, line);
+        case LAT_OP_STORE_SSBO:
+            return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], arg_map[in->arg2], 0.0f, line);
+        case LAT_OP_SHARED_LOAD:
+            return emit_inst(p, k, in->op, imap[in->arg0], 0, 0, 0.0f, line);
+        case LAT_OP_SHARED_STORE:
+            return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
+        case LAT_OP_BARRIER:
+            return emit_inst(p, k, in->op, 0, 0, 0, 0.0f, line);
         case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
         case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_POW:
+        case LAT_OP_BIT_AND: case LAT_OP_BIT_OR: case LAT_OP_BIT_XOR:
+        case LAT_OP_BIT_SHL: case LAT_OP_BIT_SHR:
         case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
             return emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], 0, 0.0f, line);
         case LAT_OP_FMA:
@@ -1326,14 +1480,18 @@ static int32_t fuse_value_inst(Parser *p, LatKernel *k, const LatInst *in, const
             /* Only present when the stage is itself a pipeline; arg1 is a field type, not a value */
             return emit_inst(p, k, in->op, imap[in->arg0], in->arg1, 0, 0.0f, line);
         case LAT_OP_SAMPLE2D_CH: /* arg2 = channel, off_x = sampler param */
+        case LAT_OP_IMAGE_LOAD_CH:
             fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], in->arg2, 0.0f, line);
             if (fused >= 0) k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
             return fused;
         case LAT_OP_SAMPLE2D_SHAD: /* arg2 = dref value, off_x = sampler param */
+        case LAT_OP_IMAGE_STORE:
             fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
             if (fused >= 0) k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
             return fused;
         case LAT_OP_SAMPLE2D_LOD_CH: /* arg2 = lod value, off_x = sampler param, off_y = channel */
+        case LAT_OP_SAMPLE_CUBE_CH:
+        case LAT_OP_SAMPLE_ARRAY_CH:
             fused = emit_inst(p, k, in->op, imap[in->arg0], imap[in->arg1], imap[in->arg2], 0.0f, line);
             if (fused >= 0) {
                 k->insts[fused].off_x = (int16_t)arg_map[in->off_x];
@@ -1571,6 +1729,265 @@ static bool parse_pipeline(Parser *p) {
     return check_no_inplace_stencil(p, k, "pipeline");
 }
 
+static bool grad_accum(Parser *p, LatKernel *gk, int32_t *slot, int32_t contrib, int line) {
+    if (contrib < 0) return false;
+    if (*slot < 0) {
+        *slot = contrib;
+        return true;
+    }
+    int32_t sum = emit_inst(p, gk, LAT_OP_ADD, *slot, contrib, 0, 0.0f, line);
+    if (sum < 0) return false;
+    *slot = sum;
+    return true;
+}
+
+static bool parse_grad(Parser *p) {
+    int line = p->cur.line;
+    if (p->mod->kernel_count >= LAT_MAX_KERNELS) {
+        lat_add_diag(p->mod, line, 1, "too many kernels");
+        return false;
+    }
+    char gname[LAT_MAX_NAME], fname[LAT_MAX_NAME];
+    if (!expect_ident(p, gname, "grad kernel name")) return false;
+    if (!accept_kw(p, "for")) {
+        lat_add_diag(p->mod, p->cur.line, p->cur.col, "expected 'for' in grad declaration");
+        return false;
+    }
+    if (!expect_ident(p, fname, "forward kernel name")) return false;
+    if (p->cur.kind == TOK_LBRACE) {
+        next_token(p);
+        if (!expect_tok(p, TOK_RBRACE, "'}'")) return false;
+    }
+
+    int fidx = lat_find_kernel(p->mod, fname);
+    if (fidx < 0) {
+        lat_add_diag(p->mod, line, 1, "grad '%s': unknown forward kernel '%s'", gname, fname);
+        return false;
+    }
+    const LatKernel *fwd = &p->mod->kernels[fidx];
+    if (fwd->is_2d) {
+        lat_add_diag(p->mod, line, 1, "grad '%s': reverse-mode autodiff does not yet support 2D stencils", gname);
+        return false;
+    }
+    for (int i = 0; i < fwd->param_count; i++) {
+        if (fwd->params[i].kind == LAT_PARAM_REDUCE && fwd->params[i].reduce_op != LAT_RED_SUM) {
+            lat_add_diag(p->mod, line, 1, "grad '%s': only 'reduce sum' is differentiable", gname);
+            return false;
+        }
+    }
+
+    LatKernel *gk = &p->mod->kernels[p->mod->kernel_count++];
+    memset(gk, 0, sizeof(*gk));
+    copy_name(gk->name, gname);
+    gk->line = line;
+    gk->where_inst = -1;
+
+    int pmap[LAT_MAX_PARAMS];
+    int d_param[LAT_MAX_PARAMS];
+    for (int i = 0; i < LAT_MAX_PARAMS; i++) { pmap[i] = -1; d_param[i] = -1; }
+
+    /* Copy non-reduce forward params */
+    for (int i = 0; i < fwd->param_count; i++) {
+        if (fwd->params[i].kind == LAT_PARAM_REDUCE) continue;
+        pmap[i] = gk->param_count;
+        gk->params[gk->param_count++] = fwd->params[i];
+    }
+    gk->table_param_count = fwd->table_param_count;
+    gk->scalar_param_count = fwd->scalar_param_count;
+    gk->ubo_param_count = fwd->ubo_param_count;
+    gk->sampler_param_count = fwd->sampler_param_count;
+    gk->push_const_param_count = fwd->push_const_param_count;
+    gk->ssbo_param_count = fwd->ssbo_param_count;
+
+    /* Append adjoint table params d_<param> for every table param of fwd */
+    for (int i = 0; i < fwd->param_count; i++) {
+        if (fwd->params[i].kind != LAT_PARAM_TABLE) continue;
+        if (gk->param_count >= LAT_MAX_PARAMS) {
+            lat_add_diag(p->mod, line, 1, "grad '%s': too many parameters", gname);
+            return false;
+        }
+        int dp = gk->param_count++;
+        gk->table_param_count++;
+        d_param[i] = dp;
+        gk->params[dp] = fwd->params[i];
+        snprintf(gk->params[dp].name, sizeof(gk->params[dp].name), "d_%.*s",
+                 (int)(sizeof(gk->params[dp].name) - 3), fwd->params[i].name);
+    }
+
+    /* Clone forward value SSA instructions */
+    int32_t fmap[LAT_MAX_INSTS];
+    int32_t adj[LAT_MAX_INSTS];
+    for (int i = 0; i < fwd->inst_count; i++) { fmap[i] = -1; adj[i] = -1; }
+
+    for (int i = 0; i < fwd->inst_count; i++) {
+        const LatInst *in = &fwd->insts[i];
+        if (in->op == LAT_OP_STORE_FIELD || in->op == LAT_OP_EMIT_REDUCE || in->op == LAT_OP_DISCARD) {
+            continue;
+        }
+        int32_t a0 = in->arg0, a1 = in->arg1, a2 = in->arg2;
+        switch (in->op) {
+            case LAT_OP_LOAD_FIELD:
+                a0 = pmap[a0];
+                gk->reads_mask[a0] |= (1u << a1);
+                break;
+            case LAT_OP_LOAD_UBO:  case LAT_OP_LOAD_PUSH_CONST:
+                a0 = pmap[a0];
+                break;
+            case LAT_OP_CONST_F32: case LAT_OP_LOAD_SCALAR:
+                break;
+            case LAT_OP_NEG: case LAT_OP_ABS: case LAT_OP_SQRT:
+            case LAT_OP_SIN: case LAT_OP_COS: case LAT_OP_FLOOR: case LAT_OP_FRACT: case LAT_OP_EXP:
+                a0 = fmap[a0];
+                break;
+            case LAT_OP_ADD: case LAT_OP_SUB: case LAT_OP_MUL: case LAT_OP_DIV:
+            case LAT_OP_MIN: case LAT_OP_MAX: case LAT_OP_POW:
+            case LAT_OP_CMP: case LAT_OP_MASK_AND: case LAT_OP_MASK_OR:
+                a0 = fmap[a0]; a1 = fmap[a1];
+                break;
+            case LAT_OP_FMA:
+                a0 = fmap[a0]; a1 = fmap[a1]; a2 = fmap[a2];
+                break;
+            default:
+                lat_add_diag(p->mod, line, 1, "grad '%s': unsupported op '%s' in forward kernel '%s'",
+                             gname, lat_op_name(in->op), fname);
+                return false;
+        }
+        int32_t ni = emit_inst(p, gk, in->op, a0, a1, a2, in->imm_f32, line);
+        if (ni < 0) return false;
+        fmap[i] = ni;
+    }
+
+    /* Seed upstream cotangents from every forward STORE_FIELD and EMIT_REDUCE (sum) */
+    for (int i = 0; i < fwd->inst_count; i++) {
+        const LatInst *in = &fwd->insts[i];
+        if (in->op == LAT_OP_STORE_FIELD) {
+            int dp = d_param[in->arg0];
+            if (dp < 0) continue;
+            gk->reads_mask[dp] |= (1u << in->arg1);
+            int32_t dout = emit_inst(p, gk, LAT_OP_LOAD_FIELD, dp, in->arg1, 0, 0.0f, line);
+            if (!grad_accum(p, gk, &adj[in->arg2], dout, line)) return false;
+        } else if (in->op == LAT_OP_EMIT_REDUCE) {
+            int32_t one = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 1.0f, line);
+            if (!grad_accum(p, gk, &adj[in->arg2], one, line)) return false;
+        }
+    }
+
+    int32_t field_adj[LAT_MAX_PARAMS][LAT_MAX_FIELDS];
+    for (int pi = 0; pi < LAT_MAX_PARAMS; pi++) {
+        for (int fi = 0; fi < LAT_MAX_FIELDS; fi++) field_adj[pi][fi] = -1;
+    }
+
+    /* Reverse-mode chain rule pass */
+    for (int i = fwd->inst_count - 1; i >= 0; i--) {
+        int32_t g = adj[i];
+        if (g < 0) continue;
+        const LatInst *in = &fwd->insts[i];
+        switch (in->op) {
+            case LAT_OP_LOAD_FIELD:
+                if (!grad_accum(p, gk, &field_adj[in->arg0][in->arg1], g, line)) return false;
+                break;
+            case LAT_OP_ADD:
+                if (!grad_accum(p, gk, &adj[in->arg0], g, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg1], g, line)) return false;
+                break;
+            case LAT_OP_SUB: {
+                int32_t ng = emit_inst(p, gk, LAT_OP_NEG, g, 0, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], g, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg1], ng, line)) return false;
+                break;
+            }
+            case LAT_OP_MUL: {
+                int32_t da = emit_inst(p, gk, LAT_OP_MUL, g, fmap[in->arg1], 0, 0.0f, line);
+                int32_t db = emit_inst(p, gk, LAT_OP_MUL, g, fmap[in->arg0], 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg1], db, line)) return false;
+                break;
+            }
+            case LAT_OP_FMA: {
+                int32_t da = emit_inst(p, gk, LAT_OP_MUL, g, fmap[in->arg1], 0, 0.0f, line);
+                int32_t db = emit_inst(p, gk, LAT_OP_MUL, g, fmap[in->arg0], 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg1], db, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg2], g, line)) return false;
+                break;
+            }
+            case LAT_OP_DIV: {
+                /* d(a/b) = g/b * da - (g * a / (b*b)) * db */
+                int32_t da = emit_inst(p, gk, LAT_OP_DIV, g, fmap[in->arg1], 0, 0.0f, line);
+                int32_t bb = emit_inst(p, gk, LAT_OP_MUL, fmap[in->arg1], fmap[in->arg1], 0, 0.0f, line);
+                int32_t ga = emit_inst(p, gk, LAT_OP_MUL, g, fmap[in->arg0], 0, 0.0f, line);
+                int32_t q  = emit_inst(p, gk, LAT_OP_DIV, ga, bb, 0, 0.0f, line);
+                int32_t db = emit_inst(p, gk, LAT_OP_NEG, q, 0, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                if (!grad_accum(p, gk, &adj[in->arg1], db, line)) return false;
+                break;
+            }
+            case LAT_OP_NEG: {
+                int32_t ng = emit_inst(p, gk, LAT_OP_NEG, g, 0, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], ng, line)) return false;
+                break;
+            }
+            case LAT_OP_ABS: {
+                int32_t eps = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 1e-30f, line);
+                int32_t den = emit_inst(p, gk, LAT_OP_MAX, fmap[i], eps, 0, 0.0f, line);
+                int32_t sgn = emit_inst(p, gk, LAT_OP_DIV, fmap[in->arg0], den, 0, 0.0f, line);
+                int32_t da  = emit_inst(p, gk, LAT_OP_MUL, g, sgn, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                break;
+            }
+            case LAT_OP_SQRT: {
+                int32_t two = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 2.0f, line);
+                int32_t den = emit_inst(p, gk, LAT_OP_MUL, two, fmap[i], 0, 0.0f, line);
+                int32_t da  = emit_inst(p, gk, LAT_OP_DIV, g, den, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                break;
+            }
+            case LAT_OP_SIN: {
+                int32_t cs = emit_inst(p, gk, LAT_OP_COS, fmap[in->arg0], 0, 0, 0.0f, line);
+                int32_t da = emit_inst(p, gk, LAT_OP_MUL, g, cs, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                break;
+            }
+            case LAT_OP_COS: {
+                int32_t sn = emit_inst(p, gk, LAT_OP_SIN, fmap[in->arg0], 0, 0, 0.0f, line);
+                int32_t m  = emit_inst(p, gk, LAT_OP_MUL, g, sn, 0, 0.0f, line);
+                int32_t da = emit_inst(p, gk, LAT_OP_NEG, m, 0, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                break;
+            }
+            case LAT_OP_EXP: {
+                int32_t da = emit_inst(p, gk, LAT_OP_MUL, g, fmap[i], 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                break;
+            }
+            case LAT_OP_POW: {
+                int32_t one = emit_inst(p, gk, LAT_OP_CONST_F32, 0, 0, 0, 1.0f, line);
+                int32_t bm1 = emit_inst(p, gk, LAT_OP_SUB, fmap[in->arg1], one, 0, 0.0f, line);
+                int32_t pw  = emit_inst(p, gk, LAT_OP_POW, fmap[in->arg0], bm1, 0, 0.0f, line);
+                int32_t bp  = emit_inst(p, gk, LAT_OP_MUL, fmap[in->arg1], pw, 0, 0.0f, line);
+                int32_t da  = emit_inst(p, gk, LAT_OP_MUL, g, bp, 0, 0.0f, line);
+                if (!grad_accum(p, gk, &adj[in->arg0], da, line)) return false;
+                break;
+            }
+            default:
+                break; /* constants / scalars have zero gradient w.r.t. table fields */
+        }
+    }
+
+    /* Store accumulated gradients into d_<param>.<field> */
+    for (int pi = 0; pi < fwd->param_count; pi++) {
+        int dp = d_param[pi];
+        if (dp < 0) continue;
+        const LatTable *tbl = &p->mod->tables[fwd->params[pi].table_idx];
+        for (int fi = 0; fi < tbl->field_count; fi++) {
+            if (field_adj[pi][fi] < 0) continue;
+            gk->writes_mask[dp] |= (1u << fi);
+            if (emit_inst(p, gk, LAT_OP_STORE_FIELD, dp, fi, field_adj[pi][fi], 0.0f, line) < 0) return false;
+        }
+    }
+    return true;
+}
+
 bool lat_parse_source_append(const char *source, const char *path, LatModule *out_mod) {
     if (path) {
         size_t len = strlen(path);
@@ -1594,6 +2011,8 @@ bool lat_parse_source_append(const char *source, const char *path, LatModule *ou
             if (!parse_kernel(&p)) return false;
         } else if (accept_kw(&p, "pipeline")) {
             if (!parse_pipeline(&p)) return false;
+        } else if (accept_kw(&p, "grad")) {
+            if (!parse_grad(&p)) return false;
         } else if (accept_kw(&p, "plan")) {
             if (!parse_plan(&p)) return false;
         } else {

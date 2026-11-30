@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "lattice.h"
 #include "lattice_sys.h"
 #include "ssa_opt.h"
@@ -8,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 static void print_usage(void) {
     fprintf(stderr,
@@ -25,7 +28,8 @@ static void print_usage(void) {
         "  lattice fuzz-ssa [--iters N] [--seed S]\n"
         "  lattice bindgen <header.h> [-o <out.lat>] [-I dir] [-D name[=val]] [--no-cpp] [--target=linux|win64|macos]\n"
         "  lattice diff-test <file.lat> <kernel_name> [--json]\n"
-        "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n");
+        "  lattice bench <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n"
+        "  lattice tune <file.lat> <kernel_name> [--count N] [--iters K] [--json]\n");
 }
 
 static void print_json_str(const char *s) {
@@ -486,6 +490,172 @@ static int cmd_bench(const LatModule *mod, const char *kernel_name,
     return 0;
 }
 
+typedef struct {
+    char name[LAT_MAX_NAME];
+    LatLayout layout;
+    LatVecMode vec_mode;
+    bool fma;
+    int unroll;
+    int parallel;
+    LatBenchResult res;
+} TuneCand;
+
+static int cmp_tune_cand(const void *a, const void *b) {
+    const TuneCand *ca = (const TuneCand *)a;
+    const TuneCand *cb = (const TuneCand *)b;
+    if (ca->res.best_ms < cb->res.best_ms) return -1;
+    if (ca->res.best_ms > cb->res.best_ms) return 1;
+    return 0;
+}
+
+static int cmd_tune(LatModule *mod, const char *kernel_name,
+                    int64_t count, int iters, bool as_json) {
+    int kidx = lat_find_kernel(mod, kernel_name);
+    if (kidx < 0) {
+        fprintf(stderr, "error: unknown kernel '%s'\n", kernel_name);
+        return 1;
+    }
+    const LatKernel *k = &mod->kernels[kidx];
+    if (k->is_2d) {
+        fprintf(stderr, "error: tune currently supports 1D stream kernels (not 2D stencil '%s')\n", kernel_name);
+        return 1;
+    }
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 16) ncpu = 16;
+
+    /* Reserve a scratch plan slot (overwrite last if full) */
+    int pslot = (mod->plan_count < LAT_MAX_PLANS) ? mod->plan_count++ : (LAT_MAX_PLANS - 1);
+
+    TuneCand cands[64];
+    int ncand = 0;
+
+    /* Structured schedule grid (no heuristics — empirical measurement across all valid points) */
+    typedef struct { LatLayout lay; LatVecMode vec; bool fma; int unroll; int par; } TuneGrid;
+    TuneGrid grid[64];
+    int ngrid = 0;
+    grid[ngrid++] = (TuneGrid){ LAT_LAYOUT_AOS, LAT_VEC_SCALAR, false, 1, 1 };
+    grid[ngrid++] = (TuneGrid){ LAT_LAYOUT_SOA, LAT_VEC_SCALAR, false, 1, 1 };
+    const int unrolls[] = { 1, 2, 4 };
+    const int pars[] = { 1, 2, 4, 8, 16 };
+    for (int f = 0; f < 2; f++) {
+        for (int u = 0; u < 3; u++) {
+            for (int pi = 0; pi < 5; pi++) {
+                int par = pars[pi];
+                if (par > ncpu) continue;
+                if (par > 1 && k->reduce_param_count > 0) continue;
+                /* Keep grid fast: for unroll=4 only test fma=on unless par==1 */
+                if (unrolls[u] == 4 && f == 0 && par > 1) continue;
+                if (ngrid < 64) {
+                    grid[ngrid++] = (TuneGrid){ LAT_LAYOUT_SOA, LAT_VEC_AVX2, f != 0, unrolls[u], par };
+                }
+            }
+        }
+    }
+
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    double total_compile_us = 0.0;
+
+    for (int g = 0; g < ngrid; g++) {
+        LatPlan *pl = &mod->plans[pslot];
+        memset(pl, 0, sizeof(*pl));
+        pl->kernel_idx = kidx;
+        pl->target = LAT_TARGET_CPU_X64;
+        pl->vec_mode = grid[g].vec;
+        pl->fma = grid[g].fma;
+        pl->unroll = grid[g].unroll;
+        pl->parallel = grid[g].par;
+        for (int p = 0; p < k->param_count; p++) {
+            if (k->params[p].kind == LAT_PARAM_TABLE) pl->layouts[p] = grid[g].lay;
+        }
+        snprintf(pl->name, sizeof(pl->name), "%s_%s%s_u%d_t%d",
+                 grid[g].vec == LAT_VEC_AVX2 ? "avx2" : "scal",
+                 grid[g].lay == LAT_LAYOUT_SOA ? "soa" : "aos",
+                 grid[g].fma ? "_fma" : "",
+                 grid[g].unroll, grid[g].par);
+        if (host_run_skip_reason(mod, pl, false)) continue;
+
+        LatBenchResult res;
+        if (!lat_run_bench(mod, kidx, pslot, count, iters, &res)) continue;
+        total_compile_us += res.compile_us;
+
+        TuneCand *tc = &cands[ncand++];
+        snprintf(tc->name, sizeof(tc->name), "%s", pl->name);
+        tc->layout = grid[g].lay;
+        tc->vec_mode = grid[g].vec;
+        tc->fma = grid[g].fma;
+        tc->unroll = grid[g].unroll;
+        tc->parallel = grid[g].par;
+        tc->res = res;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    double wall_ms = (double)(ts1.tv_sec - ts0.tv_sec) * 1e3 + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
+
+    if (ncand == 0) {
+        fprintf(stderr, "error: no runnable schedules for kernel '%s'\n", kernel_name);
+        return 1;
+    }
+
+    double base_ms = cands[0].res.best_ms;
+    qsort(cands, (size_t)ncand, sizeof(TuneCand), cmp_tune_cand);
+    const TuneCand *best = &cands[0];
+
+    if (as_json) {
+        printf("{\"kernel\":\"%s\",\"count\":%" PRId64 ",\"iters\":%d,\"tested\":%d,"
+               "\"total_compile_ms\":%.3f,\"wall_ms\":%.2f,\"best\":{\"plan\":\"%s\","
+               "\"layout\":\"%s\",\"vectorize\":\"%s\",\"fma\":%s,\"unroll\":%d,\"parallel\":%d,"
+               "\"best_ms\":%.4f,\"gb_per_sec\":%.2f,\"gflops\":%.2f,\"speedup\":%.2f}}\n",
+               kernel_name, count, iters, ncand, total_compile_us / 1000.0, wall_ms,
+               best->name, best->layout == LAT_LAYOUT_SOA ? "soa" : "aos",
+               best->vec_mode == LAT_VEC_AVX2 ? "avx2" : "scalar",
+               best->fma ? "true" : "false", best->unroll, best->parallel,
+               best->res.best_ms, best->res.gb_per_sec, best->res.gflops,
+               best->res.best_ms > 0.0 ? base_ms / best->res.best_ms : 1.0);
+        return 0;
+    }
+
+    printf("=== Autotune: %s (N=%" PRId64 ", iters=%d, %d schedules in %.1f ms, total JIT=%.2f ms) ===\n",
+           kernel_name, count, iters, ncand, wall_ms, total_compile_us / 1000.0);
+    printf("  %-22s  %3s  %9s  %8s  %8s  %8s  %7s\n",
+           "Schedule", "Thr", "Compile", "Best(ms)", "GB/s", "GFLOP/s", "vs Base");
+    int show = (ncand < 10) ? ncand : 10;
+    for (int i = 0; i < show; i++) {
+        double sp = (cands[i].res.best_ms > 0.0) ? (base_ms / cands[i].res.best_ms) : 1.0;
+        printf("  %-22s  %3d  %6.1f us  %8.3f  %8.2f  %8.2f  %6.2fx%s\n",
+               cands[i].name, cands[i].parallel, cands[i].res.compile_us,
+               cands[i].res.best_ms, cands[i].res.gb_per_sec, cands[i].res.gflops,
+               sp, (i == 0) ? "  <-- BEST" : "");
+    }
+
+    printf("\nOptimal plan (.lat):\n  plan tuned_%s for %s {\n", kernel_name, kernel_name);
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE) {
+            printf("    layout %s = %s\n", k->params[p].name, best->layout == LAT_LAYOUT_SOA ? "soa" : "aos");
+        }
+    }
+    printf("    vectorize = %s\n    fma = %s\n",
+           best->vec_mode == LAT_VEC_AVX2 ? "avx2" : "scalar", best->fma ? "on" : "off");
+    if (best->unroll > 1) printf("    unroll = %d\n", best->unroll);
+    if (best->parallel > 1) printf("    parallel = %d\n", best->parallel);
+    printf("  }\n");
+
+    printf("\nOptimal plan (.lats):\n  (plan tuned_%s %s", kernel_name, kernel_name);
+    for (int p = 0; p < k->param_count; p++) {
+        if (k->params[p].kind == LAT_PARAM_TABLE) {
+            printf(" (layout %s %s)", k->params[p].name, best->layout == LAT_LAYOUT_SOA ? "soa" : "aos");
+        }
+    }
+    printf(" (vectorize %s) (fma %s)",
+           best->vec_mode == LAT_VEC_AVX2 ? "avx2" : "scalar", best->fma ? "on" : "off");
+    if (best->unroll > 1) printf(" (unroll %d)", best->unroll);
+    if (best->parallel > 1) printf(" (parallel %d)", best->parallel);
+    printf(")\n");
+    return 0;
+}
+
 /* The commands that take <file> as their first argument, what their second argument names
  * (NULL when there is none) and the space-separated options each accepts. */
 typedef struct {
@@ -506,6 +676,7 @@ static const FileCommand FILE_COMMANDS[] = {
                        "--ldflags" },
     { "diff-test", "kernel_name", "--json" },
     { "bench", "kernel_name", "--count --iters --json" },
+    { "tune", "kernel_name", "--count --iters --json" },
 };
 
 /* A missing positional argument shows up as absent or as the next option ("-o", "--json") */
@@ -811,7 +982,9 @@ static int run_command(int argc, char **argv) {
         else rc = cmd_build(mod, argv[3], obj_out, sym_name);
     } else if (strcmp(cmd, "diff-test") == 0) {
         rc = cmd_diff_test(mod, argv[3], as_json);
-    } else {  /* bench, the last command in FILE_COMMANDS */
+    } else if (strcmp(cmd, "tune") == 0) {
+        rc = cmd_tune(mod, argv[3], count, iters, as_json);
+    } else {  /* bench */
         rc = cmd_bench(mod, argv[3], count, iters, as_json);
     }
 
