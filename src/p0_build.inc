@@ -1152,7 +1152,8 @@ static int32_t p0b_primary(P0Build *b) {
                 /* Let the direct path report the arity error */
                 if ((sig->has_sig && ((!sig->is_variadic && na != sig->param_count) ||
                                       (sig->is_variadic && na < sig->param_count))) ||
-                    (user_fn && na != user_fn->param_count)) {
+                    (user_fn && na != user_fn->param_count) ||
+                    (sig->fused_kernel > 0 && na != c->fused_kernels[sig->fused_kernel - 1].nargs)) {
                     b->abort = true; b->depth--; return -1;
                 }
                 next_tok(c);

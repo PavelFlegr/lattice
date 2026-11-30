@@ -3,6 +3,8 @@
 #include "lattice_sys.h"
 #include "p0_ir.h"
 #include "file_io.h"
+#include "ptx_epilogue.h"
+#include "ptx_gemm_sm120.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -158,6 +160,12 @@ typedef enum {
 #define U_MAX_EXTERN_PARAMS 16
 
 typedef struct {
+    char name[64];
+    LatSm120GemmKind kind;
+    EpilogueSpec *epilogue; /* owned; NULL without an (epilogue ...) clause */
+} USm120Gemm;
+
+typedef struct {
     UArgKind param_kinds[U_MAX_EXTERN_PARAMS];
     int param_count;
     bool has_sig;
@@ -174,7 +182,19 @@ typedef struct {
     size_t inline_off;
     size_t inline_len;
     int inline_nargs;
+    int fused_kernel; /* > 0: 1 + index into fused_kernels (a launcher this compiler generates) */
 } UFuncSig;
+
+/* GPU kernels the compiler generates from epilogue specs, launched by C wrappers it writes into
+ * the hosted runtime: (fused_rows ...) row kernels and @ptx contracts with an (epilogue ...). */
+typedef enum { FUSED_ROWS, FUSED_PTX_CONTRACT } UFusedKind;
+typedef struct {
+    char name[64];
+    UFusedKind kind;
+    EpilogueSpec *spec;
+    int add_op, mul_op; /* FUSED_PTX_CONTRACT: the semiring */
+    int nargs;          /* arguments of the generated launcher */
+} UFusedKernel;
 
 typedef struct {
     char name[64];
@@ -308,6 +328,9 @@ typedef struct {
     bool fn_is_safe;
     bool fn_is_gpu;
     bool has_gpu_contracts;
+    /* `(contract ... ptx_tc_fp8|ptx_tc_fp4)` GEMMs: their PTX and C launchers go into the runtime */
+    USm120Gemm *sm120_gemms;
+    int sm120_gemm_count;
     bool fn_is_main;
     unsigned cpu_features; /* CPU_FEAT_* bits of the instructions emitted so far */
 
@@ -318,6 +341,10 @@ typedef struct {
     int line_count;
     int line_cap;
     int cur_file_index;
+
+    UFusedKernel *fused_kernels;
+    int fused_count;
+    int fused_cap;
 
     /* Collected Plane 1/2 source chunks (table/kernel/plan) compiled into the same .o */
     char *plane12_src;
@@ -1499,6 +1526,13 @@ static void emit_call_unextended(UComp *c, const char *name, int nargs, uint32_t
     if (sig->has_sig && ((!sig->is_variadic && nargs != sig->param_count) ||
                          (sig->is_variadic && nargs < sig->param_count))) {
         u_err(c, "wrong argument count in function call");
+        return;
+    }
+    if (sig->fused_kernel > 0 && nargs != c->fused_kernels[sig->fused_kernel - 1].nargs) {
+        const UFusedKernel *fk = &c->fused_kernels[sig->fused_kernel - 1];
+        u_errf(c, "%s '%s' takes %d argument(s) (its epilogue parameters in declaration order, then %s), got %d",
+               fk->kind == FUSED_ROWS ? "fused_rows kernel" : "contract", name, fk->nargs,
+               fk->kind == FUSED_ROWS ? "rows, cols" : "after A, B, M, N, K", nargs);
         return;
     }
     if (call_uses_sse(sig, nargs, double_mask)) require_sse(c, name);
@@ -5672,6 +5706,8 @@ static bool parse_file_into(UComp *c, const char *path, bool is_root) {
             c->fn_is_safe = false;
         } else if (accept_kw(c, "contract")) {
             parse_buffer_combinator(c, parse_contract);
+        } else if (accept_kw(c, "fused_rows")) {
+            parse_fused_rows(c);
         } else if (accept_kw(c, "scan")) {
             parse_buffer_combinator(c, parse_scan);
         } else if (accept_kw(c, "pairwise")) {
@@ -5835,6 +5871,7 @@ typedef enum {
     GPU_MOD_LLM_OPS,
     GPU_MOD_FP8_OPS,
     GPU_MOD_NVFP4,
+    GPU_MOD_EPI_COMBINE,
     GPU_MOD_COUNT,
 } GpuModuleId;
 
@@ -5851,6 +5888,7 @@ static const struct {
     [GPU_MOD_LLM_OPS] = { lat_emit_ptx_llm_ops, "k_ptx_llm_ops" },
     [GPU_MOD_FP8_OPS] = { lat_emit_ptx_fp8_ops, "k_ptx_fp8_ops" },
     [GPU_MOD_NVFP4] = { lat_emit_ptx_nvfp4, "k_ptx_nvfp4" },
+    [GPU_MOD_EPI_COMBINE] = { lat_epi_emit_combine_module, "k_ptx_epi_combine" },
 };
 
 static const struct {
@@ -6433,6 +6471,31 @@ static const struct {
       "    uint32_t grid = (c32 <= 1024 && r32 > 384) ? 384 : r32;\n"
       "    lat_cu_launch(\"cuLaunchKernel(rmsnorm_bwd_bf16)\", fn, grid, 1, 256, 1, args);\n"
       "}\n" },
+    /* Finish GEMM-epilogue row reductions: out[r] = combine of partials[r * n_tiles .. + n_tiles) */
+    { "gpu_epi_combine_sum", GPU_MOD_EPI_COMBINE,
+      "void gpu_epi_combine_sum(uint64_t d_out, uint64_t d_part, int64_t rows, int64_t n_tiles) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_epi_combine_sum\", rows), t32 = lat_cu_dim(\"gpu_epi_combine_sum\", n_tiles);\n"
+      "    if (r32 == 0 || t32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_epi_combine, \"lat_epi_combine_sum\");\n"
+      "    void *args[4] = { &d_out, &d_part, &r32, &t32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(epi_combine_sum)\", fn, lat_cu_blocks(r32, 8), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_epi_combine_max", GPU_MOD_EPI_COMBINE,
+      "void gpu_epi_combine_max(uint64_t d_out, uint64_t d_part, int64_t rows, int64_t n_tiles) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_epi_combine_max\", rows), t32 = lat_cu_dim(\"gpu_epi_combine_max\", n_tiles);\n"
+      "    if (r32 == 0 || t32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_epi_combine, \"lat_epi_combine_max\");\n"
+      "    void *args[4] = { &d_out, &d_part, &r32, &t32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(epi_combine_max)\", fn, lat_cu_blocks(r32, 8), 1, 256, 1, args);\n"
+      "}\n" },
+    { "gpu_epi_combine_lse", GPU_MOD_EPI_COMBINE,
+      "void gpu_epi_combine_lse(uint64_t d_out, uint64_t d_part, int64_t rows, int64_t n_tiles) {\n"
+      "    uint32_t r32 = lat_cu_dim(\"gpu_epi_combine_lse\", rows), t32 = lat_cu_dim(\"gpu_epi_combine_lse\", n_tiles);\n"
+      "    if (r32 == 0 || t32 == 0) return;\n"
+      "    void *fn = lat_cuda_get_fn(k_ptx_epi_combine, \"lat_epi_combine_lse\");\n"
+      "    void *args[4] = { &d_out, &d_part, &r32, &t32 };\n"
+      "    lat_cu_launch(\"cuLaunchKernel(epi_combine_lse)\", fn, lat_cu_blocks(r32, 8), 1, 256, 1, args);\n"
+      "}\n" },
     { "gpu_absmax_scale_bf16", GPU_MOD_FP8_OPS,
       "void gpu_absmax_scale_bf16(uint64_t d_scale, uint64_t d_in, uint64_t d_pre, int64_t n) {\n"
       "    uint32_t n32 = lat_cu_dim(\"gpu_absmax_scale_bf16\", n);\n"
@@ -6508,6 +6571,80 @@ static bool emit_gpu_llm_wrappers(const UComp *c, FILE *rf) {
             }
             fputs(k_gpu_ops[op].wrapper, rf);
         }
+    }
+    return true;
+}
+
+/* Each generated kernel: its PTX module as a string, then the C launcher the program calls */
+static bool emit_fused_kernels(const UComp *c, FILE *rf) {
+    for (int i = 0; i < c->fused_count; i++) {
+        const UFusedKernel *fk = &c->fused_kernels[i];
+        char sym[96];
+        snprintf(sym, sizeof(sym), "k_ptx_fused_%s", fk->name);
+        char *ptx = NULL;
+        size_t len = 0;
+        bool ok;
+        if (fk->kind == FUSED_ROWS) {
+            ok = lat_epi_emit_rows_module(fk->spec, fk->name, &ptx, &len);
+        } else {
+            FILE *pf = open_memstream(&ptx, &len);
+            ok = pf != NULL;
+            if (pf) {
+                lat_emit_ptx_semiring_contract(pf, fk->name, fk->add_op, fk->mul_op, fk->spec);
+                ok = fclose(pf) == 0;
+            }
+        }
+        if (!ok) {
+            fprintf(stderr, "error: failed to emit PTX for generated kernel %s\n", fk->name);
+            free(ptx);
+            return false;
+        }
+        emit_c_str_literal(rf, sym, ptx);
+        free(ptx);
+        if (fk->kind == FUSED_ROWS) {
+            lat_epi_emit_rows_launcher(rf, fk->spec, fk->name, sym);
+            continue;
+        }
+        /* @ptx contract with an epilogue: 16x16 blocks of 16x16 threads */
+        const EpilogueSpec *epi = fk->spec;
+        int np = lat_epi_param_count(epi);
+        fprintf(rf, "void %s(int64_t a_A, int64_t a_B, int64_t M, int64_t N, int64_t K", fk->name);
+        for (int p = 0; p < np; p++) fprintf(rf, ", int64_t a%d", p);
+        fprintf(rf, ") {\n"
+                    "    uint32_t m32 = lat_cu_dim(\"%s\", M), n32 = lat_cu_dim(\"%s\", N);\n"
+                    "    (void)lat_cu_dim(\"%s\", K);\n"
+                    "    if (m32 == 0 || n32 == 0) return;\n", fk->name, fk->name, fk->name);
+        lat_epi_emit_launcher_checks(rf, epi, fk->name, "n32");
+        lat_epi_emit_launcher_unpack(rf, epi);
+        fprintf(rf, "    uint64_t dA = (uint64_t)a_A, dB = (uint64_t)a_B, m64 = (uint64_t)M, n64 = (uint64_t)N, k64 = (uint64_t)K;\n"
+                    "    void *args[%d] = { &dA, &dB, &m64, &n64, &k64", 5 + np);
+        for (int p = 0; p < np; p++) fprintf(rf, ", &v%d", p);
+        fprintf(rf, " };\n"
+                    "    void *fn = lat_cuda_get_fn(%s, \"%s\");\n"
+                    "    lat_cu_launch(\"cuLaunchKernel(%s)\", fn, lat_cu_blocks(n32, 16), lat_cu_blocks(m32, 16), 16, 16, args);\n"
+                    "}\n", sym, fk->name, fk->name);
+    }
+    return true;
+}
+
+/* PTX module + host launcher of every sm_120 FP8/NVFP4 GEMM contract */
+static bool emit_sm120_gemm_launchers(const UComp *c, FILE *rf) {
+    if (c->sm120_gemm_count == 0) return true;
+    lat_sm120_gemm_emit_runtime_helpers(rf);
+    for (int i = 0; i < c->sm120_gemm_count; i++) {
+        const USm120Gemm *rec = &c->sm120_gemms[i];
+        LatSm120Gemm g = { rec->kind, rec->name, rec->epilogue };
+        char *ptx = NULL;
+        size_t len = 0;
+        if (!lat_sm120_gemm_emit_ptx(&g, &ptx, &len)) {
+            fprintf(stderr, "error: failed to emit PTX for GEMM contract '%s'\n", rec->name);
+            return false;
+        }
+        char sym[96];
+        snprintf(sym, sizeof(sym), "k_ptx_sm120_%s", rec->name);
+        emit_c_str_literal(rf, sym, ptx);
+        free(ptx);
+        lat_sm120_gemm_emit_host_wrapper(rf, &g, sym);
     }
     return true;
 }
@@ -6679,6 +6816,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
      * linked into hosted Linux executables */
     bool link_hosted = opts->link_exe && !opts->win64 && !opts->macos_x64 && !opts->direct_elf;
     bool has_runtime = link_hosted && !c->freestanding;
+    if (c->fused_count > 0 && !has_runtime) {
+        /* Their launchers live in the generated C runtime, which only hosted Linux builds link */
+        fprintf(stderr, "error: '%s' (a fused_rows kernel or a contract epilogue) requires a hosted Linux executable\n",
+                c->fused_kernels[0].name);
+        p0_mod_free(&c->p0_mod);
+        free(c->text); free(c->rodata); free(c->plane12_src); free_plane12_segments(c); free(c);
+        return false;
+    }
     int plans_compiled = 0;
     bool has_cuda_plans = c->has_gpu_contracts;
     bool has_par_plans = false;
@@ -7415,6 +7560,105 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    pthread_once(&g_once, lat_cuda_load);\n"
                         "    LAT_CU_CHK(p_cs(g_ctx), \"cuCtxSetCurrent\");\n"
                         "}\n"
+                        "/* LAT_GPU_PROFILE=1 times every kernel launch with a pair of CUDA events and prints a per-kernel\n"
+                        " * summary (grouped by name and grid) at exit; LAT_GPU_PROFILE_WARMUP=n leaves out the first n launches\n"
+                        " * of each group. Unset, a launch costs one well-predicted branch.\n"
+                        " * Launches recorded into a CUDA graph are not timed. */\n"
+                        "typedef struct { const char *what; unsigned gx, gy, gz; size_t seq; void *start, *stop; } LatProfRec;\n"
+                        "static int g_prof_on = -1;\n"
+                        "static pthread_once_t g_prof_once = PTHREAD_ONCE_INIT;\n"
+                        "static pthread_mutex_t g_prof_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+                        "static LatProfRec *g_prof;\n"
+                        "static size_t g_prof_n, g_prof_cap, g_prof_warmup;\n"
+                        "static int (*p_ev_create)(void **, unsigned);\n"
+                        "static int (*p_ev_record)(void *, void *);\n"
+                        "static int (*p_ev_sync)(void *);\n"
+                        "static int (*p_ev_elapsed)(float *, void *, void *);\n"
+                        "static __thread void *g_capture_stream, *g_stream_before_capture;\n"
+                        "static int lat_prof_cmp_group(const LatProfRec *x, const LatProfRec *y) {\n"
+                        "    int c = __builtin_strcmp(x->what, y->what);\n"
+                        "    if (c) return c;\n"
+                        "    if (x->gx != y->gx) return x->gx < y->gx ? -1 : 1;\n"
+                        "    if (x->gy != y->gy) return x->gy < y->gy ? -1 : 1;\n"
+                        "    return x->gz < y->gz ? -1 : (x->gz > y->gz);\n"
+                        "}\n"
+                        "/* Groups, each in launch order */\n"
+                        "static int lat_prof_cmp_rec(const void *a, const void *b) {\n"
+                        "    const LatProfRec *x = (const LatProfRec *)a, *y = (const LatProfRec *)b;\n"
+                        "    int c = lat_prof_cmp_group(x, y);\n"
+                        "    return c ? c : (x->seq < y->seq ? -1 : (x->seq > y->seq));\n"
+                        "}\n"
+                        "static int lat_prof_cmp_f32(const void *a, const void *b) {\n"
+                        "    float x = *(const float *)a, y = *(const float *)b;\n"
+                        "    return x < y ? -1 : (x > y);\n"
+                        "}\n"
+                        "static void lat_prof_report(void) {\n"
+                        "    pthread_mutex_lock(&g_prof_mu);\n"
+                        "    qsort(g_prof, g_prof_n, sizeof(LatProfRec), lat_prof_cmp_rec);\n"
+                        "    float *us = (float *)malloc((g_prof_n ? g_prof_n : 1) * sizeof(float));\n"
+                        "    if (!us) { pthread_mutex_unlock(&g_prof_mu); return; }\n"
+                        "    fprintf(stderr, \"lattice gpu profile (LAT_GPU_PROFILE): per-launch kernel time from CUDA events\\n\");\n"
+                        "    fprintf(stderr, \"  %-40s %-17s %6s %11s %11s %11s\\n\", \"kernel\", \"grid\", \"calls\", \"median us\", \"min us\", \"mean us\");\n"
+                        "    for (size_t i = 0; i < g_prof_n; ) {\n"
+                        "        size_t j = i, n = 0, skip = g_prof_warmup;\n"
+                        "        double sum = 0.0;\n"
+                        "        while (j < g_prof_n && lat_prof_cmp_group(&g_prof[i], &g_prof[j]) == 0) {\n"
+                        "            float ms = 0.0f;\n"
+                        "            if (skip > 0) { skip--; j++; continue; }\n"
+                        "            if (p_ev_sync(g_prof[j].stop) == 0 && p_ev_elapsed(&ms, g_prof[j].start, g_prof[j].stop) == 0) {\n"
+                        "                us[n++] = ms * 1000.0f;\n"
+                        "                sum += ms * 1000.0;\n"
+                        "            }\n"
+                        "            j++;\n"
+                        "        }\n"
+                        "        if (n > 0) {\n"
+                        "            qsort(us, n, sizeof(float), lat_prof_cmp_f32);\n"
+                        "            char grid[48];\n"
+                        "            snprintf(grid, sizeof(grid), \"%ux%ux%u\", g_prof[i].gx, g_prof[i].gy, g_prof[i].gz);\n"
+                        "            float median = (n & 1) ? us[n / 2] : 0.5f * (us[n / 2 - 1] + us[n / 2]);\n"
+                        "            fprintf(stderr, \"  %-40s %-17s %6zu %11.2f %11.2f %11.2f\\n\", g_prof[i].what, grid, n, median, us[0], sum / (double)n);\n"
+                        "        }\n"
+                        "        i = j;\n"
+                        "    }\n"
+                        "    free(us);\n"
+                        "    pthread_mutex_unlock(&g_prof_mu);\n"
+                        "}\n"
+                        "static void lat_prof_init(void) {\n"
+                        "    const char *e = getenv(\"LAT_GPU_PROFILE\");\n"
+                        "    int on = e && e[0] && !(e[0] == '0' && e[1] == 0);\n"
+                        "    if (on) {\n"
+                        "        p_ev_create  = (int (*)(void **, unsigned))dlsym(g_lib, \"cuEventCreate\");\n"
+                        "        p_ev_record  = (int (*)(void *, void *))dlsym(g_lib, \"cuEventRecord\");\n"
+                        "        p_ev_sync    = (int (*)(void *))dlsym(g_lib, \"cuEventSynchronize\");\n"
+                        "        p_ev_elapsed = (int (*)(float *, void *, void *))dlsym(g_lib, \"cuEventElapsedTime_v2\");\n"
+                        "        if (!p_ev_elapsed) p_ev_elapsed = (int (*)(float *, void *, void *))dlsym(g_lib, \"cuEventElapsedTime\");\n"
+                        "        on = p_ev_create && p_ev_record && p_ev_sync && p_ev_elapsed;\n"
+                        "        const char *w = getenv(\"LAT_GPU_PROFILE_WARMUP\");\n"
+                        "        g_prof_warmup = w ? (size_t)strtoull(w, NULL, 10) : 0;\n"
+                        "        if (on) atexit(lat_prof_report);\n"
+                        "        else fprintf(stderr, \"lattice gpu: LAT_GPU_PROFILE ignored (CUDA event API missing)\\n\");\n"
+                        "    }\n"
+                        "    g_prof_on = on;\n"
+                        "}\n"
+                        "static int lat_cu_launch_kernel(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz,\n"
+                        "                                unsigned bx, unsigned by, unsigned bz, unsigned smem, void **args) {\n"
+                        "    if (__builtin_expect(g_prof_on < 0, 0)) pthread_once(&g_prof_once, lat_prof_init);\n"
+                        "    if (!g_prof_on || g_capture_stream) return p_launch(fn, gx, gy, gz, bx, by, bz, smem, g_cur_stream, args, NULL);\n"
+                        "    void *start = NULL, *stop = NULL;\n"
+                        "    if (p_ev_create(&start, 0) || p_ev_create(&stop, 0)) return p_launch(fn, gx, gy, gz, bx, by, bz, smem, g_cur_stream, args, NULL);\n"
+                        "    p_ev_record(start, g_cur_stream);\n"
+                        "    int rc = p_launch(fn, gx, gy, gz, bx, by, bz, smem, g_cur_stream, args, NULL);\n"
+                        "    p_ev_record(stop, g_cur_stream);\n"
+                        "    pthread_mutex_lock(&g_prof_mu);\n"
+                        "    if (g_prof_n == g_prof_cap) {\n"
+                        "        size_t cap = g_prof_cap ? g_prof_cap * 2 : 1024;\n"
+                        "        LatProfRec *grown = (LatProfRec *)realloc(g_prof, cap * sizeof(LatProfRec));\n"
+                        "        if (grown) { g_prof = grown; g_prof_cap = cap; }\n"
+                        "    }\n"
+                        "    if (g_prof_n < g_prof_cap) g_prof[g_prof_n] = (LatProfRec){ what, gx, gy, gz, g_prof_n, start, stop }, g_prof_n++;\n"
+                        "    pthread_mutex_unlock(&g_prof_mu);\n"
+                        "    return rc;\n"
+                        "}\n"
                         "typedef struct { uint32_t nbufs, nsc, wg, flags; uint64_t rmask, wmask; uint8_t esz[64]; uint32_t nred; uint8_t red_ops[8]; } LatCuMeta;\n"
                         "static void *lat_cuda_get_fn(const char *ptx, const char *entry) {\n"
                         "    lat_cuda_init();\n"
@@ -7481,7 +7725,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    }\n"
                         "    for (int s = 0; s < nsc; s++) { sc_copy[s] = scalars[s]; args[na++] = &sc_copy[s]; }\n"
                         "    args[na++] = &cnt32;\n"
-                        "    LAT_CU_CHK(p_launch(fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, g_cur_stream, args, NULL), \"cuLaunchKernel\");\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(entry, fn, grid, 1, 1, (unsigned)wg, 1, 1, 0, args), \"cuLaunchKernel\");\n"
                         "    if (!dev_ptrs) {\n"
                         "        for (int b = 0; b < nbufs; b++) if (m->wmask & (1ULL << b)) LAT_CU_CHK(p_d2ha(streams[b], dbufs[b], bbytes[b], g_cur_stream), \"cuMemcpyDtoHAsync\");\n"
                         "        float *h_partials = NULL;\n"
@@ -7526,9 +7770,9 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    if (smem > 49152 && p_fsetattr) LAT_CU_CHK(p_fsetattr(fn, 8, (int)smem), \"cuFuncSetAttribute(MAX_DYNAMIC_SMEM)\");\n"
                         "    uint64_t copy[16]; void *ptrs[16];\n"
                         "    for (int64_t i = 0; i < nargs; i++) { copy[i] = packed[7 + i]; ptrs[i] = &copy[i]; }\n"
-                        "    LAT_CU_CHK(p_launch(fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(entry, fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,\n"
                         "                        (unsigned)bx, (unsigned)by, (unsigned)bz,\n"
-                        "                        (unsigned)smem, g_cur_stream, ptrs, NULL), \"cuLaunchKernel(@gpu)\");\n"
+                        "                        (unsigned)smem, ptrs), \"cuLaunchKernel(@gpu)\");\n"
                         "}\n"
                         "/* cuMemAlloc rejects 0 bytes; like malloc(0), return a null handle that gpu_free accepts */\n"
                         "uint64_t gpu_alloc(size_t bytes) { if (bytes == 0) return 0; lat_cuda_init(); uint64_t p = 0; LAT_CU_CHK(p_alloc(&p, bytes), \"cuMemAlloc\"); return p; }\n"
@@ -7548,7 +7792,6 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "/* Work launched by this thread goes to g_cur_stream, so while a graph is being captured the\n"
                         " * capture stream is made current (otherwise launches hit the default stream and the capture\n"
                         " * fails with CUDA error 906); gpu_graph_end restores the stream that was current before. */\n"
-                        "static __thread void *g_capture_stream, *g_stream_before_capture;\n"
                         "void gpu_graph_begin(void *s) {\n"
                         "    lat_cuda_init();\n"
                         "    if (!p_gbegin) { fprintf(stderr, \"lattice gpu: cuStreamBeginCapture unavailable\\n\"); exit(1); }\n"
@@ -7596,14 +7839,14 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "    return (unsigned)(((uint64_t)n + per_block - 1u) / per_block); /* n + per_block may not fit u32 */\n"
                         "}\n"
                         "static inline void lat_cu_launch(const char *what, void *fn, unsigned gx, unsigned gy, unsigned bx, unsigned by, void **args) {\n"
-                        "    LAT_CU_CHK(p_launch(fn, gx, gy, 1, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(what, fn, gx, gy, 1, bx, by, 1, 0, args), what);\n"
                         "}\n"
                         "static inline void lat_cu_launch_z(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, void **args) {\n"
-                        "    LAT_CU_CHK(p_launch(fn, gx, gy, gz, bx, by, 1, 0, g_cur_stream, args, NULL), what);\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(what, fn, gx, gy, gz, bx, by, 1, 0, args), what);\n"
                         "}\n"
                         "static inline void lat_cu_launch_z_smem(const char *what, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned smem, void **args) {\n"
                         "    if (smem > 49152u && p_fsetattr) LAT_CU_CHK(p_fsetattr(fn, 8, (int)smem), \"cuFuncSetAttribute(MAX_DYNAMIC_SMEM)\");\n"
-                        "    LAT_CU_CHK(p_launch(fn, gx, gy, gz, bx, by, 1, smem, g_cur_stream, args, NULL), what);\n"
+                        "    LAT_CU_CHK(lat_cu_launch_kernel(what, fn, gx, gy, gz, bx, by, 1, smem, args), what);\n"
                         "}\n"
                         "/* Device scratch for wrapper temporaries, one buffer per (stream, slot). Work on one stream runs\n"
                         " * in order, so the next call on that stream may reuse the buffer, but streams never share one.\n"
@@ -7711,6 +7954,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                         "}\n";
                     fwrite(k_cuda_rt, 1, sizeof(k_cuda_rt) - 1, rf);
                     if (!emit_gpu_llm_wrappers(c, rf)) ok = false;
+                    if (ok && !emit_fused_kernels(c, rf)) ok = false;
+                    if (ok && !emit_sm120_gemm_launchers(c, rf)) ok = false;
                 }
                 if (!lat_close_output(rf, rt_path)) ok = false;
             }
@@ -7730,6 +7975,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                opts->return_thunk ? "+retthunk" : "");
     }
 
+    for (int i = 0; i < c->sm120_gemm_count; i++) lat_epi_free(c->sm120_gemms[i].epilogue);
+    free(c->sm120_gemms);
     free(c->funcs);
     free(c->func_sigs);
     free(c->relocs);

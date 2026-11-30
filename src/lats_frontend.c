@@ -16,6 +16,7 @@ const char lat_lats_lowered_prelude[] = "struct LatSlice { ptr: i64, len: i64, e
  * Parses a single `.lats` file containing ANY combination of:
  *   - Plane 0 Systems:    (import ...) (const ...) (global ...) (struct ...) (extern ...) (fn ...)
  *   - Plane 1/2 Dataflow: (table ...) (kernel ...) (pipeline ...) (plan ...)
+ *   - GPU fusion:         (contract ... (epilogue ...)) (fused_rows ...), see ptx_epilogue.c
  *   - Plane 3 Graph DB:   (entity ...) (index ...) (join ...) (view ...) (tx ...) (workload ...)
  *
  * Zero grammar ambiguity, zero precedence rules, zero semicolon/newline friction.
@@ -669,6 +670,42 @@ static void lats_error(LatsOut *o, const SxNode *n, const char *fmt, const char 
 
 static void emit_expr(LatsOut *o, const SxNode *n);
 
+/* Writes an epilogue S-expression back out for the backend's epilogue parser, every node on its
+ * source line (lats_at only ever moves forward), so the backend reports .lats line numbers. */
+static void emit_sexpr_on_lines(LatsOut *o, const SxNode *n) {
+    if (o->err) return;
+    lats_at(o, n->line);
+    if (n->kind == SX_STR) {
+        lats_error(o, n, "%s", "strings are not allowed in epilogue clauses");
+        return;
+    }
+    if (n->kind == SX_ATOM) {
+        fputs(n->text, o->out);
+        return;
+    }
+    fputc('(', o->out);
+    for (int i = 0; i < n->count; i++) emit_sexpr_on_lines(o, n->items[i]);
+    fputc(')', o->out);
+}
+
+/* Clauses items[first..] of a form, each a list, as one parenthesised group */
+static void emit_epilogue_clauses(LatsOut *o, const SxNode *form, int first, const char *what) {
+    if (first >= form->count) {
+        lats_error(o, form, "%s needs at least one clause such as (out name bf16 expr)", what);
+        return;
+    }
+    fputs(" (", o->out);
+    for (int i = first; i < form->count && !o->err; i++) {
+        const SxNode *cl = form->items[i];
+        if (cl->kind != SX_LIST || cl->count == 0 || cl->items[0]->kind != SX_ATOM) {
+            lats_error(o, cl, "%s clauses are lists like (out name bf16 expr) or (let name expr)", what);
+            return;
+        }
+        emit_sexpr_on_lines(o, cl);
+    }
+    fputc(')', o->out);
+}
+
 /* Text of an operand that must be a plain atom. A list there used to lower to nothing. */
 static const char *lats_atom(LatsOut *o, const SxNode *n) {
     if (n && n->kind == SX_ATOM) return n->text;
@@ -1152,6 +1189,13 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         if (n->count == 5) {
             fprintf(o->out, "[%s, %s]", lats_atom(o, n->items[3]), lats_atom(o, n->items[4]));
         }
+        return;
+    }
+    /* These are declarations, not calls: inside a function they would silently become extern calls */
+    if (strcmp(op, "epilogue") == 0 || strcmp(op, "fused_rows") == 0) {
+        lats_error(o, n, strcmp(op, "epilogue") == 0
+                   ? "'(%s ...)' is a clause of a top-level (contract name (C A B) (sum mul) ptx (epilogue ...))"
+                   : "'(%s name ...)' declares a GPU kernel and must be a top-level form", op);
         return;
     }
     emit_call(o, n, op);
@@ -2390,17 +2434,37 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         emit_block_close(o);
     } else if (strcmp(hd, "grad") == 0 && top->count == 3) {
         fprintf(o->out, "grad %s for %s {}", sx_txt(top->items[1]), sx_txt(top->items[2]));
-    } else if (strcmp(hd, "contract") == 0 && (top->count == 4 || top->count == 5) &&
+    } else if (strcmp(hd, "contract") == 0 && top->count >= 4 && top->count <= 6 &&
                top->items[2]->kind == SX_LIST && top->items[2]->count == 3 &&
                top->items[3]->kind == SX_LIST && top->items[3]->count == 2) {
-        char tgt[64] = "";
-        if (top->count == 5 && top->items[4]->kind == SX_ATOM) {
-            snprintf(tgt, sizeof(tgt), " @%s", sx_txt(top->items[4]));
+        /* (contract name (C A B) (oplus otimes) [target] [(epilogue clause...)]) */
+        const SxNode *target = NULL, *epilogue = NULL;
+        for (int i = 4; i < top->count; i++) {
+            const SxNode *it = top->items[i];
+            if (it->kind == SX_ATOM && !target && !epilogue) target = it;
+            else if (it->kind == SX_LIST && it->count > 0 && sx_is_atom(it->items[0], "epilogue") && !epilogue) epilogue = it;
+            else {
+                lats_error(o, it, "%s", "after the semiring a contract takes a target name and/or (epilogue clause...)");
+                return false;
+            }
         }
-        fprintf(o->out, "contract %s(%s, %s, %s) : (%s, %s)%s",
+        fprintf(o->out, "contract %s(%s, %s, %s) : (%s, %s)",
                 sx_txt(top->items[1]),
                 sx_txt(top->items[2]->items[0]), sx_txt(top->items[2]->items[1]), sx_txt(top->items[2]->items[2]),
-                sx_txt(top->items[3]->items[0]), sx_txt(top->items[3]->items[1]), tgt);
+                sx_txt(top->items[3]->items[0]), sx_txt(top->items[3]->items[1]));
+        if (target) fprintf(o->out, " @%s", sx_txt(target));
+        if (epilogue) {
+            fputs(" epilogue", o->out);
+            emit_epilogue_clauses(o, epilogue, 1, "(epilogue ...)");
+        }
+    } else if (strcmp(hd, "fused_rows") == 0) {
+        /* (fused_rows name clause...): a generated row kernel, see ptx_epilogue.c */
+        if (top->count < 2 || top->items[1]->kind != SX_ATOM) {
+            lats_error(o, top, "%s", "fused_rows needs a kernel name: (fused_rows name clause...)");
+            return false;
+        }
+        fprintf(o->out, "fused_rows %s", top->items[1]->text);
+        emit_epilogue_clauses(o, top, 2, "fused_rows");
     } else if (strcmp(hd, "scan") == 0 && (top->count == 4 || top->count == 5) &&
                top->items[2]->kind == SX_LIST && top->items[2]->count == 2) {
         char tgt[64] = "";

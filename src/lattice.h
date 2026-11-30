@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /*
  * Lattice: A Two-Plane (Logical Semantics + Physical Realization) Toolchain
@@ -447,6 +448,17 @@ bool lat_emit_ptx_softmax(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_llm_ops(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len);
+/* NVFP4 building blocks shared with the epilogue pipeline (ptx_epilogue.c): RHT-16 over 4 values in
+ * each of 4 consecutive lanes (skipped when flag_reg == 0), and SplitMix32 stochastic rounding of
+ * one scaled value onto the e2m1 grid with uniform ureg in [0, 1). */
+void lat_emit_nvfp4_rht16_4lane(FILE *f, const char *v0, const char *v1, const char *v2, const char *v3,
+                                const char *idx_reg, const char *flag_reg, const char *lbl);
+void lat_emit_nvfp4_sr_elem(FILE *f, const char *freg, const char *ureg);
+/* The @ptx semiring contraction kernel (alg_emit.inc): C = A (+.*) B with 16x16 threads per 16x16
+ * tile. With an epilogue (ptx_epilogue.h) the C parameter is dropped and each staged tile goes
+ * through it; add_op 0/1/2 = sum/min/max, mul_op 0/1 = mul/add. */
+struct EpilogueSpec;
+void lat_emit_ptx_semiring_contract(FILE *f, const char *name, int add_op, int mul_op, const struct EpilogueSpec *epi);
 bool lat_emit_ptx_flash_attn(char **out_buf, size_t *out_len);
 bool lat_emit_ptx_linear_ce(char **out_buf, size_t *out_len);
 bool lat_emit_shader_text(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);

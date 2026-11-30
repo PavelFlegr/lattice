@@ -2279,7 +2279,8 @@ bool lat_emit_metal_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes) {
 
 /* ============================================================================
  * Advanced Hardware Emitters:
- *   - Blackwell sm_120 FP16 / BF16 / FP8 / FP4 Tensor Cores + cp.async + ldmatrix + dp4a
+ *   - FP16 / BF16 Tensor Core + cp.async + ldmatrix smoke kernels and dp4a (kinds 0, 1, 4; FP8 and
+ *     NVFP4 contracts are real GEMMs, see ptx_gemm_sm120.c)
  *   - Vulkan SPIR-V 1.3 Subgroup Scan
  * ============================================================================ */
 
@@ -2315,32 +2316,6 @@ bool lat_emit_ptx_advanced_mem(const char *name, int kind, uint8_t **out_buf, si
             "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
             "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
             "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
-            "  st.global.f32 [%%C], %%d0;\n"
-            "  ret;\n}\n", name);
-    } else if (kind == 2) {
-        /* sm_89/sm_120 FP8 (e4m3) Tensor Core */
-        n = snprintf(buf, sizeof(buf),
-            ".version 8.7\n.target sm_89\n.address_size 64\n"
-            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
-            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C;\n"
-            "  ld.param.u64 %%C, [pC];\n"
-            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
-            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
-            "  mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
-            "  st.global.f32 [%%C], %%d0;\n"
-            "  ret;\n}\n", name);
-    } else if (kind == 3) {
-        /* Blackwell sm_120 NVFP4/MXFP4 (e2m1) Tensor Core + mbarrier */
-        n = snprintf(buf, sizeof(buf),
-            ".version 8.7\n.target sm_120a\n.address_size 64\n"
-            ".visible .entry %s(.param .u64 pC, .param .u64 pA, .param .u64 pB, .param .u64 pM, .param .u64 pN, .param .u64 pK) {\n"
-            "  .shared .align 8 .b64 mbar;\n"
-            "  .reg .b32 %%a0, %%a1, %%a2, %%a3, %%b0, %%b1; .reg .f32 %%d0, %%d1, %%d2, %%d3; .reg .u64 %%C, %%mp;\n"
-            "  ld.param.u64 %%C, [pC]; mov.u64 %%mp, mbar;\n"
-            "  mbarrier.init.shared.b64 [%%mp], 32;\n"
-            "  mov.b32 %%a0, 0; mov.b32 %%a1, 0; mov.b32 %%a2, 0; mov.b32 %%a3, 0; mov.b32 %%b0, 0; mov.b32 %%b1, 0;\n"
-            "  mov.f32 %%d0, 0f00000000; mov.f32 %%d1, 0f00000000; mov.f32 %%d2, 0f00000000; mov.f32 %%d3, 0f00000000;\n"
-            "  mma.sync.aligned.m16n8k64.row.col.kind::f8f6f4.f32.e2m1.e2m1.f32 {%%d0, %%d1, %%d2, %%d3}, {%%a0, %%a1, %%a2, %%a3}, {%%b0, %%b1}, {%%d0, %%d1, %%d2, %%d3};\n"
             "  st.global.f32 [%%C], %%d0;\n"
             "  ret;\n}\n", name);
     } else {
@@ -6224,7 +6199,7 @@ bool lat_emit_ptx_fp8_ops(char **out_buf, size_t *out_len) {
  *   3. lat_transpose_quant_nvfp4 (32x33 SMEM transpose + 1x16 NVFP4 quant, RTN or unbiased SR)
  *   4. lat_rmsnorm_nvfp4         (fused RMSNorm -> FP32 + e2m1x2 + 1x16 ue4m3, 0 absmax pass)
  *   5. lat_relu2_nvfp4           (fused ReLU^2 -> FP32 + e2m1x2 + 1x16 ue4m3, 0 absmax pass) */
-static void emit_nvfp4_sr_elem(FILE *f, const char *freg, const char *ureg);
+
 
 /* In-register 16-point Random Hadamard Transform (RHT-16): y = 0.25 * H_16 * diag(s) * x
  * with fixed balanced sign mask s = 0xA693 (1010 0110 1001 0011).
@@ -6264,7 +6239,7 @@ static void emit_nvfp4_rht16_1lane(FILE *f, const char *freg, const char *lane_r
 }
 
 /* Layout B (4 elems per lane across 4 consecutive lanes = 16 elements): exact bit-identical H_16 * diag(s)! */
-static void emit_nvfp4_rht16_4lane(FILE *f, const char *v0, const char *v1, const char *v2, const char *v3,
+void lat_emit_nvfp4_rht16_4lane(FILE *f, const char *v0, const char *v1, const char *v2, const char *v3,
                                    const char *idx_reg, const char *flag_reg, const char *lbl) {
     const char *vs[4] = { v0, v1, v2, v3 };
     fprintf(f,
@@ -6304,7 +6279,7 @@ static void emit_nvfp4_rht16_4lane(FILE *f, const char *v0, const char *v1, cons
         v0, v0, v1, v1, v2, v2, v3, v3, lbl);
 }
 
-static void emit_nvfp4_sr_elem(FILE *f, const char *freg, const char *ureg) {
+void lat_emit_nvfp4_sr_elem(FILE *f, const char *freg, const char *ureg) {
     fprintf(f,
         "    {\n"
         "        .reg .f32 ax, q0, q1, q2, q;\n"
@@ -6572,7 +6547,7 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd4];\n"
         "    and.b32 %r14, %r2, 0x80000000;\n",
         f);
-    emit_nvfp4_rht16_4lane(f, "%f4", "%f5", "%f6", "%f7", "%r5", "%r14", "L_Q4_NORHT");
+    lat_emit_nvfp4_rht16_4lane(f, "%f4", "%f5", "%f6", "%f7", "%r5", "%r14", "L_Q4_NORHT");
     fputs(
         "    abs.f32 %f8, %f4; abs.f32 %f9, %f5; abs.f32 %f10, %f6; abs.f32 %f11, %f7;\n"
         "    max.f32 %f8, %f8, %f9; max.f32 %f10, %f10, %f11; max.f32 %f8, %f8, %f10;\n"
@@ -6603,10 +6578,10 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    and.b32 %r12, %r10, 0xFFFF; cvt.rn.f32.u32 %f18, %r12; mul.f32 %f18, %f18, 0f37800000;\n"
         "    shr.u32 %r12, %r10, 16;     cvt.rn.f32.u32 %f19, %r12; mul.f32 %f19, %f19, 0f37800000;\n",
         f);
-    emit_nvfp4_sr_elem(f, "%f4", "%f16");
-    emit_nvfp4_sr_elem(f, "%f5", "%f17");
-    emit_nvfp4_sr_elem(f, "%f6", "%f18");
-    emit_nvfp4_sr_elem(f, "%f7", "%f19");
+    lat_emit_nvfp4_sr_elem(f, "%f4", "%f16");
+    lat_emit_nvfp4_sr_elem(f, "%f5", "%f17");
+    lat_emit_nvfp4_sr_elem(f, "%f6", "%f18");
+    lat_emit_nvfp4_sr_elem(f, "%f7", "%f19");
     fputs(
         "L_Q4_PACK:\n"
         "    cvt.rn.satfinite.e2m1x2.f32 %b0, %f5, %f4;\n"
@@ -6694,7 +6669,7 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    shr.u32 %r21, %r20, 16; xor.b32 %r20, %r20, %r21;\n"
         "    and.b32 %r21, %r20, 0xFFFF; cvt.rn.f32.u32 %f10, %r21; mul.f32 %f10, %f10, 0f37800000;\n",
         f);
-    emit_nvfp4_sr_elem(f, "%f3", "%f10");
+    lat_emit_nvfp4_sr_elem(f, "%f3", "%f10");
     fputs(
         "L_TQ4_PACK:\n"
         "    shfl.sync.bfly.b32 %f11, %f3, 1, 0x1f, 0xffffffff;\n"
@@ -6941,7 +6916,7 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    shr.u32 %r21, %r20, 16; xor.b32 %r20, %r20, %r21;\n"
         "    and.b32 %r21, %r20, 0xFFFF; cvt.rn.f32.u32 %f10, %r21; mul.f32 %f10, %f10, 0f37800000;\n",
         f);
-    emit_nvfp4_sr_elem(f, "%f3", "%f10");
+    lat_emit_nvfp4_sr_elem(f, "%f3", "%f10");
     fputs(
         "L_DQ4_RP:\n"
         "    shfl.sync.bfly.b32 %f11, %f3, 1, 0x1f, 0xffffffff;\n"
@@ -6992,7 +6967,7 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    shr.u32 %r21, %r20, 16; xor.b32 %r20, %r20, %r21;\n"
         "    and.b32 %r21, %r20, 0xFFFF; cvt.rn.f32.u32 %f10, %r21; mul.f32 %f10, %f10, 0f37800000;\n",
         f);
-    emit_nvfp4_sr_elem(f, "%f3", "%f10");
+    lat_emit_nvfp4_sr_elem(f, "%f3", "%f10");
     fputs(
         "L_DQ4_TP:\n"
         "    shfl.sync.bfly.b32 %f11, %f3, 1, 0x1f, 0xffffffff;\n"
@@ -7099,7 +7074,7 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    cvt.rn.bf16x2.f32 %r14, %f3, %f2; cvt.rn.bf16x2.f32 %r15, %f5, %f4;\n"
         "    add.u64 %rd6, %rd8, %rd9; st.global.v2.b32 [%rd6], {%r14, %r15};\n",
         f);
-    emit_nvfp4_rht16_4lane(f, "%f2", "%f3", "%f4", "%f5", "%r4", "%r18", "L_RN4B_NORHT");
+    lat_emit_nvfp4_rht16_4lane(f, "%f2", "%f3", "%f4", "%f5", "%r4", "%r18", "L_RN4B_NORHT");
     fputs(
         "    abs.f32 %f10, %f2; abs.f32 %f11, %f3; abs.f32 %f12, %f4; abs.f32 %f13, %f5;\n"
         "    max.f32 %f10, %f10, %f11; max.f32 %f12, %f12, %f13; max.f32 %f10, %f10, %f12;\n"
@@ -7159,7 +7134,7 @@ bool lat_emit_ptx_nvfp4(char **out_buf, size_t *out_len) {
         "    cvt.rn.bf16x2.f32 %r8, %f1, %f0; cvt.rn.bf16x2.f32 %r9, %f3, %f2;\n"
         "    add.u64 %rd7, %rd0, %rd6; st.global.v2.b32 [%rd7], {%r8, %r9};\n",
         f);
-    emit_nvfp4_rht16_4lane(f, "%f0", "%f1", "%f2", "%f3", "%r3", "%r12", "L_RL4B_NORHT");
+    lat_emit_nvfp4_rht16_4lane(f, "%f0", "%f1", "%f2", "%f3", "%r3", "%r12", "L_RL4B_NORHT");
     fputs(
         "    abs.f32 %f4, %f0; abs.f32 %f5, %f1; max.f32 %f4, %f4, %f5;\n"
         "    abs.f32 %f5, %f2; abs.f32 %f6, %f3; max.f32 %f5, %f5, %f6; max.f32 %f4, %f4, %f5;\n"
