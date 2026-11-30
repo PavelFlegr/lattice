@@ -1809,6 +1809,14 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         emit_block_close(o);
         return;
     }
+    if (strcmp(op, "while") == 0 && n->count >= 2) {
+        fprintf(o->out, "while ");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, " {");
+        for (int i = 2; i < n->count; i++) emit_stmt(o, n->items[i]);
+        emit_block_close(o);
+        return;
+    }
     if (strcmp(op, "iterate") == 0 && n->count >= 3 && n->items[1]->kind == SX_ATOM) {
         fprintf(o->out, "iterate %s in ", sx_txt(n->items[1]));
         emit_expr(o, n->items[2]);
@@ -1958,6 +1966,15 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         }
         if (n->count == 2) { fprintf(o->out, "return "); emit_expr(o, n->items[1]); }
         else fprintf(o->out, "return 0");
+        return;
+    }
+    if (strcmp(op, "break") == 0 || strcmp(op, "continue") == 0) {
+        /* (break cond) would otherwise lower to an unconditional break */
+        if (n->count != 1) {
+            lats_error(o, n, "'%s' takes no operands; write (if cond (break))", op);
+            return;
+        }
+        fprintf(o->out, "%s", op);
         return;
     }
     if (strcmp(op, "where") == 0 && n->count == 2) {
