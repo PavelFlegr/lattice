@@ -398,6 +398,18 @@ static void emit_arm_inst(ArmBuf *b, const LatLowered *low, int i, bool neon) {
             ab_emit(b, 0x4EA01C00u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
             break;
         }
+        case LAT_OP_SELECT: {
+            /* bsl picks bits from its first source where the destination (the mask) is 1. The
+             * mask is copied to scratch v31 first because rd may alias either value register.
+             * 16B forms serve the scalar tail too: lane 0 carries the value. */
+            int rmask = map_vreg(low->reg_of[in->arg0]);
+            int rtrue = map_vreg(low->reg_of[in->arg1]);
+            int rfalse = map_vreg(low->reg_of[in->arg2]);
+            ab_emit(b, a64_mov_v16b(31, rmask));
+            ab_emit(b, 0x6E601C00u | ((uint32_t)rfalse << 16) | ((uint32_t)rtrue << 5) | 31u); /* bsl v31.16b, vt, vf */
+            ab_emit(b, a64_mov_v16b(rd, 31));
+            break;
+        }
         default: break;
     }
 }

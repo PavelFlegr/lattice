@@ -700,6 +700,13 @@ static uint32_t spv_emit_ssa_op(SpvGen *g, const LatInst *ins, const uint32_t *v
             spv_push(&g->body, g->t_bool); spv_push(&g->body, res);
             spv_push(&g->body, val_id[ins->arg0]); spv_push(&g->body, val_id[ins->arg1]);
             return res;
+        case LAT_OP_SELECT:
+            /* arg0 is a CMP/MASK result, already an OpTypeBool value here. */
+            spv_op(&g->body, SPV_OP_SELECT, 6);
+            spv_push(&g->body, g->t_f32); spv_push(&g->body, res);
+            spv_push(&g->body, val_id[ins->arg0]);
+            spv_push(&g->body, val_id[ins->arg1]); spv_push(&g->body, val_id[ins->arg2]);
+            return res;
         default:
             return 0;
     }
@@ -2464,6 +2471,23 @@ bool lat_emit_avx512_contract_mem(uint8_t **out_buf, size_t *out_bytes) {
  * explicit rounding modifier, so `fma = off` emits .rn to keep GPU results bit-exact
  * with the CPU reference.
  */
+static const char *ptx_cmp_cc(int cmp) {
+    return (cmp == LAT_CMP_LE) ? "le" : (cmp == LAT_CMP_GT) ? "gt" : (cmp == LAT_CMP_GE) ? "ge" : "lt";
+}
+
+static bool ptx_is_mask_op(LatOp op) {
+    return op == LAT_OP_CMP || op == LAT_OP_MASK_AND || op == LAT_OP_MASK_OR;
+}
+
+/* The predicates ptx_emit_alu_lane writes for mask ops: %q<i> for the scalar tail and
+ * %q<i>_0..3 for the four lanes of the v4 path. */
+static void ptx_declare_mask_preds(FILE *f, const LatLowered *low) {
+    for (int i = 0; i < low->inst_count; i++) {
+        if (low->insts[i].dead || !ptx_is_mask_op(low->insts[i].op)) continue;
+        fprintf(f, "    .reg .pred %%q%d, %%q%d_0, %%q%d_1, %%q%d_2, %%q%d_3;\n", i, i, i, i, i);
+    }
+}
+
 static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, const LatPlan *pl) {
     char sfx[8];
     if (lane < 0) sfx[0] = '\0';
@@ -2481,6 +2505,22 @@ static void ptx_emit_alu_lane(FILE *f, const LatInst *ins, int i, int lane, cons
         case LAT_OP_ABS: fprintf(f, "    abs.f32 %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx); break;
         case LAT_OP_SQRT: fprintf(f, "    sqrt.%s.f32 %%f%d%s, %%f%d%s;\n", fast_math ? "approx" : "rn", i, sfx, ins->arg0, sfx); break;
         case LAT_OP_FMA: fprintf(f, "    fma.rn.f32 %%f%d%s, %%f%d%s, %%f%d%s, %%f%d%s;\n", i, sfx, ins->arg0, sfx, ins->arg1, sfx, ins->arg2, sfx); break;
+        /* Mask values live in per-instruction predicates %q<i><sfx> (declared by
+         * ptx_declare_mask_preds). The scalar where/reduce path keeps its own numbered
+         * %p registers and handles these ops itself. */
+        case LAT_OP_CMP:
+            fprintf(f, "    setp.%s.f32 %%q%d%s, %%f%d%s, %%f%d%s;\n", ptx_cmp_cc(ins->arg2), i, sfx,
+                    ins->arg0, sfx, ins->arg1, sfx);
+            break;
+        case LAT_OP_MASK_AND:
+        case LAT_OP_MASK_OR:
+            fprintf(f, "    %s.pred %%q%d%s, %%q%d%s, %%q%d%s;\n", ins->op == LAT_OP_MASK_AND ? "and" : "or",
+                    i, sfx, ins->arg0, sfx, ins->arg1, sfx);
+            break;
+        case LAT_OP_SELECT:
+            fprintf(f, "    selp.f32 %%f%d%s, %%f%d%s, %%f%d%s, %%q%d%s;\n", i, sfx, ins->arg1, sfx,
+                    ins->arg2, sfx, ins->arg0, sfx);
+            break;
         case LAT_OP_ROUND_SAT: {
             /* What a store + reload of the integer field yields (see round_saturate_to_field_type).
              * NaN -> 0 explicitly (min/max would return the bound instead), clamp to the same range
@@ -2609,6 +2649,7 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
         fprintf(f, "    .reg .f32  %%ft0;\n");
     }
     if (use_v4) {
+        ptx_declare_mask_preds(f, low);
         for (int i = 0; i < low->inst_count; i++) {
             if (low->insts[i].dead || low->insts[i].op == LAT_OP_STORE_FIELD) continue;
             fprintf(f, "    .reg .f32  %%f%d_0, %%f%d_1, %%f%d_2, %%f%d_3;\n", i, i, i, i);
@@ -2781,13 +2822,15 @@ static bool lat_emit_ptx_fp(const LatLowered *low, FILE *f) {
                 fprintf(f, "    %s %%fred_%d, %%fred_%d, %%f%d;\n", rop, rslot, rslot, ins->arg2);
                 break;
             }
-            case LAT_OP_CMP: {
-                const char *cc = (ins->arg2 == LAT_CMP_LE) ? "le" : (ins->arg2 == LAT_CMP_GT) ? "gt" :
-                                 (ins->arg2 == LAT_CMP_GE) ? "ge" : "lt";
+            case LAT_OP_CMP:
                 pred_map[i] = next_p++;
-                fprintf(f, "    setp.%s.f32 %%p%d, %%f%d, %%f%d;\n", cc, pred_map[i], ins->arg0, ins->arg1);
+                fprintf(f, "    setp.%s.f32 %%p%d, %%f%d, %%f%d;\n", ptx_cmp_cc(ins->arg2), pred_map[i],
+                        ins->arg0, ins->arg1);
                 break;
-            }
+            case LAT_OP_SELECT:
+                fprintf(f, "    selp.f32 %%f%d, %%f%d, %%f%d, %%p%d;\n", i, ins->arg1, ins->arg2,
+                        pred_map[ins->arg0]);
+                break;
             case LAT_OP_MASK_AND:
                 pred_map[i] = next_p++;
                 fprintf(f, "    and.pred %%p%d, %%p%d, %%p%d;\n", pred_map[i], pred_map[ins->arg0], pred_map[ins->arg1]);
@@ -7902,6 +7945,14 @@ static void emit_ssa_stmt_text(FILE *f, ShLang lang, const LatInst *ins, int i, 
         }
         case LAT_OP_MASK_AND: fprintf(f, "%s%s v%d = (v%d && v%d);\n", ind, bdecl, i, ins->arg0, ins->arg1); break;
         case LAT_OP_MASK_OR:  fprintf(f, "%s%s v%d = (v%d || v%d);\n", ind, bdecl, i, ins->arg0, ins->arg1); break;
+        case LAT_OP_SELECT:
+            /* arg0 is a CMP/MASK result, which the text languages hold as a bool. WGSL's
+             * select() takes (false_value, true_value, cond); the others use ?: */
+            if (lang == SH_WGSL)
+                fprintf(f, "%slet v%d = select(v%d, v%d, v%d);\n", ind, i, ins->arg2, ins->arg1, ins->arg0);
+            else
+                fprintf(f, "%s%s v%d = v%d ? v%d : v%d;\n", ind, fdecl, i, ins->arg0, ins->arg1, ins->arg2);
+            break;
         case LAT_OP_ROUND_SAT: emit_round_sat_text(f, lang, ins, i, ind); break;
         default: break;
     }
