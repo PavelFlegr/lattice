@@ -117,6 +117,8 @@ typedef struct {
 
 /* lats_frontend.c (unified .lats S-expression canonical frontend with defmacro) */
 bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_lat_src);
+bool lat_lower_lats_source_ex(const char *lats_src, const char *path, char **out_lat_src,
+                              bool report_undeclared_calls);
 
 /* unified_compiler.c (unified Plane 0 + Plane 1/2 optimizing compiler) */
 bool lat_compile_unified_opts(const char *in_path, const char *out_path,

@@ -6,10 +6,12 @@ Run: python3 learn/server.py [--port 8765] [--verify]
 """
 
 import argparse
+import hmac
 import json
 import os
 import subprocess
 import sys
+import secrets
 import tempfile
 import time
 from http import HTTPStatus
@@ -27,6 +29,25 @@ sys.path.insert(0, str(LEARN_DIR))
 from curriculum import LESSONS, PLAYGROUND_STARTER  # noqa: E402
 
 LESSONS_BY_ID = {l["id"]: l for l in LESSONS}
+
+# /api/run compiles and executes whatever code it is given, so only the studio page itself may
+# call the API. A browser lets any website POST to 127.0.0.1 (a text/plain POST needs no CORS
+# preflight), and a DNS-rebinding site can even read same-"origin" responses. Defences:
+#   - SESSION_TOKEN: a per-process secret embedded in the served page and required on every
+#     API call (X-Studio-Token); other sites cannot read the page, so they cannot learn it.
+#   - Host must name this server by loopback address/name: a rebinding site sends its own name.
+#   - Origin, when sent, must be this server; POST bodies must be application/json.
+SESSION_TOKEN = secrets.token_urlsafe(32)
+TOKEN_PLACEHOLDER = b"__LATTICE_STUDIO_TOKEN__"
+MAX_BODY_BYTES = 1 << 20
+ALLOWED_HOSTS: set = set()  # "host:port" values accepted in the Host header (set in main)
+
+
+def allowed_hosts_for(bind_host: str, port: int) -> set:
+    names = {"127.0.0.1", "localhost", "[::1]"}
+    if bind_host not in ("", "0.0.0.0", "::"):
+        names.add(f"[{bind_host}]" if ":" in bind_host else bind_host)
+    return {f"{n}:{port}" for n in names}
 
 
 def load_progress() -> dict:
@@ -122,7 +143,7 @@ def compile_and_run_lats(code: str, timeout_sec: float = 3.0) -> dict:
                 "run_ms": round(timeout_sec * 1000.0, 2),
                 "compile_log": comp.stdout.strip().replace(src_path, "lesson.lats"),
                 "stdout": "",
-                "stderr": f"Execution timed out after {timeout_sec:.1f}s (check for an infinite loop in while!).",
+                "stderr": f"Execution timed out after {timeout_sec:.1f}s (check for an infinite loop).",
                 "exit_code": -1,
             }
 
@@ -145,17 +166,51 @@ class StudioHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         if n <= 0:
             return {}
-        return json.loads(self.rfile.read(n).decode("utf-8"))
+        if n > MAX_BODY_BYTES:
+            raise ValueError("request body too large")
+        body = json.loads(self.rfile.read(n).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("request body must be a JSON object")
+        return body
+
+    def _reject(self, why: str) -> None:
+        self._send_json({"error": why}, HTTPStatus.FORBIDDEN)
+
+    def _host_ok(self) -> bool:
+        return self.headers.get("Host", "").lower() in ALLOWED_HOSTS
+
+    def _api_request_ok(self) -> bool:
+        """Checks Host, Origin and the session token; sends a 403 and returns False if any fails."""
+        if not self._host_ok():
+            self._reject("unexpected Host header")
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.lower() not in {f"http://{h}" for h in ALLOWED_HOSTS}:
+            self._reject("cross-origin request refused")
+            return False
+        token = self.headers.get("X-Studio-Token", "")
+        if not hmac.compare_digest(token.encode("utf-8", "replace"), SESSION_TOKEN.encode()):
+            self._reject("missing or wrong studio token (reload the page)")
+            return False
+        return True
 
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
-            html = INDEX_HTML.read_bytes()
+            # The page carries the token, so it must not be served to a DNS-rebinding site either
+            if not self._host_ok():
+                self._reject("unexpected Host header")
+                return
+            html = INDEX_HTML.read_bytes().replace(TOKEN_PLACEHOLDER, SESSION_TOKEN.encode())
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(html)
+            return
+
+        if parsed.path.startswith("/api/") and not self._api_request_ok():
             return
 
         if parsed.path == "/api/lessons":
@@ -196,7 +251,17 @@ class StudioHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        body = self._read_json()
+        if not self._api_request_ok():
+            return
+        content_type = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            self._send_json({"error": "Content-Type must be application/json"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return
+        try:
+            body = self._read_json()
+        except ValueError as e:  # includes json.JSONDecodeError and bad UTF-8
+            self._send_json({"error": f"bad request body: {e}"}, HTTPStatus.BAD_REQUEST)
+            return
 
         if parsed.path == "/api/run":
             lid = body.get("id", "__playground__")
@@ -224,6 +289,9 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/reset":
             lid = body.get("id", "")
+            if lid != "__playground__" and lid not in LESSONS_BY_ID:
+                self._send_json({"error": "Unknown lesson"}, HTTPStatus.NOT_FOUND)
+                return
             prog = load_progress()
             prog.get("saved", {}).pop(lid, None)
             save_progress(prog)
@@ -273,6 +341,7 @@ def main():
         sys.exit(verify_all())
 
     server = ThreadingHTTPServer((args.host, args.port), StudioHandler)
+    ALLOWED_HOSTS.update(allowed_hosts_for(args.host, server.server_address[1]))
     print(f"Lattice .lats Learning Studio running at http://{args.host}:{args.port}")
     try:
         server.serve_forever()

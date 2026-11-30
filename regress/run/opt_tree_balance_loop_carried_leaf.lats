@@ -1,0 +1,11 @@
+; Rebalancing an associative chain must not move the read of a loop-carried
+; accumulator past its in-place update in the same block (review-9 A2).
+(fn h (n c d e)
+    (fold (i n) ((a 1) (b 2))
+        (let t (+ (+ b a) c))
+        (next (* a 3) (+ (+ t d) e)))
+    (return (+ (* a 1000) b)))
+(fn main ()
+    ; a = 3^5 = 243; b = 2 + 5*31 + (1+3+9+27+81) = 278 (b += a + 31 each step).
+    (if (!= (h 5 7 11 13) 243278) (return 1))
+    (return 0))

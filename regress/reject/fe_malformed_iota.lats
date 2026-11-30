@@ -1,0 +1,5 @@
+; expect-error: fe_malformed_iota.lats:4: .lats error: malformed 'iota': expected (iota buf count) or (iota buf count start step)
+; 0.3: malformed built-in forms used to become calls to an undeclared function
+(fn main ()
+  (iota)
+  (return 0))

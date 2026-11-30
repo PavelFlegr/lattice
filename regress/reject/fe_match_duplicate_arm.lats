@@ -1,0 +1,10 @@
+; expect-error: fe_match_duplicate_arm.lats:8: .lats error: duplicate match arm for variant 'None'
+; B8: duplicate arms used to be accepted
+(data Opt None (Some v))
+(fn f (o)
+  (match Opt o
+    (None (return 1))
+    ((Some v) (return 2))
+    (None (return 3)))
+  (return 0))
+(fn main () (return 0))

@@ -1,0 +1,8 @@
+; expect-abort: ASSERT FAILED at regress/abort/fe_slice_put_wrong_type.lats:7
+; B4: a u64 store into a slice set up for bytes used to write at byte 504 of a 64-byte global.
+; The check reports the caller's line, not the lifted helper's.
+(global B 64 (align 16))
+(fn main ()
+  (let s (struct LatSlice)) (slice-init s B 64 u8)
+  (slice-put-u64 s 63 7)
+  (return 0))

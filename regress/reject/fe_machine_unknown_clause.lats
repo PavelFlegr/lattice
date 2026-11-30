@@ -1,0 +1,8 @@
+; expect-error: fe_machine_unknown_clause.lats:7: .lats error: unknown machine clause 'onn'
+; B7: a misspelt clause used to be skipped, dropping its rule
+(machine M
+  (states A B)
+  (events Go Stop)
+  (on (A Go) -> B)
+  (onn (B Stop) -> A))
+(fn main () (return 0))

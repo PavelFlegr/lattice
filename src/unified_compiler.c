@@ -34,6 +34,7 @@
 
 #define U_MAX_SFIELDS 128
 #define U_MAX_LOCALS  1024
+#define U_MAX_LOOPS   64
 #define U_MAX_IDENT_LEN 63 /* name buffers are char[64] */
 #define U_MAX_FRAME_BYTES (INT32_MAX / 2) /* keeps frame size and rbp offsets in int32 */
 #define U_MAX_BSS_BYTES ((int64_t)INT32_MAX / 2) /* keeps RIP-relative global addressing in disp32 */
@@ -216,6 +217,14 @@ typedef struct {
     bool is_aggregate; /* holds the address of its own stack struct or array */
 } ULocal;
 
+/* A `while` being compiled: where `continue` jumps and the `break` jumps to patch at its end */
+typedef struct {
+    size_t continue_target;
+    size_t *break_patches;
+    int break_count;
+    int break_cap;
+} ULoop;
+
 /* Instruction-set extensions beyond baseline x86-64 that the emitted code uses. Hosted
  * executables check them at startup (see write_cpu_check_runtime) so that a CPU without
  * them gets an error message instead of SIGILL, or wrong results from lzcnt/tzcnt, which
@@ -342,6 +351,9 @@ typedef struct {
     int  fn_callee_saved;
     int  fn_return_count;
     size_t fn_last_ret_off;
+
+    ULoop loops[U_MAX_LOOPS];
+    int loop_depth;
 
     int fold_locs[8][16];
     int fold_acc_cnt[8];
@@ -485,6 +497,12 @@ static void copy_str64(char dst[64], const char *src) {
     if (n > 63) n = 63;
     memcpy(dst, src, n);
     dst[n] = '\0';
+}
+
+/* P0Module.func_name: the P0 optimizer only knows call targets by index */
+static const char *p0_func_name_cb(const void *ctx, int fidx) {
+    const UComp *c = (const UComp *)ctx;
+    return (fidx >= 0 && fidx < c->func_count) ? c->funcs[fidx].name : NULL;
 }
 
 static int find_or_add_func(UComp *c, const char *name, bool is_extern) {
@@ -1371,6 +1389,29 @@ static bool accept_kw(UComp *c, const char *kw) {
     return false;
 }
 
+/* `next (...)` is the fold-step statement only inside a fold and only when a '(' follows:
+ * elsewhere `next` is an ordinary identifier, e.g. a local written `next = i + 1`. */
+static bool at_fold_next(UComp *c, int fold_depth) {
+    if (fold_depth <= 0 || c->cur.kind != UTOK_IDENT || strcmp(c->cur.text, "next") != 0) return false;
+    size_t saved_pos = c->pos; int saved_line = c->line; UToken saved_tok = c->cur;
+    next_tok(c);
+    bool is_step = c->cur.kind == UTOK_LPAREN;
+    c->pos = saved_pos; c->line = saved_line; c->cur = saved_tok;
+    return is_step;
+}
+
+/* `iterate i in ...`, `fix s in ...` and `fold i in ...` are loops only when a name
+ * follows the keyword: older programs call or assign fns/locals with these names,
+ * e.g. `fold(x)` or `fix = 1`. Consumes the keyword when it is a loop. */
+static bool accept_loop_kw(UComp *c, const char *kw) {
+    if (c->cur.kind != UTOK_IDENT || strcmp(c->cur.text, kw) != 0) return false;
+    size_t saved_pos = c->pos; int saved_line = c->line; UToken saved_tok = c->cur;
+    next_tok(c);
+    if (c->cur.kind == UTOK_IDENT) return true;
+    c->pos = saved_pos; c->line = saved_line; c->cur = saved_tok;
+    return false;
+}
+
 static void expect_tok(UComp *c, UTokKind k, const char *msg) {
     if (c->cur.kind != k) u_err(c, msg);
     else next_tok(c);
@@ -1770,6 +1811,77 @@ static void emit_report_and_exit(UComp *c, const char *what, int line) {
  * Checking the whole page rather than just 0 also catches a field or small index off a
  * null base; callers check the base itself before adding a larger offset. */
 #define SANITIZE_NULL_PAGE_SIZE 4096
+/* Direct x86-64 addressing-mode load into rax: [base], [base+disp32], or [base+idx*1] */
+static void emit_load_sized_mem(UComp *c, int sz, int base, int idx, int32_t disp) {
+    /* Normalize: r12/rsp cannot be SIB index */
+    if (idx >= 0 && (idx & 7) == 4) { int t = base; base = idx; idx = t; }
+    bool need_disp8 = (disp == 0 && (base & 7) == 5); /* rbp/r13 needs disp8=0 */
+    bool has_disp8 = need_disp8 || (disp >= -128 && disp <= 127 && disp != 0);
+    bool has_disp32 = (!has_disp8 && disp != 0);
+    uint8_t mod = has_disp32 ? 0x80 : has_disp8 ? 0x40 : 0x00;
+
+    uint8_t rex_w = (sz == 4) ? 0 : 1;
+    uint8_t rex_x = (idx >= 0) ? (uint8_t)(idx >> 3) : 0;
+    uint8_t rex_b = (uint8_t)(base >> 3);
+    if (rex_w || rex_x || rex_b) emit_rex(c, rex_w, 0, rex_x, rex_b);
+
+    if (sz == 1) { emit_b(c, 0x0F); emit_b(c, 0xB6); }
+    else if (sz == 2) { emit_b(c, 0x0F); emit_b(c, 0xB7); }
+    else { emit_b(c, 0x8B); }
+
+    if (idx >= 0) {
+        emit_b(c, (uint8_t)(mod | 0x04)); /* SIB */
+        emit_b(c, (uint8_t)(((idx & 7) << 3) | (base & 7)));
+    } else if ((base & 7) == 4) {
+        emit_b(c, (uint8_t)(mod | 0x04));
+        emit_b(c, 0x24);
+    } else {
+        emit_b(c, (uint8_t)(mod | (base & 7)));
+    }
+    if (has_disp8) emit_b(c, (uint8_t)(int8_t)disp);
+    else if (has_disp32) emit_u32(c, (uint32_t)disp);
+}
+
+static bool try_emit_direct_load(UComp *c, int sz) {
+    if (c->sanitize || c->cur.kind != UTOK_IDENT) return false;
+    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+    int l1 = find_local_idx(c, c->cur.text);
+    if (l1 >= 0 && c->locals[l1].reg >= 0) {
+        int r1 = c->locals[l1].reg;
+        next_tok(c);
+        if (c->cur.kind == UTOK_RPAREN) {
+            next_tok(c);
+            emit_load_sized_mem(c, sz, r1, -1, 0);
+            return true;
+        }
+        if (c->cur.kind == UTOK_PLUS) {
+            next_tok(c);
+            if (c->cur.kind == UTOK_INT && c->cur.ival >= -2147483648LL && c->cur.ival <= 2147483647LL) {
+                int32_t d = (int32_t)c->cur.ival;
+                next_tok(c);
+                if (c->cur.kind == UTOK_RPAREN) {
+                    next_tok(c);
+                    emit_load_sized_mem(c, sz, r1, -1, d);
+                    return true;
+                }
+            } else if (c->cur.kind == UTOK_IDENT) {
+                int l2 = find_local_idx(c, c->cur.text);
+                if (l2 >= 0 && c->locals[l2].reg >= 0 && !((r1 & 7) == 4 && (c->locals[l2].reg & 7) == 4)) {
+                    int r2 = c->locals[l2].reg;
+                    next_tok(c);
+                    if (c->cur.kind == UTOK_RPAREN) {
+                        next_tok(c);
+                        emit_load_sized_mem(c, sz, r1, r2, 0);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    c->pos = sp; c->line = sl; c->cur = st;
+    return false;
+}
+
 static void emit_null_check_reg(UComp *c, int reg) {
     if (!c->sanitize) return;
     emit_b(c, 0x48); emit_b(c, 0x81); emit_b(c, (uint8_t)(0xF8 | reg)); /* cmp reg, 4096 */
@@ -2081,6 +2193,11 @@ static UValKind var_kind(const UVarInfo *v) {
     if (!v->annotated) return v->assigned;
     if (is_float_kind(v->declared)) return v->declared;
     return (v->assigned == VK_ZERO || v->assigned == v->declared) ? v->declared : VK_RAW;
+}
+
+/* Kind a value assigned to the variable is converted to: its float annotation, if any */
+static UValKind store_kind_of_var(const UVarInfo *v) {
+    return (v && v->annotated && is_float_kind(v->declared)) ? v->declared : VK_RAW;
 }
 
 static UValKind int_constant_kind(int64_t v, bool is_bit_pattern) {
@@ -2525,6 +2642,29 @@ static void parse_primary_operand(UComp *c) {
             /* A function the program defines wins over a builtin of the same name */
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
+            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
+                require_unsafe(c, name);
+                int sz = (name[4] == '8') ? 1 : (name[4] == '1') ? 2 : (name[4] == '3') ? 4 : 8;
+                if (try_emit_direct_load(c, sz)) return;
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_load_sized(c, sz);
+                return;
+            }
+            if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                require_unsafe(c, name);
+                parse_expr(c);
+                emit_push_reg(c, GPR_RAX);
+                expect_tok(c, UTOK_COMMA, "expected ','");
+                parse_expr(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                emit_pop_reg(c, GPR_RCX);
+                int sz = (name[5] == '8') ? 1 : (name[5] == '1') ? 2 : (name[5] == '3') ? 4 : 8;
+                emit_store_sized(c, sz);
+                return;
+            }
             /* Typed indexed element read/write: at/at_u8/at_u16/at_u32/at_u64/at_f32 and put* */
             if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
                 strcmp(name, "at_u8") == 0 || strcmp(name, "at_u16") == 0 || strcmp(name, "at_u64") == 0) {
@@ -2557,18 +2697,21 @@ static void parse_primary_operand(UComp *c) {
                 emit_store_sized(c, sz);
                 return;
             }
-            /* Branchless select(cond, if_true, if_false) -> cmovne */
+            /* select(cond, if_true, if_false) evaluates only the chosen arm (an arm may divide by
+             * zero or dereference a pointer the condition guards), so it is a branch here; the
+             * Plane-0 optimizer turns it into a cmov when both arms are safe to speculate. */
             if (strcmp(name, "select") == 0) {
-                parse_expr(c); emit_push_reg(c, GPR_RAX); /* cond */
+                parse_expr(c); /* cond */
+                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC0); /* test rax, rax */
+                emit_b(c, 0x0F); emit_b(c, 0x84); size_t jz_false = c->text_len; emit_u32(c, 0);
                 expect_tok(c, UTOK_COMMA, "expected ','");
-                parse_expr(c); emit_push_reg(c, GPR_RAX); /* if_true */
+                parse_expr(c); /* if_true in rax */
+                emit_b(c, 0xE9); size_t jmp_end = c->text_len; emit_u32(c, 0);
+                patch_i32(c, jz_false, (int32_t)(c->text_len - (jz_false + 4)));
                 expect_tok(c, UTOK_COMMA, "expected ','");
                 parse_expr(c); /* if_false in rax */
+                patch_i32(c, jmp_end, (int32_t)(c->text_len - (jmp_end + 4)));
                 expect_tok(c, UTOK_RPAREN, "expected ')'");
-                emit_pop_reg(c, GPR_RDX); /* if_true */
-                emit_pop_reg(c, GPR_RCX); /* cond */
-                emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xC9); /* test rcx, rcx */
-                emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, 0x45); emit_b(c, 0xC2); /* cmovne rax, rdx */
                 return;
             }
             /* f32_neg(x): flip IEEE-754 sign bit */
@@ -4019,7 +4162,55 @@ static void parse_stmt(UComp *c) {
         c->parse_depth--;
         return;
     }
-    if (accept_kw(c, "iterate")) {
+    if (accept_kw(c, "while")) {
+        if (c->loop_depth >= U_MAX_LOOPS) { u_err(c, "loop nesting limit exceeded"); return; }
+        ULoop *lp = &c->loops[c->loop_depth++];
+        lp->continue_target = c->text_len;
+        lp->break_patches = NULL;
+        lp->break_count = 0;
+        lp->break_cap = 0;
+
+        size_t exit_jz = emit_cond_jump_false(c);
+
+        c->parse_depth++;
+        parse_block(c);
+        c->parse_depth--;
+
+        emit_b(c, 0xE9);
+        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
+        emit_u32(c, (uint32_t)back);
+
+        size_t end_pos = c->text_len;
+        patch_i32(c, exit_jz, (int32_t)(end_pos - (exit_jz + 4)));
+        for (int i = 0; i < lp->break_count; i++) {
+            patch_i32(c, lp->break_patches[i], (int32_t)(end_pos - (lp->break_patches[i] + 4)));
+        }
+        free(lp->break_patches);
+        lp->break_patches = NULL;
+        c->loop_depth--;
+        return;
+    }
+    if (accept_kw(c, "break")) {
+        if (c->loop_depth <= 0) { u_err(c, "break outside loop"); return; }
+        ULoop *lp = &c->loops[c->loop_depth - 1];
+        if (lp->break_count >= lp->break_cap) {
+            lp->break_cap = lp->break_cap ? lp->break_cap * 2 : 64;
+            lp->break_patches = (size_t *)realloc(lp->break_patches, (size_t)lp->break_cap * sizeof(size_t));
+        }
+        emit_b(c, 0xE9);
+        lp->break_patches[lp->break_count++] = c->text_len;
+        emit_u32(c, 0);
+        return;
+    }
+    if (accept_kw(c, "continue")) {
+        if (c->loop_depth <= 0) { u_err(c, "continue outside loop"); return; }
+        ULoop *lp = &c->loops[c->loop_depth - 1];
+        emit_b(c, 0xE9);
+        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
+        emit_u32(c, (uint32_t)back);
+        return;
+    }
+    if (accept_loop_kw(c, "iterate")) {
         if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in iterate"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -4046,7 +4237,7 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_end, (int32_t)(c->text_len - (j_end + 4)));
         return;
     }
-    if (accept_kw(c, "fix")) {
+    if (accept_loop_kw(c, "fix")) {
         /* Bounded fixed-point convergence combinator: fix step in max_steps until (cond) { body } */
         if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected step name in fix"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
@@ -4081,7 +4272,7 @@ static void parse_stmt(UComp *c) {
         patch_i32(c, j_conv, (int32_t)(end_p - (j_conv + 4)));
         return;
     }
-    if (accept_kw(c, "fold")) {
+    if (accept_loop_kw(c, "fold")) {
         if (c->fold_depth >= 8 || c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in fold"); return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -4146,9 +4337,9 @@ static void parse_stmt(UComp *c) {
         c->fold_depth--;
         return;
     }
-    if (accept_kw(c, "next")) {
-        if (c->fold_depth <= 0 || c->cur.kind != UTOK_LPAREN) { u_err(c, "next outside fold"); return; }
-        next_tok(c);
+    if (at_fold_next(c, c->fold_depth)) {
+        next_tok(c); /* next */
+        next_tok(c); /* ( */
         int fd = c->fold_depth - 1;
         int nacc = c->fold_acc_cnt[fd];
         int tmp[16];
@@ -4171,7 +4362,7 @@ static void parse_stmt(UComp *c) {
         return;
     }
 
-    /* Stream-array initialization for lifted map: arr[i] = expr */
+    /* Assignments: x = expr, p->field = expr, p->arr[i] = expr, p->arr[i]->field = expr, arr[i] = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t saved_pos = c->pos;
         int saved_line = c->line;
@@ -4180,6 +4371,83 @@ static void parse_stmt(UComp *c) {
         copy_str64(name, c->cur.text);
         next_tok(c);
 
+        if (c->cur.kind == UTOK_EQ) {
+            next_tok(c);
+            int lidx = find_local_idx(c, name);
+            if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
+            /* `t = s` would only repoint t at s's storage */
+            if (c->locals[lidx].is_aggregate) {
+                u_err(c, "cannot assign a whole struct or array; assign its members or use memcpy");
+                return;
+            }
+            if (c->fn_is_safe && c->locals[lidx].arr_len > 0) {
+                u_errf(c, "@safe fn cannot reassign array '%s'", name);
+                return;
+            }
+            require_safe_struct_value(c, c->locals[lidx].struct_idx, name);
+            /* Fast-path direct in-place RMW on register local: `x = x <op> imm/reg` (1 instruction!) */
+            if (c->locals[lidx].reg >= 0 && c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, name) == 0) {
+                size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
+                int lreg = c->locals[lidx].reg;
+                next_tok(c);
+                UTokKind op = c->cur.kind;
+                if (op == UTOK_PLUS || op == UTOK_MINUS || op == UTOK_AMP || op == UTOK_PIPE ||
+                    op == UTOK_CARET || op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
+                    next_tok(c);
+                    /* Check imm32 RHS (only if not followed by any binary/postfix op) */
+                    int32_t imm = 0;
+                    if (try_parse_imm32(c, &imm, 7) &&
+                        c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
+                        c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
+                        c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
+                        c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
+                        if (op == UTOK_SHL || op == UTOK_SHR || op == UTOK_USHR) {
+                            if (imm >= 0 && imm < 64) {
+                                if (imm > 0) {
+                                    uint8_t sub = (op == UTOK_SHL) ? 0xE0 : (op == UTOK_USHR) ? 0xE8 : 0xF8;
+                                    emit_rex(c, 1, 0, 0, lreg >> 3);
+                                    emit_b(c, 0xC1); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)imm);
+                                }
+                                return;
+                            }
+                        } else {
+                            uint8_t sub = (op == UTOK_PLUS) ? 0xC0 : (op == UTOK_MINUS) ? 0xE8 :
+                                          (op == UTOK_AMP)  ? 0xE0 : (op == UTOK_PIPE)  ? 0xC8 : 0xF0;
+                            emit_rex(c, 1, 0, 0, lreg >> 3);
+                            if (imm >= -128 && imm <= 127) {
+                                emit_b(c, 0x83); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_b(c, (uint8_t)(int8_t)imm);
+                            } else {
+                                emit_b(c, 0x81); emit_b(c, (uint8_t)(sub | (lreg & 7))); emit_u32(c, (uint32_t)imm);
+                            }
+                            return;
+                        }
+                    } else if (c->cur.kind == UTOK_IDENT &&
+                               op != UTOK_SHL && op != UTOK_SHR && op != UTOK_USHR) {
+                        int ridx = find_local_idx(c, c->cur.text);
+                        if (ridx >= 0 && c->locals[ridx].reg >= 0) {
+                            int rreg = c->locals[ridx].reg;
+                            next_tok(c);
+                            if (!next_is_higher_prec(c->cur.kind, 7) &&
+                                c->cur.kind != UTOK_AMPAMP && c->cur.kind != UTOK_PIPEPIPE &&
+                                c->cur.kind != UTOK_EQEQ && c->cur.kind != UTOK_NE &&
+                                c->cur.kind != UTOK_LT && c->cur.kind != UTOK_LE &&
+                                c->cur.kind != UTOK_GT && c->cur.kind != UTOK_GE) {
+                                uint8_t opc = (op == UTOK_PLUS) ? 0x01 : (op == UTOK_MINUS) ? 0x29 :
+                                              (op == UTOK_AMP)  ? 0x21 : (op == UTOK_PIPE)  ? 0x09 : 0x31;
+                                emit_rex(c, 1, rreg >> 3, 0, lreg >> 3);
+                                emit_b(c, opc);
+                                emit_b(c, (uint8_t)(0xC0 | ((rreg & 7) << 3) | (lreg & 7)));
+                                return;
+                            }
+                        }
+                    }
+                }
+                c->pos = sp; c->line = sl; c->cur = st;
+            }
+            parse_expr_as_kind(c, store_kind_of_var(find_var_info(c, name)));
+            emit_store_local(c, lidx);
+            return;
+        }
         if (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK) {
             int lidx = find_local_idx(c, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;
@@ -4330,6 +4598,13 @@ static void parse_scoped_stmt(UComp *c) {
 }
 
 static void parse_struct_def(UComp *c) {
+    /* The .lats frontend defines the built-in slice type in every file it lowers (and rejects
+     * a user struct of that name), so an imported file repeats the same definition */
+    if (strcmp(c->cur.text, "LatSlice") == 0 && find_struct(c, "LatSlice") >= 0) {
+        while (c->cur.kind != UTOK_RBRACE && c->cur.kind != UTOK_EOF) next_tok(c);
+        expect_tok(c, UTOK_RBRACE, "expected '}'");
+        return;
+    }
     if (find_struct(c, c->cur.text) >= 0) { u_errf(c, "duplicate definition of struct '%s'", c->cur.text); return; }
     if (c->struct_count >= c->struct_cap) {
         c->struct_cap = c->struct_cap ? c->struct_cap * 2 : 32;
@@ -4404,8 +4679,12 @@ static void parse_struct_def(UComp *c) {
 }
 
 static bool is_pure_leaf_builtin(const char *name) {
-    return strcmp(name, "if") == 0 || strcmp(name, "iterate") == 0 ||
+    return strcmp(name, "if") == 0 || strcmp(name, "while") == 0 || strcmp(name, "iterate") == 0 ||
            strcmp(name, "return") == 0 ||
+           strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+           strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
+           strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+           strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0 ||
            strcmp(name, "select") == 0 || strcmp(name, "sizeof") == 0 ||
            strcmp(name, "offsetof") == 0 || strcmp(name, "add32") == 0 ||
            strcmp(name, "sub32") == 0 || strcmp(name, "not32") == 0 ||
@@ -4449,11 +4728,14 @@ static void prescan_fn_body(UComp *c, bool *out_leaf, int *out_let_count,
                 char id[64];
                 copy_str64(id, c->cur.text);
                 next_tok(c);
-                if (strcmp(id, "if") == 0 || strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) {
+                /* As in accept_loop_kw: iterate/fix/fold are loops only before a name */
+                bool loop_kw_follows_name = c->cur.kind == UTOK_IDENT;
+                if (strcmp(id, "if") == 0 || strcmp(id, "while") == 0 ||
+                    ((strcmp(id, "iterate") == 0 || strcmp(id, "fix") == 0) && loop_kw_follows_name)) {
                     cf = true;
                     continue;
                 }
-                if (strcmp(id, "fold") == 0) {
+                if (strcmp(id, "fold") == 0 && loop_kw_follows_name) {
                     lets += 16;
                     cf = true;
                     continue;
@@ -4985,13 +5267,15 @@ static void resolve_import_path(const char *importer, const char *rel, char *out
     else snprintf(out, cap, "%s/%s", dirname(dir_copy), rel);
 }
 
-/* Load and lower a Lattice (.lats) source file. */
-static char *load_lat_source(const char *path) {
+/* Load and lower a Lattice (.lats) source file. Undeclared calls are reported only for the
+ * root file on its main parse: imports may rely on the rest of the program, and each file is
+ * lowered twice (collect_user_fns, then parse_file_into). */
+static char *load_lat_source(const char *path, bool report_undeclared_calls) {
     char *src = lat_read_source_file(path);
     if (!src) return NULL;
 
     char *lowered = NULL;
-    if (!lat_lower_lats_source(src, path, &lowered)) {
+    if (!lat_lower_lats_source_ex(src, path, &lowered, report_undeclared_calls)) {
         free(src);
         return NULL;
     }
@@ -5019,7 +5303,7 @@ static UUserFn *add_user_fn(UComp *c, const char *name, bool is_gpu, bool is_sys
  */
 static bool collect_user_fns(UComp *c, const char *path) {
     if (!remember_import(c, path)) return true;
-    char *src = load_lat_source(path);
+    char *src = load_lat_source(path, false);
     if (!src) return false;
 
     const char *prev_src = c->src;
@@ -5100,9 +5384,9 @@ static bool collect_user_fns(UComp *c, const char *path) {
     return ok;
 }
 
-static bool parse_file_into(UComp *c, const char *path) {
+static bool parse_file_into(UComp *c, const char *path, bool is_root) {
     if (!remember_import(c, path)) return true; /* already imported */
-    char *src = load_lat_source(path);
+    char *src = load_lat_source(path, is_root);
     if (!src) return false;
 
     /* Save outer parser state for nested imports */
@@ -5139,7 +5423,7 @@ static bool parse_file_into(UComp *c, const char *path) {
 
             char full[PATH_MAX];
             resolve_import_path(path, rel, full, sizeof(full));
-            if (!parse_file_into(c, full)) { c->err = true; break; }
+            if (!parse_file_into(c, full, false)) { c->err = true; break; }
         } else if (accept_kw(c, "const")) {
             char cname[64];
             copy_str64(cname, c->cur.text);
@@ -5962,6 +6246,7 @@ static const struct {
       "                          uint64_t d_in, uint64_t d_add, uint64_t d_w, int64_t r_c, int64_t eps_bits) {\n"
       "    uint32_t r32 = (uint32_t)((uint64_t)r_c >> 32), c32 = (uint32_t)r_c;\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 3u) lat_cu_bad_args(\"gpu_rmsnorm_fp8_bf16\", \"cols must be a multiple of 4 (rows are processed 4 bf16 at a time)\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_rmsnorm_fp8_bf16\");\n"
       "    uint32_t eb = (uint32_t)eps_bits; float eps; __builtin_memcpy(&eps, &eb, 4);\n"
       "    void *args[9] = { &d_xout, &d_out_b, &d_out_fp8, &d_scales, &d_in, &d_add, &d_w, &c32, &eps };\n"
@@ -5971,6 +6256,7 @@ static const struct {
       "void gpu_relu2_fp8_bf16(uint64_t d_out_b, uint64_t d_out_fp8, uint64_t d_scales, uint64_t d_in, int64_t rows, int64_t cols) {\n"
       "    uint32_t r32 = lat_cu_dim(\"gpu_relu2_fp8_bf16\", rows), c32 = lat_cu_dim(\"gpu_relu2_fp8_bf16\", cols);\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 3u) lat_cu_bad_args(\"gpu_relu2_fp8_bf16\", \"cols must be a multiple of 4 (rows are processed 4 bf16 at a time)\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_fp8_ops, \"lat_relu2_fp8_bf16\");\n"
       "    void *args[5] = { &d_out_b, &d_out_fp8, &d_scales, &d_in, &c32 };\n"
       "    lat_cu_launch(\"cuLaunchKernel(relu2_fp8_bf16)\", fn, r32, 1, 256, 1, args);\n"
@@ -5981,6 +6267,9 @@ static const struct {
       "    uint32_t m32 = (uint32_t)((uint64_t)m_n >> 32), n32 = (uint32_t)m_n;\n"
       "    uint32_t k32 = (uint32_t)((uint64_t)k_flags >> 32), fl = (uint32_t)k_flags;\n"
       "    if (m32 == 0 || n32 == 0 || k32 == 0) return;\n"
+      /* The kernel has no edge handling: 128x128 C tiles, 128-wide K steps (K >> 7 of them) and
+       * 16-byte cp.async row loads. Other shapes read and write out of bounds or skip K. */
+      "    if ((m32 | n32 | k32) & 127u) lat_cu_bad_args(\"gpu_gemm_nvfp4_ex\", \"M, N and K must be multiples of 128\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_gemm_nvfp4\");\n"
       "    void *args[11] = { &d_C, &d_Aq, &d_Bq, &d_SA, &d_SB, &d_stA, &d_stB, &m32, &n32, &k32, &fl };\n"
       "    unsigned gx = lat_cu_blocks(n32, 128), gy = lat_cu_blocks(m32, 128), gz = 1;\n"
@@ -6002,6 +6291,7 @@ static const struct {
       "void gpu_quant_nvfp4(uint64_t d_q, uint64_t d_s, uint64_t d_scale, uint64_t d_in, int64_t rows, int64_t cols, int64_t sr_seed) {\n"
       "    uint32_t r32 = lat_cu_dim(\"gpu_quant_nvfp4\", rows), c32 = lat_cu_dim(\"gpu_quant_nvfp4\", cols);\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 15u) lat_cu_bad_args(\"gpu_quant_nvfp4\", \"cols must be a multiple of 16 (one NVFP4 scale per 16 elements of a row)\");\n"
       "    uint32_t n_vec4 = (uint32_t)(((uint64_t)r32 * c32) >> 2);\n"
       "    uint32_t seed32 = (uint32_t)sr_seed;\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_quant_nvfp4\");\n"
@@ -6013,6 +6303,7 @@ static const struct {
       "    uint32_t r32 = lat_cu_dim(\"gpu_transpose_quant_nvfp4\", rows), c32 = lat_cu_dim(\"gpu_transpose_quant_nvfp4\", cols);\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
       "    uint32_t seed32 = (uint32_t)sr_seed;\n"
+      "    if ((r32 | c32) & 31u) lat_cu_bad_args(\"gpu_transpose_quant_nvfp4\", \"rows and cols must be multiples of 32 (whole 32x32 transpose tiles)\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_transpose_quant_nvfp4\");\n"
       "    void *args[7] = { &d_qt, &d_st, &d_scale, &d_in, &r32, &c32, &seed32 };\n"
       "    lat_cu_launch(\"cuLaunchKernel(tr_quant_nvfp4)\", fn, lat_cu_blocks(c32, 32), lat_cu_blocks(r32, 32), 256, 1, args);\n"
@@ -6022,6 +6313,7 @@ static const struct {
       "                       uint64_t d_in, uint64_t d_w, int64_t rows_cols, int64_t eps_bits) {\n"
       "    uint32_t r32 = (uint32_t)((uint64_t)rows_cols >> 32), c32 = (uint32_t)rows_cols;\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 15u) lat_cu_bad_args(\"gpu_rmsnorm_nvfp4\", \"cols must be a multiple of 16 (one NVFP4 scale per 16 elements of a row)\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_rmsnorm_nvfp4\");\n"
       "    uint32_t eb = (uint32_t)eps_bits; float eps; __builtin_memcpy(&eps, &eb, 4);\n"
       "    void *args[8] = { &d_out_f32, &d_out_q, &d_out_s, &d_scale, &d_in, &d_w, &c32, &eps };\n"
@@ -6032,6 +6324,7 @@ static const struct {
       "                     uint64_t d_in, int64_t rows, int64_t cols) {\n"
       "    uint32_t r32 = lat_cu_dim(\"gpu_relu2_nvfp4\", rows), c32 = lat_cu_dim(\"gpu_relu2_nvfp4\", cols);\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 15u) lat_cu_bad_args(\"gpu_relu2_nvfp4\", \"cols must be a multiple of 16 (one NVFP4 scale per 16 elements of a row)\");\n"
       "    uint32_t n_vec4 = (uint32_t)(((uint64_t)r32 * c32) >> 2);\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_relu2_nvfp4\");\n"
       "    void *args[6] = { &d_out_f32, &d_out_q, &d_out_s, &d_scale, &d_in, &n_vec4 };\n"
@@ -6044,6 +6337,7 @@ static const struct {
       "    uint32_t scb = (uint32_t)((uint64_t)sc_sr >> 32), sr = (uint32_t)sc_sr;\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
       "    float scv; __builtin_memcpy(&scv, &scb, 4);\n"
+      "    if ((r32 | c32) & 31u) lat_cu_bad_args(\"gpu_quant_dual_nvfp4_bf16\", \"rows and cols must be multiples of 32 (whole 32x32 transpose tiles)\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_quant_dual_nvfp4_bf16\");\n"
       "    void *args[11] = { &d_q, &d_s, &d_qt, &d_st, &d_scale, &d_in, &d_pre, &r32, &c32, &scv, &sr };\n"
       "    lat_cu_launch(\"cuLaunchKernel(quant_dual_nvfp4_bf16)\", fn, lat_cu_blocks(c32, 32), lat_cu_blocks(r32, 32), 256, 1, args);\n"
@@ -6053,6 +6347,7 @@ static const struct {
       "                            uint64_t d_scale, uint64_t d_in, uint64_t d_add, uint64_t d_w, int64_t r_c, int64_t eps_bits) {\n"
       "    uint32_t r32 = (uint32_t)((uint64_t)r_c >> 32), c32 = (uint32_t)r_c;\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 15u) lat_cu_bad_args(\"gpu_rmsnorm_nvfp4_bf16\", \"cols must be a multiple of 16 (one NVFP4 scale per 16 elements of a row)\");\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_rmsnorm_nvfp4_bf16\");\n"
       "    uint32_t eb = (uint32_t)eps_bits, rht = (uint32_t)((uint64_t)eps_bits >> 32);\n"
       "    float eps; __builtin_memcpy(&eps, &eb, 4);\n"
@@ -6065,6 +6360,7 @@ static const struct {
       "    uint32_t r32 = lat_cu_dim(\"gpu_relu2_nvfp4_bf16\", rows);\n"
       "    uint32_t rht = (uint32_t)((uint64_t)cols >> 32), c32 = (uint32_t)cols;\n"
       "    if (r32 == 0 || c32 == 0) return;\n"
+      "    if (c32 & 15u) lat_cu_bad_args(\"gpu_relu2_nvfp4_bf16\", \"cols must be a multiple of 16 (one NVFP4 scale per 16 elements of a row)\");\n"
       "    uint32_t n_vec4 = (uint32_t)(((uint64_t)r32 * c32) >> 2);\n"
       "    void *fn = lat_cuda_get_fn(k_ptx_nvfp4, \"lat_relu2_nvfp4_bf16\");\n"
       "    void *args[7] = { &d_out_b, &d_out_q, &d_out_s, &d_scale, &d_in, &n_vec4, &rht };\n"
@@ -6305,7 +6601,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
 
     bool parsed = collect_user_fns(c, in_path);
     c->import_count = 0; /* the main pass visits the same files again, in the same order */
-    if (parsed) parsed = parse_file_into(c, in_path);
+    if (parsed) parsed = parse_file_into(c, in_path, true);
     free(c->user_fns);
     free(c->vars);
     free(c->visible_vars);
@@ -6339,6 +6635,8 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         c->p0_mod.rodata = c->rodata;
         c->p0_mod.rodata_len = c->rodata_len;
         c->p0_mod.no_simd = c->no_sse;
+        c->p0_mod.func_name = p0_func_name_cb;
+        c->p0_mod.func_name_ctx = c;
         for (int i = 0; i < c->p0_mod.func_count; i++) {
             P0Func *fn = c->p0_mod.funcs[i];
             p0_optimize_func(&c->p0_mod, fn);

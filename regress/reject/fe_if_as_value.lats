@@ -1,0 +1,5 @@
+; expect-error: fe_if_as_value.lats:4: .lats error: 'if' is a statement and has no value; use (select
+; 0.3: (if ...) in a value position used to link against a function named 'if'
+(fn main ()
+  (let x (if 1 2 3))
+  (return x))

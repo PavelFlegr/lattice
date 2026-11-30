@@ -1,0 +1,90 @@
+; NVFP4 GEMM / quantizer shape checks (review 2026-11-30 D6, D7).
+; gpu_gemm_nvfp4_ex has no edge handling (128x128 tiles, 128-wide K steps): 100x72x128 wrote past
+; C, K=64 never wrote C, K=200 killed the CUDA context. gpu_quant_nvfp4 silently dropped a
+; cols % 16 tail. Such shapes must now stop with a lattice gpu error, and aligned shapes still work.
+(extern fork () -> i32)
+(extern waitpid (pid status opts) -> i32)
+(extern _exit (code))
+(extern calloc (n sz))
+(extern printf (fmt ...))
+(extern gpu_alloc (bytes))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_gemm_nvfp4_ex (dC dAq dBq dSA dSB dStA dStB m_n k_flags))
+(extern gpu_quant_nvfp4 (dQ dS dScale dIn rows cols sr_seed))
+(extern gpu_transpose_quant_nvfp4 (dQt dSt dScale dIn rows cols sr_seed))
+(extern gpu_rmsnorm_fp8_bf16 (dXout dOutB dOutFp8 dScales dIn dAdd dW r_c eps_bits))
+
+(global STATUS 16 (align 16))
+
+; Runs one rejected call in a child process (before this process touches CUDA, so fork is safe).
+; The argument checks run before any CUDA call, so null device pointers are fine.
+; Returns 1 if the child exited with status 1 (lat_cu_bad_args), 0 otherwise.
+(fn child_rejects (which)
+    (let pid (fork))
+    (if (== pid 0)
+        (do
+            (if (== which 0) (gpu_gemm_nvfp4_ex 0 0 0 0 0 0 0 (| (<< 100 32) 72) (<< 128 32)))
+            (if (== which 1) (gpu_gemm_nvfp4_ex 0 0 0 0 0 0 0 (| (<< 128 32) 128) (<< 64 32)))
+            (if (== which 2) (gpu_gemm_nvfp4_ex 0 0 0 0 0 0 0 (| (<< 128 32) 128) (<< 200 32)))
+            (if (== which 3) (gpu_quant_nvfp4 0 0 0 0 3 24 0))
+            (if (== which 4) (gpu_transpose_quant_nvfp4 0 0 0 0 48 64 0))
+            (if (== which 5) (gpu_rmsnorm_fp8_bf16 0 0 0 0 0 0 0 (| (<< 2 32) 6) 0))
+            (_exit 0)))
+    (waitpid pid STATUS 0)
+    (return (== (at_u32 STATUS 0) 0x100)))
+
+; Fills a rows x cols f32 matrix with row value 1, 2 or 4 (all exactly representable after NVFP4
+; quantization with global scale 4/448: block scale v*112 is an e4m3 value, elements become 6.0).
+(fn fill_rows (h rows cols)
+    (fold (i (* rows cols)) ((z 0))
+        (let r (/ i cols))
+        (let m (% r 3))
+        (put_u32 h i (+ 0x3F800000 (* m 0x00800000)))  ; 1.0, 2.0, 4.0
+        (next z))
+    (return 0))
+
+(fn gemm_ok (M N K)
+    (let hA (calloc (* M K) 4))
+    (let hB (calloc (* N K) 4))
+    (let hC (calloc (+ (* M N) 64) 4))
+    (let hG (calloc 4 4))
+    (fill_rows hA M K)
+    (fill_rows hB N K)
+    (put_u32 hG 0 0x3C124925)  ; 4/448
+    (let dA (gpu_alloc (* (* M K) 4))) (gpu_h2d dA hA (* (* M K) 4))
+    (let dB (gpu_alloc (* (* N K) 4))) (gpu_h2d dB hB (* (* N K) 4))
+    (let dG (gpu_alloc 16)) (gpu_h2d dG hG 16)
+    (let dQA (gpu_alloc (/ (* M K) 2))) (let dSA (gpu_alloc (/ (* M K) 16)))
+    (let dQB (gpu_alloc (/ (* N K) 2))) (let dSB (gpu_alloc (/ (* N K) 16)))
+    ; C gets 64 guard words after M*N, poisoned, to catch stores past the end
+    (fold (i (+ (* M N) 64)) ((z 0)) (put_u32 hC i 0x7FC00001) (next z))
+    (let dC (gpu_alloc (* (+ (* M N) 64) 4))) (gpu_h2d dC hC (* (+ (* M N) 64) 4))
+    (gpu_quant_nvfp4 dQA dSA dG dA M K 0)
+    (gpu_quant_nvfp4 dQB dSB dG dB N K 0)
+    (gpu_gemm_nvfp4_ex dC dQA dQB dSA dSB dG dG (| (<< M 32) N) (<< K 32))
+    (gpu_sync)
+    (gpu_d2h hC dC (* (+ (* M N) 64) 4))
+    ; C[i][j] = K * a(i) * b(j) with a, b in {1, 2, 4}: compare as integers
+    (fold (i (* M N)) ((bad 0))
+        (let r (/ i N))
+        (let c (% i N))
+        (let want (* K (* (<< 1 (% r 3)) (<< 1 (% c 3)))))
+        (let got (f32_to_int (at_f32 hC i)))
+        (next (+ bad (!= got want))))
+    (fold (i 64) ((guard_bad 0))
+        (next (+ guard_bad (!= (at_u32 hC (+ (* M N) i)) 0x7FC00001))))
+    (if (!= bad 0) (printf "gemm %dx%dx%d: %d wrong\n" M N K bad))
+    (if (!= guard_bad 0) (printf "gemm %dx%dx%d: %d words written past C\n" M N K guard_bad))
+    (return (* (== bad 0) (== guard_bad 0))))
+
+(fn main ()
+    (fold (w 6) ((rejected 0))
+        (let ok (child_rejects w))
+        (if (== ok 0) (printf "bad shape case %d was not rejected\n" w))
+        (next (+ rejected ok)))
+    (if (!= rejected 6) (return 1))
+    (if (== (gemm_ok 128 256 256) 0) (return 2))
+    (if (== (gemm_ok 256 128 128) 0) (return 3))
+    (return 0))

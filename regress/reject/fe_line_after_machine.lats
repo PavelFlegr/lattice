@@ -1,0 +1,11 @@
+; expect-error: fe_line_after_machine.lats:11: error: undefined identifier
+; B10: as above, after a payload machine
+(machine M
+  (states (S x) T)
+  (events (E y))
+  (on ((S a) (E b)) -> (if (> a b) T (S (+ a b))))
+  (on (T _) -> T))
+(fn main ()
+  (let st (struct M_State))
+  (M_init_S st 1)
+  (return (+ 1 nosuchvar)))

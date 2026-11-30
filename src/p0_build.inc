@@ -25,6 +25,9 @@ typedef struct {
     int32_t fold_accs[P0_MAX_FOLD_DEPTH][P0_MAX_FOLD_ACCS];
     int     fold_acc_cnt[P0_MAX_FOLD_DEPTH];
     int     fold_depth;
+    int32_t loop_cont[32]; /* per enclosing `while`: label `continue` jumps to */
+    int32_t loop_brk[32];  /* ... and label `break` jumps to */
+    int     loop_depth;
     int     depth;
     bool    abort;
 } P0Build;
@@ -34,6 +37,15 @@ static int p0b_find_loc(const P0Build *b, const char *name) {
         if (strcmp(b->locs[i].name, name) == 0) return i;
     }
     return -1;
+}
+
+/* True if `vreg` is an accumulator of fold level `fd` other than accumulator `self`,
+ * i.e. a value that a `next` could overwrite before reading it. */
+static bool p0b_is_other_fold_acc(const P0Build *b, int fd, int self, int32_t vreg) {
+    for (int j = 0; j < b->fold_acc_cnt[fd]; j++) {
+        if (j != self && b->fold_accs[fd][j] == vreg) return true;
+    }
+    return false;
 }
 
 static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int64_t arr_len) {
@@ -70,6 +82,48 @@ static P0Inst p0_mk(P0Op op, int32_t dst, int32_t s0, int32_t s1, int64_t imm, i
     in.op = op; in.dst = dst; in.src0 = s0; in.src1 = s1; in.src2 = -1;
     in.imm = imm; in.aux = aux;
     return in;
+}
+
+/* True if every instruction in [begin, end) may run whether or not the program would run it:
+ * no side effect and no trap (see p0_op_is_pure), or an address computation. */
+static bool p0b_insts_speculatable(const P0Func *fn, int begin, int end) {
+    for (int i = begin; i < end; i++) {
+        P0Op op = fn->insts[i].op;
+        if (!p0_op_is_pure(op) && op != P0_LEA_SYM && op != P0_LEA_FRAME) return false;
+    }
+    return true;
+}
+
+/* select(cond, t, f) evaluates only the chosen arm. Both arms have already been lowered in
+ * order at [arms_begin, false_begin) and [false_begin, inst_count); when either may trap or
+ * has an effect, re-emit them behind a branch on cond:
+ *     if (cond == 0) goto Lf;  <t>; res = vt; goto Lend;  Lf: <f>; res = vf;  Lend:
+ * Returns the result vreg, or -1 on allocation failure. */
+static int32_t p0b_select_as_branch(P0Build *b, int32_t cond, int arms_begin, int false_begin,
+                                    int32_t vt, int32_t vf) {
+    P0Func *fn = b->fn;
+    int arms_len = fn->inst_count - arms_begin;
+    P0Inst *arms = NULL;
+    if (arms_len > 0) {
+        arms = (P0Inst *)malloc((size_t)arms_len * sizeof(P0Inst));
+        if (!arms) return -1;
+        memcpy(arms, &fn->insts[arms_begin], (size_t)arms_len * sizeof(P0Inst));
+    }
+    int true_len = false_begin - arms_begin;
+    fn->inst_count = arms_begin;
+
+    int32_t res = p0_new_vreg(fn, true); /* assigned on both paths */
+    int32_t l_false = p0_new_label(fn), l_end = p0_new_label(fn);
+    p0_emit(fn, p0_mk(P0_CBR_ZERO, -1, cond, -1, 0, l_false));
+    for (int i = 0; i < true_len; i++) p0_emit(fn, arms[i]);
+    p0_emit(fn, p0_mk(P0_MOV, res, vt, -1, 0, 0));
+    p0_emit(fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
+    p0_emit(fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_false));
+    for (int i = true_len; i < arms_len; i++) p0_emit(fn, arms[i]);
+    p0_emit(fn, p0_mk(P0_MOV, res, vf, -1, 0, 0));
+    p0_emit(fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_end));
+    free(arms);
+    return res;
 }
 
 static int32_t p0b_expr(P0Build *b);
@@ -163,7 +217,28 @@ static int32_t p0b_primary(P0Build *b) {
             const UUserFn *user_fn = find_user_fn(c, name);
             if (user_fn) goto ordinary_call;
             /* Builtins supported directly in Plane-0 IR (CPU x86-64 AND @gpu PTX!) */
-            if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
+            if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t addr = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[4] == '8') ? P0_LOAD8 : (name[4] == '1') ? P0_LOAD16 : (name[4] == '3') ? P0_LOAD32 : P0_LOAD64;
+                res = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(op, res, addr, -1, 0, 0));
+            } else if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                       strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                int32_t addr = p0b_expr(b);
+                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                int32_t val = p0b_expr(b);
+                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                next_tok(c);
+                P0Op op = (name[5] == '8') ? P0_STORE8 : (name[5] == '1') ? P0_STORE16 : (name[5] == '3') ? P0_STORE32 : P0_STORE64;
+                p0_emit(b->fn, p0_mk(op, -1, addr, val, 0, 0));
+                res = val; /* a store yields the stored value, as on the direct path */
+            } else if (strcmp(name, "at") == 0 || strcmp(name, "at_f32") == 0 || strcmp(name, "at_u32") == 0 ||
                 strcmp(name, "at_u8") == 0 || strcmp(name, "at_u16") == 0 || strcmp(name, "at_u64") == 0) {
                 int sz = (strcmp(name, "at_u8") == 0) ? 1 : (strcmp(name, "at_u16") == 0) ? 2 : (strcmp(name, "at_u64") == 0) ? 8 : 4;
                 int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
@@ -269,16 +344,23 @@ static int32_t p0b_primary(P0Build *b) {
                 int32_t cond = p0b_expr(b);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
+                int arms_begin = b->fn->inst_count;
                 int32_t vt = p0b_expr(b);
                 if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
+                int false_arm_begin = b->fn->inst_count;
                 int32_t vf = p0b_expr(b);
                 if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
                 next_tok(c);
-                res = p0_new_vreg(b->fn, false);
-                P0Inst sel = p0_mk(P0_SELECT, res, cond, vt, 0, 0);
-                sel.src2 = vf;
-                p0_emit(b->fn, sel);
+                if (p0b_insts_speculatable(b->fn, arms_begin, b->fn->inst_count)) {
+                    res = p0_new_vreg(b->fn, false);
+                    P0Inst sel = p0_mk(P0_SELECT, res, cond, vt, 0, 0);
+                    sel.src2 = vf;
+                    p0_emit(b->fn, sel);
+                } else {
+                    res = p0b_select_as_branch(b, cond, arms_begin, false_arm_begin, vt, vf);
+                    if (res < 0) { b->abort = true; b->depth--; return -1; }
+                }
             } else if (strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
                        strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
                        strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0 ||
@@ -1586,7 +1668,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "iterate")) {
+    if (accept_loop_kw(c, "iterate")) {
         if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -1623,7 +1705,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "fix")) {
+    if (accept_loop_kw(c, "fix")) {
         if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
@@ -1661,7 +1743,7 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "fold")) {
+    if (accept_loop_kw(c, "fold")) {
         /* Unboxed register-carried pure multi-value fold:
          *   fold i in N with (a = init_a, b = init_b, ...) [until cond] { ... next (na, nb, ...) }
          * Accumulators live in is_local vregs (GPR/XMM/YMM) and remain bound after the loop! */
@@ -1740,9 +1822,9 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "next")) {
-        if (b->fold_depth <= 0 || c->cur.kind != UTOK_LPAREN) { b->abort = true; b->depth--; return; }
-        next_tok(c);
+    if (at_fold_next(c, b->fold_depth)) {
+        next_tok(c); /* next */
+        next_tok(c); /* ( */
         int fd = b->fold_depth - 1;
         int nacc = b->fold_acc_cnt[fd];
         int32_t tmp[P0_MAX_FOLD_ACCS];
@@ -1755,10 +1837,53 @@ static void p0b_stmt_inner(P0Build *b) {
         }
         if (b->abort || n != nacc || c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
         next_tok(c);
-        /* Simultaneous register update: all tmp[k] evaluated before writing fold_accs */
+        /* `next` is a simultaneous update: every value is read before any accumulator is
+         * written. p0b_expr on a bare accumulator name returns that accumulator's own vreg,
+         * so `(next b c a)` would otherwise read `b` after the first MOV overwrote `a`.
+         * Snapshot any value that is another accumulator of this fold into a fresh vreg. */
+        for (int k = 0; k < nacc; k++) {
+            if (p0b_is_other_fold_acc(b, fd, k, tmp[k])) {
+                int32_t snapshot = p0_new_vreg(b->fn, false);
+                p0_emit(b->fn, p0_mk(P0_MOV, snapshot, tmp[k], -1, 0, 0));
+                tmp[k] = snapshot;
+            }
+        }
         for (int k = 0; k < nacc; k++) {
             p0_emit(b->fn, p0_mk(P0_MOV, b->fold_accs[fd][k], tmp[k], -1, 0, 0));
         }
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "while")) {
+        if (b->loop_depth >= 32) { b->abort = true; b->depth--; return; }
+        int32_t l_top = p0_new_label(b->fn);
+        int32_t l_body = p0_new_label(b->fn);
+        int32_t l_exit = p0_new_label(b->fn);
+        b->loop_cont[b->loop_depth] = l_top;
+        b->loop_brk[b->loop_depth] = l_exit;
+        b->loop_depth++;
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
+        p0b_cond_branch(b, l_body, l_exit, true, false);
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_body));
+        p0b_block(b);
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
+        p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
+        b->loop_depth--;
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "break")) {
+        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_brk[b->loop_depth - 1]));
+        b->depth--;
+        return;
+    }
+
+    if (accept_kw(c, "continue")) {
+        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_cont[b->loop_depth - 1]));
         b->depth--;
         return;
     }
@@ -1834,11 +1959,24 @@ static void p0b_stmt_inner(P0Build *b) {
         b->abort = true; b->depth--; return;
     }
 
-    /* Stream-array initialization for lifted map: arr[i] = expr */
+    /* Assignments: x = expr, arr[i] = expr, p->field = expr, p->arr[i]->field = expr */
     if (c->cur.kind == UTOK_IDENT) {
         size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
         char name[64]; copy_str64(name, c->cur.text); next_tok(c);
 
+        if (c->cur.kind == UTOK_EQ) {
+            int lidx = p0b_find_loc(b, name);
+            /* The direct path reports undefined names and whole-aggregate assignments */
+            if (lidx < 0 || b->locs[lidx].is_aggregate) { b->abort = true; b->depth--; return; }
+            /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
+            bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
+            if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
+            next_tok(c);
+            int32_t val = p0b_expr_as_kind(b, store_kind_of_var(find_var_info(c, name)));
+            p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
+            b->depth--;
+            return;
+        }
         if (c->cur.kind == UTOK_LBRACK || c->cur.kind == UTOK_ARROW) {
             int lidx = p0b_find_loc(b, name);
             int gidx = (lidx < 0) ? find_global(c, name) : -1;

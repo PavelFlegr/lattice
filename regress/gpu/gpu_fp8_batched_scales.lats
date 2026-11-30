@@ -1,0 +1,51 @@
+; gpu_gemm_fp8_batched: each batch uses its own dequantisation scales (review 2026-11-30, D
+; "unconfirmed intent"). Per-row / per-column scales of batch b live at sa[b*M + m], sb[b*N + n];
+; they used to be read from batch 0 for every batch. Scalar scales (flag 16) are sa[b], sb[b].
+(extern calloc (n sz))
+(extern printf (fmt ...))
+(extern gpu_alloc (bytes))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_gemm_fp8_batched (dC dA dB dSA dSB m_n k_b flags))
+
+; f32 bits of the batch-b scales: rows 2^b, columns 4^b (exact, so C = K * 8^b exactly)
+(fn row_scale_bits (b) (return (+ 0x3F800000 (* b 0x00800000))))
+(fn col_scale_bits (b) (return (+ 0x3F800000 (* b 0x01000000))))
+
+; Runs B batches of an all-ones M x N x K product with the given scale mode; returns #wrong.
+(fn run (M N K B scalar)
+    (let a_bytes (* (* B M) K))
+    (let b_bytes (* (* B N) K))
+    (let hA (calloc a_bytes 1))
+    (let hB (calloc b_bytes 1))
+    (fold (i a_bytes) ((z 0)) (put_u8 hA i 0x38) (next z))  ; e4m3 1.0
+    (fold (i b_bytes) ((z 0)) (put_u8 hB i 0x38) (next z))
+    (let hSA (calloc (* B M) 4))
+    (let hSB (calloc (* B N) 4))
+    (let sa_per_batch (- M (* scalar (- M 1))))  ; scalar mode: one value per batch
+    (let sb_per_batch (- N (* scalar (- N 1))))
+    (fold (i (* B sa_per_batch)) ((z 0)) (put_u32 hSA i (row_scale_bits (/ i sa_per_batch))) (next z))
+    (fold (i (* B sb_per_batch)) ((z 0)) (put_u32 hSB i (col_scale_bits (/ i sb_per_batch))) (next z))
+    (let c_words (* (* B M) N))
+    (let hC (calloc c_words 4))
+    (let dA (gpu_alloc a_bytes)) (gpu_h2d dA hA a_bytes)
+    (let dB (gpu_alloc b_bytes)) (gpu_h2d dB hB b_bytes)
+    (let dSA (gpu_alloc (* (* B M) 4))) (gpu_h2d dSA hSA (* (* B M) 4))
+    (let dSB (gpu_alloc (* (* B N) 4))) (gpu_h2d dSB hSB (* (* B N) 4))
+    (let dC (gpu_alloc (* c_words 4)))
+    (gpu_gemm_fp8_batched dC dA dB dSA dSB (| (<< M 32) N) (| (<< K 32) B) (* scalar 16))
+    (gpu_sync)
+    (gpu_d2h hC dC (* c_words 4))
+    (fold (i c_words) ((bad 0))
+        (let b (/ i (* M N)))
+        (let want (* K (<< 1 (* 3 b))))
+        (next (+ bad (!= (f32_to_int (at_f32 hC i)) want))))
+    (if (!= bad 0) (printf "fp8 batched %dx%dx%d x%d scalar=%d: %d wrong\n" M N K B scalar bad))
+    (return bad))
+
+(fn main ()
+    (if (!= (run 128 128 128 3 0) 0) (return 1))
+    (if (!= (run 128 128 128 3 1) 0) (return 2))
+    (if (!= (run 64 96 80 3 0) 0) (return 3))   ; unaligned (generic) path
+    (return 0))

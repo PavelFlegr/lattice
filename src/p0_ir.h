@@ -316,6 +316,10 @@ typedef struct {
     size_t         rodata_len;
     /* --no-sse: skip the passes that turn scalar code into SSE/AVX vector code */
     bool           no_simd;
+    /* Name of call target `fidx` (P0_CALL aux) for diagnostics; covers externs, which
+     * have no P0Func. May be NULL. */
+    const char *(*func_name)(const void *ctx, int fidx);
+    const void    *func_name_ctx;
 } P0Module;
 
 /* Reloc callback for emitter so p0_x64.c stays decoupled from UComp internals */
@@ -345,6 +349,7 @@ void    p0_func_free(P0Func *fn);
 int32_t p0_new_vreg(P0Func *fn, bool is_local);
 int32_t p0_new_label(P0Func *fn);
 int     p0_emit(P0Func *fn, P0Inst in);
+bool    p0_op_is_pure(P0Op op);
 
 void    p0_mod_init(P0Module *m);
 void    p0_mod_add(P0Module *m, P0Func *fn);

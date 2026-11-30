@@ -1,0 +1,4 @@
+; expect-error: fe_latslice_user_struct.lats:3: .lats error: 'LatSlice' is the built-in slice type
+; B11: a user LatSlice used to clash with the generated one only when slice-* forms were used
+(struct LatSlice (a i64))
+(fn main () (return 0))

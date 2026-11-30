@@ -1,0 +1,9 @@
+; expect-error: fe_pattern_nested.lats:6: .lats error: pattern field '(...)' must be a name or _
+; B9: a nested pattern used to bind nothing and match every value
+(data Opt None (Some v))
+(fn f (o)
+  (match Opt o
+    ((Some (x y)) (return 1))
+    (None (return 2)))
+  (return 0))
+(fn main () (return 0))

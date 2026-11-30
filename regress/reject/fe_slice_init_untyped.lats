@@ -1,0 +1,7 @@
+; expect-error: fe_slice_init_untyped.lats:6: .lats error: malformed 'slice-init': expected (slice-init s ptr len elem-type)
+; B4: slice-init records the element type, so it must be given
+(global B 64)
+(fn main ()
+  (let s (struct LatSlice))
+  (slice-init s B 64)
+  (return 0))

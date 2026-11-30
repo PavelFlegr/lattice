@@ -1459,7 +1459,10 @@ bool lat_lower_plan(const LatModule *mod, int kernel_idx, int plan_idx, LatLower
 
     /* 1c. Bounded E-graph equality saturation & minimum-cost extraction */
     lat_egraph_optimize(out, pl);
-    lat_balance_reduction_trees(out);
+    /* Rebalancing reassociates the reduction trees. Every Plane-1/2 value is an f32 and float
+     * add/mul (and min/max on signed zeros) are not associative, so without fast_math it would
+     * change results: ((1 + 1e8) - 1e8) + 1 is 1 in order but 0 as (1 + 1e8) + (-1e8 + 1). */
+    if (pl->fast_math) lat_balance_reduction_trees(out);
 
     /* 2. FMA fusion */
     if (pl->fma) {

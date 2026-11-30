@@ -1,0 +1,12 @@
+; B6: a payload-free machine accepts an (if cond A B) target, nested too
+(machine M
+  (states A B C)
+  (events Go)
+  (on (A Go) -> (if (== arg 1) B (if (== arg 2) C A)))
+  (on (B Go) -> A)
+  (on (C Go) -> C))
+(fn main ()
+  (if (!= (M_step M_A M_Go 1 0) M_B) (return 1))
+  (if (!= (M_step M_A M_Go 2 0) M_C) (return 2))
+  (if (!= (M_step M_A M_Go 7 0) M_A) (return 3))
+  (return 0))
