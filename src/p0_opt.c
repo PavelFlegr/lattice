@@ -6584,6 +6584,177 @@ static void p0_pass_addr_fold(P0Func *fn) {
  * Full Plane-0 Optimization Pipeline
  * ============================================================================ */
 
+/* Unified Algebraic Pass for Plane-0 SSA (CPU + @gpu):
+ *   1. Algebraic identities (x^x->0, x-x->0, x&x->x, x|x->x)
+ *   2. Balanced associative reduction trees for single-use ADD/ADD32/MUL/XOR/AND/OR chains
+ *   3. Hoist matching P0_UMULH64(hi, a, b) immediately after P0_MUL(lo, a, b) for 1-insn BMI2 mulx fusion! */
+static bool p0_is_assoc_binop(P0Op op) {
+    return op == P0_ADD || op == P0_ADD32 || op == P0_MUL ||
+           op == P0_XOR || op == P0_AND   || op == P0_OR;
+}
+
+static bool p0_is_bb_boundary(P0Op op) {
+    return op == P0_LABEL || op == P0_BR || op == P0_CBR_CMP || op == P0_CBR_CMP_IMM ||
+           op == P0_CBR_F32 || op == P0_CBR_ZERO || op == P0_CBR_NONZERO ||
+           op == P0_CBR_BITMASK || op == P0_RET || op == P0_CALL;
+}
+
+static bool p0_inst_uses_vreg(const P0Inst *in, int32_t v) {
+    if (v < 0 || in->dead) return false;
+    if (in->src0 == v || in->src1 == v || in->src2 == v) return true;
+    if (in->op == P0_CALL) {
+        for (int a = 0; a < (int)in->imm && a < 8; a++)
+            if (in->call_args[a] == v) return true;
+    }
+    return false;
+}
+
+static void p0_pass_algebraic_and_mulx(P0Func *fn) {
+    int n = fn->inst_count;
+    int nv = fn->vreg_count;
+    if (n <= 1 || nv <= 0) return;
+
+    /* 1. Algebraic identities */
+    for (int i = 0; i < n; i++) {
+        P0Inst *in = &fn->insts[i];
+        if (in->dead || in->src0 < 0 || in->src0 != in->src1) continue;
+        if (in->op == P0_XOR || in->op == P0_SUB || in->op == P0_SUB32) {
+            in->op = P0_CONST; in->src0 = -1; in->src1 = -1; in->imm = 0;
+        } else if (in->op == P0_AND || in->op == P0_OR) {
+            in->op = P0_MOV; in->src1 = -1;
+        }
+    }
+
+    /* 2. Count def/use per vreg for safe intra-BB tree balancing */
+    int *defs = (int *)calloc((size_t)nv, sizeof(int));
+    int *uses = (int *)calloc((size_t)nv, sizeof(int));
+    int *def_at = (int *)malloc((size_t)nv * sizeof(int));
+    if (!defs || !uses || !def_at) { free(defs); free(uses); free(def_at); return; }
+    for (int v = 0; v < nv; v++) def_at[v] = -1;
+    for (int i = 0; i < n; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->dst >= 0 && in->dst < nv) { defs[in->dst]++; def_at[in->dst] = i; }
+        if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
+        if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
+        if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
+        if (in->op == P0_CALL) {
+            for (int a = 0; a < (int)in->imm && a < 8; a++)
+                if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
+        }
+    }
+
+    /* Process basic block by basic block */
+    int bb_start = 0;
+    while (bb_start < n) {
+        int bb_end = bb_start;
+        while (bb_end < n && (bb_end == bb_start || !p0_is_bb_boundary(fn->insts[bb_end].op))) {
+            bb_end++;
+            if (bb_end > bb_start && p0_is_bb_boundary(fn->insts[bb_end - 1].op)) break;
+        }
+
+        /* 2a. Intra-BB balanced associative reduction trees */
+        bool visited[512];
+        int bb_len = bb_end - bb_start;
+        if (bb_len >= 4 && bb_len <= 512) {
+            memset(visited, 0, (size_t)bb_len * sizeof(bool));
+            for (int r = bb_end - 1; r >= bb_start; r--) {
+                if (fn->insts[r].dead || visited[r - bb_start]) continue;
+                P0Op op = fn->insts[r].op;
+                if (!p0_is_assoc_binop(op)) continue;
+                int nodes[128], leaves[129];
+                int nn = 0, nl = 0, st[128], sp = 0;
+                st[sp++] = r;
+                bool abort_t = false;
+                while (sp > 0) {
+                    int cur = st[--sp];
+                    if (cur < bb_start || cur >= bb_end || fn->insts[cur].dead) { abort_t = true; break; }
+                    if (cur != r && (fn->insts[cur].op != op || visited[cur - bb_start] ||
+                                     fn->insts[cur].dst < 0 || defs[fn->insts[cur].dst] != 1 ||
+                                     uses[fn->insts[cur].dst] != 1)) {
+                        if (nl >= 129) { abort_t = true; break; }
+                        leaves[nl++] = fn->insts[cur].dst;
+                    } else {
+                        if (nn >= 128) { abort_t = true; break; }
+                        nodes[nn++] = cur;
+                        int32_t s0 = fn->insts[cur].src0, s1 = fn->insts[cur].src1;
+                        if (s0 < 0 || s1 < 0 || s0 >= nv || s1 >= nv) { abort_t = true; break; }
+                        int d0 = (defs[s0] == 1 && !fn->vreg_is_local[s0]) ? def_at[s0] : -1;
+                        int d1 = (defs[s1] == 1 && !fn->vreg_is_local[s1]) ? def_at[s1] : -1;
+                        if (d0 >= bb_start && d0 < cur && fn->insts[d0].op == op && uses[s0] == 1 && !visited[d0 - bb_start]) st[sp++] = d0;
+                        else { if (nl >= 129) { abort_t = true; break; } leaves[nl++] = s0; }
+                        if (d1 >= bb_start && d1 < cur && fn->insts[d1].op == op && uses[s1] == 1 && !visited[d1 - bb_start]) st[sp++] = d1;
+                        else { if (nl >= 129) { abort_t = true; break; } leaves[nl++] = s1; }
+                    }
+                }
+                if (abort_t || nl < 4 || nn != nl - 1) continue;
+                for (int i = 1; i < nn; i++) {
+                    int key = nodes[i], j = i - 1;
+                    while (j >= 0 && nodes[j] > key) { nodes[j + 1] = nodes[j]; j--; }
+                    nodes[j + 1] = key;
+                }
+                for (int i = 0; i < nn; i++) visited[nodes[i] - bb_start] = true;
+                int32_t av_v[256]; int av_pos[256], av_h[256]; bool av_u[256];
+                int na = nl;
+                for (int i = 0; i < nl; i++) {
+                    av_v[i] = leaves[i];
+                    av_pos[i] = (defs[leaves[i]] == 1 && def_at[leaves[i]] >= bb_start && def_at[leaves[i]] < bb_end) ? def_at[leaves[i]] : -1;
+                    av_h[i] = 0; av_u[i] = false;
+                }
+                for (int ni = 0; ni < nn; ni++) {
+                    int dst_i = nodes[ni];
+                    int b1 = -1, b2 = -1;
+                    for (int a = 0; a < na; a++) {
+                        if (av_u[a] || av_pos[a] >= dst_i) continue;
+                        if (b1 < 0 || av_h[a] < av_h[b1]) { b2 = b1; b1 = a; }
+                        else if (b2 < 0 || av_h[a] < av_h[b2]) { b2 = a; }
+                    }
+                    if (b1 < 0 || b2 < 0) break;
+                    av_u[b1] = true; av_u[b2] = true;
+                    fn->insts[dst_i].src0 = av_v[b1];
+                    fn->insts[dst_i].src1 = av_v[b2];
+                    av_v[na] = fn->insts[dst_i].dst;
+                    av_pos[na] = dst_i;
+                    av_h[na] = (av_h[b1] > av_h[b2] ? av_h[b1] : av_h[b2]) + 1;
+                    av_u[na] = false;
+                    na++;
+                }
+            }
+        }
+
+        /* 2b. Pair-hoist matching P0_UMULH64(hi, a, b) immediately after P0_MUL(lo, a, b) for BMI2 mulx fusion */
+        for (int i = bb_start; i < bb_end; i++) {
+            if (fn->insts[i].dead || fn->insts[i].op != P0_MUL) continue;
+            int32_t a = fn->insts[i].src0, b = fn->insts[i].src1, lo = fn->insts[i].dst;
+            if (a < 0 || b < 0 || lo == a || lo == b) continue;
+            for (int j = i + 1; j < bb_end; j++) {
+                if (fn->insts[j].dead) continue;
+                P0Inst *mj = &fn->insts[j];
+                if (mj->op == P0_UMULH64 &&
+                    ((mj->src0 == a && mj->src1 == b) || (mj->src0 == b && mj->src1 == a)) &&
+                    mj->dst != lo && mj->dst != a && mj->dst != b) {
+                    /* Safe to hoist mj to i+1 if mj->dst is not used in (i..j) */
+                    bool blocked = false;
+                    for (int k = i + 1; k < j; k++) {
+                        if (p0_inst_uses_vreg(&fn->insts[k], mj->dst) ||
+                            fn->insts[k].dst == mj->dst) { blocked = true; break; }
+                    }
+                    if (!blocked && j > i + 1) {
+                        P0Inst tmp = *mj;
+                        for (int k = j; k > i + 1; k--) fn->insts[k] = fn->insts[k - 1];
+                        fn->insts[i + 1] = tmp;
+                    }
+                    break;
+                }
+                /* Stop scanning if a or b is redefined */
+                if (mj->dst == a || mj->dst == b) break;
+            }
+        }
+        bb_start = bb_end;
+    }
+    free(defs); free(uses); free(def_at);
+}
+
 void p0_optimize_func(P0Module *mod, P0Func *fn) {
     if (fn->is_gpu) {
         if (mod) p0_inline_calls(mod, fn);
@@ -6675,6 +6846,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     p0_pass_rotate_loops(fn);
     p0_pass_branch_simplify(fn);
     p0_pass_addr_fold(fn);
+    p0_pass_algebraic_and_mulx(fn);
     p0_pass_dce(fn);
     p0_pass_cold_outline(fn);
     p0_pass_split_after_cold_calls(fn);

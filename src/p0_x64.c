@@ -695,12 +695,20 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         /* Leaf functions allocate ABI arg regs (RDI, RSI) first so R8..R11 stay unclobbered for IPRA! */
         static const int LEAF_CALLER_REGS[8] = { G_RDI, G_RSI, G_R8, G_R9, G_R10, G_R11, G_RDX, G_RCX };
         const int *cregs = fn->has_calls ? CALLER_REGS : LEAF_CALLER_REGS;
-        /* Two-address register hint: if cur is defined by OP(src0, ...) and src0's register is now free, reuse it! */
+        /* Two-address register hint: reuse src0's (or src1's for commutative ops) register if now free! */
         int chosen = -1;
         if (cur.start >= 0 && cur.start < fn->inst_count) {
             const P0Inst *di = &fn->insts[cur.start];
             if (di->dst == cur.vreg && di->src0 >= 0 && di->src0 < nv) {
                 int hr = fn->vreg_reg[di->src0];
+                if (hr >= 0 && hr < 16 && !reg_used[hr] && !(cur.clobber_mask & (1u << hr))) {
+                    chosen = hr;
+                }
+            }
+            if (chosen < 0 && di->dst == cur.vreg && di->src1 >= 0 && di->src1 < nv &&
+                (di->op == P0_ADD || di->op == P0_ADD32 || di->op == P0_MUL ||
+                 di->op == P0_XOR || di->op == P0_AND   || di->op == P0_OR)) {
+                int hr = fn->vreg_reg[di->src1];
                 if (hr >= 0 && hr < 16 && !reg_used[hr] && !(cur.clobber_mask & (1u << hr))) {
                     chosen = hr;
                 }
@@ -1590,6 +1598,31 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
             }
 
             case P0_MUL: {
+                /* BMI2 mulx fusion: if next live inst is P0_UMULH64 on the same operands,
+                 * emit ONE `mulx rcx, rax, s1` (RCX:RAX = RDX * s1) -> 2x fewer multiplies! */
+                int ni = i + 1;
+                while (ni < fn->inst_count && fn->insts[ni].dead) ni++;
+                if (ni < fn->inst_count && fn->insts[ni].op == P0_UMULH64 &&
+                    ((fn->insts[ni].src0 == in->src0 && fn->insts[ni].src1 == in->src1) ||
+                     (fn->insts[ni].src0 == in->src1 && fn->insts[ni].src1 == in->src0)) &&
+                    in->dst != in->src0 && in->dst != in->src1) {
+                    const P0Inst *nx = &fn->insts[ni];
+                    int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RDX);
+                    int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                    if (s1 == G_RDX) { emov_rr(t, G_RCX, G_RDX); s1 = G_RCX; }
+                    if (s0 != G_RDX) emov_rr(t, G_RDX, s0);
+                    /* mulx rcx, rax, s1 (VEX.LZ.F2.0F38.W1 F6 /r: RCX=hi, RAX=lo) */
+                    eb(t, 0xC4);
+                    eb(t, (s1 >= 8) ? 0xC2 : 0xE2);
+                    eb(t, 0xFB);
+                    eb(t, 0xF6);
+                    eb(t, (uint8_t)(0xC8 | (s1 & 7)));
+                    rax_vreg = -1;
+                    store_vreg(t, fn, callee_cnt, in->dst, G_RAX);
+                    store_vreg(t, fn, callee_cnt, nx->dst, G_RCX);
+                    i = ni;
+                    break;
+                }
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
                 int d = dst_reg(fn, in->dst, G_RAX);
@@ -2643,6 +2676,30 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
 
             case P0_UMULH64:
             case P0_SMULH64: {
+                if (in->op == P0_UMULH64) {
+                    int ni = i + 1;
+                    while (ni < fn->inst_count && fn->insts[ni].dead) ni++;
+                    if (ni < fn->inst_count && fn->insts[ni].op == P0_MUL &&
+                        ((fn->insts[ni].src0 == in->src0 && fn->insts[ni].src1 == in->src1) ||
+                         (fn->insts[ni].src0 == in->src1 && fn->insts[ni].src1 == in->src0)) &&
+                        in->dst != in->src0 && in->dst != in->src1) {
+                        const P0Inst *nx = &fn->insts[ni];
+                        int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RDX);
+                        int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
+                        if (s1 == G_RDX) { emov_rr(t, G_RCX, G_RDX); s1 = G_RCX; }
+                        if (s0 != G_RDX) emov_rr(t, G_RDX, s0);
+                        eb(t, 0xC4);
+                        eb(t, (s1 >= 8) ? 0xC2 : 0xE2);
+                        eb(t, 0xFB);
+                        eb(t, 0xF6);
+                        eb(t, (uint8_t)(0xC8 | (s1 & 7)));
+                        rax_vreg = -1;
+                        store_vreg(t, fn, callee_cnt, in->dst, G_RCX);
+                        store_vreg(t, fn, callee_cnt, nx->dst, G_RAX);
+                        i = ni;
+                        break;
+                    }
+                }
                 int s0 = load_vreg(t, fn, callee_cnt, in->src0, G_RAX);
                 int s1 = load_vreg(t, fn, callee_cnt, in->src1, G_RCX);
                 if (s1 == G_RAX) { emov_rr(t, G_RCX, G_RAX); s1 = G_RCX; }
