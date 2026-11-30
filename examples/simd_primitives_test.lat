@@ -97,6 +97,24 @@ fn test_i64x4_u32x4_crypto(pa, pb, pout) {
     return 0
 }
 
+fn test_umulh64_regpressure(a, b, c, d, e, f) {
+    let v0 = a + 1
+    let v1 = b + 2
+    let v2 = c + 3
+    let v3 = d + 4
+    let v4 = e + 5
+    let v5 = f + 6
+    let v6 = a * 3 + b
+    let v7 = c * 5 + d
+    let v8 = e * 7 + f
+    let v9 = v0 ^ v1
+    let v10 = v2 ^ v3
+    let v11 = v4 ^ v5
+    let hi = umulh64(v6, v7)
+    let hi2 = umulh64(v8, v9)
+    return hi + hi2 + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11
+}
+
 fn main() {
     let ba: [64]u8
     let bb: [64]u8
@@ -145,8 +163,28 @@ fn main() {
         i = i + 1
     }
 
-    // Direct-path umulh64 + f64 parity + 32-bit atomics
+    // Direct-path & leaf-IR umulh64 (including high register pressure across mul) + f64 parity + 32-bit atomics
     assert(umulh64(-1, -1) == -2)
+    let rp_a = 0x100000000
+    let rp_b = 0x200000000
+    let rp_c = 0x300000000
+    let rp_d = 0x400000000
+    let rp_e = 0x500000000
+    let rp_f = 0x600000000
+    let v0 = rp_a + 1
+    let v1 = rp_b + 2
+    let v2 = rp_c + 3
+    let v3 = rp_d + 4
+    let v4 = rp_e + 5
+    let v5 = rp_f + 6
+    let v6 = rp_a * 3 + rp_b
+    let v7 = rp_c * 5 + rp_d
+    let v8 = rp_e * 7 + rp_f
+    let v9 = v0 ^ v1
+    let v10 = v2 ^ v3
+    let v11 = v4 ^ v5
+    let expected_rp = umulh64(v6, v7) + umulh64(v8, v9) + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11
+    assert(test_umulh64_regpressure(rp_a, rp_b, rp_c, rp_d, rp_e, rp_f) == expected_rp)
     let d9 = f64_from_int(9)
     let d4 = f64_from_int(4)
     assert(f64_to_int(f64_sqrt(d9)) == 3)

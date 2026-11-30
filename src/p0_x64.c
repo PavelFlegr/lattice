@@ -645,7 +645,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         const P0Inst *in = &fn->insts[i];
         if (in->dead) continue;
         if (in->op == P0_SDIV || in->op == P0_SREM || in->op == P0_SDIV_IMM || in->op == P0_SREM_IMM ||
-            in->op == P0_SELECT || in->op == P0_SELECT_CMP_IMM) {
+            in->op == P0_SELECT || in->op == P0_SELECT_CMP_IMM || in->op == P0_UMULH64) {
             can_alloc_rdx = false;
             can_alloc_rcx = false;
         }
