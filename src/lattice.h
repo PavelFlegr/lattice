@@ -436,11 +436,7 @@ bool lat_emit_arm64_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size
 bool lat_emit_arm64_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes);
 bool lat_emit_ptx_advanced_mem(const char *name, int kind, uint8_t **out_buf, size_t *out_bytes);
 bool lat_emit_spirv_subgroup_scan_mem(int op, uint8_t **out_buf, size_t *out_bytes);
-bool lat_emit_spirv_coop_contract_mem(uint8_t **out_buf, size_t *out_bytes);
-bool lat_emit_spirv_rayquery_mem(uint8_t **out_buf, size_t *out_bytes);
-bool lat_emit_avx512_contract_mem(uint8_t **out_buf, size_t *out_bytes);
-bool lat_emit_arm64_sve_contract_mem(uint8_t **out_buf, size_t *out_bytes);
-bool lat_emit_arm64_dotprod_contract_mem(uint8_t **out_buf, size_t *out_bytes);
+bool lat_emit_arm64_sve_contract_mem(int add_op, int mul_op, uint8_t **out_buf, size_t *out_bytes);
 bool lat_emit_arm64_sme_contract_mem(uint8_t **out_buf, size_t *out_bytes);
 bool lat_emit_ptx(const LatLowered *low, const char *out_path, size_t *out_bytes, double *out_us);
 bool lat_emit_ptx_mem(const LatLowered *low, char **out_buf, size_t *out_len);

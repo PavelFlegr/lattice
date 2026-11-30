@@ -1,0 +1,5 @@
+; expect-error: arm64_dotprod: not implemented
+; review-9 C5: this contract target only ever emitted a fixed placeholder that ignored the
+; semiring and M/N/K; it is refused until it has a verified implementation.
+(contract mm (C A B) (sum mul) arm64_dotprod)
+(fn main () (return 0))

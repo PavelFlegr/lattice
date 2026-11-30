@@ -103,6 +103,25 @@ static void parse_contract(UComp *c) {
         return;
     }
 
+    /* Targets that only ever emitted a fixed placeholder (ignoring the semiring and M/N/K) and
+     * that cannot be verified here are refused rather than silently miscompiled. */
+    if (target == 12 || target == 13 || target == 14 || target == 16) {
+        static const char *const k_why[] = {
+            [12] = "spirv_coop: not implemented (KHR cooperative matrices have no f32 x f32 "
+                   "inputs on common GPUs); use spirv",
+            [13] = "spirv_rt: ray queries do not compute a contraction; use spirv",
+            [14] = "avx512: not implemented (no AVX-512 hardware or emulator to verify it); use the default x64 target",
+            [16] = "arm64_dotprod: not implemented (sdot is an int8 dot product, contracts are f32); use arm64",
+        };
+        u_errf(c, "contract '%s': target %s", name, k_why[target]);
+        return;
+    }
+    if (target == 17 && (add_op != 0 || mul_op != 0)) {
+        u_errf(c, "contract '%s': arm64_sme (FMOPA outer products) supports only the (sum, mul) semiring; "
+               "use arm64_sve or arm64", name);
+        return;
+    }
+
     if ((target >= 2 && target <= 5) || target >= 9) {
         uint8_t *buf = NULL;
         size_t len = 0;
@@ -113,11 +132,7 @@ static void parse_contract(UComp *c) {
         else if (target == 4) ok = lat_emit_metal_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 5) ok = lat_emit_arm64_contract_mem(add_op, mul_op, &buf, &len);
         else if (target >= 9 && target <= 11) ok = lat_emit_ptx_advanced_mem(name, target - 7, &buf, &len);
-        else if (target == 12) ok = lat_emit_spirv_coop_contract_mem(&buf, &len);
-        else if (target == 13) ok = lat_emit_spirv_rayquery_mem(&buf, &len);
-        else if (target == 14) ok = lat_emit_avx512_contract_mem(&buf, &len);
-        else if (target == 15) ok = lat_emit_arm64_sve_contract_mem(&buf, &len);
-        else if (target == 16) ok = lat_emit_arm64_dotprod_contract_mem(&buf, &len);
+        else if (target == 15) ok = lat_emit_arm64_sve_contract_mem(add_op, mul_op, &buf, &len);
         else if (target == 17) ok = lat_emit_arm64_sme_contract_mem(&buf, &len);
         if (!ok) { u_err(c, "failed to emit contract target"); return; }
         emit_embedded_blob_accessors(c, name, buf, len, is_txt ? 1 : 4, is_txt);

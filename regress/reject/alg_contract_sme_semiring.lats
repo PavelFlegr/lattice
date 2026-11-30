@@ -1,0 +1,4 @@
+; expect-error: arm64_sme (FMOPA outer products) supports only the (sum, mul) semiring
+; review-9 C5: the SME kernel ignored the semiring.
+(contract mm (C A B) (min add) arm64_sme)
+(fn main () (return 0))

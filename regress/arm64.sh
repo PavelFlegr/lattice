@@ -5,9 +5,9 @@
 #   // build: PLAN    `lattice build NAME.lats PLAN`, linked in (symbol lat_<kernel>_<PLAN>)
 #   // blobs          compile NAME.lats for the host and run it: its main writes each embedded
 #                     AArch64 blob (contract/scan) to BLOB.bin, linked in as _binary_BLOB_bin_start
-#   // sve-lengths    run once per SVE vector length (128, 256, 512 and 2048 bits)
+#   // sve-lengths    run once per SVE and SME vector length (128, 256, 512 and 2048 bits)
 # Skips (exit 0) when clang, ld.lld, llvm-objcopy or qemu-aarch64 is missing.
-# Usage: regress/arm64.sh [path/to/lattice]
+# Usage: regress/arm64.sh [path/to/lattice]   (A64_KEEP=dir keeps the built harnesses there)
 set -u
 lattice=$(realpath "${1:-./lattice}")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +16,7 @@ for tool in clang ld.lld llvm-objcopy; do
     command -v $tool >/dev/null 2>&1 || { echo "regress arm64: skipped ($tool not found)"; exit 0; }
 done
 [ -n "$qemu" ] || { echo "regress arm64: skipped (qemu-aarch64 not found)"; exit 0; }
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=${A64_KEEP:-$(mktemp -d)}; [ -n "${A64_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
 for harness in "$here"/arm64/*.c; do
     [ -e "$harness" ] || continue
@@ -47,7 +47,7 @@ for harness in "$here"/arm64/*.c; do
     lengths=128
     grep -q '^// sve-lengths' "$harness" && lengths="128 256 512 2048"
     for bits in $lengths; do
-        timeout 60 "$qemu" -cpu "max,sve-default-vector-length=$((bits / 8))" "$work/t" >"$work/out" 2>&1
+        timeout 60 "$qemu" -cpu "max,sve-default-vector-length=$((bits / 8)),sme-default-vector-length=$((bits / 8))" "$work/t" >"$work/out" 2>&1
         rc=$?
         if [ $rc -ne 0 ]; then
             echo "FAIL arm64/$name (SVE $bits-bit): exit $rc:"; sed 's/^/    /' "$work/out"; fail=$((fail+1)); continue 2
