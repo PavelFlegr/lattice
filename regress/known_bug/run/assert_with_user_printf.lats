@@ -1,0 +1,11 @@
+; KNOWN BUG: `assert` fails to compile when the program declares printf with typed fixed
+; parameters: "wrong argument count in function call (near 'assert')". The deleted
+; examples/game_abi_test.lat declares printf(fmt: ptr, a: f64, b: f64, c: i64, d: i64,
+; e: i64, ...) and used assert, so its converted .lats no longer compiles.
+; Suspected cause: assert's failure path calls `printf` and is arity-checked against the
+; user's extern declaration instead of using its own declaration.
+(extern printf ((fmt ptr) (a f64) (b f64) ...) -> i32)
+(fn main ()
+    (assert (== (+ 1 1) 2))
+    (printf "%g %g\n" 1.5 2.5)
+    (return 0))

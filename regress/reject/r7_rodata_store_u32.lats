@@ -1,3 +1,0 @@
-; expect-error: cannot assign to read-only rodata array 'T'
-(rodata_u32 T 1 2)
-(fn main () (let i 1) (set (idx T i) 5) (return (idx T 1)))

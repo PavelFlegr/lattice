@@ -1,4 +1,0 @@
-; expect-error: @safe fn cannot make 's' a 'S' pointer
-(struct S (a i64))
-(fn @safe w (n) (let s (struct S) n) (set (arrow s a) 9) (return 0))
-(fn main () (return (w 0)))

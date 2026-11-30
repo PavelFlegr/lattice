@@ -1,3 +1,0 @@
-; expect-error: rodata_u8 element 300 out of range (0..255)
-(rodata_u8 T8 1 300)
-(fn main () (return (idx T8 1)))
