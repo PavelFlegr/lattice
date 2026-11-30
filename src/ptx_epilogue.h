@@ -96,7 +96,8 @@ typedef enum {
     EPI_OP_RCP,      /* rcp.approx.ftz */
     EPI_OP_EXP,      /* ex2.approx.ftz(x * log2 e) */
     EPI_OP_LOG,      /* lg2.approx.ftz(x) * ln 2 */
-    EPI_OP_TANH,     /* tanh.approx */
+    EPI_OP_TANH,     /* 1 - 2 / (e^2x + 1), ~1e-7 absolute error */
+    EPI_OP_TANH_APPROX, /* tanh.approx (MUFU, 2^-11 relative error) */
     EPI_OP_BF16,     /* round to the nearest bf16 and back: what a bf16 store/reload would see */
     /* select: (cmp a b) ? c : d */
     EPI_OP_SEL_LT, EPI_OP_SEL_LE, EPI_OP_SEL_GT, EPI_OP_SEL_GE, EPI_OP_SEL_EQ, EPI_OP_SEL_NE,

@@ -49,6 +49,7 @@ typedef struct {
     int input;     /* NODE_INPUT */
     int reduce;    /* NODE_ROWSTAT */
     bool varying;
+    bool reads_data; /* depends on x or a matrix input (not only on columns and row values) */
     int phase;     /* ROWS: pass in which the value first exists (1 + reductions it depends on) */
 } EpiNode;
 
@@ -178,7 +179,7 @@ static bool name_taken(const EpilogueSpec *s, const char *name) {
 int lat_epi_acc(EpilogueSpec *s) {
     if (s->ctx != EPI_CTX_GEMM) return epi_fail(s, "the accumulator x only exists in a GEMM epilogue");
     if (s->acc_node < 0) {
-        EpiNode n = { .kind = NODE_ACC, .varying = true };
+        EpiNode n = { .kind = NODE_ACC, .varying = true, .reads_data = true };
         s->acc_node = add_node(s, n);
     }
     return s->acc_node;
@@ -233,7 +234,8 @@ int lat_epi_input(EpilogueSpec *s, const char *name, EpiInputKind kind, EpiDtype
     int index = s->n_inputs++;
     if (dtype == EPI_DT_U32) return index;
     /* i32 rowvecs are column indices for pick, and also usable as (float) values, e.g. (== col tgt) */
-    EpiNode n = { .kind = NODE_INPUT, .input = index, .varying = kind == EPI_IN_COLVEC || kind == EPI_IN_MATRIX };
+    EpiNode n = { .kind = NODE_INPUT, .input = index, .varying = kind == EPI_IN_COLVEC || kind == EPI_IN_MATRIX,
+                  .reads_data = kind == EPI_IN_MATRIX };
     in->node = add_node(s, n);
     if (in->node < 0) return -1;
     return dtype == EPI_DT_I32 ? index : in->node;
@@ -242,7 +244,7 @@ int lat_epi_input(EpilogueSpec *s, const char *name, EpiInputKind kind, EpiDtype
 static int op_arity(EpiOp op) {
     switch (op) {
     case EPI_OP_NEG: case EPI_OP_ABS: case EPI_OP_SQRT: case EPI_OP_RSQRT: case EPI_OP_RCP:
-    case EPI_OP_EXP: case EPI_OP_LOG: case EPI_OP_TANH: case EPI_OP_BF16:
+    case EPI_OP_EXP: case EPI_OP_LOG: case EPI_OP_TANH: case EPI_OP_TANH_APPROX: case EPI_OP_BF16:
         return 1;
     case EPI_OP_FMA:
         return 3;
@@ -262,6 +264,7 @@ int lat_epi_op(EpilogueSpec *s, EpiOp op, int a, int b, int c, int d) {
         if (args[i] < 0 || args[i] >= s->n_nodes) return epi_fail(s, "operation operand %d is not a value", i + 1);
         n.arg[i] = args[i];
         n.varying |= s->nodes[args[i]].varying;
+        n.reads_data |= s->nodes[args[i]].reads_data;
         if (s->nodes[args[i]].phase > n.phase) n.phase = s->nodes[args[i]].phase;
     }
     return add_node(s, n);
@@ -439,13 +442,11 @@ bool lat_epi_is_linear(const EpilogueSpec *spec) {
 /* Planning                                                                               */
 /* ------------------------------------------------------------------------------------- */
 
-/* Values a later pass needs are staged in shared memory, except column-vector reads, which are
- * cheaper to repeat. Matrix inputs are staged too: an output may overwrite its own input
- * (AdamW updates w in place), so re-reading it in a later pass would see the new value. */
-static bool stashable(const EpilogueSpec *s, int n) {
-    const EpiNode *nd = &s->nodes[n];
-    return !(nd->kind == NODE_INPUT && s->inputs[nd->input].kind == EPI_IN_COLVEC) && nd->kind != NODE_COL;
-}
+/* Values a later pass needs are staged in shared memory if they depend on the row data; values
+ * built only from column indices, column vectors and row values (a one-hot mask, a bias) are
+ * cheaper to recompute. Matrix inputs are staged rather than re-read: an output may overwrite its
+ * own input (AdamW updates w in place), so a later pass would see the new value. */
+static bool stashable(const EpilogueSpec *s, int n) { return s->nodes[n].reads_data; }
 
 static void mark_uniform(const EpilogueSpec *s, EpiPlan *pl, int n) {
     if (pl->uniform_needed[n]) return;
@@ -562,7 +563,13 @@ static void emit_op(FILE *f, const EpilogueSpec *s, int n, int k) {
     case EPI_OP_RCP: P("    rcp.approx.ftz.f32 %s, %s;\n", d, a); break;
     case EPI_OP_EXP: P("    mul.f32 %s, %s, 0f3FB8AA3B; ex2.approx.ftz.f32 %s, %s;\n", d, a, d, d); break;
     case EPI_OP_LOG: P("    lg2.approx.ftz.f32 %s, %s; mul.f32 %s, %s, 0f3F317218;\n", d, a, d, d); break;
-    case EPI_OP_TANH: P("    tanh.approx.f32 %s, %s;\n", d, a); break;
+    case EPI_OP_TANH:
+        /* 1 - 2 / (e^2x + 1): ~1e-7 absolute error, where tanh.approx has 2^-11 relative error,
+         * which a softcap of 30 turns into 1e-2 on the logits. e^2x = inf gives 1, 0 gives -1. */
+        P("    mul.f32 %s, %s, 0f4038AA3B; ex2.approx.ftz.f32 %s, %s; add.f32 %s, %s, 0f3F800000;\n"
+          "    rcp.approx.ftz.f32 %s, %s; fma.rn.f32 %s, %s, 0fC0000000, 0f3F800000;\n", d, a, d, d, d, d, d, d, d, d);
+        break;
+    case EPI_OP_TANH_APPROX: P("    tanh.approx.f32 %s, %s;\n", d, a); break;
     case EPI_OP_BF16: P("    { .reg .b16 h; cvt.rn.bf16.f32 h, %s; cvt.f32.bf16 %s, h; }\n", a, d); break;
     case EPI_OP_SEL_LT: case EPI_OP_SEL_LE: case EPI_OP_SEL_GT:
     case EPI_OP_SEL_GE: case EPI_OP_SEL_EQ: case EPI_OP_SEL_NE:
@@ -1407,7 +1414,7 @@ bool lat_epi_emit_combine_module(char **out_ptx, size_t *out_len) {
  *   (rowreduce name sum|sumsq|max|absmax|lse expr)
  * Expressions: numbers, x (GEMM accumulator), ncols, col (column index), declared names, and
  *   (+ a b ...) (- a b) (- a) (* a b ...) (/ a b) (div_fast a b) (max a b ...) (min a b ...)
- *   (fma a b c) (neg a) (abs a) (sqrt a) (rsqrt a) (rcp a) (exp a) (log a) (tanh a) (bf16 a)
+ *   (fma a b c) (neg a) (abs a) (sqrt a) (rsqrt a) (rcp a) (exp a) (log a) (tanh a) (tanh_approx a) (bf16 a)
  *   (relu a) (sq a) (softcap c a) (select (< a b) then else) with < <= > >= == != */
 
 typedef struct SNode {
@@ -1589,7 +1596,8 @@ static int parse_expr(Scope *sc, const SNode *n) {
         { "/", EPI_OP_DIV, 2 }, { "div_fast", EPI_OP_DIV_FAST, 2 }, { "fma", EPI_OP_FMA, 3 },
         { "neg", EPI_OP_NEG, 1 }, { "abs", EPI_OP_ABS, 1 }, { "sqrt", EPI_OP_SQRT, 1 },
         { "rsqrt", EPI_OP_RSQRT, 1 }, { "rcp", EPI_OP_RCP, 1 }, { "exp", EPI_OP_EXP, 1 },
-        { "log", EPI_OP_LOG, 1 }, { "tanh", EPI_OP_TANH, 1 }, { "bf16", EPI_OP_BF16, 1 },
+        { "log", EPI_OP_LOG, 1 }, { "tanh", EPI_OP_TANH, 1 }, { "tanh_approx", EPI_OP_TANH_APPROX, 1 },
+        { "bf16", EPI_OP_BF16, 1 },
     };
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
         if (strcmp(op, table[i].name) != 0) continue;

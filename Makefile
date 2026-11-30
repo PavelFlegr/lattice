@@ -46,11 +46,15 @@ test: $(TARGET)
 	done; \
 	echo "make test: PASS"
 
-# GPU examples (need a CUDA GPU).
+# GPU examples (need a CUDA GPU). The epilogue-fusion test checks generated kernels against the
+# hand-written ones and a double-precision host reference (examples/gpu_epilogue_ref.c).
 test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	./$(TARGET) compile examples/pure_gpu_typed_mem_test.lats -o "$$dir/gpu_test"; \
 	timeout 120 "$$dir/gpu_test"; \
+	$(CC) -O2 -c examples/gpu_epilogue_ref.c -o "$$dir/epi_ref.o"; \
+	./$(TARGET) compile examples/gpu_epilogue_fusion_test.lats -o "$$dir/epi_fusion" --ldflags "$$dir/epi_ref.o -lm"; \
+	timeout 300 "$$dir/epi_fusion"; \
 	echo "make test-gpu: PASS"
 
 perf-bench: $(TARGET)
