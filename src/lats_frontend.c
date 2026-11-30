@@ -458,6 +458,8 @@ static bool is_binop(const char *op) {
  */
 typedef struct {
     FILE *out;
+    FILE *lifted;      /* side stream for auto-lifted Plane-1/2 tables/kernels/plans */
+    int lifted_id;
     const char *path;
     int line;          /* 1-based line currently being written */
     int depth;         /* current AST recursion depth in emit_expr / emit_stmt */
@@ -585,6 +587,53 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         fprintf(o->out, ".%s", lats_atom(o, n->items[2]));
         return;
     }
+    if (strcmp(op, "at") == 0 && n->count == 3) {
+        fprintf(o->out, "__lat_alg_at(");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]);
+        fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "iota") == 0 && (n->count == 3 || n->count == 5)) {
+        fprintf(o->out, "__lat_alg_iota(");
+        emit_expr(o, n->items[1]);
+        fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]);
+        if (n->count == 5) {
+            fprintf(o->out, ", "); emit_expr(o, n->items[3]);
+            fprintf(o->out, ", "); emit_expr(o, n->items[4]);
+        } else {
+            fprintf(o->out, ", 0.0, 1.0");
+        }
+        fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "fill") == 0 && n->count == 4) {
+        fprintf(o->out, "__lat_alg_fill(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "copy") == 0 && n->count == 4) {
+        fprintf(o->out, "__lat_alg_copy(");
+        emit_expr(o, n->items[1]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ")");
+        return;
+    }
+    if (strcmp(op, "reduce") == 0 && n->count == 4 && n->items[1]->kind == SX_ATOM) {
+        const char *rop = n->items[1]->text;
+        const char *fn = (strcmp(rop, "sum") == 0) ? "__lat_alg_reduce_sum"
+                       : (strcmp(rop, "min") == 0) ? "__lat_alg_reduce_min"
+                       : (strcmp(rop, "max") == 0) ? "__lat_alg_reduce_max" : NULL;
+        if (!fn) { lats_error(o, n, "reduce expects sum, min, or max (got '%s')", rop); return; }
+        fprintf(o->out, "%s(", fn);
+        emit_expr(o, n->items[2]); fprintf(o->out, ", ");
+        emit_expr(o, n->items[3]); fprintf(o->out, ")");
+        return;
+    }
     if (strcmp(op, "field") == 0) {
         /* Plane 1/2 field read: (field p x) or 2D stencil (field p x dx dy). The .lat
          * language has no 1D offset form, so a lone dx would otherwise be dropped. */
@@ -658,6 +707,7 @@ static void emit_where_pred(LatsOut *o, const SxNode *n) {
 }
 
 static void emit_stmt(LatsOut *o, const SxNode *n);
+static void emit_map_expr(FILE *out, const SxNode *n, const char **vars, int nvars);
 
 /* Closes a `{` block on the current output line */
 static void emit_block_close(LatsOut *o) {
@@ -742,6 +792,50 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
         emit_block_close(o);
         return;
     }
+    if (strcmp(op, "iterate") == 0 && n->count >= 3 && n->items[1]->kind == SX_ATOM) {
+        fprintf(o->out, "iterate %s in ", sx_txt(n->items[1]));
+        emit_expr(o, n->items[2]);
+        fprintf(o->out, " {");
+        for (int i = 3; i < n->count; i++) emit_stmt(o, n->items[i]);
+        emit_block_close(o);
+        return;
+    }
+    if (strcmp(op, "map") == 0 && n->count == 4 && n->items[1]->kind == SX_LIST && n->items[1]->count >= 2) {
+        /* (map (OUT (v1 BUF1) [(v2 BUF2) ...]) N EXPR)
+         * Auto-lifts directly into a Plane-1/2 table + kernel + AVX2/FMA plan
+         * (with E-graph + balanced reduction trees + critical-path DAG scheduler)! */
+        const SxNode *spec = n->items[1];
+        int nins = spec->count - 1;
+        if (nins > 15) { lats_error(o, n, "%s", "map supports up to 15 input streams"); return; }
+        const char *vars[16];
+        for (int i = 0; i < nins; i++) {
+            const SxNode *b = spec->items[i + 1];
+            if (b->kind != SX_LIST || b->count != 2 || b->items[0]->kind != SX_ATOM) {
+                lats_error(o, b, "%s", "map input binding must be (var buf)");
+                return;
+            }
+            vars[i] = b->items[0]->text;
+        }
+        int id = ++o->lifted_id;
+        fprintf(o->lifted, "\ntable __lat_mt%d { __out: f32", id);
+        for (int i = 0; i < nins; i++) fprintf(o->lifted, ", %s: f32", vars[i]);
+        fprintf(o->lifted, " }\n");
+        fprintf(o->lifted, "kernel __lat_mk%d(__p: table __lat_mt%d) { __p.__out = ", id, id);
+        emit_map_expr(o->lifted, n->items[3], vars, nins);
+        fprintf(o->lifted, " }\n");
+        fprintf(o->lifted, "plan __lat_mp%d for __lat_mk%d { layout __p = soa vectorize = avx2 fma = on }\n", id, id);
+
+        fprintf(o->out, "let __lat_ms%d: [%d]i64; __lat_ms%d[0] = ", id, nins + 1, id);
+        emit_expr(o, spec->items[0]);
+        for (int i = 0; i < nins; i++) {
+            fprintf(o->out, "; __lat_ms%d[%d] = ", id, i + 1);
+            emit_expr(o, spec->items[i + 1]->items[1]);
+        }
+        fprintf(o->out, "; __lat_mp%d(__lat_ms%d, 0, 0, ", id, id);
+        emit_expr(o, n->items[2]);
+        fprintf(o->out, ")");
+        return;
+    }
     if (strcmp(op, "while") == 0 && n->count >= 2) {
         fprintf(o->out, "while ");
         emit_expr(o, n->items[1]);
@@ -822,6 +916,40 @@ static void emit_stmt_inner(LatsOut *o, const SxNode *n) {
 
     /* Expression statement (e.g. function call) */
     emit_expr(o, n);
+}
+
+static void emit_map_expr(FILE *out, const SxNode *n, const char **vars, int nvars) {
+    if (n->kind == SX_ATOM) {
+        for (int i = 0; i < nvars; i++) {
+            if (strcmp(n->text, vars[i]) == 0) {
+                fprintf(out, "__p.%s", vars[i]);
+                return;
+            }
+        }
+        fprintf(out, "%s", n->text);
+        return;
+    }
+    if (n->count == 0 || n->items[0]->kind != SX_ATOM) return;
+    const char *op = n->items[0]->text;
+    if (strcmp(op, "-") == 0 && n->count == 2) {
+        fprintf(out, "(-"); emit_map_expr(out, n->items[1], vars, nvars); fprintf(out, ")");
+        return;
+    }
+    if (is_binop(op) && n->count >= 3) {
+        fprintf(out, "(");
+        for (int i = 1; i < n->count; i++) {
+            if (i > 1) fprintf(out, " %s ", op);
+            emit_map_expr(out, n->items[i], vars, nvars);
+        }
+        fprintf(out, ")");
+        return;
+    }
+    fprintf(out, "%s(", op);
+    for (int i = 1; i < n->count; i++) {
+        if (i > 1) fprintf(out, ", ");
+        emit_map_expr(out, n->items[i], vars, nvars);
+    }
+    fprintf(out, ")");
 }
 
 static void emit_stmt(LatsOut *o, const SxNode *n) {
@@ -958,6 +1086,16 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
             }
         }
         emit_block_close(o);
+    } else if (strcmp(hd, "tensor") == 0 && top->count >= 3) {
+        fprintf(o->out, "rodata_u32 %s = [", sx_txt(top->items[1]));
+        for (int i = 2; i < top->count; i++) {
+            if (i > 2) fprintf(o->out, ",");
+            const char *txt = lats_atom(o, top->items[i]);
+            float fv = strtof(txt, NULL);
+            uint32_t bits; memcpy(&bits, &fv, 4);
+            fprintf(o->out, "0x%08X", bits);
+        }
+        fprintf(o->out, "]");
     } else if ((strcmp(hd, "rodata_u8") == 0 || strcmp(hd, "rodata_u32") == 0 ||
                 strcmp(hd, "rodata_u64") == 0) && top->count >= 2) {
         fprintf(o->out, "%s %s = [", hd, sx_txt(top->items[1]));
@@ -1115,7 +1253,11 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     size_t lat_len = 0;
     FILE *flat = open_memstream(out_lat_src, &lat_len);
     if (!flat) return false;
-    LatsOut o = { .out = flat, .path = path, .line = 1, .line_empty = true, .err = false };
+    char *lifted_str = NULL;
+    size_t lifted_len = 0;
+    FILE *lifted_f = open_memstream(&lifted_str, &lifted_len);
+    if (!lifted_f) { fclose(flat); free(*out_lat_src); *out_lat_src = NULL; return false; }
+    LatsOut o = { .out = flat, .lifted = lifted_f, .lifted_id = 0, .path = path, .line = 1, .line_empty = true, .err = false };
 
     SxMacro macros[64];
     int mcnt = 0;
@@ -1213,6 +1355,12 @@ bool lat_lower_lats_source(const char *lats_src, const char *path, char **out_la
     }
 
     for (int m = 0; m < mcnt; m++) sx_free(macros[m].body);
+    fclose(lifted_f);
+    if (lifted_str && lifted_len > 0) {
+        fputc('\n', flat);
+        fwrite(lifted_str, 1, lifted_len, flat);
+    }
+    free(lifted_str);
     fputc('\n', flat);
     fclose(flat);
     if (failed) {

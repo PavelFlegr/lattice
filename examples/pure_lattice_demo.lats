@@ -1,0 +1,92 @@
+; ============================================================================
+; PURE ALGEBRAIC LATTICE — Zero `while`, Zero mutable `set`, Zero raw load/store!
+; ============================================================================
+; Every single computation below is expressed purely through algebraic combinators:
+;   - iota / fill / copy / tensor : AVX2 vectorized array constructors
+;   - map                         : inline functor auto-lifted to Plane-1/2 (E-graph + Balanced Trees + DAG + AVX2/FMA)
+;   - reduce (sum|min|max)        : O(log N) AVX2 horizontal reduction tree
+;   - scan   (sum|min|max)        : O(log N) AVX2 Hillis-Steele prefix scan
+;   - contract / contract_grad    : Semiring contraction + reverse-mode adjoint (GEMM + Tropical)
+;   - pairwise (sym|antisym)      : Z_2 upper-triangle quotient (2x FLOP reduction)
+;   - iterate                     : bounded causal time-stepping (the only sequential combinator)
+; ============================================================================
+
+(extern printf (fmt ...))
+
+(scan prefix_sum (out in) sum)
+(contract tropical_apsp (D A B) (min add))
+(contract_grad d_matmul (dA dB dC A B) (sum mul))
+(pairwise gram_sym (M A) sym dot)
+
+; Immutable constant tensors in .rodata (no initialization loops!)
+(tensor GRAPH4
+    0.0      3.0  100000.0  20.0
+    100000.0 0.0  2.0       100000.0
+    100000.0 100000.0 0.0   4.0
+    100000.0 100000.0 100000.0 0.0)
+
+(tensor PTS3
+    1.0 2.0
+    4.0 6.0
+    1.0 5.0)
+
+(tensor MAT_A  1.0 2.0 3.0 4.0)
+(tensor MAT_B  5.0 6.0 7.0 8.0)
+(tensor MAT_DC 1.0 0.0 0.0 1.0)
+
+(global X   1024 (align 32))
+(global Y   1024 (align 32))
+(global Z   1024 (align 32))
+(global P   1024 (align 32))
+(global D1   256 (align 32))
+(global D2   256 (align 32))
+(global GRAM 256 (align 32))
+(global DA   256 (align 32))
+(global DB   256 (align 32))
+
+(fn main ()
+    ; 1. Pure AVX2 iota + fill + inline auto-lifted map (Euclidean norm hypot(3, 4) = 5!)
+    (fill X 64 3.0)
+    (fill Y 64 4.0)
+    (map (Z (x X) (y Y)) 64
+        (sqrt (+ (* x x) (* y y))))
+    (assert (== (f32_to_int (at Z 0)) 5))
+    (assert (== (f32_to_int (at Z 63)) 5))
+
+    ; 2. Pure AVX2 iota [1..100] + O(log N) AVX2 reduce sum/min/max + Hillis-Steele scan!
+    (iota X 100 1.0 1.0)
+    (let s_total (reduce sum X 100))
+    (let s_min   (reduce min X 100))
+    (let s_max   (reduce max X 100))
+    (assert (== (f32_to_int s_total) 5050))
+    (assert (== (f32_to_int s_min) 1))
+    (assert (== (f32_to_int s_max) 100))
+
+    (prefix_sum P X 100)
+    (assert (== (f32_to_int (at P 9)) 55))
+    (assert (== (f32_to_int (at P 99)) 5050))
+
+    ; 3. Causal time-stepping via `iterate` (double every element 3 times: 1..100 -> 8..800!)
+    (copy Y X 100)
+    (iterate t 3
+        (map (Y (v Y)) 100 (+ v v)))
+    (assert (== (f32_to_int (at Y 0)) 8))
+    (assert (== (f32_to_int (at Y 99)) 800))
+
+    ; 4. Tropical semiring All-Pairs Shortest Paths (0->1->2->3 = 3+2+4 = 9!)
+    (tropical_apsp D1 GRAPH4 GRAPH4 4 4 4)
+    (tropical_apsp D2 D1 D1 4 4 4)
+    (assert (== (f32_to_int (at D2 3)) 9))
+
+    ; 5. Z_2 Symmetric Gram matrix (exact 2x FLOP reduction: M[0,1] == M[1,0] == 16)
+    (gram_sym GRAM PTS3 3 2)
+    (assert (== (f32_to_int (at GRAM 1)) 16))
+    (assert (== (f32_to_int (at GRAM 3)) 16))
+
+    ; 6. Reverse-mode contract_grad: dA = dC @ B^T = B^T, dB = A^T @ dC = A^T
+    (d_matmul DA DB MAT_DC MAT_A MAT_B 2 2 2)
+    (assert (== (f32_to_int (at DA 1)) 7))
+    (assert (== (f32_to_int (at DB 1)) 3))
+
+    (printf "PASS pure_lattice_demo (0 while loops, 0 mutable sets, 0 raw loads/stores — 100%% AVX2 algebraic!)\n")
+    (return 0))

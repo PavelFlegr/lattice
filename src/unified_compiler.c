@@ -1794,77 +1794,6 @@ static void emit_null_check_reg(UComp *c, int reg) {
 
 static void emit_null_check(UComp *c) { emit_null_check_reg(c, GPR_RAX); }
 
-/* Direct x86-64 addressing-mode load into rax: [base], [base+disp32], or [base+idx*1] */
-static void emit_load_sized_mem(UComp *c, int sz, int base, int idx, int32_t disp) {
-    /* Normalize: r12/rsp cannot be SIB index */
-    if (idx >= 0 && (idx & 7) == 4) { int t = base; base = idx; idx = t; }
-    bool need_disp8 = (disp == 0 && (base & 7) == 5); /* rbp/r13 needs disp8=0 */
-    bool has_disp8 = need_disp8 || (disp >= -128 && disp <= 127 && disp != 0);
-    bool has_disp32 = (!has_disp8 && disp != 0);
-    uint8_t mod = has_disp32 ? 0x80 : has_disp8 ? 0x40 : 0x00;
-
-    uint8_t rex_w = (sz == 4) ? 0 : 1;
-    uint8_t rex_x = (idx >= 0) ? (uint8_t)(idx >> 3) : 0;
-    uint8_t rex_b = (uint8_t)(base >> 3);
-    if (rex_w || rex_x || rex_b) emit_rex(c, rex_w, 0, rex_x, rex_b);
-
-    if (sz == 1) { emit_b(c, 0x0F); emit_b(c, 0xB6); }
-    else if (sz == 2) { emit_b(c, 0x0F); emit_b(c, 0xB7); }
-    else { emit_b(c, 0x8B); }
-
-    if (idx >= 0) {
-        emit_b(c, (uint8_t)(mod | 0x04)); /* SIB */
-        emit_b(c, (uint8_t)(((idx & 7) << 3) | (base & 7)));
-    } else if ((base & 7) == 4) {
-        emit_b(c, (uint8_t)(mod | 0x04));
-        emit_b(c, 0x24);
-    } else {
-        emit_b(c, (uint8_t)(mod | (base & 7)));
-    }
-    if (has_disp8) emit_b(c, (uint8_t)(int8_t)disp);
-    else if (has_disp32) emit_u32(c, (uint32_t)disp);
-}
-
-static bool try_emit_direct_load(UComp *c, int sz) {
-    if (c->sanitize || c->cur.kind != UTOK_IDENT) return false;
-    size_t sp = c->pos; int sl = c->line; UToken st = c->cur;
-    int l1 = find_local_idx(c, c->cur.text);
-    if (l1 >= 0 && c->locals[l1].reg >= 0) {
-        int r1 = c->locals[l1].reg;
-        next_tok(c);
-        if (c->cur.kind == UTOK_RPAREN) {
-            next_tok(c);
-            emit_load_sized_mem(c, sz, r1, -1, 0);
-            return true;
-        }
-        if (c->cur.kind == UTOK_PLUS) {
-            next_tok(c);
-            if (c->cur.kind == UTOK_INT && c->cur.ival >= -2147483648LL && c->cur.ival <= 2147483647LL) {
-                int32_t d = (int32_t)c->cur.ival;
-                next_tok(c);
-                if (c->cur.kind == UTOK_RPAREN) {
-                    next_tok(c);
-                    emit_load_sized_mem(c, sz, r1, -1, d);
-                    return true;
-                }
-            } else if (c->cur.kind == UTOK_IDENT) {
-                int l2 = find_local_idx(c, c->cur.text);
-                if (l2 >= 0 && c->locals[l2].reg >= 0 && !((r1 & 7) == 4 && (c->locals[l2].reg & 7) == 4)) {
-                    int r2 = c->locals[l2].reg;
-                    next_tok(c);
-                    if (c->cur.kind == UTOK_RPAREN) {
-                        next_tok(c);
-                        emit_load_sized_mem(c, sz, r1, r2, 0);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    c->pos = sp; c->line = sl; c->cur = st;
-    return false;
-}
-
 static void emit_load_sized_ext(UComp *c, int sz, bool is_signed) {
     emit_null_check(c);
     if (sz == 1) { emit_b(c, 0x48); emit_b(c, 0x0F); emit_b(c, is_signed ? 0xBE : 0xB6); emit_b(c, 0x00); }
@@ -2611,25 +2540,12 @@ static void parse_primary_operand(UComp *c) {
             if (user_fn) goto ordinary_call;
             if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
                 strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
-                require_unsafe(c, name);
-                int sz = (name[4] == '8') ? 1 : (name[4] == '1') ? 2 : (name[4] == '3') ? 4 : 8;
-                if (try_emit_direct_load(c, sz)) return;
-                parse_expr(c);
-                expect_tok(c, UTOK_RPAREN, "expected ')'");
-                emit_load_sized(c, sz);
+                u_err(c, "raw pointer load is forbidden; use at, map, reduce, scan, contract, or pairwise");
                 return;
             }
             if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
                 strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
-                require_unsafe(c, name);
-                parse_expr(c);
-                emit_push_reg(c, GPR_RAX);
-                expect_tok(c, UTOK_COMMA, "expected ','");
-                parse_expr(c);
-                expect_tok(c, UTOK_RPAREN, "expected ')'");
-                emit_pop_reg(c, GPR_RCX);
-                int sz = (name[5] == '8') ? 1 : (name[5] == '1') ? 2 : (name[5] == '3') ? 4 : 8;
-                emit_store_sized(c, sz);
+                u_err(c, "raw pointer store is forbidden; use tensor, iota, fill, copy, map, scan, contract, or pairwise");
                 return;
             }
             /* Branchless select(cond, if_true, if_false) -> cmovne */
@@ -4094,32 +4010,35 @@ static void parse_stmt(UComp *c) {
         c->parse_depth--;
         return;
     }
-    if (accept_kw(c, "while")) {
-        if (c->loop_depth >= U_MAX_LOOPS) { u_err(c, "loop nesting limit exceeded"); return; }
-        ULoop *lp = &c->loops[c->loop_depth++];
-        lp->continue_target = c->text_len;
-        lp->break_patches = NULL;
-        lp->break_count = 0;
-        lp->break_cap = 0;
-
-        size_t exit_jz = emit_cond_jump_false(c);
-
+    if (accept_kw(c, "iterate")) {
+        if (c->cur.kind != UTOK_IDENT) { u_err(c, "expected loop index name in iterate"); return; }
+        char iname[64]; copy_str64(iname, c->cur.text);
+        next_tok(c);
+        if (!accept_kw(c, "in")) { u_err(c, "expected 'in' in iterate"); return; }
+        parse_expr(c);
+        int lim_idx = add_local(c, "__lat_iter_lim", -1);
+        emit_store_local(c, lim_idx);
+        int idx_loc = add_local(c, iname, -1);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_store_local(c, idx_loc);
+        size_t top = c->text_len;
+        emit_load_local(c, idx_loc);
+        emit_b(c, 0x48); emit_b(c, 0x89); emit_b(c, 0xC1);
+        emit_load_local(c, lim_idx);
+        emit_b(c, 0x48); emit_b(c, 0x39); emit_b(c, 0xC1);
+        emit_b(c, 0x0F); emit_b(c, 0x8D); size_t j_end = c->text_len; emit_u32(c, 0);
         c->parse_depth++;
         parse_block(c);
         c->parse_depth--;
-
-        emit_b(c, 0xE9);
-        int32_t back = (int32_t)((int64_t)lp->continue_target - (int64_t)(c->text_len + 4));
-        emit_u32(c, (uint32_t)back);
-
-        size_t end_pos = c->text_len;
-        patch_i32(c, exit_jz, (int32_t)(end_pos - (exit_jz + 4)));
-        for (int i = 0; i < lp->break_count; i++) {
-            patch_i32(c, lp->break_patches[i], (int32_t)(end_pos - (lp->break_patches[i] + 4)));
-        }
-        free(lp->break_patches);
-        lp->break_patches = NULL;
-        c->loop_depth--;
+        emit_load_local(c, idx_loc);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xC0);
+        emit_store_local(c, idx_loc);
+        emit_b(c, 0xE9); emit_u32(c, (uint32_t)(int32_t)((int64_t)top - (int64_t)(c->text_len + 4)));
+        patch_i32(c, j_end, (int32_t)(c->text_len - (j_end + 4)));
+        return;
+    }
+    if (accept_kw(c, "while")) {
+        u_err(c, "'while' is forbidden; use map, reduce, scan, contract, pairwise, stencil, or iterate");
         return;
     }
     if (accept_kw(c, "break")) {
@@ -4153,6 +4072,10 @@ static void parse_stmt(UComp *c) {
         next_tok(c);
 
         if (c->cur.kind == UTOK_EQ) {
+            if (strncmp(name, "__lat_", 6) != 0) {
+                u_err(c, "mutable reassignment is forbidden; bind with 'let' or use map/reduce/scan/contract/pairwise/iterate");
+                return;
+            }
             next_tok(c);
             int lidx = find_local_idx(c, name);
             if (lidx < 0) { u_err(c, "assignment to undefined local"); return; }
@@ -4708,26 +4631,10 @@ static int32_t p0b_primary(P0Build *b) {
             if (user_fn) goto ordinary_call;
             /* Builtins supported directly in Plane-0 IR */
             if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
-                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
-                int32_t addr = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
-                next_tok(c);
-                P0Op op = (name[4] == '8') ? P0_LOAD8 : (name[4] == '1') ? P0_LOAD16 : (name[4] == '3') ? P0_LOAD32 : P0_LOAD64;
-                res = p0_new_vreg(b->fn, false);
-                p0_emit(b->fn, p0_mk(op, res, addr, -1, 0, 0));
-            } else if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
-                       strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
-                int32_t addr = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
-                next_tok(c);
-                int32_t val = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
-                next_tok(c);
-                P0Op op = (name[5] == '8') ? P0_STORE8 : (name[5] == '1') ? P0_STORE16 : (name[5] == '3') ? P0_STORE32 : P0_STORE64;
-                p0_emit(b->fn, p0_mk(op, -1, addr, val, 0, 0));
-                res = val; /* a store yields the stored value, as on the direct path */
+                strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0 ||
+                strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
+                strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
+                b->abort = true; b->depth--; return -1;
             } else if (strcmp(name, "rol32") == 0 || strcmp(name, "ror32") == 0 ||
                        strcmp(name, "rol64") == 0 || strcmp(name, "ror64") == 0 ||
                        strcmp(name, "crc32q") == 0) {
@@ -6104,8 +6011,23 @@ static void p0b_stmt_inner(P0Build *b) {
         return;
     }
 
-    if (accept_kw(c, "while")) {
-        if (b->loop_depth >= 32) { b->abort = true; b->depth--; return; }
+    if (accept_kw(c, "iterate")) {
+        if (b->loop_depth >= 32 || c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        char iname[64]; copy_str64(iname, c->cur.text);
+        next_tok(c);
+        if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
+        int32_t lim = p0b_expr(b);
+        if (b->abort) { b->depth--; return; }
+        if (b->loc_cnt >= 128) { b->abort = true; b->depth--; return; }
+        int32_t iv = p0_new_vreg(b->fn, false);
+        int lidx = b->loc_cnt++;
+        memset(&b->locs[lidx], 0, sizeof(b->locs[lidx]));
+        copy_str64(b->locs[lidx].name, iname);
+        b->locs[lidx].vreg = iv;
+        b->locs[lidx].struct_idx = -1;
+        int32_t z = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, z, -1, -1, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_MOV, iv, z, -1, 0, 0));
         int32_t l_top = p0_new_label(b->fn);
         int32_t l_body = p0_new_label(b->fn);
         int32_t l_exit = p0_new_label(b->fn);
@@ -6113,14 +6035,23 @@ static void p0b_stmt_inner(P0Build *b) {
         b->loop_brk[b->loop_depth] = l_exit;
         b->loop_depth++;
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_top));
-        p0b_cond_branch(b, l_body, l_exit, true, false);
+        p0_emit(b->fn, p0_mk(P0_CBR_CMP, -1, iv, lim, 0, p0_cbr_aux(P0_CC_GE, l_exit)));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_body));
         p0b_block(b);
+        int32_t one = p0_new_vreg(b->fn, false);
+        int32_t next_i = p0_new_vreg(b->fn, false);
+        p0_emit(b->fn, p0_mk(P0_CONST, one, -1, -1, 1, 0));
+        p0_emit(b->fn, p0_mk(P0_ADD, next_i, iv, one, 0, 0));
+        p0_emit(b->fn, p0_mk(P0_MOV, iv, next_i, -1, 0, 0));
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_top));
         p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_exit));
         b->loop_depth--;
         b->depth--;
         return;
+    }
+
+    if (accept_kw(c, "while")) {
+        b->abort = true; b->depth--; return;
     }
 
     if (accept_kw(c, "break")) {
@@ -6214,6 +6145,7 @@ static void p0b_stmt_inner(P0Build *b) {
         char name[64]; copy_str64(name, c->cur.text); next_tok(c);
 
         if (c->cur.kind == UTOK_EQ) {
+            if (strncmp(name, "__lat_", 6) != 0) { b->abort = true; b->depth--; return; }
             int lidx = p0b_find_loc(b, name);
             /* The direct path reports undefined names and whole-aggregate assignments */
             if (lidx < 0 || b->locs[lidx].is_aggregate) { b->abort = true; b->depth--; return; }
@@ -9351,6 +9283,169 @@ static bool build_object_symbols(const UComp *c, LatElfFunc **out_funcs, int *ou
     return true;
 }
 
+static int find_extern_func(UComp *c, const char *name) {
+    for (int i = 0; i < c->func_count; i++) {
+        if (c->funcs[i].is_extern && strcmp(c->funcs[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+/* Emit zero-dependency 8-wide AVX2 algebraic builtins on demand:
+ * __lat_alg_at, __lat_alg_fill, __lat_alg_copy, __lat_alg_iota, __lat_alg_reduce_{sum,min,max} */
+static void emit_algebraic_builtins(UComp *c) {
+    int fi;
+    if ((fi = find_extern_func(c, "__lat_alg_at")) >= 0) {
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x8B); emit_b(c, 0x04); emit_b(c, 0xB7); /* mov eax, [rdi + rsi*4] */
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_alg_fill")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xC2);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0xC0);
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xFE); emit_b(c, 8);
+        emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEE); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jt] = (uint8_t)(int8_t)(c->text_len - (jt + 1));
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xF6);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x11); emit_b(c, 0x07);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xCE);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_alg_copy")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xFA); emit_b(c, 8);
+        emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x10); emit_b(c, 0x06);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEA); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jt] = (uint8_t)(int8_t)(c->text_len - (jt + 1));
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xD2);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x10); emit_b(c, 0x06);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x11); emit_b(c, 0x07);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC6); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xCA);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    if ((fi = find_extern_func(c, "__lat_alg_iota")) >= 0) {
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2 | CPU_FEAT_FMA;
+        static const float iota_consts[9] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        size_t iro = add_rodata_bytes(c, iota_consts, sizeof(iota_consts), 32);
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);
+        add_reloc(c, c->text_len, -1, R_X86_64_PC32, (int64_t)iro - 4);
+        emit_u32(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xCA);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0xC9);
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xD1);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0xD2);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x10); emit_b(c, 0x00);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x6D); emit_b(c, 0xA8); emit_b(c, 0xC1);
+        emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0x58); emit_b(c, 32);
+        emit_b(c, 0xC5); emit_b(c, 0xE4); emit_b(c, 0x59); emit_b(c, 0xDA);
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xFE); emit_b(c, 8);
+        emit_b(c, 0x7C); size_t jt = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x11); emit_b(c, 0x07);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x58); emit_b(c, 0xC3);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEE); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jt] = (uint8_t)(int8_t)(c->text_len - (jt + 1));
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xF6);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x11); emit_b(c, 0x07);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, 0x58); emit_b(c, 0xC2);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xCE);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_b(c, 0x31); emit_b(c, 0xC0);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+    const char *rnames[3] = { "__lat_alg_reduce_sum", "__lat_alg_reduce_min", "__lat_alg_reduce_max" };
+    const uint8_t rops[3] = { 0x58, 0x5D, 0x5F };
+    const uint32_t rids[3] = { 0x00000000u, 0x7F800000u, 0xFF800000u };
+    for (int r = 0; r < 3; r++) {
+        if ((fi = find_extern_func(c, rnames[r])) < 0) continue;
+        c->cpu_features |= CPU_FEAT_AVX | CPU_FEAT_AVX2;
+        while (c->text_len & 15) emit_b(c, 0x90);
+        size_t s = c->text_len;
+        c->funcs[fi].is_extern = false; c->funcs[fi].offset = s;
+        if (r == 0) {
+            emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, 0x57); emit_b(c, 0xC0);
+        } else {
+            emit_b(c, 0xB8); emit_u32(c, rids[r]);
+            emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x6E); emit_b(c, 0xC0);
+            emit_b(c, 0xC4); emit_b(c, 0xE2); emit_b(c, 0x7D); emit_b(c, 0x18); emit_b(c, 0xC0);
+        }
+        size_t vl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xFE); emit_b(c, 8);
+        emit_b(c, 0x7C); size_t jh = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFC); emit_b(c, rops[r]); emit_b(c, 0x07);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 32);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xEE); emit_b(c, 8);
+        emit_b(c, 0xEB); emit_b(c, (uint8_t)(int8_t)(vl - (c->text_len + 1)));
+        c->text[jh] = (uint8_t)(int8_t)(c->text_len - (jh + 1));
+        emit_b(c, 0xC4); emit_b(c, 0xE3); emit_b(c, 0x7D); emit_b(c, 0x19); emit_b(c, 0xC1); emit_b(c, 0x01);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, rops[r]); emit_b(c, 0xC1);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0xC6); emit_b(c, 0xC8); emit_b(c, 0xEE);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, rops[r]); emit_b(c, 0xC1);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0xC6); emit_b(c, 0xC8); emit_b(c, 0x55);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, rops[r]); emit_b(c, 0xC1);
+        size_t tl = c->text_len;
+        emit_b(c, 0x48); emit_b(c, 0x85); emit_b(c, 0xF6);
+        emit_b(c, 0x7E); size_t jd = c->text_len; emit_b(c, 0);
+        emit_b(c, 0xC5); emit_b(c, 0xFA); emit_b(c, rops[r]); emit_b(c, 0x07);
+        emit_b(c, 0x48); emit_b(c, 0x83); emit_b(c, 0xC7); emit_b(c, 4);
+        emit_b(c, 0x48); emit_b(c, 0xFF); emit_b(c, 0xCE);
+        emit_b(c, 0x75); emit_b(c, (uint8_t)(int8_t)(tl - (c->text_len + 1)));
+        c->text[jd] = (uint8_t)(int8_t)(c->text_len - (jd + 1));
+        emit_b(c, 0xC5); emit_b(c, 0xF9); emit_b(c, 0x7E); emit_b(c, 0xC0);
+        emit_b(c, 0xC5); emit_b(c, 0xF8); emit_b(c, 0x77);
+        emit_ret_or_thunk(c);
+        c->funcs[fi].size = c->text_len - s;
+    }
+}
+
 bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                               const LatCompileOpts *opts) {
     double t0 = now_ms();
@@ -9453,6 +9548,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         }
     }
     p0_mod_free(&c->p0_mod);
+    emit_algebraic_builtins(c);
 
     /* Compile all Plane 1/2 plans directly into the SAME .text section as Plane 0! */
     if (c->plane12_len > 0) {
