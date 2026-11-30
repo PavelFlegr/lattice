@@ -33,7 +33,7 @@
  */
 
 #define U_MAX_SFIELDS 128
-#define U_MAX_LOCALS  512
+#define U_MAX_LOCALS  1024
 #define U_MAX_LOOPS   64
 #define U_MAX_BREAKS  256
 #define U_MAX_IDENT_LEN 63 /* name buffers are char[64] */
@@ -4430,7 +4430,7 @@ typedef struct {
 typedef struct {
     UComp  *c;
     P0Func *fn;
-    P0Loc   locs[128];
+    P0Loc   locs[U_MAX_LOCALS];
     int     loc_cnt;
     int32_t loop_cont[32];
     int32_t loop_brk[32];
@@ -4447,7 +4447,7 @@ static int p0b_find_loc(const P0Build *b, const char *name) {
 }
 
 static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int64_t arr_len) {
-    if (b->loc_cnt >= 128) { b->abort = true; return 0; }
+    if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; return 0; }
     int idx = b->loc_cnt++;
     copy_str64(b->locs[idx].name, name);
     b->locs[idx].vreg = p0_new_vreg(b->fn, true);
@@ -6003,7 +6003,7 @@ static void p0b_stmt_inner(P0Build *b) {
         if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
         int32_t lim = p0b_expr(b);
         if (b->abort) { b->depth--; return; }
-        if (b->loc_cnt >= 128) { b->abort = true; b->depth--; return; }
+        if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; b->depth--; return; }
         int saved_loc_cnt = b->loc_cnt;
         int32_t iv = p0_new_vreg(b->fn, true);
         int lidx = b->loc_cnt++;
@@ -6044,7 +6044,7 @@ static void p0b_stmt_inner(P0Build *b) {
         if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
         int32_t lim = p0b_expr(b);
         if (b->abort || !accept_kw(c, "until")) { b->abort = true; b->depth--; return; }
-        if (b->loc_cnt >= 128) { b->abort = true; b->depth--; return; }
+        if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; b->depth--; return; }
         int saved_loc_cnt = b->loc_cnt;
         int32_t iv = p0_new_vreg(b->fn, true);
         int lidx = b->loc_cnt++;
