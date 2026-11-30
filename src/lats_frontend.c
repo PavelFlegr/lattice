@@ -81,9 +81,9 @@ static void sx_skip_ws(SxParser *p) {
 }
 
 /*
- * A .lat char literal, 'x' or '\x', kept verbatim as one atom for the .lat lexer to
+ * A char literal, 'x' or '\x', kept verbatim as one atom for the backend lexer to
  * decode. It must be lexed here because the plain atom scan stops at ( ) ; # and
- * whitespace, which would split '(' or ' ' apart. Like the .lat lexer, any single
+ * whitespace, which would split '(' or ' ' apart. Any single
  * character may follow the backslash.
  */
 static SxNode *sx_parse_char_literal(SxParser *p) {
@@ -453,7 +453,7 @@ static bool is_binop(const char *op) {
 /*
  * Lowering output. Every construct is written on the line of the .lats node it came
  * from (nodes sharing a source line share an output line), so diagnostics from the
- * .lat parsers report .lats line numbers without needing a line map. Both .lat
+ * backend parsers report .lats line numbers without needing a line map. Both backend
  * parsers treat newlines as plain whitespace, which is what makes this safe.
  */
 typedef struct {
@@ -814,7 +814,7 @@ static void emit_expr_inner(LatsOut *o, const SxNode *n) {
         return;
     }
     if (strcmp(op, "field") == 0) {
-        /* Plane 1/2 field read: (field p x) or 2D stencil (field p x dx dy). The .lat
+        /* Plane 1/2 field read: (field p x) or 2D stencil (field p x dx dy). The backend
          * language has no 1D offset form, so a lone dx would otherwise be dropped. */
         if (n->count != 3 && n->count != 5) {
             lats_error(o, n, "%s", "'field' takes (field p x) or a 2D stencil offset (field p x dx dy)");
@@ -854,7 +854,7 @@ static bool is_ordered_cmp(const char *op) {
     return strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">") == 0 || strcmp(op, ">=") == 0;
 }
 
-/* One `a OP b` term of a where clause; the .lat grammar wants it unparenthesised */
+/* One `a OP b` term of a where clause; the backend grammar wants it unparenthesised */
 static void emit_where_cmp(LatsOut *o, const SxNode *n) {
     if (!is_binop_form(n) || n->count != 3 || !is_ordered_cmp(n->items[0]->text)) {
         lats_error(o, n, "%s", "'where' terms must be (< a b), (<= a b), (> a b) or (>= a b)");
@@ -864,9 +864,9 @@ static void emit_where_cmp(LatsOut *o, const SxNode *n) {
 }
 
 /*
- * The .lat `where` grammar is `cmp ((&& | ||) cmp)*`, folded strictly left to right
+ * The backend `where` grammar is `cmp ((&& | ||) cmp)*`, folded strictly left to right
  * with no grouping. A left-nested S-expression chain flattens to exactly that order;
- * a logical group in any later operand position has no .lat spelling.
+ * a logical group in any later operand position has no flat spelling.
  */
 static void emit_where_pred(LatsOut *o, const SxNode *n) {
     if (!is_logical_form(n)) {
@@ -1329,7 +1329,7 @@ static bool extern_global_options_ok(const SxNode *top) {
     return links <= 1 && dllimports <= 1;
 }
 
-/* Emit ` link "sym"` for an extern's `(link "sym")` option; the .lat parser checks the symbol */
+/* Emit ` link "sym"` for an extern's `(link "sym")` option; the backend parser checks the symbol */
 static void emit_link_option(LatsOut *o, const SxNode *opt) {
     if (opt->count != 2 || opt->items[1]->kind != SX_STR) {
         lats_error(o, opt, "%s", "the link option is (link \"symbol\")");
@@ -1360,7 +1360,7 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         }
     } else if (strcmp(hd, "extern-global") == 0 && top->count >= 2 && top->count <= 4 &&
                extern_global_options_ok(top)) {
-        /* (extern-global name [(link "sym")] [dllimport]): see the .lat form */
+        /* (extern-global name [(link "sym")] [dllimport]) */
         fprintf(o->out, "extern global %s", sx_txt(top->items[1]));
         for (int i = 2; i < top->count; i++) {
             if (is_link_option(top->items[i])) emit_link_option(o, top->items[i]);

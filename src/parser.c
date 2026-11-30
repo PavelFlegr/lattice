@@ -2111,11 +2111,6 @@ bool lat_parse_source(const char *source, const char *path, LatModule *out_mod) 
 
 bool lat_parse_file(const char *path, LatModule *out_mod) {
     memset(out_mod, 0, sizeof(*out_mod));
-    size_t plen = strlen(path);
-    if (plen >= 4 && strcmp(path + plen - 4, ".lat") == 0) {
-        lat_add_diag(out_mod, 0, 0, "legacy .lat format has been removed; Lattice is .lats-only ('%s')", path);
-        return false;
-    }
     char *buf = lat_read_source_file(path);
     if (!buf) {
         lat_add_diag(out_mod, 0, 0, "cannot load file '%s'", path);

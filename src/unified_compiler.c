@@ -28,7 +28,7 @@
  *        - Register expression stack (r10, r11, r8, r9) avoids push/pop traffic
  *   3. Typed structs (u8, i32, f32, i64, ptr), sizeof(T), offsetof(T, f),
  *      typed p->field loads/stores, arr[i] indexing, and >6 call arguments.
- *   4. Multi-file `import "rel/path.lat"` with cycle/duplicate deduplication.
+ *   4. Multi-file `(import "rel/path.lats")` with cycle/duplicate deduplication.
  *   5. Direct standalone executable generation via `lattice compile`.
  */
 
@@ -4985,13 +4985,8 @@ static void resolve_import_path(const char *importer, const char *rel, char *out
     else snprintf(out, cap, "%s/%s", dirname(dir_copy), rel);
 }
 
-/* Load a native .lats source file (legacy .lat surface syntax has been removed). */
+/* Load and lower a Lattice (.lats) source file. */
 static char *load_lat_source(const char *path) {
-    size_t plen = strlen(path);
-    if (plen >= 4 && strcmp(path + plen - 4, ".lat") == 0) {
-        fprintf(stderr, "error: '%s': legacy .lat format has been removed; Lattice is .lats-only\n", path);
-        return NULL;
-    }
     char *src = lat_read_source_file(path);
     if (!src) return NULL;
 

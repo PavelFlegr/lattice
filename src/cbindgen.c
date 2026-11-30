@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 /*
- * Lightweight C Header Binding Generator (`lattice bindgen <header.h> -o <out.lat>`)
+ * Lightweight C Header Binding Generator (`lattice bindgen <header.h> -o <out.lats>`)
  *
  * Scans C function prototypes (`ret_type func_name(arg_type arg, ...);`) and
  * emits typed Lattice `extern fn` declarations with exact f32/f64/i64/ptr ABI types
