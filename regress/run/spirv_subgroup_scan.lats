@@ -1,0 +1,27 @@
+; spirv_subgrp scan (review 2026-11-30 D3): must declare GroupNonUniformArithmetic (capability 63,
+; not 64 = GroupNonUniformClustered) and combine across subgroups via SubgroupId/NumSubgroups.
+; Numerical correctness for N in 1..4099 was checked on NVIDIA and llvmpipe with a Vulkan runner.
+(scan sg_sum (out in) sum spirv_subgrp)
+
+; Number of instructions in the blob whose first two words are (w0 w1)
+(fn count_insts (words nwords w0 w1)
+    (fold (i (- nwords 1)) ((hits 0))
+        (next (+ hits (* (== (at_u32 words i) w0) (== (at_u32 words (+ i 1)) w1)))))
+    (return hits))
+
+; Number of `OpDecorate <id> BuiltIn <builtin>` instructions (word count 4, opcode 71)
+(fn has_builtin (words nwords builtin)
+    (fold (i (- nwords 3)) ((hits 0))
+        (next (+ hits (* (* (== (at_u32 words i) 0x00040047) (== (at_u32 words (+ i 2)) 11))
+                         (== (at_u32 words (+ i 3)) builtin)))))
+    (return hits))
+
+(fn main ()
+    (let words (spirv_ptr sg_sum))
+    (let nwords (/ (spirv_len sg_sum) 4))
+    (if (!= (at_u32 words 0) 0x07230203) (return 1))
+    (if (!= (count_insts words nwords 0x00020011 63) 1) (return 2))  ; OpCapability GroupNonUniformArithmetic
+    (if (!= (count_insts words nwords 0x00020011 64) 0) (return 3))  ; no GroupNonUniformClustered
+    (if (!= (has_builtin words nwords 40) 1) (return 4))             ; SubgroupId
+    (if (!= (has_builtin words nwords 38) 1) (return 5))             ; NumSubgroups
+    (return 0))
