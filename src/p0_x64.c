@@ -84,6 +84,19 @@ static void spill_xmm_vreg(P0Func *fn, int32_t v, bool is_vec) {
     fn->vreg_spill[v] = fn->spill_count;
 }
 
+/* After XMM allocation: true if an instruction reloads a spilled f32 src1 through the xmm1
+ * scratch register. F32_LT/F32_GT and VF32X2_PACK always load src1 into a register (the other
+ * f32 binops and CBR_F32 read a spilled src1 straight from memory). */
+static bool p0_spilled_src1_reloads_via_xmm1(const P0Func *fn) {
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead || in->src1 < 0) continue;
+        if (in->op != P0_F32_LT && in->op != P0_F32_GT && in->op != P0_VF32X2_PACK) continue;
+        if (fn->vreg_reg[in->src1] < 16) return true;
+    }
+    return false;
+}
+
 /* All incoming parameter moves are emitted together in the prologue (possibly
  * reordered to resolve register permutations), not at each P0_PARAM's position.
  * So every parameter must be live from entry through the last P0_PARAM: otherwise
@@ -549,7 +562,8 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         }
         int x_min_start = need_xmm1_scratch ? 2 : 1;
         /* Attempt 0: xmm1..15 (only kept without spills); 1: xmm2..15; 2: xmm(x_min_start)..12, taken
-         * when attempt 1 spilled a vector, so ymm13..15 are free for reloading it. */
+         * when attempt 1 spilled a vector, so ymm13..15 are free for reloading it. Attempt 2 can
+         * spill f32s too, so it is repeated from xmm2 if one of them needs the xmm1 scratch. */
         bool vec_spilled = false;
         for (int xatt = 0; xatt < 3; xatt++) {
             int xmin = (xatt == 0 || xatt == 2) ? x_min_start : 2;
@@ -622,6 +636,12 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             }
             if (xatt == 0 && fn->spill_count == 0) break;
             if (xatt == 1 && !vec_spilled) break;
+            if (xatt == 2 && xmin == 1 && p0_spilled_src1_reloads_via_xmm1(fn)) {
+                /* This attempt handed out xmm1 but also spilled an f32 operand that is reloaded
+                 * through xmm1, which would clobber whatever lives there: redo it without xmm1. */
+                x_min_start = 2;
+                xatt = 1;
+            }
         }
     }
     int xmm_spills = fn->spill_count;
