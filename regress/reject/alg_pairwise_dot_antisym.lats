@@ -1,0 +1,5 @@
+; expect-error: 'dot' is symmetric, so declare it 'sym'
+; review-9 C10: the lower triangle is mirrored from the upper one, so a symmetry that
+; contradicts the op gave a wrong matrix (dot mirrored with a sign flip).
+(pairwise g (M A) antisym dot)
+(fn main () (return 0))

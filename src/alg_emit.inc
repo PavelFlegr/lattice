@@ -944,6 +944,15 @@ static void parse_pairwise(UComp *c) {
     }
     int kind = (strcmp(op_kw, "dot") == 0) ? 0 : (strcmp(op_kw, "sqdist") == 0) ? 1 : (strcmp(op_kw, "diff") == 0) ? 2 : -1;
     if (kind < 0) { u_err(c, "unsupported pairwise op (expected dot|sqdist|diff)"); return; }
+    /* Only the upper triangle is computed and mirrored, so the declared symmetry must be the
+     * op's own: dot and sqdist are symmetric, diff (a_i - a_j) is antisymmetric. */
+    bool op_antisym = (kind == 2);
+    if (antisym != op_antisym) {
+        u_errf(c, "pairwise '%s': '%s' is %s, so declare it '%s' (the lower triangle is mirrored "
+               "from the upper one)", name, op_kw, op_antisym ? "antisymmetric" : "symmetric",
+               op_antisym ? "antisym" : "sym");
+        return;
+    }
 
     while (c->text_len & 15) emit_b(c, 0x90);
     int fidx = find_or_add_func(c, name, false);
