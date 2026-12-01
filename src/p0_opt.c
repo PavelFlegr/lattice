@@ -111,16 +111,30 @@ uint16_t p0_intrinsic_clobbers(P0Intrin k) {
     }
 }
 
-P0Func *p0_mod_find(const P0Module *m, int fidx) {
-    for (int i = 0; i < m->func_count; i++) {
-        if (m->funcs[i]->fidx == fidx) return m->funcs[i];
+P0Func *p0_mod_find(const P0Module *cm, int fidx) {
+    if (fidx < 0) return NULL;
+    /* the index is a cache: rebuilt (linear) whenever functions were added since */
+    P0Module *m = (P0Module *)cm;
+    if (m->indexed_funcs != m->func_count) {
+        int maxf = -1;
+        for (int i = 0; i < m->func_count; i++) if (m->funcs[i]->fidx > maxf) maxf = m->funcs[i]->fidx;
+        free(m->by_fidx);
+        m->by_fidx_len = maxf + 1;
+        m->by_fidx = (P0Func **)calloc((size_t)(m->by_fidx_len > 0 ? m->by_fidx_len : 1), sizeof(P0Func *));
+        for (int i = 0; i < m->func_count; i++) {
+            /* the first function with an index wins, as the linear search did */
+            if (m->funcs[i]->fidx >= 0 && !m->by_fidx[m->funcs[i]->fidx]) m->by_fidx[m->funcs[i]->fidx] = m->funcs[i];
+        }
+        m->indexed_funcs = m->func_count;
     }
-    return NULL;
+    return fidx < m->by_fidx_len ? m->by_fidx[fidx] : NULL;
 }
 
 void p0_mod_free(P0Module *m) {
     for (int i = 0; i < m->func_count; i++) p0_func_free(m->funcs[i]);
     free(m->funcs);
+    free(m->by_fidx);
+    free(m->site_counts);
     memset(m, 0, sizeof(*m));
 }
 
@@ -405,7 +419,7 @@ static bool p0_func_has_loop(const P0Func *fn) {
     return has_loop;
 }
 
-static int p0_count_call_sites(const P0Module *mod, int fidx) {
+static int p0_count_call_sites_slow(const P0Module *mod, int fidx) {
     int cnt = 0;
     for (int f = 0; f < mod->func_count; f++) {
         const P0Func *fn = mod->funcs[f];
@@ -414,6 +428,36 @@ static int p0_count_call_sites(const P0Module *mod, int fidx) {
         }
     }
     return cnt;
+}
+
+/* Live call sites of fidx across the module. Counted once (the scan per call used to make
+ * inlining quadratic in module size); p0_inline_calls keeps the counts current. */
+static int p0_count_call_sites(P0Module *mod, int fidx) {
+    if (!mod->site_counts) {
+        int maxf = 0;
+        for (int f = 0; f < mod->func_count; f++) {
+            const P0Func *fn = mod->funcs[f];
+            if (fn->fidx > maxf) maxf = fn->fidx;
+            for (int i = 0; i < fn->inst_count; i++)
+                if (!fn->insts[i].dead && fn->insts[i].op == P0_CALL && fn->insts[i].aux > maxf) maxf = fn->insts[i].aux;
+        }
+        mod->site_counts_len = maxf + 1;
+        mod->site_counts = (int *)calloc((size_t)mod->site_counts_len, sizeof(int));
+        for (int f = 0; f < mod->func_count; f++) {
+            const P0Func *fn = mod->funcs[f];
+            for (int i = 0; i < fn->inst_count; i++) {
+                const P0Inst *in = &fn->insts[i];
+                if (!in->dead && in->op == P0_CALL && in->aux >= 0) mod->site_counts[in->aux]++;
+            }
+        }
+    }
+    if (fidx < 0) return 0;
+    if (fidx >= mod->site_counts_len) return p0_count_call_sites_slow(mod, fidx); /* added later (rare) */
+    return mod->site_counts[fidx];
+}
+
+static void p0_site_count_add(P0Module *mod, int fidx, int delta) {
+    if (mod->site_counts && fidx >= 0 && fidx < mod->site_counts_len) mod->site_counts[fidx] += delta;
 }
 
 /* Explain why a call survived inlining in a @gpu fn; the PTX backend then rejects the fn. */
@@ -479,6 +523,10 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                        out_cnt + cal_live < 8192));
                 if (cal && !cal->is_gpu && cal != fn && within_budget &&
                     (int)in.imm == cal->param_count && in.imm <= 8 && labels_fit) {
+                    /* the call goes away; the callee's own calls are copied in */
+                    p0_site_count_add(mod, cal->fidx, -1);
+                    for (int j = 0; j < cal->inst_count; j++)
+                        if (!cal->insts[j].dead && cal->insts[j].op == P0_CALL) p0_site_count_add(mod, cal->insts[j].aux, +1);
                     int32_t frame_base = 0;
                     if (cal->stack_buf_bytes > 0) {
                         fn->stack_buf_bytes = (fn->stack_buf_bytes + 7) & ~7;

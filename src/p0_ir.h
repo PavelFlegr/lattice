@@ -323,6 +323,13 @@ typedef struct {
      * have no P0Func. May be NULL. */
     const char *(*func_name)(const void *ctx, int fidx);
     const void    *func_name_ctx;
+    /* Lookup caches (p0_opt.c): funcs by fidx, rebuilt when funcs are added, and the number
+     * of live P0_CALL sites per fidx, counted once and kept up to date by the inliner. */
+    P0Func  **by_fidx;
+    int       by_fidx_len;
+    int       indexed_funcs;
+    int      *site_counts;
+    int       site_counts_len;
 } P0Module;
 
 /* Reloc callback for emitter so p0_x64.c stays decoupled from UComp internals */
