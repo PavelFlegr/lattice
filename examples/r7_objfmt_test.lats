@@ -44,8 +44,10 @@
         (set i (+ i 1)))
     (let r (objfmt_cb s))
     (return (+ r a b c d e)))
-; fn_addr keeps this one on the direct (non-IR) code path, with its own prologue
+; assert keeps this one on the direct (non-IR) code path, with its own prologue (fn_addr
+; used to; it compiles on the IR path now)
 (fn objfmt_mid_direct (n)
+    (assert (!= n -12345))
     (let a (+ n 2))
     (let b (* n 4))
     (let c (+ n 6))

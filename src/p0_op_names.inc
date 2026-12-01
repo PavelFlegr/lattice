@@ -158,6 +158,8 @@ static const char *const P0_OP_NAMES[] = {
     "BOUNDS_CHK",
     "LEA_SYM",
     "LEA_FRAME",
+    "LEA_GOT",
+    "LEA_TLS",
     "CALL",
     "LABEL",
     "BR",
@@ -186,4 +188,4 @@ static const char *const P0_OP_NAMES[] = {
     "GPU_LD_CACHE",
     "GPU_F64",
 };
-#define P0_OP_NAME_COUNT 184
+#define P0_OP_NAME_COUNT 186

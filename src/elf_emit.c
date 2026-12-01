@@ -607,9 +607,16 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     const uint32_t sh_relaehframe_off = (uint32_t)sizeof(shstrtab_ext);
     const uint32_t sh_ehframe_off = sh_relaehframe_off + 5; /* skip ".rela" */
 
-    const char *shstrtab = has_unwind ? shstrtab_unwind : extended ? shstrtab_ext : shstrtab_base;
-    const size_t shstrtab_sz = has_unwind ? sizeof(shstrtab_unwind)
-                             : extended ? sizeof(shstrtab_ext) : sizeof(shstrtab_base);
+    const char *shstrtab_chosen = has_unwind ? shstrtab_unwind : extended ? shstrtab_ext : shstrtab_base;
+    const size_t shstrtab_chosen_sz = has_unwind ? sizeof(shstrtab_unwind)
+                                    : extended ? sizeof(shstrtab_ext) : sizeof(shstrtab_base);
+    /* ".tbss" is appended to whichever name table is in use */
+    char shstrtab_tbss[sizeof(shstrtab_unwind) + sizeof(".tbss")];
+    memcpy(shstrtab_tbss, shstrtab_chosen, shstrtab_chosen_sz);
+    memcpy(shstrtab_tbss + shstrtab_chosen_sz, ".tbss", sizeof(".tbss"));
+    const uint32_t sh_tbss_off = (uint32_t)shstrtab_chosen_sz;
+    const char *shstrtab = obj->tls_sym_count > 0 ? shstrtab_tbss : shstrtab_chosen;
+    const size_t shstrtab_sz = shstrtab_chosen_sz + (obj->tls_sym_count > 0 ? sizeof(".tbss") : 0);
 
     const uint32_t sh_text_off     = 1;
     const uint32_t sh_rodata_off   = 7;
@@ -639,12 +646,15 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         SEC_DBGINFO  = 11,
         SEC_RELA_DBGINFO = 12,
         SEC_DBGABBREV = 13,
-        SEC_MAX_COUNT = 16, /* + .eh_frame, .rela.eh_frame */
+        SEC_MAX_COUNT = 17, /* + .eh_frame, .rela.eh_frame, .tbss */
     };
     const int num_base_sections = has_dbg ? 14 : (has_bss ? 9 : 8);
     const int sec_ehframe = num_base_sections;
     const int sec_rela_ehframe = num_base_sections + 1;
-    const int num_sections = num_base_sections + (has_unwind ? 2 : 0);
+    /* .tbss (thread-locals) comes last, so objects without it keep their layout */
+    const bool has_tbss = obj->tls_sym_count > 0;
+    const int sec_tbss = num_base_sections + (has_unwind ? 2 : 0);
+    const int num_sections = sec_tbss + (has_tbss ? 1 : 0);
 
     /* Local section symbols; all locals must precede the global symbols */
     enum {
@@ -658,6 +668,10 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     /* .eh_frame relocates against the .text section symbol; add one if needed */
     int sym_text = has_dbg ? SYM_TEXT : -1;
     if (has_unwind && !has_dbg) sym_text = first_global_sym++;
+    /* one local STT_TLS symbol per thread-local global (TLS relocations name the variable,
+     * not the section) */
+    const int first_tls_sym = first_global_sym;
+    first_global_sym += obj->tls_sym_count;
 
     /* DWARF relocation types differ per machine */
     const bool is_arm64 = obj->e_machine == EM_AARCH64;
@@ -711,6 +725,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
     for (int i = 0; i < obj->func_count; i++) {
         strtab_cap += strlen(obj->funcs[i].name) + 1;
     }
+    for (int i = 0; i < obj->tls_sym_count; i++) strtab_cap += strlen(obj->tls_syms[i].name) + 1;
     char *strtab = (char *)calloc(1, strtab_cap);
     if (!strtab) { free(dbgline_buf); free(dbginfo_buf); free(ehframe_buf); free(ehframe_relas); return false; }
     size_t strtab_len = 1;
@@ -734,6 +749,18 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         syms[SYM_DBGLINE].st_shndx  = SEC_DBGLINE;
         syms[SYM_DBGABBREV].st_info  = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
         syms[SYM_DBGABBREV].st_shndx = SEC_DBGABBREV;
+    }
+
+    for (int i = 0; i < obj->tls_sym_count; i++) {
+        Elf64_Sym *s = &syms[first_tls_sym + i];
+        s->st_name = (Elf64_Word)strtab_len;
+        size_t nlen = strlen(obj->tls_syms[i].name);
+        memcpy(strtab + strtab_len, obj->tls_syms[i].name, nlen + 1);
+        strtab_len += nlen + 1;
+        s->st_info  = ELF64_ST_INFO(STB_LOCAL, STT_TLS);
+        s->st_shndx = (Elf64_Half)sec_tbss;
+        s->st_value = (Elf64_Addr)obj->tls_syms[i].offset;
+        s->st_size  = (Elf64_Xword)obj->tls_syms[i].size;
     }
 
     for (int i = 0; i < obj->func_count; i++) {
@@ -767,6 +794,7 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
             uint32_t sym_idx;
             if (r->sym_index == -1) sym_idx = SYM_RODATA;
             else if (r->sym_index == -2) sym_idx = SYM_BSS;
+            else if (r->sym_index <= LAT_TLS_SYM_BASE) sym_idx = (uint32_t)(first_tls_sym + (LAT_TLS_SYM_BASE - r->sym_index));
             else sym_idx = (uint32_t)(first_global_sym + r->sym_index);
             relas[i].r_offset = (Elf64_Addr)r->text_offset;
             relas[i].r_info   = ELF64_R_INFO(sym_idx, r->r_type);
@@ -924,6 +952,15 @@ bool lat_write_elf64_multi(const char *out_path, const LatElfObject *obj) {
         shdrs[sec_rela_ehframe].sh_info      = (Elf64_Word)sec_ehframe;
         shdrs[sec_rela_ehframe].sh_addralign = 8;
         shdrs[sec_rela_ehframe].sh_entsize   = sizeof(Elf64_Rela);
+    }
+
+    if (has_tbss) {
+        shdrs[sec_tbss].sh_name      = sh_tbss_off;
+        shdrs[sec_tbss].sh_type      = SHT_NOBITS;
+        shdrs[sec_tbss].sh_flags     = SHF_ALLOC | SHF_WRITE | SHF_TLS;
+        shdrs[sec_tbss].sh_offset    = (Elf64_Off)shdr_off;
+        shdrs[sec_tbss].sh_size      = (Elf64_Xword)obj->tbss_size;
+        shdrs[sec_tbss].sh_addralign = (Elf64_Xword)(obj->tbss_align > 8 ? obj->tbss_align : 8);
     }
 
     size_t shdrs_bytes = (size_t)num_sections * sizeof(Elf64_Shdr);

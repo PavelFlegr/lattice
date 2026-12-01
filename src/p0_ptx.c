@@ -225,7 +225,7 @@ bool p0_emit_ptx(const P0Func *fn, char **out_buf, size_t *out_len) {
                 continue;
             }
             if (in->op == P0_CALL) {
-                for (int a = 0; a < (int)in->imm && a < 8; a++) {
+                for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                     int32_t av = in->call_args[a];
                     if (av >= 0 && av < nv && loc_off[av] >= 0) loc_in_regs = false;
                 }

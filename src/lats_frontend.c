@@ -774,7 +774,7 @@ static const char *const BACKEND_BUILTINS[] = {
     "abs", "add32", "aesdec", "aesdeclast", "aesenc", "aesenclast", "aesimc", "assert", "at",
     "ballot_sync", "bar_sync", "bar_warp_sync", "bit_and", "bit_or", "bit_shl", "bit_shr", "bit_xor",
     "bounds_check", "bswap16", "bswap32", "bswap64", "bzhi64", "call_fn", "cas32", "cas64", "clamp",
-    "cli", "clz64", "cos", "crc32q", "ctz64", "dFdx", "dFdy", "exp", "floor", "fma", "fn_addr",
+    "cli", "clz64", "compiler_fence", "cos", "crc32q", "ctz64", "dFdx", "dFdy", "exp", "floor", "fma", "fn_addr",
     "fract", "hlt", "image_load", "inb", "inl", "invlpg", "inw", "lgdt", "lidt", "ltr", "max",
     "mfence", "min", "not32", "offsetof", "outb", "outl", "outw", "pause", "pclmulqdq", "pext64",
     "popcnt64", "pow", "prefetch", "put", "rdmsr", "rdtsc", "rdtscp", "rol32", "rol64", "ror32",
@@ -2359,8 +2359,13 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
         fprintf(o->out, "]");
     } else if (strcmp(hd, "global") == 0 && top->count >= 3) {
         int align = 0;
+        bool thread_local = false;
         for (int i = 3; i < top->count; i++) {
             const SxNode *opt = top->items[i];
+            if (opt->kind == SX_LIST && opt->count == 1 && sx_is_atom(opt->items[0], "thread_local")) {
+                thread_local = true;
+                continue;
+            }
             if (opt->kind == SX_LIST && opt->count == 2 && sx_is_atom(opt->items[0], "align")) {
                 const char *text = lats_atom(o, opt->items[1]);
                 char *end = NULL;
@@ -2370,10 +2375,12 @@ static bool emit_top_form(LatsOut *o, const SxNode *top) {
                 }
                 align = (int)value;
             } else {
-                lats_error(o, opt, "%s", "the only 'global' option is (align N)");
+                lats_error(o, opt, "%s", "'global' options are (align N) and (thread_local)");
             }
         }
-        if (align > 0) fprintf(o->out, "@align(%d) ", align);
+        /* a thread-local's alignment rides on its own attribute (it lives in .tbss) */
+        if (thread_local) fprintf(o->out, "@thread_local(%d) ", align);
+        else if (align > 0) fprintf(o->out, "@align(%d) ", align);
         if (top->items[2]->kind == SX_LIST && top->items[2]->count == 2 &&
             sx_is_atom(top->items[2]->items[0], "struct")) {
             fprintf(o->out, "global %s: %s", sx_txt(top->items[1]), lats_atom(o, top->items[2]->items[1]));

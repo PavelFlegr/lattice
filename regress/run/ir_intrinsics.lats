@@ -1,0 +1,71 @@
+; Builtins that are inline-expanded intrinsics on the optimizing IR path (p0_ir.h P0Intrin):
+; atomics, fences, udiv/umod, pext64/bzhi64, syscallN (incl. the 7th operand on the stack),
+; call_fn through fn_addr, and calls with more than 8 arguments. Each check returns a
+; distinct non-zero code when a result is wrong.
+(extern getpid ())
+(global G 64 (align 8))
+
+(fn sum6 (a b c d e f) (return (+ a (* b 10) (* c 100) (* d 1000) (* e 10000) (* f 100000))))
+(fn seven () (return 7))
+(fn sum10 (a b c d e f g h i j)
+  (return (+ a (* b 2) (* c 3) (* d 4) (* e 5) (* f 6) (* g 7) (* h 8) (* i 9) (* j 10))))
+
+(fn check_div ()
+  (if (!= (udiv -1 3) 0x5555555555555555) (return 1))
+  (if (!= (umod -1 10) 5) (return 2))
+  (if (!= (udiv 100 7) 14) (return 3))
+  (if (!= (umod 100 7) 2) (return 4))
+  (return 0))
+
+(fn check_bits ()
+  (if (!= (pext64 0xABCD 0xFF00) 0xAB) (return 11))
+  (if (!= (bzhi64 -1 12) 0xFFF) (return 12))
+  (return 0))
+
+(fn check_atomics ()
+  (let p G)
+  (store64 p 5)
+  (if (!= (atomic_add64 p 3) 5) (return 21))
+  (if (!= (load64 p) 8) (return 22))
+  (if (!= (atomic_xchg64 p 40) 8) (return 23))
+  (if (!= (cas64 p 40 41) 40) (return 24))
+  (if (!= (cas64 p 40 99) 41) (return 25))
+  (if (!= (load64 p) 41) (return 26))
+  (if (!= (atomic_or64 p 0x100) 41) (return 27))
+  (if (!= (atomic_and64 p 0x1FF) 0x129) (return 28))
+  (if (!= (load64 p) 0x129) (return 29))
+  (store64 (+ p 8) 0)
+  (if (!= (atomic_add32 (+ p 8) 2) 0) (return 30))
+  (if (!= (cas32 (+ p 8) 2 9) 2) (return 31))
+  (if (!= (load32 (+ p 8)) 9) (return 32))
+  (mfence)
+  (pause)
+  (prefetch p)
+  (if (!= (compiler_fence) 0) (return 33))
+  (return 0))
+
+(fn check_syscalls ()
+  (if (!= (syscall0 39) (getpid)) (return 41))                        ; getpid
+  (let m (syscall6 9 0 4096 3 0x22 -1 0))                              ; mmap(0, 4096, RW, PRIVATE|ANON, -1, 0)
+  (if (< m 0) (return 42))
+  (store64 m 1234)
+  (if (!= (load64 m) 1234) (return 43))
+  (if (!= (syscall2 11 m 4096) 0) (return 44))                         ; munmap
+  (return 0))
+
+(fn check_calls ()
+  (if (!= (call_fn (fn_addr sum6) 1 2 3 4 5 6) 654321) (return 51))
+  (if (!= (call_fn (fn_addr seven)) 7) (return 52))
+  (if (!= (sum10 1 1 1 1 1 1 1 1 1 1) 55) (return 53))
+  (return 0))
+
+(fn main ()
+  (let r (check_div))
+  (if (!= r 0) (return r))
+  (set r (check_bits))
+  (if (!= r 0) (return r))
+  (set r (check_atomics))
+  (if (!= r 0) (return r))
+  (set r (check_syscalls))
+  (if (!= r 0) (return r))
+  (return (check_calls)))

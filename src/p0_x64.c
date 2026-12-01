@@ -151,7 +151,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         TOUCH(in->src1, i);
         TOUCH(in->src2, i);
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) TOUCH(in->call_args[a], i);
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) TOUCH(in->call_args[a], i);
         }
     }
     #undef TOUCH
@@ -169,7 +169,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             if (si->dst == v && si->src0 != v && si->src1 != v && si->src2 != v) {
                 bool in_call = false;
                 if (si->op == P0_CALL) {
-                    for (int a = 0; a < (int)si->imm && a < 8; a++)
+                    for (int a = 0; a < (int)si->imm && a < P0_MAX_CALL_ARGS; a++)
                         if (si->call_args[a] == v) in_call = true;
                 }
                 if (!in_call) first_is_pure_def[v] = true;
@@ -262,7 +262,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         if (in->src1 >= 0 && in->src1 < nv) vweight[in->src1] += w;
         if (in->src2 >= 0 && in->src2 < nv) vweight[in->src2] += w;
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                 if (in->call_args[a] >= 0 && in->call_args[a] < nv) vweight[in->call_args[a]] += w;
             }
         }
@@ -515,7 +515,7 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
                 if (in->src1 >= 0) non_f32[in->src1] = true;
                 if (in->src2 >= 0) non_f32[in->src2] = true;
                 if (in->op == P0_CALL) {
-                    for (int a = 0; a < (int)in->imm && a < 8; a++)
+                    for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                         if (in->call_args[a] >= 0) non_f32[in->call_args[a]] = true;
                 }
                 break;
@@ -3349,6 +3349,34 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                 break;
             }
 
+            case P0_LEA_GOT: {
+                int d = dst_reg(fn, in->dst, G_RAX);
+                erex(t, 1, d >> 3, 0, 0);
+                eb(t, 0x8B);                                         /* mov d, [rip + sym@GOTPCREL] */
+                eb(t, (uint8_t)(((d & 7) << 3) | 5));
+                t->add_reloc(t->reloc_ctx, *t->text_len, in->aux, 42 /* R_X86_64_REX_GOTPCRELX */, -4);
+                e32(t, 0);
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
+            case P0_LEA_TLS: {
+                int d = dst_reg(fn, in->dst, G_RAX);
+                erex(t, 1, d >> 3, 0, 0);
+                eb(t, 0x8B);                                         /* mov d, [rip + sym@GOTTPOFF] */
+                eb(t, (uint8_t)(((d & 7) << 3) | 5));
+                t->add_reloc(t->reloc_ctx, *t->text_len, in->aux, 22 /* R_X86_64_GOTTPOFF */, -4);
+                e32(t, 0);
+                eb(t, 0x64);                                         /* add d, fs:[0] */
+                erex(t, 1, d >> 3, 0, 0);
+                eb(t, 0x03);
+                eb(t, (uint8_t)(((d & 7) << 3) | 4));
+                eb(t, 0x25);
+                e32(t, 0);
+                store_vreg(t, fn, callee_cnt, in->dst, d);
+                break;
+            }
+
             case P0_LEA_FRAME: {
                 int d = dst_reg(fn, in->dst, G_RAX);
                 if (align32) {
@@ -3434,6 +3462,41 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     case P0_INTRIN_MFENCE: eb(t, 0x0F); eb(t, 0xAE); eb(t, 0xF0); break;
                     case P0_INTRIN_PAUSE:  eb(t, 0xF3); eb(t, 0x90); break;
                     case P0_INTRIN_PREFETCH: eb(t, 0x0F); eb(t, 0x18); eb(t, 0x0F); break; /* prefetcht0 [rdi] */
+                    case P0_INTRIN_UDIV: case P0_INTRIN_UREM:
+                        eb(t, 0x48); eb(t, 0x89); eb(t, 0xF8);               /* mov rax, rdi */
+                        eb(t, 0x31); eb(t, 0xD2);                            /* xor edx, edx */
+                        eb(t, 0x48); eb(t, 0xF7); eb(t, 0xF6);               /* div rsi */
+                        if (intrin == P0_INTRIN_UREM) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xD0); } /* mov rax, rdx */
+                        break;
+                    case P0_INTRIN_PEXT: eb(t, 0xC4); eb(t, 0xE2); eb(t, 0xC2); eb(t, 0xF5); eb(t, 0xC6); break; /* pext rax, rdi, rsi */
+                    case P0_INTRIN_BZHI: eb(t, 0xC4); eb(t, 0xE2); eb(t, 0xC8); eb(t, 0xF5); eb(t, 0xC7); break; /* bzhi rax, rdi, rsi */
+                    case P0_INTRIN_SYSCALL: {
+                        /* operands arrive as nr, a0..a5 in rdi, rsi, rdx, rcx, r8, r9, [rsp]; the
+                         * kernel wants rax, rdi, rsi, rdx, r10, r8, r9. Each move reads a register
+                         * before it is overwritten. */
+                        eb(t, 0x48); eb(t, 0x89); eb(t, 0xF8);                       /* mov rax, rdi */
+                        if (nargs > 1) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xF7); }    /* mov rdi, rsi */
+                        if (nargs > 2) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xD6); }    /* mov rsi, rdx */
+                        if (nargs > 3) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xCA); }    /* mov rdx, rcx */
+                        if (nargs > 4) { eb(t, 0x4D); eb(t, 0x89); eb(t, 0xC2); }    /* mov r10, r8 */
+                        if (nargs > 5) { eb(t, 0x4D); eb(t, 0x89); eb(t, 0xC8); }    /* mov r8, r9 */
+                        if (nargs > 6) { eb(t, 0x4C); eb(t, 0x8B); eb(t, 0x0C); eb(t, 0x24); } /* mov r9, [rsp] */
+                        eb(t, 0x0F); eb(t, 0x05);                                    /* syscall */
+                        break;
+                    }
+                    case P0_INTRIN_CALL_PTR: {
+                        /* operands arrive as fp, a0..a5 in rdi, rsi, rdx, rcx, r8, r9, [rsp] */
+                        eb(t, 0x49); eb(t, 0x89); eb(t, 0xFB);                       /* mov r11, rdi */
+                        if (nargs > 1) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xF7); }    /* mov rdi, rsi */
+                        if (nargs > 2) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xD6); }    /* mov rsi, rdx */
+                        if (nargs > 3) { eb(t, 0x48); eb(t, 0x89); eb(t, 0xCA); }    /* mov rdx, rcx */
+                        if (nargs > 4) { eb(t, 0x4C); eb(t, 0x89); eb(t, 0xC1); }    /* mov rcx, r8 */
+                        if (nargs > 5) { eb(t, 0x4D); eb(t, 0x89); eb(t, 0xC8); }    /* mov r8, r9 */
+                        if (nargs > 6) { eb(t, 0x4C); eb(t, 0x8B); eb(t, 0x0C); eb(t, 0x24); } /* mov r9, [rsp] */
+                        eb(t, 0x31); eb(t, 0xC0);                                    /* xor eax, eax (al: callee may be variadic) */
+                        eb(t, 0x41); eb(t, 0xFF); eb(t, 0xD3);                       /* call r11 */
+                        break;
+                    }
                     case P0_INTRIN_COMPILER_FENCE: case P0_INTRIN_NONE: break;
                     }
                     if (stk_args * 8 + pad > 0) {

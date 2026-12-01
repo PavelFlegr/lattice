@@ -1,0 +1,5 @@
+; expect-error: thread_local globals need a Linux ELF object or hosted executable
+; lattice-flags: --direct-elf
+; The built-in ET_EXEC linker sets up no TLS block, so a thread-local can't be placed.
+(global T 8 (thread_local))
+(fn main () (store64 T 1) (return (load64 T)))

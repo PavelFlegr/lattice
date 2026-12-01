@@ -59,7 +59,25 @@ typedef struct {
     const LatUnwindOp *unwind_ops;
     int unwind_op_count;
     uint16_t e_machine; /* 0 = EM_X86_64, EM_AARCH64 (183) for ARM64 */
+    /* Thread-local globals: zero-initialised, in .tbss. A relocation whose sym_index is
+     * LAT_TLS_SYM(k) refers to tls_syms[k] (a local STT_TLS symbol); only ELF objects
+     * (lat_write_elf64_multi) can carry them. */
+    size_t tbss_size;
+    size_t tbss_align;
+    const struct LatTlsSym *tls_syms;
+    int tls_sym_count;
 } LatElfObject;
+
+typedef struct LatTlsSym {
+    char name[64];
+    size_t offset;  /* in .tbss */
+    size_t size;
+} LatTlsSym;
+
+/* sym_index of a relocation against thread-local tls_syms[k] */
+#define LAT_TLS_SYM_BASE (-100)
+#define LAT_TLS_SYM(k) (LAT_TLS_SYM_BASE - (k))
+#define R_X86_64_GOTTPOFF_TYPE 22u /* mov reg, [rip + sym@GOTTPOFF] (initial-exec TLS) */
 
 /* Where an FDE's pc_begin field (in .eh_frame) must point: .text + text_off */
 typedef struct {

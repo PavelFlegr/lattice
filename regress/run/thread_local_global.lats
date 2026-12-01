@@ -1,0 +1,44 @@
+; (global NAME SIZE (thread_local)): every thread gets its own zero-initialised copy (.tbss,
+; initial-exec TLS), on the direct path and on the optimizing IR path. Four threads each
+; count to their own number in TCOUNT and record it in a shared array; the main thread's
+; copy stays untouched.
+(extern pthread_create (tid attr fn arg) -> i32)
+(extern pthread_join (tid ret) -> i32)
+(global TCOUNT 8 (thread_local))
+(global TBUF 64 (thread_local) (align 64))
+(global RESULTS 64)
+
+; IR path (plain loop)
+(fn bump_n (n)
+  (let i 0)
+  (while (< i n)
+    (store64 TCOUNT (+ (load64 TCOUNT) 1))
+    (set i (+ i 1)))
+  (return (load64 TCOUNT)))
+
+; assert keeps this one on the direct path
+(fn worker (arg)
+  (assert (>= arg 0))
+  (let got (bump_n (+ arg 1)))
+  (store64 (+ TBUF 8) (* got 10))
+  (store64 (+ RESULTS (* arg 8)) (+ got (load64 (+ TBUF 8))))
+  (return 0))
+
+(fn main ()
+  (let tids (array 4 i64))
+  (let i 0)
+  (while (< i 4)
+    (if (!= (pthread_create (+ tids (* i 8)) 0 (fn_addr worker) i) 0) (return 1))
+    (set i (+ i 1)))
+  (set i 0)
+  (while (< i 4)
+    (pthread_join (load64 (+ tids (* i 8))) 0)
+    (set i (+ i 1)))
+  (set i 0)
+  (while (< i 4)
+    ; thread i counted to i+1 in its own TCOUNT: 11 * (i+1)
+    (if (!= (load64 (+ RESULTS (* i 8))) (* 11 (+ i 1))) (return (+ 10 i)))
+    (set i (+ i 1)))
+  (if (!= (load64 TCOUNT) 0) (return 20))
+  (if (!= (& TBUF 63) 0) (return 21))
+  (return 0))

@@ -96,6 +96,12 @@ static P0Intrin p0b_intrinsic_of_name(const char *name) {
     if (strcmp(name, "pause") == 0) return P0_INTRIN_PAUSE;
     if (strcmp(name, "prefetch") == 0) return P0_INTRIN_PREFETCH;
     if (strcmp(name, "compiler_fence") == 0) return P0_INTRIN_COMPILER_FENCE;
+    if (strcmp(name, "udiv") == 0) return P0_INTRIN_UDIV;
+    if (strcmp(name, "umod") == 0) return P0_INTRIN_UREM;
+    if (strcmp(name, "pext64") == 0) return P0_INTRIN_PEXT;
+    if (strcmp(name, "bzhi64") == 0) return P0_INTRIN_BZHI;
+    if (syscall_intrinsic_arity(name) >= 0) return P0_INTRIN_SYSCALL;
+    if (strcmp(name, "call_fn") == 0) return P0_INTRIN_CALL_PTR;
     return P0_INTRIN_NONE;
 }
 
@@ -1115,31 +1121,48 @@ static int32_t p0b_primary(P0Build *b) {
                 call.dst = res;
                 p0_emit(b->fn, call);
                 b->fn->has_calls = true;
+            } else if (strcmp(name, "fn_addr") == 0) {
+                if (c->cur.kind != UTOK_IDENT || b->fn->is_gpu) { P0B_ABORT(b); b->depth--; return -1; }
+                char fname[64];
+                copy_str64(fname, c->cur.text);
+                next_tok(c);
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
+                next_tok(c);
+                int fidx = find_or_add_func(c, fname, true);
+                res = p0_new_vreg(b->fn, false);
+                /* as emit_symbol_addr_rax: through the GOT when the symbol may be in another module */
+                p0_emit(b->fn, p0_mk(symbol_addr_via_got(c) ? P0_LEA_GOT : P0_LEA_SYM, res, -1, -1, 0, fidx));
             } else if (p0b_intrinsic_of_name(name) != P0_INTRIN_NONE) {
                 /* Atomics, fences, pause, prefetch: an inline-expanded intrinsic call
                  * (p0_ir.h), which every pass treats as a memory barrier */
                 P0Intrin k = p0b_intrinsic_of_name(name);
-                bool is_atomic = k != P0_INTRIN_PAUSE && k != P0_INTRIN_PREFETCH &&
-                                 k != P0_INTRIN_MFENCE && k != P0_INTRIN_COMPILER_FENCE;
-                /* @safe and @gpu rules are reported by the direct path */
-                if (b->fn->is_gpu || (b->fn->is_safe && is_atomic)) { P0B_ABORT(b); b->depth--; return -1; }
+                bool needs_unsafe = k != P0_INTRIN_PAUSE && k != P0_INTRIN_PREFETCH && k != P0_INTRIN_MFENCE &&
+                                    k != P0_INTRIN_COMPILER_FENCE && k != P0_INTRIN_UDIV && k != P0_INTRIN_UREM &&
+                                    k != P0_INTRIN_PEXT && k != P0_INTRIN_BZHI && k != P0_INTRIN_SYSCALL;
+                /* @safe and @gpu rules, and syscalls off Linux, are reported by the direct path */
+                if (b->fn->is_gpu || (b->fn->is_safe && needs_unsafe) ||
+                    (k == P0_INTRIN_SYSCALL && (c->win64 || c->macos))) { P0B_ABORT(b); b->depth--; return -1; }
+                /* operand count; call_fn takes the function pointer and up to 6 arguments */
                 int want = (k == P0_INTRIN_CAS64 || k == P0_INTRIN_CAS32) ? 3 :
                            (k == P0_INTRIN_PREFETCH) ? 1 :
+                           (k == P0_INTRIN_SYSCALL) ? syscall_intrinsic_arity(name) + 1 :
+                           (k == P0_INTRIN_CALL_PTR) ? -1 :
                            (k == P0_INTRIN_MFENCE || k == P0_INTRIN_PAUSE || k == P0_INTRIN_COMPILER_FENCE) ? 0 : 2;
                 P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, p0_intrinsic_fidx(k));
                 int na = 0;
                 while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !b->abort) {
-                    if (na >= 3) { P0B_ABORT(b); b->depth--; return -1; }
+                    if (na >= 7) { P0B_ABORT(b); b->depth--; return -1; }
                     call.call_args[na++] = p0b_expr_as_kind(b, VK_RAW);
                     if (c->cur.kind == UTOK_COMMA) next_tok(c);
                     else if (c->cur.kind != UTOK_RPAREN) P0B_ABORT(b);
                 }
-                if (b->abort || c->cur.kind != UTOK_RPAREN || na != want) { P0B_ABORT(b); b->depth--; return -1; }
+                if (b->abort || c->cur.kind != UTOK_RPAREN || (want >= 0 ? na != want : na < 1)) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 call.imm = na;
                 res = p0_new_vreg(b->fn, false);
-                if (want == 3 || (want == 2)) {
-                    call.dst = res; /* atomics return the old value */
+                if (k == P0_INTRIN_CALL_PTR) b->fn->has_calls = true; /* a real call */
+                if (want != 0 && k != P0_INTRIN_PREFETCH) {
+                    call.dst = res; /* the result: old value, quotient, syscall or call return */
                     p0_emit(b->fn, call);
                 } else {
                     /* fences, pause, prefetch: no result register; the expression's value is 0 */
@@ -1149,7 +1172,7 @@ static int32_t p0b_primary(P0Build *b) {
             } else if (strcmp(name, "assert") == 0 || strcmp(name, "call_fn") == 0 ||
                        strcmp(name, "fn_addr") == 0 || strcmp(name, "va_arg") == 0 ||
                        strcmp(name, "udiv") == 0 || strcmp(name, "umod") == 0 ||
-                       strncmp(name, "syscall", 7) == 0 ||
+                       syscall_intrinsic_arity(name) >= 0 || /* (libc's `syscall` is an ordinary call) */
                        (strncmp(name, "f32_", 4) == 0 && p0b_find_user_func(c, name) < 0) ||
                        (strncmp(name, "f64_", 4) == 0 && p0b_find_user_func(c, name) < 0) ||
                        strncmp(name, "atomic_", 7) == 0 ||
@@ -1186,7 +1209,7 @@ static int32_t p0b_primary(P0Build *b) {
                 P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, fidx);
                 int na = 0;
                 while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !b->abort) {
-                    if (na >= 8) { P0B_ABORT(b); b->depth--; return -1; }
+                    if (na >= P0_MAX_CALL_ARGS) { P0B_ABORT(b); b->depth--; return -1; }
                     /* Only the direct path passes a variadic float in XMM */
                     if (sig->is_variadic && na >= sig->param_count) {
                         UValKind kind = peek_expr_kind(c);
@@ -1236,8 +1259,11 @@ static int32_t p0b_primary(P0Build *b) {
                     int gidx = find_global(c, name);
                     if (gidx >= 0 && c->globals[gidx].extern_sym < 0) {
                         res = p0_new_vreg(b->fn, false);
-                        p0_emit(b->fn, p0_mk(P0_LEA_SYM, res, -1, -1, (int64_t)c->globals[gidx].offset,
-                                             c->globals[gidx].is_rodata ? -1 : -2));
+                        if (c->globals[gidx].is_tls)
+                            p0_emit(b->fn, p0_mk(P0_LEA_TLS, res, -1, -1, 0, LAT_TLS_SYM(c->globals[gidx].tls_index)));
+                        else
+                            p0_emit(b->fn, p0_mk(P0_LEA_SYM, res, -1, -1, (int64_t)c->globals[gidx].offset,
+                                                 c->globals[gidx].is_rodata ? -1 : -2));
                         cur_sidx = c->globals[gidx].struct_idx;
                         cur_esz = c->globals[gidx].elem_size > 0 ? c->globals[gidx].elem_size : 8;
                         cur_alen = c->globals[gidx].arr_len;
@@ -2047,7 +2073,10 @@ static void p0b_stmt_inner(P0Build *b) {
                 if (var) elem_kind = var->elem_kind;
             } else if (gidx >= 0 && c->globals[gidx].extern_sym < 0 && !c->globals[gidx].is_rodata) {
                 base = p0_new_vreg(b->fn, false);
-                p0_emit(b->fn, p0_mk(P0_LEA_SYM, base, -1, -1, (int64_t)c->globals[gidx].offset, -2));
+                if (c->globals[gidx].is_tls)
+                    p0_emit(b->fn, p0_mk(P0_LEA_TLS, base, -1, -1, 0, LAT_TLS_SYM(c->globals[gidx].tls_index)));
+                else
+                    p0_emit(b->fn, p0_mk(P0_LEA_SYM, base, -1, -1, (int64_t)c->globals[gidx].offset, -2));
                 esz = c->globals[gidx].elem_size > 0 ? c->globals[gidx].elem_size : 8;
                 alen = c->globals[gidx].arr_len; sidx = c->globals[gidx].struct_idx;
             }
@@ -2238,6 +2267,8 @@ static unsigned p0_func_cpu_features(const P0Func *fn) {
         else if (op == P0_CLZ64) feats |= CPU_FEAT_LZCNT;
         else if (op == P0_POPCNT64) feats |= CPU_FEAT_POPCNT;
         else if (op == P0_CRC32Q) feats |= CPU_FEAT_SSE42;
+        else if (op == P0_CALL && (p0_intrinsic_of(in->aux) == P0_INTRIN_PEXT || p0_intrinsic_of(in->aux) == P0_INTRIN_BZHI))
+            feats |= CPU_FEAT_BMI2;
         else if (op == P0_VF32_FMADD || op == P0_VF64_FMADD) feats |= CPU_FEAT_AVX | CPU_FEAT_FMA;
         else if (op == P0_VAES_ENC || op == P0_VAES_ENCLAST || op == P0_VAES_DEC || op == P0_VAES_DECLAST ||
                  (op == P0_VCVT_UNARY && in->aux == 3)) feats |= CPU_FEAT_AVX | CPU_FEAT_AES;

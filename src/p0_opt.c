@@ -83,7 +83,7 @@ void p0_dump(const P0Func *fn, const char *when) {
         if (in->op == P0_CALL) {
             P0Intrin k = p0_intrinsic_of(in->aux);
             fprintf(stderr, " %s%d(", k ? "intrinsic#" : "f", k ? (int)k : in->aux);
-            for (int a = 0; a < (int)in->imm && a < 8; a++) fprintf(stderr, "%sv%d", a ? ", " : "", in->call_args[a]);
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) fprintf(stderr, "%sv%d", a ? ", " : "", in->call_args[a]);
             fprintf(stderr, ")\n");
             continue;
         }
@@ -98,13 +98,19 @@ int p0_intrinsic_fidx(P0Intrin k) { return -1000 - (int)k; }
 
 P0Intrin p0_intrinsic_of(int fidx) {
     int k = -1000 - fidx;
-    return (fidx <= -1001 && k <= (int)P0_INTRIN_COMPILER_FENCE) ? (P0Intrin)k : P0_INTRIN_NONE;
+    return (fidx <= -1001 && k <= (int)P0_INTRIN_LAST) ? (P0Intrin)k : P0_INTRIN_NONE;
 }
 
 uint16_t p0_intrinsic_clobbers(P0Intrin k) {
     /* bit numbers are the x86 register numbers: rax 0, rcx 1, rdx 2 */
     switch (k) {
         case P0_INTRIN_AND64: case P0_INTRIN_OR64: return (1u << 0) | (1u << 2);
+        case P0_INTRIN_UDIV: case P0_INTRIN_UREM: return (1u << 0) | (1u << 2);
+        /* syscall writes rcx and r11; the kernel-ABI shuffle writes r10 */
+        case P0_INTRIN_SYSCALL: return (1u << 0) | (1u << 1) | (1u << 2) | (1u << 10) | (1u << 11);
+        /* a real call: every caller-saved register */
+        case P0_INTRIN_CALL_PTR: return (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 7) |
+                                        (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
         case P0_INTRIN_MFENCE: case P0_INTRIN_PAUSE: case P0_INTRIN_COMPILER_FENCE:
         case P0_INTRIN_PREFETCH: return 1u << 0; /* the call's result register */
         default: return 1u << 0;
@@ -176,7 +182,7 @@ bool p0_op_is_pure(P0Op op) {
         case P0_VI64_PMULUDQ: case P0_VI64_CMPGT: case P0_VI64_BLENDV:
         case P0_VU32_ADD: case P0_VU32_SUB: case P0_VU32_XOR: case P0_VU32_AND: case P0_VU32_OR:
         case P0_VU32_ROL_IMM: case P0_VU32_SHUFD: case P0_VU32_PSHUFB: case P0_VU32_ROL_MASK:
-        case P0_LEA_SYM: case P0_LEA_FRAME:
+        case P0_LEA_SYM: case P0_LEA_FRAME: case P0_LEA_GOT: case P0_LEA_TLS:
             return true;
         default:
             return false;
@@ -390,7 +396,7 @@ static void remap_inst_vregs(P0Inst *in, int32_t vbase, int32_t lbase) {
     if (in->src1 >= 0) in->src1 += vbase;
     if (in->src2 >= 0) in->src2 += vbase;
     if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
-        for (int a = 0; a < (int)in->imm && a < 8; a++) {
+        for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
             if (in->call_args[a] >= 0) in->call_args[a] += vbase;
         }
     } else if (in->op == P0_LABEL || in->op == P0_BR ||
@@ -467,7 +473,7 @@ static void p0_report_gpu_call_left(const P0Module *mod, const P0Func *fn, const
     if (!cal) why = "it is not a Lattice fn (extern calls are not available on the GPU)";
     else if (cal->is_gpu) why = "it is itself a @gpu kernel; launch it with gpu_launch instead";
     else if ((int)call->imm != cal->param_count) why = "the argument count does not match its parameters";
-    else if (call->imm > 8) why = "it takes more than 8 arguments";
+    else if (call->imm > P0_MAX_CALL_ARGS) why = "it takes too many arguments";
     else why = "it is recursive or nested too deeply (or too large) to inline";
     const char *callee = cal ? cal->name : mod->func_name ? mod->func_name(mod->func_name_ctx, call->aux) : NULL;
     fprintf(stderr, "error: @gpu fn '%s' calls '%s', which cannot be inlined: %s\n",
@@ -522,7 +528,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
                     : (cal_live <= max_live && fn->stack_buf_bytes + cal->stack_buf_bytes <= 2048 &&
                        out_cnt + cal_live < 8192));
                 if (cal && !cal->is_gpu && cal != fn && within_budget &&
-                    (int)in.imm == cal->param_count && in.imm <= 8 && labels_fit) {
+                    (int)in.imm == cal->param_count && in.imm <= P0_MAX_CALL_ARGS && labels_fit) {
                     /* the call goes away; the callee's own calls are copied in */
                     p0_site_count_add(mod, cal->fidx, -1);
                     for (int j = 0; j < cal->inst_count; j++)
@@ -616,7 +622,8 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
     fn->has_calls = false;
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
-        if (in->dead || in->op != P0_CALL || p0_intrinsic_of(in->aux) != P0_INTRIN_NONE) continue;
+        P0Intrin k = in->dead || in->op != P0_CALL ? P0_INTRIN_NONE : p0_intrinsic_of(in->aux);
+        if (in->dead || in->op != P0_CALL || (k != P0_INTRIN_NONE && k != P0_INTRIN_CALL_PTR)) continue;
         fn->has_calls = true;
         if (must_inline) p0_report_gpu_call_left(mod, fn, in);
     }
@@ -661,7 +668,7 @@ static void p0_pass_promote_single_def(P0Func *fn) {
             }
         }
         if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                 int32_t v = in->call_args[a];
                 if (v >= 0 && v < nv) {
                     if (i < min_use[v]) min_use[v] = i;
@@ -1280,7 +1287,7 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
         if (in->src1 >= 0) uses[in->src1]++;
         if (in->src2 >= 0) uses[in->src2]++;
         if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                 if (in->call_args[a] >= 0) uses[in->call_args[a]]++;
             }
         }
@@ -1463,7 +1470,7 @@ static bool p0_pass_coalesce_moves(P0Func *fn) {
                 m->op == P0_CBR_CMP || m->op == P0_CBR_CMP_IMM || m->op == P0_CBR_F32 || m->op == P0_RET) { ok = false; break; }
             if (m->dst == tgt || m->src0 == tgt || m->src1 == tgt || m->src2 == tgt) { ok = false; break; }
             if (m->op == P0_CALL) {
-                for (int a = 0; a < (int)m->imm && a < 8; a++) {
+                for (int a = 0; a < (int)m->imm && a < P0_MAX_CALL_ARGS; a++) {
                     if (m->call_args[a] == tgt) { ok = false; break; }
                 }
                 if (!ok) break;
@@ -1546,7 +1553,7 @@ static void p0_analyze_frame_ptrs(const P0Func *fn, bool *is_frame, int64_t *fra
         if (in->src1 >= 0 && is_frame[in->src1]) escaped[in->src1] = true;
         if (in->src2 >= 0 && is_frame[in->src2]) escaped[in->src2] = true;
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                 if (in->call_args[a] >= 0 && is_frame[in->call_args[a]]) escaped[in->call_args[a]] = true;
             }
         }
@@ -1756,7 +1763,7 @@ static bool p0_pass_copyprop_and_fuse(P0Func *fn) {
         if (in->src1 >= 0 && alias[in->src1] != in->src1) { in->src1 = alias[in->src1]; changed = true; }
         if (in->src2 >= 0 && alias[in->src2] != in->src2) { in->src2 = alias[in->src2]; changed = true; }
         if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                 if (in->call_args[a] >= 0 && alias[in->call_args[a]] != in->call_args[a]) {
                     in->call_args[a] = alias[in->call_args[a]];
                     changed = true;
@@ -2334,7 +2341,7 @@ static void p0_pass_licm(P0Func *fn) {
                         if (mi->src1 == old_dst) mi->src1 = dup_dst;
                         if (mi->src2 == old_dst) mi->src2 = dup_dst;
                         if (mi->op == P0_CALL) {
-                            for (int a = 0; a < (int)mi->imm && a < 8; a++)
+                            for (int a = 0; a < (int)mi->imm && a < P0_MAX_CALL_ARGS; a++)
                                 if (mi->call_args[a] == old_dst) mi->call_args[a] = dup_dst;
                         }
                     }
@@ -2665,7 +2672,7 @@ static void p0_pass_autovec_f32(P0Func *fn) {
                 if (oi->src1 >= 0 && oi->src1 != loop.iv && in_loop_def[oi->src1]) ok = false;
                 if (oi->src2 >= 0 && oi->src2 != loop.iv && in_loop_def[oi->src2]) ok = false;
                 if (oi->op == P0_CALL) {
-                    for (int a = 0; a < (int)oi->imm && a < 8; a++) {
+                    for (int a = 0; a < (int)oi->imm && a < P0_MAX_CALL_ARGS; a++) {
                         int32_t av = oi->call_args[a];
                         if (av >= 0 && av != loop.iv && in_loop_def[av]) ok = false;
                     }
@@ -2983,7 +2990,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                 if (oi->src1 >= 0 && oi->src1 != loop.iv && in_loop_def[oi->src1]) ok = false;
                 if (oi->src2 >= 0 && oi->src2 != loop.iv && in_loop_def[oi->src2]) ok = false;
                 if (oi->op == P0_CALL) {
-                    for (int a = 0; a < (int)oi->imm && a < 8; a++) {
+                    for (int a = 0; a < (int)oi->imm && a < P0_MAX_CALL_ARGS; a++) {
                         int32_t av = oi->call_args[a];
                         if (av >= 0 && av != loop.iv && in_loop_def[av]) ok = false;
                     }
@@ -3269,7 +3276,7 @@ static void p0_pass_autovec_i64(P0Func *fn) {
                                 if (mi->dead) continue;
                                 if (mi->src0 == sv || mi->src1 == sv || mi->src2 == sv) { sv_used_outside = true; break; }
                                 if (mi->op == P0_CALL) {
-                                    for (int a = 0; a < (int)mi->imm && a < 8; a++)
+                                    for (int a = 0; a < (int)mi->imm && a < P0_MAX_CALL_ARGS; a++)
                                         if (mi->call_args[a] == sv) { sv_used_outside = true; break; }
                                 }
                             }
@@ -3758,7 +3765,7 @@ static void p0_pass_slp_4x4_i64(P0Func *fn) {
                     parse_ok = false; break;
                 }
                 if (oi->op == P0_CALL) {
-                    for (int a = 0; a < (int)oi->imm && a < 8; a++)
+                    for (int a = 0; a < (int)oi->imm && a < P0_MAX_CALL_ARGS; a++)
                         if (oi->call_args[a] >= 0 && vreg_node[oi->call_args[a]] >= 0) { parse_ok = false; break; }
                 }
             }
@@ -4643,7 +4650,7 @@ static bool p0_pass_thread_const_flags(P0Func *fn) {
         if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
         if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
         if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
-        if (in->op == P0_CALL) for (int a = 0; a < (int)in->imm && a < 8; a++)
+        if (in->op == P0_CALL) for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
             if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
     }
     for (int li = 0; li < fn->inst_count; li++) {
@@ -4777,7 +4784,7 @@ static bool p0_pass_thread_jumps(P0Func *fn) {
         if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
         if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++) {
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                 if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
             }
         }
@@ -5452,7 +5459,7 @@ static bool p0_pass_le_idioms(P0Func *fn) {
                 if (in->src1 >= 0) uses[in->src1]++;
                 if (in->src2 >= 0) uses[in->src2]++;
                 if (in->op == P0_CALL) {
-                    for (int a = 0; a < (int)in->imm && a < 8; a++)
+                    for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                         if (in->call_args[a] >= 0) uses[in->call_args[a]]++;
                 }
             }
@@ -5524,7 +5531,7 @@ static void p0_pass_dce(P0Func *fn) {
             if (in->src1 >= 0) uses[in->src1]++;
             if (in->src2 >= 0) uses[in->src2]++;
             if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
-                for (int a = 0; a < (int)in->imm && a < 8; a++) {
+                for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++) {
                     if (in->call_args[a] >= 0) uses[in->call_args[a]]++;
                 }
             }
@@ -5700,7 +5707,7 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
         if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
         if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++)
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                 if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
         }
     }
@@ -5788,7 +5795,7 @@ static void p0_pass_slp_2xf32(P0Func *fn) {
                             break;
                         }
                         if (in->op == P0_CALL) {
-                            for (int a = 0; a < (int)in->imm && a < 8; a++)
+                            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                                 if (in->call_args[a] == v) { use_before_def = true; break; }
                             if (use_before_def) break;
                         }
@@ -6175,7 +6182,7 @@ static void p0_pass_iv_sr(P0Func *fn) {
         if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
         if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++)
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                 if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
         }
     }
@@ -6243,7 +6250,7 @@ static void p0_pass_iv_sr(P0Func *fn) {
                 if (qi->dead) continue;
                 if (qi->src0 == ptr_v || qi->src1 == ptr_v || qi->src2 == ptr_v) { ptr_local = false; break; }
                 if (qi->op == P0_CALL) {
-                    for (int a = 0; a < (int)qi->imm && a < 8; a++)
+                    for (int a = 0; a < (int)qi->imm && a < P0_MAX_CALL_ARGS; a++)
                         if (qi->call_args[a] == ptr_v) { ptr_local = false; break; }
                 }
             }
@@ -6410,7 +6417,7 @@ static void p0_pass_branch_simplify(P0Func *fn) {
             if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
             if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
             if (in->op == P0_CALL || in->op == P0_GPU_MMA) {
-                for (int a = 0; a < (int)in->imm && a < 8; a++)
+                for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                     if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
             }
             if (in->op == P0_NOT && in->dst >= 0 && in->dst < nv) not_def[in->dst] = i;
@@ -6862,7 +6869,7 @@ static bool p0_inst_uses_vreg(const P0Inst *in, int32_t v) {
     if (v < 0 || in->dead) return false;
     if (in->src0 == v || in->src1 == v || in->src2 == v) return true;
     if (in->op == P0_CALL) {
-        for (int a = 0; a < (int)in->imm && a < 8; a++)
+        for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
             if (in->call_args[a] == v) return true;
     }
     return false;
@@ -7032,7 +7039,7 @@ static void p0_pass_algebraic_and_mulx(P0Func *fn) {
         if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
         if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
         if (in->op == P0_CALL) {
-            for (int a = 0; a < (int)in->imm && a < 8; a++)
+            for (int a = 0; a < (int)in->imm && a < P0_MAX_CALL_ARGS; a++)
                 if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
         }
     }

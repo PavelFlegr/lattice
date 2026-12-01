@@ -181,6 +181,8 @@ typedef enum {
     P0_BOUNDS_CHK,  /* if ((uint64_t)src0 >= (uint64_t)imm) ud2; */
     P0_LEA_SYM,     /* dst = &sym + imm; aux = sym_idx (-1=.rodata, -2=.bss) */
     P0_LEA_FRAME,   /* dst = rbp + imm (stack array/struct base) */
+    P0_LEA_GOT,     /* dst = [rip + sym@GOTPCREL]: a symbol's address from the GOT; aux = sym_idx */
+    P0_LEA_TLS,     /* dst = fs:0 + [rip + sym@GOTTPOFF]: this thread's copy of a thread-local; aux = sym_idx */
     P0_CALL,        /* dst = call func_idx (aux = fidx, imm = nargs, args in call_args[]) */
     P0_LABEL,       /* label_id = aux */
     P0_BR,          /* goto label aux */
@@ -261,6 +263,10 @@ int32_t p0_cbr_aux(P0CmpOp cc, int32_t label);
 static inline int32_t p0_cbr_label(int32_t aux) { return aux & P0_CBR_LABEL_MAX; }
 static inline P0CmpOp p0_cbr_cc(int32_t aux)    { return (P0CmpOp)(aux >> 16); }
 
+/* Most arguments a P0_CALL carries (more than 6 go on the stack); larger calls take the
+ * direct path. Every IR instruction has room for them, so keep it small. */
+#define P0_MAX_CALL_ARGS 12
+
 typedef struct {
     P0Op    op;
     int32_t dst;          /* destination vreg or -1 */
@@ -269,7 +275,7 @@ typedef struct {
     int32_t src2;         /* operand 2 vreg or -1 (for STORE_IDX) */
     int64_t imm;          /* immediate / offset / bounds length / nargs */
     int32_t aux;          /* cc / label / elem_sz / sym_idx / fidx */
-    int32_t call_args[8]; /* vregs for P0_CALL (up to 8 args) */
+    int32_t call_args[P0_MAX_CALL_ARGS]; /* vregs for P0_CALL */
     /* Source position for .debug_line: the statement this instruction was lowered from.
      * src_line == 0 means "no position of its own"; the emitter keeps the previous one. */
     int32_t src_line;
@@ -385,6 +391,13 @@ typedef enum {
     P0_INTRIN_PAUSE,     /* pause */
     P0_INTRIN_PREFETCH,  /* prefetcht0 [p] */
     P0_INTRIN_COMPILER_FENCE, /* no instruction: only stops the optimizer moving memory accesses */
+    P0_INTRIN_UDIV,      /* udiv(a, b): unsigned a / b */
+    P0_INTRIN_UREM,      /* umod(a, b): unsigned a % b */
+    P0_INTRIN_PEXT,      /* pext64(src, mask) (BMI2) */
+    P0_INTRIN_BZHI,      /* bzhi64(src, index) (BMI2) */
+    P0_INTRIN_SYSCALL,   /* syscallN(nr, a0..aN-1): Linux syscall; up to 7 operands */
+    P0_INTRIN_CALL_PTR,  /* call_fn(fp, a0..a5): an indirect call, so a real call (has_calls) */
+    P0_INTRIN_LAST = P0_INTRIN_CALL_PTR,
 } P0Intrin;
 /* The (negative) function index that stands for intrinsic k */
 int p0_intrinsic_fidx(P0Intrin k);

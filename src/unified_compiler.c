@@ -128,6 +128,8 @@ typedef struct {
     bool dllimport;  /* `extern global NAME dllimport`: data exported by a DLL (Win64) */
     int64_t arr_len; /* > 0 element count for @safe automatic bounds checks */
     bool is_rodata;  /* true = .rodata (-1), false = .bss (-2) */
+    bool is_tls;     /* `(global NAME SIZE (thread_local))`: offset is into .tbss */
+    int tls_index;   /* its LatTlsSym (relocations use LAT_TLS_SYM(tls_index)) */
 } UGlobal;
 
 typedef struct {
@@ -316,6 +318,9 @@ typedef struct {
     int global_cap;
     size_t bss_len;
     size_t bss_align;
+    size_t tbss_len;    /* thread-local globals */
+    size_t tbss_align;
+    int tls_count;
     bool freestanding;
     bool win64;
     bool macos;
@@ -621,6 +626,16 @@ static void emit_global_addr_rax(UComp *c, int gidx) {
         emit_symbol_addr_rax(c, g->extern_sym);
         return;
     }
+    if (g->is_tls) {
+        /* initial-exec TLS: the variable's offset from the thread pointer comes from the
+         * GOT (the linker turns this into a constant in an executable) */
+        emit_b(c, 0x48); emit_b(c, 0x8B); emit_b(c, 0x05);   /* mov rax, [rip + NAME@GOTTPOFF] */
+        add_reloc(c, c->text_len, LAT_TLS_SYM(g->tls_index), R_X86_64_GOTTPOFF_TYPE, -4);
+        emit_u32(c, 0);
+        emit_b(c, 0x64); emit_b(c, 0x48); emit_b(c, 0x03); emit_b(c, 0x04); emit_b(c, 0x25); /* add rax, fs:[0] */
+        emit_u32(c, 0);
+        return;
+    }
     emit_b(c, 0x48); emit_b(c, 0x8D); emit_b(c, 0x05);       /* lea rax, [rip + section + off] */
     add_reloc(c, c->text_len, g->is_rodata ? -1 : -2, R_X86_64_PC32, (int64_t)g->offset - 4);
     emit_u32(c, 0);
@@ -656,6 +671,8 @@ static void add_global_entry(UComp *c, const char *name, size_t off, size_t sz,
     c->globals[c->global_count].dllimport = false;
     c->globals[c->global_count].arr_len = (elem_size > 0 && struct_idx < 0) ? (int64_t)(sz / (size_t)elem_size) : 0;
     c->globals[c->global_count].is_rodata = is_rodata;
+    c->globals[c->global_count].is_tls = false;
+    c->globals[c->global_count].tls_index = -1;
     c->global_count++;
 }
 
@@ -5659,6 +5676,46 @@ static bool parse_file_into(UComp *c, const char *path, bool is_root) {
             parse_extern_fn_decl(c, false);
         } else if (c->cur.kind == UTOK_AT) {
             next_tok(c);
+            if (accept_kw(c, "thread_local")) {
+                /* `@thread_local(ALIGN) global NAME[SIZE]` (from .lats `(global NAME SIZE (thread_local))`):
+                 * zero-initialised, one copy per thread, in .tbss */
+                expect_tok(c, UTOK_LPAREN, "expected '(' after @thread_local");
+                int64_t talign_raw = parse_const_size(c);
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                if (talign_raw < 0 || (talign_raw & (talign_raw - 1)) != 0 || talign_raw > 4096) {
+                    u_err(c, "thread_local alignment must be a power of two (1..4096)");
+                    break;
+                }
+                size_t talign = talign_raw < 8 ? 8 : (size_t)talign_raw;
+                if (!accept_kw(c, "global")) { u_err(c, "expected 'global' after @thread_local"); break; }
+                char gname[64];
+                copy_str64(gname, c->cur.text);
+                expect_tok(c, UTOK_IDENT, "expected global name");
+                size_t gsz = 8;
+                int g_sidx = -1;
+                if (c->cur.kind == UTOK_COLON) {
+                    next_tok(c);
+                    g_sidx = find_struct(c, c->cur.text);
+                    if (g_sidx < 0) { u_err(c, "unknown struct in global declaration"); break; }
+                    if (!global_size_is_valid(c, c->structs[g_sidx].total_size)) break;
+                    gsz = (size_t)c->structs[g_sidx].total_size;
+                    next_tok(c);
+                } else {
+                    expect_tok(c, UTOK_LBRACK, "expected '[' or ':'");
+                    int64_t declared_size = parse_const_size(c);
+                    if (!global_size_is_valid(c, declared_size)) break;
+                    gsz = (size_t)declared_size;
+                    expect_tok(c, UTOK_RBRACK, "expected ']'");
+                }
+                c->tbss_len = (c->tbss_len + talign - 1) & ~(talign - 1);
+                if (talign > c->tbss_align) c->tbss_align = talign;
+                add_global_entry(c, gname, c->tbss_len, gsz, false, 8, g_sidx);
+                if (c->err) break;
+                c->globals[c->global_count - 1].is_tls = true;
+                c->globals[c->global_count - 1].tls_index = c->tls_count++;
+                c->tbss_len += gsz;
+                continue;
+            }
             if (accept_kw(c, "align")) {
                 expect_tok(c, UTOK_LPAREN, "expected '(' after @align");
                 int64_t galign_raw = parse_const_size(c);
@@ -7251,6 +7308,18 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     obj.rodata_size = c->rodata_len;
     obj.bss_size = c->bss_len;
     obj.bss_align = c->bss_align;
+    LatTlsSym *tls_syms = c->tls_count > 0 ? (LatTlsSym *)calloc((size_t)c->tls_count, sizeof(LatTlsSym)) : NULL;
+    for (int g = 0; tls_syms && g < c->global_count; g++) {
+        const UGlobal *ug = &c->globals[g];
+        if (!ug->is_tls) continue;
+        copy_str64(tls_syms[ug->tls_index].name, ug->name);
+        tls_syms[ug->tls_index].offset = ug->offset;
+        tls_syms[ug->tls_index].size = ug->size;
+    }
+    obj.tbss_size = c->tbss_len;
+    obj.tbss_align = c->tbss_align;
+    obj.tls_syms = tls_syms;
+    obj.tls_sym_count = tls_syms ? c->tls_count : 0;
     LatElfFunc *obj_syms = NULL;
     LatElfReloc *obj_relocs = NULL;
     int obj_sym_count = 0;
@@ -7292,6 +7361,10 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
     } else if (overwrites_source) {
         fprintf(stderr, "error: output '%s' would overwrite a source file of this program\n", out_path);
         ok = false;
+    } else if (c->tls_count > 0 && (opts->direct_elf || opts->win64 || opts->macos_x64 || c->mcmodel_kernel)) {
+        fprintf(stderr, "error: thread_local globals need a Linux ELF object or hosted executable "
+                        "(not --direct-elf, --target=win64/macos or --mcmodel=kernel)\n");
+        ok = false;
     } else if (opts->direct_elf) {
         ok = lat_write_elf64_exe(out_path, &obj, "main");
     } else if (opts->win64) {
@@ -7302,6 +7375,7 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
         ok = lat_write_elf64_multi(obj_path, &obj);
     }
     free(file_names);
+    free(tls_syms);
     free(obj_syms);
     free(obj_relocs);
     double compile_ms = now_ms() - t0;
