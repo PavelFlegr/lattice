@@ -64,6 +64,53 @@ void p0_mod_add(P0Module *m, P0Func *fn) {
     m->funcs[m->func_count++] = fn;
 }
 
+#include "p0_op_names.inc"
+static int32_t p0_branch_label(const P0Inst *in);
+_Static_assert(P0_OP_NAME_COUNT == P0_GPU_F64 + 1, "regenerate src/p0_op_names.inc (tools/gen_p0_op_names.py)");
+
+void p0_dump(const P0Func *fn, const char *when) {
+    fprintf(stderr, "== %s (%s): %d vregs, %d labels\n", fn->name, when, fn->vreg_count, fn->label_count);
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        const char *name = (unsigned)in->op < P0_OP_NAME_COUNT ? P0_OP_NAMES[in->op] : "?";
+        if (in->op == P0_LABEL) { fprintf(stderr, "L%d:\n", in->aux); continue; }
+        fprintf(stderr, "  %4d %-14s", i, name);
+        if (in->dst >= 0) fprintf(stderr, " v%d =", in->dst);
+        if (in->src0 >= 0) fprintf(stderr, " v%d", in->src0);
+        if (in->src1 >= 0) fprintf(stderr, " v%d", in->src1);
+        if (in->src2 >= 0) fprintf(stderr, " v%d", in->src2);
+        if (in->op == P0_CALL) {
+            P0Intrin k = p0_intrinsic_of(in->aux);
+            fprintf(stderr, " %s%d(", k ? "intrinsic#" : "f", k ? (int)k : in->aux);
+            for (int a = 0; a < (int)in->imm && a < 8; a++) fprintf(stderr, "%sv%d", a ? ", " : "", in->call_args[a]);
+            fprintf(stderr, ")\n");
+            continue;
+        }
+        int32_t lbl = p0_branch_label(in);
+        if (lbl >= 0) fprintf(stderr, " -> L%d", lbl);
+        if (in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) fprintf(stderr, " cc=%d", (int)p0_cbr_cc(in->aux));
+        fprintf(stderr, " imm=%lld aux=%d\n", (long long)in->imm, in->aux);
+    }
+}
+
+int p0_intrinsic_fidx(P0Intrin k) { return -1000 - (int)k; }
+
+P0Intrin p0_intrinsic_of(int fidx) {
+    int k = -1000 - fidx;
+    return (fidx <= -1001 && k <= (int)P0_INTRIN_COMPILER_FENCE) ? (P0Intrin)k : P0_INTRIN_NONE;
+}
+
+uint16_t p0_intrinsic_clobbers(P0Intrin k) {
+    /* bit numbers are the x86 register numbers: rax 0, rcx 1, rdx 2 */
+    switch (k) {
+        case P0_INTRIN_AND64: case P0_INTRIN_OR64: return (1u << 0) | (1u << 2);
+        case P0_INTRIN_MFENCE: case P0_INTRIN_PAUSE: case P0_INTRIN_COMPILER_FENCE:
+        case P0_INTRIN_PREFETCH: return 1u << 0; /* the call's result register */
+        default: return 1u << 0;
+    }
+}
+
 P0Func *p0_mod_find(const P0Module *m, int fidx) {
     for (int i = 0; i < m->func_count; i++) {
         if (m->funcs[i]->fidx == fidx) return m->funcs[i];
@@ -521,7 +568,7 @@ void p0_inline_calls(P0Module *mod, P0Func *fn) {
     fn->has_calls = false;
     for (int i = 0; i < fn->inst_count; i++) {
         const P0Inst *in = &fn->insts[i];
-        if (in->dead || in->op != P0_CALL) continue;
+        if (in->dead || in->op != P0_CALL || p0_intrinsic_of(in->aux) != P0_INTRIN_NONE) continue;
         fn->has_calls = true;
         if (must_inline) p0_report_gpu_call_left(mod, fn, in);
     }
@@ -4507,6 +4554,167 @@ static bool p0_pass_bb_cse(P0Func *fn) {
  * Pass 4c: If-Conversion (1-sided pure conditional update -> P0_SELECT / cmov)
  * ============================================================================ */
 
+/* True if `v <cc> imm` holds (64-bit compare) */
+static bool p0_cc_holds(P0CmpOp cc, int64_t v, int64_t imm) {
+    uint64_t uv = (uint64_t)v, ui = (uint64_t)imm;
+    switch (cc) {
+        case P0_CC_EQ: return v == imm;   case P0_CC_NE: return v != imm;
+        case P0_CC_LT: return v < imm;    case P0_CC_LE: return v <= imm;
+        case P0_CC_GT: return v > imm;    case P0_CC_GE: return v >= imm;
+        case P0_CC_ULT: return uv < ui;   case P0_CC_ULE: return uv <= ui;
+        case P0_CC_UGT: return uv > ui;   case P0_CC_UGE: return uv >= ui;
+    }
+    return false;
+}
+
+/* Index of the instruction in `idx`'s block that last defines v before idx, or -1 if the
+ * block start (a label or the previous block's terminator) comes first */
+static int p0_last_def_in_block(const P0Func *fn, int idx, int32_t v) {
+    for (int j = idx - 1; j >= 0; j--) {
+        const P0Inst *in = &fn->insts[j];
+        if (in->dead) continue;
+        if (in->op == P0_LABEL || in->op == P0_RET || p0_branch_label(in) >= 0) return -1;
+        if (in->dst == v) return j;
+    }
+    return -1;
+}
+
+/* Constant-flag jump threading. Inlined helpers that return a status code produce
+ *     ...; CONST v, 1; BR L     ...; CONST v, 0;     L: CBR v <cc> imm -> T; (fallthrough F)
+ * Every edge into L whose block sets v to a constant knows which way the test goes, so
+ * it is sent straight to T or F (L's test then only runs on the other edges, or never).
+ * The constants die when the test was v's only use. */
+static bool p0_pass_thread_const_flags(P0Func *fn) {
+    int nv = fn->vreg_count;
+    if (nv <= 0 || fn->label_count <= 0 || fn->inst_count < 4) return false;
+    bool changed = false;
+    int *uses = (int *)calloc((size_t)nv, sizeof(int));
+    for (int i = 0; i < fn->inst_count; i++) {
+        const P0Inst *in = &fn->insts[i];
+        if (in->dead) continue;
+        if (in->src0 >= 0 && in->src0 < nv) uses[in->src0]++;
+        if (in->src1 >= 0 && in->src1 < nv) uses[in->src1]++;
+        if (in->src2 >= 0 && in->src2 < nv) uses[in->src2]++;
+        if (in->op == P0_CALL) for (int a = 0; a < (int)in->imm && a < 8; a++)
+            if (in->call_args[a] >= 0 && in->call_args[a] < nv) uses[in->call_args[a]]++;
+    }
+    for (int li = 0; li < fn->inst_count; li++) {
+        P0Inst *lab = &fn->insts[li];
+        if (lab->dead || lab->op != P0_LABEL) continue;
+        int32_t L = lab->aux;
+        int ci = p0_next_live(fn, li);
+        if (ci < 0) continue;
+        P0Inst *cbr = &fn->insts[ci];
+        P0CmpOp cc; int64_t cimm;
+        if (cbr->op == P0_CBR_ZERO) { cc = P0_CC_EQ; cimm = 0; }
+        else if (cbr->op == P0_CBR_NONZERO) { cc = P0_CC_NE; cimm = 0; }
+        else if (cbr->op == P0_CBR_CMP_IMM) { cc = p0_cbr_cc(cbr->aux); cimm = cbr->imm; }
+        else continue;
+        int32_t v = cbr->src0;
+        if (v < 0 || v >= nv) continue;
+        int32_t T = p0_branch_label(cbr);
+        if (T == L) continue;
+        /* the fallthrough target needs a label: an existing one right after the test, a
+         * dead slot there, or (when every edge is threaded) the test's own slot */
+        int fi = p0_next_live(fn, ci);
+        int32_t F = (fi >= 0 && fn->insts[fi].op == P0_LABEL) ? fn->insts[fi].aux : -1;
+        bool slot_after = ci + 1 < fn->inst_count && fn->insts[ci + 1].dead;
+
+        /* the edges into L and the constant reaching each */
+        int edges = 0, known = 0;
+        int edge_at[64]; int edge_def[64];
+        bool too_many = false;
+        for (int j = 0; j < fn->inst_count && !too_many; j++) {
+            const P0Inst *in = &fn->insts[j];
+            if (in->dead || p0_branch_label(in) != L) continue;
+            if (edges == 64) { too_many = true; break; }
+            int d = (in->op == P0_BR || in->op == P0_CBR_ZERO || in->op == P0_CBR_NONZERO ||
+                     in->op == P0_CBR_CMP || in->op == P0_CBR_CMP_IMM) ? p0_last_def_in_block(fn, j, v) : -1;
+            /* a conditional branch on v itself would make the constant depend on the test */
+            if (d >= 0 && (in->src0 == v || in->src1 == v)) d = -1;
+            edge_at[edges] = j;
+            edge_def[edges] = (d >= 0 && fn->insts[d].op == P0_CONST) ? d : -1;
+            if (edge_def[edges] >= 0) known++;
+            edges++;
+        }
+        if (too_many || known == 0) continue;
+        /* fallthrough into L from the previous instruction */
+        int pi = -1;
+        for (int j = li - 1; j >= 0; j--) if (!fn->insts[j].dead) { pi = j; break; }
+        bool falls_in = pi >= 0 && fn->insts[pi].op != P0_BR && fn->insts[pi].op != P0_RET;
+        int fall_def = -1, fall_slot = -1;
+        if (falls_in) {
+            int d = p0_last_def_in_block(fn, li, v);
+            if (d >= 0 && fn->insts[d].op == P0_CONST) {
+                fall_def = d;
+                /* where its new BR goes: the CONST itself when it is the block's last
+                 * instruction and v has no other use, else a dead slot before L */
+                if (d == pi && uses[v] == 1) fall_slot = d;
+                else for (int j = li - 1; j > pi; j--) if (fn->insts[j].dead) { fall_slot = j; break; }
+                /* no free slot: a new instruction is inserted before L (see below) */
+            }
+        }
+        bool all = (known == edges) && (!falls_in || fall_def >= 0);
+        if (F < 0) {
+            if (!all && !slot_after) continue;
+            F = p0_new_label(fn);
+            if (!p0_cbr_label_fits(F)) { fn->label_count--; continue; }
+            P0Inst nl = {0};
+            nl.op = P0_LABEL; nl.aux = F; nl.dst = nl.src0 = nl.src1 = nl.src2 = -1;
+            nl.src_line = cbr->src_line; nl.src_file = cbr->src_file;
+            if (all) {
+                /* L becomes unreachable: its test's slot holds F (fallthrough continues after it) */
+                *cbr = nl;
+                lab->dead = true;
+                ci = -1;
+            } else {
+                fn->insts[ci + 1] = nl;
+            }
+        }
+        if (!p0_cbr_label_fits(T) || !p0_cbr_label_fits(F)) continue;
+        for (int e = 0; e < edges; e++) {
+            if (edge_def[e] < 0) continue;
+            bool taken = p0_cc_holds(cc, fn->insts[edge_def[e]].imm, cimm);
+            p0_set_branch_label(&fn->insts[edge_at[e]], taken ? T : F);
+            changed = true;
+        }
+        if (fall_def >= 0) {
+            bool taken = p0_cc_holds(cc, fn->insts[fall_def].imm, cimm);
+            P0Inst br = {0};
+            br.op = P0_BR; br.aux = taken ? T : F; br.dst = br.src0 = br.src1 = br.src2 = -1;
+            br.src_line = fn->insts[fall_def].src_line; br.src_file = fn->insts[fall_def].src_file;
+            if (fall_slot >= 0) {
+                fn->insts[fall_slot] = br;
+            } else {
+                /* insert the BR right before L (shifting the rest; rare) */
+                if (fn->inst_count >= fn->inst_cap) {
+                    fn->inst_cap = fn->inst_cap ? fn->inst_cap * 2 : 128;
+                    fn->insts = (P0Inst *)realloc(fn->insts, (size_t)fn->inst_cap * sizeof(P0Inst));
+                }
+                memmove(&fn->insts[li + 1], &fn->insts[li], (size_t)(fn->inst_count - li) * sizeof(P0Inst));
+                fn->inst_count++;
+                fn->insts[li] = br;
+                /* everything from L on moved one slot */
+                for (int e = 0; e < edges; e++) {
+                    if (edge_at[e] >= li) edge_at[e]++;
+                    if (edge_def[e] >= li) edge_def[e]++;
+                }
+                if (fall_def >= li) fall_def++;
+                li++;
+            }
+            changed = true;
+        }
+        if (all && ci < 0 && uses[v] == 1) {
+            /* the test is gone, so are the constants it read (unless reused as the BR slot) */
+            for (int e = 0; e < edges; e++) if (edge_def[e] >= 0 && fn->insts[edge_def[e]].op == P0_CONST) fn->insts[edge_def[e]].dead = true;
+            if (fall_def >= 0 && fall_slot != fall_def && fn->insts[fall_def].op == P0_CONST) fn->insts[fall_def].dead = true;
+            uses[v] = 0;
+        }
+    }
+    free(uses);
+    return changed;
+}
+
 static bool p0_pass_thread_jumps(P0Func *fn) {
     int nl = fn->label_count;
     int nv = fn->vreg_count;
@@ -6969,6 +7177,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
     }
     /* The loop passes match `LABEL; CBR_CMP` headers, so first drop the CMPs left dead by fusion. */
     p0_pass_dce(fn);
+    if (p0_pass_thread_const_flags(fn)) p0_pass_dce(fn);
     if (p0_pass_thread_jumps(fn)) {
         p0_pass_copyprop_and_fuse(fn);
         p0_pass_dce(fn);
@@ -7005,6 +7214,7 @@ void p0_optimize_func(P0Module *mod, P0Func *fn) {
         if (!c1 && !c2 && !c3 && !c4 && !c5 && !c6) break;
     }
     p0_pass_dce(fn);
+    if (p0_pass_thread_const_flags(fn)) p0_pass_dce(fn);
     p0_pass_thread_jumps(fn);
     p0_pass_rotate_loops(fn);
     p0_pass_branch_simplify(fn);

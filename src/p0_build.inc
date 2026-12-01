@@ -30,7 +30,13 @@ typedef struct {
     int     loop_depth;
     int     depth;
     bool    abort;
+    int     abort_line;    /* p0_build.inc line of the first abort (LAT_P0_TRACE) */
+    int     abort_src_line;
 } P0Build;
+
+/* Gives up on the IR path for this function (it then takes the direct path). The first
+ * reason is kept so LAT_P0_TRACE=1 can say why a function was not optimized. */
+#define P0B_ABORT(bb) do { if (!(bb)->abort) { (bb)->abort_line = __LINE__; (bb)->abort_src_line = (bb)->c->line; } (bb)->abort = true; } while (0)
 
 static int p0b_find_loc(const P0Build *b, const char *name) {
     for (int i = b->loc_cnt - 1; i >= 0; i--) {
@@ -49,7 +55,7 @@ static bool p0b_is_other_fold_acc(const P0Build *b, int fd, int self, int32_t vr
 }
 
 static int p0b_add_loc(P0Build *b, const char *name, int sidx, int elem_sz, int64_t arr_len) {
-    if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; return 0; }
+    if (b->loc_cnt >= U_MAX_LOCALS) { P0B_ABORT(b); return 0; }
     int idx = b->loc_cnt++;
     copy_str64(b->locs[idx].name, name);
     b->locs[idx].vreg = p0_new_vreg(b->fn, true);
@@ -74,6 +80,23 @@ static bool p0b_at_lone_struct_loc(P0Build *b, const char *struct_name) {
     bool lone = !token_continues_operand(c->cur.kind);
     c->pos = sp; c->line = sl; c->cur = st;
     return lone;
+}
+
+/* The IR-path intrinsic a builtin name stands for (p0_ir.h), or P0_INTRIN_NONE */
+static P0Intrin p0b_intrinsic_of_name(const char *name) {
+    if (strcmp(name, "atomic_add64") == 0) return P0_INTRIN_XADD64;
+    if (strcmp(name, "atomic_xchg64") == 0) return P0_INTRIN_XCHG64;
+    if (strcmp(name, "cas64") == 0 || strcmp(name, "atomic_cas64") == 0) return P0_INTRIN_CAS64;
+    if (strcmp(name, "atomic_add32") == 0) return P0_INTRIN_XADD32;
+    if (strcmp(name, "atomic_xchg32") == 0) return P0_INTRIN_XCHG32;
+    if (strcmp(name, "cas32") == 0 || strcmp(name, "atomic_cas32") == 0) return P0_INTRIN_CAS32;
+    if (strcmp(name, "atomic_and64") == 0) return P0_INTRIN_AND64;
+    if (strcmp(name, "atomic_or64") == 0) return P0_INTRIN_OR64;
+    if (strcmp(name, "mfence") == 0) return P0_INTRIN_MFENCE;
+    if (strcmp(name, "pause") == 0) return P0_INTRIN_PAUSE;
+    if (strcmp(name, "prefetch") == 0) return P0_INTRIN_PREFETCH;
+    if (strcmp(name, "compiler_fence") == 0) return P0_INTRIN_COMPILER_FENCE;
+    return P0_INTRIN_NONE;
 }
 
 static P0Inst p0_mk(P0Op op, int32_t dst, int32_t s0, int32_t s1, int64_t imm, int32_t aux) {
@@ -168,7 +191,7 @@ static int32_t p0b_expr_as_kind(P0Build *b, UValKind wanted) {
     int32_t val = p0b_expr(b);
     if (b->abort || !(kind == VK_INT || (is_float_kind(kind) && kind != wanted))) return val;
     if (kind != VK_INT || wanted != VK_F32 || (c->no_sse && !b->fn->is_gpu)) {
-        b->abort = true;
+        P0B_ABORT(b);
         return val;
     }
     int32_t converted = p0_new_vreg(b->fn, false);
@@ -187,7 +210,7 @@ static bool p0b_reserve_stack(P0Build *b, int64_t bytes);
 
 static int32_t p0b_primary(P0Build *b) {
     UComp *c = b->c;
-    if (b->abort || ++b->depth > 128) { b->abort = true; return -1; }
+    if (b->abort || ++b->depth > 128) { P0B_ABORT(b); return -1; }
     int32_t res = -1;
     int cur_sidx = -1, cur_esz = 8;
     int64_t cur_alen = 0;
@@ -205,7 +228,7 @@ static int32_t p0b_primary(P0Build *b) {
     } else if (c->cur.kind == UTOK_LPAREN) {
         next_tok(c);
         res = p0b_expr(b);
-        if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+        if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
         next_tok(c);
     } else if (c->cur.kind == UTOK_IDENT) {
         char name[64];
@@ -219,21 +242,21 @@ static int32_t p0b_primary(P0Build *b) {
             /* Builtins supported directly in Plane-0 IR (CPU x86-64 AND @gpu PTX!) */
             if (strcmp(name, "load8") == 0 || strcmp(name, "load16") == 0 ||
                 strcmp(name, "load32") == 0 || strcmp(name, "load64") == 0) {
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t addr = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (name[4] == '8') ? P0_LOAD8 : (name[4] == '1') ? P0_LOAD16 : (name[4] == '3') ? P0_LOAD32 : P0_LOAD64;
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(op, res, addr, -1, 0, 0));
             } else if (strcmp(name, "store8") == 0 || strcmp(name, "store16") == 0 ||
                        strcmp(name, "store32") == 0 || strcmp(name, "store64") == 0) {
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t addr = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t val = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (name[5] == '8') ? P0_STORE8 : (name[5] == '1') ? P0_STORE16 : (name[5] == '3') ? P0_STORE32 : P0_STORE64;
                 p0_emit(b->fn, p0_mk(op, -1, addr, val, 0, 0));
@@ -243,10 +266,10 @@ static int32_t p0b_primary(P0Build *b) {
                 int sz = (strcmp(name, "at_u8") == 0) ? 1 : (strcmp(name, "at_u16") == 0) ? 2 : (strcmp(name, "at_u64") == 0) ? 8 : 4;
                 int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
                 int32_t base = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t idx = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t off = idx;
                 if (sh > 0) {
@@ -265,13 +288,13 @@ static int32_t p0b_primary(P0Build *b) {
                 int sz = (strcmp(name, "put_u8") == 0) ? 1 : (strcmp(name, "put_u16") == 0) ? 2 : (strcmp(name, "put_u64") == 0) ? 8 : 4;
                 int sh = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
                 int32_t base = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t idx = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t val = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t off = idx;
                 if (sh > 0) {
@@ -289,10 +312,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "rol64") == 0 || strcmp(name, "ror64") == 0 ||
                        strcmp(name, "crc32q") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "rol32") == 0) ? P0_ROL32 :
                           (strcmp(name, "ror32") == 0) ? P0_ROR32 :
@@ -304,7 +327,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "popcnt64") == 0 || strcmp(name, "bswap32") == 0 ||
                        strcmp(name, "bswap64") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "clz64") == 0) ? P0_CLZ64 :
                           (strcmp(name, "ctz64") == 0) ? P0_CTZ64 :
@@ -314,26 +337,26 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(op, res, a0, -1, 0, 0));
             } else if (strcmp(name, "add32") == 0 || strcmp(name, "sub32") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(name[0] == 'a' ? P0_ADD32 : P0_SUB32, res, a0, a1, 0, 0));
             } else if (strcmp(name, "not32") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_NOT32, res, a0, -1, 0, 0));
             } else if (strcmp(name, "ult") == 0 || strcmp(name, "ule") == 0 ||
                        strcmp(name, "ugt") == 0 || strcmp(name, "uge") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0CmpOp cc = (name[1] == 'l' && name[2] == 't') ? P0_CC_ULT :
                              (name[1] == 'l' && name[2] == 'e') ? P0_CC_ULE :
@@ -342,15 +365,15 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(P0_CMP, res, a0, a1, 0, (int32_t)cc));
             } else if (strcmp(name, "select") == 0) {
                 int32_t cond = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int arms_begin = b->fn->inst_count;
                 int32_t vt = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int false_arm_begin = b->fn->inst_count;
                 int32_t vf = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 if (p0b_insts_speculatable(b->fn, arms_begin, b->fn->inst_count)) {
                     res = p0_new_vreg(b->fn, false);
@@ -359,18 +382,18 @@ static int32_t p0b_primary(P0Build *b) {
                     p0_emit(b->fn, sel);
                 } else {
                     res = p0b_select_as_branch(b, cond, arms_begin, false_arm_begin, vt, vf);
-                    if (res < 0) { b->abort = true; b->depth--; return -1; }
+                    if (res < 0) { P0B_ABORT(b); b->depth--; return -1; }
                 }
             } else if (strcmp(name, "f32_add") == 0 || strcmp(name, "f32_sub") == 0 ||
                        strcmp(name, "f32_mul") == 0 || strcmp(name, "f32_div") == 0 ||
                        strcmp(name, "f32_min") == 0 || strcmp(name, "f32_max") == 0 ||
                        strcmp(name, "f32_lt") == 0  || strcmp(name, "f32_gt") == 0) {
-                if (c->no_sse && !b->fn->is_gpu) { b->abort = true; b->depth--; return -1; }
+                if (c->no_sse && !b->fn->is_gpu) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t a0 = p0b_expr_as_kind(b, VK_F32);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr_as_kind(b, VK_F32);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "f32_add") == 0) ? P0_F32_ADD :
                           (strcmp(name, "f32_sub") == 0) ? P0_F32_SUB :
@@ -385,29 +408,29 @@ static int32_t p0b_primary(P0Build *b) {
                 /* Host-side launch of a @gpu fn:
                  *   gpu_launch(kernel_name, gx, gy, gz, bx, by, bz, smem, arg0, ...) */
                 /* @safe cannot launch @gpu kernels (raw device pointers); the direct path reports it */
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
-                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe) { P0B_ABORT(b); b->depth--; return -1; }
+                if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return -1; }
                 char kname[64];
                 copy_str64(kname, c->cur.text);
                 next_tok(c);
                 /* A wrong target or argument count is reported by the direct path */
                 const UUserFn *kernel = find_user_fn(c, kname);
-                if (!kernel || !kernel->is_gpu) { b->abort = true; b->depth--; return -1; }
+                if (!kernel || !kernel->is_gpu) { P0B_ABORT(b); b->depth--; return -1; }
                 int kfidx = find_or_add_func(c, kname, true);
                 int32_t packed_v[23]; /* 7 dims/smem + up to 16 kernel args */
                 int nvals = 0;
                 while (c->cur.kind == UTOK_COMMA && !b->abort) {
                     next_tok(c);
-                    if (nvals >= 23) { b->abort = true; b->depth--; return -1; }
+                    if (nvals >= 23) { P0B_ABORT(b); b->depth--; return -1; }
                     UValKind wanted = (nvals >= 7 && nvals - 7 < 16) ? kernel->param_kinds[nvals - 7] : VK_RAW;
                     packed_v[nvals++] = p0b_expr_as_kind(b, wanted);
                 }
                 if (c->cur.kind != UTOK_RPAREN || nvals < 7 || nvals - 7 != kernel->param_count) {
-                    b->abort = true; b->depth--; return -1;
+                    P0B_ABORT(b); b->depth--; return -1;
                 }
                 next_tok(c);
                 int nargs = nvals - 7;
-                if (!p0b_reserve_stack(b, (int64_t)nvals * 8)) { b->abort = true; b->depth--; return -1; }
+                if (!p0b_reserve_stack(b, (int64_t)nvals * 8)) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t base_v = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_LEA_FRAME, base_v, -1, -1, b->fn->stack_buf_bytes, 0));
                 for (int k = 0; k < nvals; k++) {
@@ -429,7 +452,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "gpu_nctaid_x") == 0 || strcmp(name, "gpu_nctaid_y") == 0 || strcmp(name, "gpu_nctaid_z") == 0 ||
                        strcmp(name, "gpu_laneid") == 0 || strcmp(name, "gpu_warpid") == 0 ||
                        strcmp(name, "gpu_activemask") == 0 || strcmp(name, "gpu_smem_ptr") == 0)) {
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0GpuSreg sr = (strcmp(name, "gpu_tid_x") == 0) ? P0_GPU_SREG_TID_X :
                                (strcmp(name, "gpu_tid_y") == 0) ? P0_GPU_SREG_TID_Y :
@@ -449,23 +472,23 @@ static int32_t p0b_primary(P0Build *b) {
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_GPU_SREG, res, -1, -1, 0, (int32_t)sr));
             } else if (b->fn->is_gpu && (strcmp(name, "cp_async_commit") == 0 || strcmp(name, "cp_async_wait_all") == 0)) {
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 p0_emit(b->fn, p0_mk(P0_GPU_CP_ASYNC, -1, -1, -1, 0, (name[9] == 'c') ? 4 : 6));
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
             } else if (b->fn->is_gpu && strcmp(name, "cp_async_wait") == 0) {
-                if (c->cur.kind != UTOK_INT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_INT) { P0B_ABORT(b); b->depth--; return -1; }
                 int64_t nwait = c->cur.ival;
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 p0_emit(b->fn, p0_mk(P0_GPU_CP_ASYNC, -1, -1, -1, nwait, 5));
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
             } else if (b->fn->is_gpu && (strcmp(name, "bar_sync") == 0 || strcmp(name, "bar_warp_sync") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 p0_emit(b->fn, p0_mk(P0_GPU_BAR, -1, a0, -1, 0, (name[4] == 'w') ? 1 : 0));
                 res = p0_new_vreg(b->fn, false);
@@ -474,7 +497,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "smem_load8") == 0 || strcmp(name, "smem_load16") == 0 ||
                        strcmp(name, "smem_load32") == 0 || strcmp(name, "smem_load64") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int sz = (name[9] == '8') ? 1 : (name[9] == '1') ? 2 : (name[9] == '3') ? 4 : 8;
                 res = p0_new_vreg(b->fn, false);
@@ -483,10 +506,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "smem_store8") == 0 || strcmp(name, "smem_store16") == 0 ||
                        strcmp(name, "smem_store32") == 0 || strcmp(name, "smem_store64") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int sz = (name[10] == '8') ? 1 : (name[10] == '1') ? 2 : (name[10] == '3') ? 4 : 8;
                 p0_emit(b->fn, p0_mk(P0_GPU_SMEM_ST, -1, a0, a1, 0, sz));
@@ -496,10 +519,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "ld_global_v4") == 0 || strcmp(name, "smem_load_v4") == 0 ||
                        strcmp(name, "st_global_v4") == 0 || strcmp(name, "smem_store_v4") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 bool is_ld = (strcmp(name, "ld_global_v4") == 0 || strcmp(name, "smem_load_v4") == 0);
                 int is_smem = (name[0] == 's' && name[1] == 'm') ? 1 : 0;
@@ -510,10 +533,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "cp_async_ca_16") == 0 || strcmp(name, "cp_async_cg_16") == 0 ||
                        strcmp(name, "cp_async_ca_4") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int mode = (strcmp(name, "cp_async_ca_16") == 0) ? 0 : (strcmp(name, "cp_async_cg_16") == 0) ? 1 : 3;
                 p0_emit(b->fn, p0_mk(P0_GPU_CP_ASYNC, -1, a0, a1, 0, mode));
@@ -521,13 +544,13 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
             } else if (b->fn->is_gpu && strcmp(name, "cp_async_cg_16_z") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a2 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Inst ci = p0_mk(P0_GPU_CP_ASYNC, -1, a0, a1, 0, 2);
                 ci.src2 = a2;
@@ -540,10 +563,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "shfl_up_f32") == 0   || strcmp(name, "shfl_up_u32") == 0   ||
                        strcmp(name, "shfl_idx_f32") == 0  || strcmp(name, "shfl_idx_u32") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int mode = (name[5] == 'b') ? 0 : (name[5] == 'd') ? 1 : (name[5] == 'u') ? 2 : 3;
                 res = p0_new_vreg(b->fn, false);
@@ -552,10 +575,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "ballot_sync") == 0 ||
                        strcmp(name, "warp_vote_all") == 0 || strcmp(name, "warp_vote_any") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int vmode = (strcmp(name, "ballot_sync") == 0) ? 0 :
                             (strcmp(name, "warp_vote_all") == 0) ? 1 : 2;
@@ -564,7 +587,7 @@ static int32_t p0b_primary(P0Build *b) {
             } else if (b->fn->is_gpu && (
                        strcmp(name, "membar_cta") == 0 || strcmp(name, "membar_gl") == 0 ||
                        strcmp(name, "membar_sys") == 0)) {
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int mm = (name[7] == 'c') ? 2 : (name[7] == 'g') ? 3 : 4;
                 p0_emit(b->fn, p0_mk(P0_GPU_BAR, -1, -1, -1, 0, mm));
@@ -574,7 +597,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "ld_global_nc_u32") == 0 || strcmp(name, "ld_global_nc_u64") == 0 ||
                        strcmp(name, "ld_global_ca_u32") == 0 || strcmp(name, "ld_global_cs_u32") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int cm = (strcmp(name, "ld_global_nc_u32") == 0) ? 0 :
                          (strcmp(name, "ld_global_nc_u64") == 0) ? 1 :
@@ -586,10 +609,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f64_mul") == 0 || strcmp(name, "f64_div") == 0 ||
                        strcmp(name, "f64_min") == 0 || strcmp(name, "f64_max") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int fk = (strcmp(name, "f64_add") == 0) ? 0 : (strcmp(name, "f64_sub") == 0) ? 1 :
                          (strcmp(name, "f64_mul") == 0) ? 2 : (strcmp(name, "f64_div") == 0) ? 3 :
@@ -598,13 +621,13 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(P0_GPU_F64, res, a0, a1, 0, fk));
             } else if (b->fn->is_gpu && strcmp(name, "f64_fma") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a2 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 P0Inst fi = p0_mk(P0_GPU_F64, res, a0, a1, 0, 6);
@@ -616,7 +639,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32_from_f64") == 0 || strcmp(name, "f64_from_int") == 0 ||
                        strcmp(name, "f64_to_int") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int fk = (strcmp(name, "f64_sqrt") == 0) ? 7 : (strcmp(name, "f64_abs") == 0) ? 8 :
                          (strcmp(name, "f64_neg") == 0)  ? 9 : (strcmp(name, "f64_from_f32") == 0) ? 10 :
@@ -633,10 +656,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "smem_atomic_min_u32") == 0 || strcmp(name, "smem_atomic_max_u32") == 0 ||
                        strcmp(name, "smem_atomic_exch_u32") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int ak = (strcmp(name, "atomic_add_f32") == 0) ? 0 :
                          (strcmp(name, "atomic_add_u32") == 0) ? 1 :
@@ -657,13 +680,13 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "atomic_cas_u32") == 0 || strcmp(name, "atomic_cas_u64") == 0 ||
                        strcmp(name, "smem_atomic_cas_u32") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a2 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int ck = (strcmp(name, "atomic_cas_u32") == 0) ? 2 :
                          (strcmp(name, "atomic_cas_u64") == 0) ? 10 : 16;
@@ -673,13 +696,13 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, ai);
             } else if (b->fn->is_gpu && strcmp(name, "f32_fma") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a2 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 P0Inst fi = p0_mk(P0_GPU_FMA, res, a0, a1, 0, 0);
@@ -691,7 +714,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32_abs") == 0 ||
                        strcmp(name, "f32_sin_approx") == 0 || strcmp(name, "f32_cos_approx") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int kind = (strcmp(name, "f32_ex2_approx") == 0) ? 0 :
                            (strcmp(name, "f32_lg2_approx") == 0) ? 1 :
@@ -705,7 +728,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "cvt_f32_to_bf16") == 0 || strcmp(name, "cvt_bf16_to_f32") == 0 ||
                        strcmp(name, "cvt_f32_to_f16") == 0  || strcmp(name, "cvt_f16_to_f32") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int kind = (strcmp(name, "cvt_f32_to_bf16") == 0) ? 0 :
                            (strcmp(name, "cvt_bf16_to_f32") == 0) ? 1 :
@@ -717,10 +740,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "cvt_f32x2_to_fp8x2") == 0  ||
                        strcmp(name, "cvt_f32x2_to_f16x2") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int kind = (strcmp(name, "cvt_f32x2_to_bf16x2") == 0) ? 2 :
                            (strcmp(name, "cvt_f32x2_to_fp8x2") == 0)  ? 3 : 6;
@@ -730,10 +753,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "ldmatrix_x4") == 0 || strcmp(name, "ldmatrix_x4_trans") == 0 ||
                        strcmp(name, "ldmatrix_x2") == 0 || strcmp(name, "ldmatrix_x2_trans") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int mode = (strcmp(name, "ldmatrix_x4") == 0) ? 0 :
                            (strcmp(name, "ldmatrix_x4_trans") == 0) ? 1 :
@@ -748,12 +771,12 @@ static int32_t p0b_primary(P0Build *b) {
                 int32_t args4[4];
                 for (int k = 0; k < 4; k++) {
                     if (k > 0) {
-                        if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                        if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                         next_tok(c);
                     }
                     args4[k] = p0b_expr(b);
                 }
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int mode = (strcmp(name, "mma_m16n8k16_bf16_f32") == 0) ? 0 :
                            (strcmp(name, "mma_m16n8k16_f16_f32") == 0)  ? 1 : 2;
@@ -765,10 +788,10 @@ static int32_t p0b_primary(P0Build *b) {
             } else if (strcmp(name, "umulh64") == 0 || strcmp(name, "smulh64") == 0 ||
                        strcmp(name, "udiv64") == 0 || strcmp(name, "urem64") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "umulh64") == 0) ? P0_UMULH64 :
                           (strcmp(name, "smulh64") == 0) ? P0_SMULH64 :
@@ -777,7 +800,7 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, 0));
             } else if (!b->fn->is_gpu && strcmp(name, "f32_abs") == 0) {
                 int32_t a0 = p0b_expr_as_kind(b, VK_F32);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_F32_ABS, res, a0, -1, 0, 0));
@@ -787,7 +810,7 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32x8_from_i32x8") == 0 || strcmp(name, "i32x8_from_f32x8") == 0 ||
                        strcmp(name, "u8x16_to_i16x16") == 0 || strcmp(name, "aesimc") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = P0_VF32_SQRT;
                 int aux = 0;
@@ -819,10 +842,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f64x4_mul") == 0 || strcmp(name, "f64x4_div") == 0 ||
                        strcmp(name, "f64x4_min") == 0 || strcmp(name, "f64x4_max") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = P0_VF32_MIN;
                 int aux = 0;
@@ -864,12 +887,12 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "i32x8_shl") == 0 || strcmp(name, "i32x8_lshr") == 0 ||
                        strcmp(name, "i32x8_ashr") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_INT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_INT) { P0B_ABORT(b); b->depth--; return -1; }
                 int64_t imm = c->cur.ival;
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int aux = (name[6] == 's') ? 0 : (name[6] == 'l') ? 1 : 2;
                 res = p0_new_vreg(b->fn, false);
@@ -878,13 +901,13 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32x8_blendv") == 0 || strcmp(name, "f64x4_fma") == 0 ||
                        strcmp(name, "sha256rnds2") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a2 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 P0Inst bi = (strcmp(name, "f32x8_blendv") == 0) ? p0_mk(P0_VF32_BLENDV, res, a0, a1, 0, 0) :
@@ -894,15 +917,15 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, bi);
             } else if (!b->fn->is_gpu && !c->no_sse && strcmp(name, "pclmulqdq") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_INT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_INT) { P0B_ABORT(b); b->depth--; return -1; }
                 int64_t imm = c->cur.ival;
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_VPCLMUL, res, a0, a1, imm, 0));
@@ -910,12 +933,12 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "simd_copy16") == 0 || strcmp(name, "simd_copy32") == 0 ||
                        strcmp(name, "simd_cmpeq_u8x32_mask") == 0 || strcmp(name, "simd_cmpgt_i8x32_mask") == 0 ||
                        strcmp(name, "simd_cmpeq_u8x32_mem_mask") == 0 || strcmp(name, "simd_cmpneq_u8x32_mask") == 0)) {
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 if (strcmp(name, "simd_copy16") == 0 || strcmp(name, "simd_copy32") == 0) {
                     int sz = (strcmp(name, "simd_copy32") == 0) ? 32 : 16;
@@ -936,10 +959,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32x8_splat") == 0 || strcmp(name, "i64x4_splat") == 0 ||
                        strcmp(name, "i32x8_splat") == 0 || strcmp(name, "f64x4_splat") == 0)) {
                 bool is_ld = (name[6] == 'l');
-                if (is_ld && b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                if (is_ld && b->fn->is_safe) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t a0 = (strcmp(name, "f32x8_splat") == 0) ? p0b_expr_as_kind(b, VK_F32) :
                              (strcmp(name, "f64x4_splat") == 0) ? p0b_expr_as_kind(b, VK_F64) : p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "f32x8_load") == 0)  ? P0_VF32_LOAD_IDX :
                           (strcmp(name, "u32x4_load") == 0)  ? P0_VU32_LOAD :
@@ -953,12 +976,12 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "f32x8_store") == 0 || strcmp(name, "i64x4_store") == 0 ||
                        strcmp(name, "i32x8_store") == 0 || strcmp(name, "u8x32_store") == 0 ||
                        strcmp(name, "f64x4_store") == 0 || strcmp(name, "u32x4_store") == 0)) {
-                if (b->fn->is_safe) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe) { P0B_ABORT(b); b->depth--; return -1; }
                 int32_t ptr = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t val = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "f32x8_store") == 0) ? P0_VF32_STORE_IDX :
                           (strcmp(name, "u32x4_store") == 0) ? P0_VU32_STORE : P0_VI64_STORE_IDX;
@@ -977,10 +1000,10 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "u32x4_xor") == 0 || strcmp(name, "u32x4_and") == 0 ||
                        strcmp(name, "u32x4_or") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = P0_VF32_ADD;
                 if (strcmp(name, "f32x8_sub") == 0) op = P0_VF32_SUB;
@@ -1001,13 +1024,13 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(op, res, a0, a1, 0, 0));
             } else if (!b->fn->is_gpu && !c->no_sse && strcmp(name, "f32x8_fma") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a1 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int32_t a2 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 /* P0_VF32_FMADD computes src0 + src1 * src2; f32x8_fma(a, b, c) = a*b + c */
@@ -1019,12 +1042,12 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "i64x4_ashr") == 0 || strcmp(name, "i64x4_ror") == 0 ||
                        strcmp(name, "u32x4_rol") == 0 || strcmp(name, "u32x4_shuf") == 0)) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_INT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_INT) { P0B_ABORT(b); b->depth--; return -1; }
                 int64_t imm = c->cur.ival;
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "i64x4_shl") == 0)  ? P0_VI64_SHL_IMM :
                           (strcmp(name, "i64x4_lshr") == 0) ? P0_VI64_LSHR_IMM :
@@ -1036,10 +1059,10 @@ static int32_t p0b_primary(P0Build *b) {
             } else if (strcmp(name, "f32_neg") == 0 || strcmp(name, "f32_from_int") == 0 ||
                        strcmp(name, "f32_to_int") == 0 || strcmp(name, "f32_sqrt") == 0 ||
                        strcmp(name, "sqrtf") == 0) {
-                if (c->no_sse && !b->fn->is_gpu && name[4] != 'n') { b->abort = true; b->depth--; return -1; }
+                if (c->no_sse && !b->fn->is_gpu && name[4] != 'n') { P0B_ABORT(b); b->depth--; return -1; }
                 bool takes_int = strcmp(name, "f32_from_int") == 0;
                 int32_t a0 = takes_int ? p0b_expr(b) : p0b_expr_as_kind(b, VK_F32);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 P0Op op = (strcmp(name, "f32_neg") == 0) ? P0_F32_NEG :
                           (strcmp(name, "f32_from_int") == 0) ? P0_F32_FROM_INT :
@@ -1048,43 +1071,43 @@ static int32_t p0b_primary(P0Build *b) {
                 p0_emit(b->fn, p0_mk(op, res, a0, -1, 0, 0));
             } else if (strcmp(name, "bswap16") == 0) {
                 int32_t a0 = p0b_expr(b);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_BSWAP16, res, a0, -1, 0, 0));
             } else if (strcmp(name, "sizeof") == 0) {
-                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return -1; }
                 int sidx = find_struct(c, c->cur.text);
-                if (sidx < 0) { b->abort = true; b->depth--; return -1; }
+                if (sidx < 0) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->structs[sidx].total_size, 0));
             } else if (strcmp(name, "offsetof") == 0) {
-                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return -1; }
                 int sidx = find_struct(c, c->cur.text);
-                if (sidx < 0) { b->abort = true; b->depth--; return -1; }
+                if (sidx < 0) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_COMMA) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_COMMA) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return -1; }
                 int fidx = find_struct_field(&c->structs[sidx], c->cur.text);
-                if (fidx < 0) { b->abort = true; b->depth--; return -1; }
+                if (fidx < 0) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 res = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, c->structs[sidx].fields[fidx].offset, 0));
             } else if (strcmp(name, "spirv_ptr") == 0 || strcmp(name, "spirv_len") == 0 ||
                        strcmp(name, "shader_ptr") == 0 || strcmp(name, "shader_len") == 0) {
                 bool is_len = (strstr(name, "_len") != NULL);
-                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return -1; }
                 char sym[64];
-                if (strlen(c->cur.text) + 14 >= sizeof(sym)) { b->abort = true; b->depth--; return -1; }
+                if (strlen(c->cur.text) + 14 >= sizeof(sym)) { P0B_ABORT(b); b->depth--; return -1; }
                 snprintf(sym, sizeof(sym), "%s%s", is_len ? "__lat_spv_len_" : "__lat_spv_ptr_", c->cur.text);
                 next_tok(c);
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 next_tok(c);
                 int fidx = find_or_add_func(c, sym, true);
                 P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, fidx);
@@ -1092,6 +1115,37 @@ static int32_t p0b_primary(P0Build *b) {
                 call.dst = res;
                 p0_emit(b->fn, call);
                 b->fn->has_calls = true;
+            } else if (p0b_intrinsic_of_name(name) != P0_INTRIN_NONE) {
+                /* Atomics, fences, pause, prefetch: an inline-expanded intrinsic call
+                 * (p0_ir.h), which every pass treats as a memory barrier */
+                P0Intrin k = p0b_intrinsic_of_name(name);
+                bool is_atomic = k != P0_INTRIN_PAUSE && k != P0_INTRIN_PREFETCH &&
+                                 k != P0_INTRIN_MFENCE && k != P0_INTRIN_COMPILER_FENCE;
+                /* @safe and @gpu rules are reported by the direct path */
+                if (b->fn->is_gpu || (b->fn->is_safe && is_atomic)) { P0B_ABORT(b); b->depth--; return -1; }
+                int want = (k == P0_INTRIN_CAS64 || k == P0_INTRIN_CAS32) ? 3 :
+                           (k == P0_INTRIN_PREFETCH) ? 1 :
+                           (k == P0_INTRIN_MFENCE || k == P0_INTRIN_PAUSE || k == P0_INTRIN_COMPILER_FENCE) ? 0 : 2;
+                P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, p0_intrinsic_fidx(k));
+                int na = 0;
+                while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !b->abort) {
+                    if (na >= 3) { P0B_ABORT(b); b->depth--; return -1; }
+                    call.call_args[na++] = p0b_expr_as_kind(b, VK_RAW);
+                    if (c->cur.kind == UTOK_COMMA) next_tok(c);
+                    else if (c->cur.kind != UTOK_RPAREN) P0B_ABORT(b);
+                }
+                if (b->abort || c->cur.kind != UTOK_RPAREN || na != want) { P0B_ABORT(b); b->depth--; return -1; }
+                next_tok(c);
+                call.imm = na;
+                res = p0_new_vreg(b->fn, false);
+                if (want == 3 || (want == 2)) {
+                    call.dst = res; /* atomics return the old value */
+                    p0_emit(b->fn, call);
+                } else {
+                    /* fences, pause, prefetch: no result register; the expression's value is 0 */
+                    p0_emit(b->fn, call);
+                    p0_emit(b->fn, p0_mk(P0_CONST, res, -1, -1, 0, 0));
+                }
             } else if (strcmp(name, "assert") == 0 || strcmp(name, "call_fn") == 0 ||
                        strcmp(name, "fn_addr") == 0 || strcmp(name, "va_arg") == 0 ||
                        strcmp(name, "udiv") == 0 || strcmp(name, "umod") == 0 ||
@@ -1112,15 +1166,15 @@ static int32_t p0b_primary(P0Build *b) {
                        strcmp(name, "invlpg") == 0 || strcmp(name, "lgdt") == 0 ||
                        strcmp(name, "lidt") == 0 || strcmp(name, "ltr") == 0 ||
                        strcmp(name, "swapgs") == 0 || strcmp(name, "vmrun") == 0) {
-                b->abort = true; b->depth--; return -1;
+                P0B_ABORT(b); b->depth--; return -1;
             } else {
             ordinary_call:;
                 /* Host code reaches a @gpu fn only through gpu_launch; the direct path reports it */
-                if (user_fn && user_fn->is_gpu && !b->fn->is_gpu) { b->abort = true; b->depth--; return -1; }
+                if (user_fn && user_fn->is_gpu && !b->fn->is_gpu) { P0B_ABORT(b); b->depth--; return -1; }
                 /* @safe cannot call @system; the direct path reports it */
-                if (b->fn->is_safe && user_fn && user_fn->is_system) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe && user_fn && user_fn->is_system) { P0B_ABORT(b); b->depth--; return -1; }
                 /* ... nor raw-pointer algebraic builtins (gather, fill, ...); the direct path reports it */
-                if (b->fn->is_safe && !user_fn && raw_buffer_builtin(name)) { b->abort = true; b->depth--; return -1; }
+                if (b->fn->is_safe && !user_fn && raw_buffer_builtin(name)) { P0B_ABORT(b); b->depth--; return -1; }
                 /* Direct function call (up to 8 i64 args) */
                 int fidx = find_or_add_func(c, name, true);
                 c->func_sigs[fidx].called = true;
@@ -1128,33 +1182,33 @@ static int32_t p0b_primary(P0Build *b) {
                 /* Copy: argument expressions may add funcs and realloc func_sigs */
                 const UFuncSig sig_copy = c->func_sigs[fidx];
                 const UFuncSig *sig = &sig_copy;
-                if (!p0b_sig_is_plain_int(sig)) { b->abort = true; b->depth--; return -1; }
+                if (!p0b_sig_is_plain_int(sig)) { P0B_ABORT(b); b->depth--; return -1; }
                 P0Inst call = p0_mk(P0_CALL, -1, -1, -1, 0, fidx);
                 int na = 0;
                 while (c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF && !b->abort) {
-                    if (na >= 8) { b->abort = true; b->depth--; return -1; }
+                    if (na >= 8) { P0B_ABORT(b); b->depth--; return -1; }
                     /* Only the direct path passes a variadic float in XMM */
                     if (sig->is_variadic && na >= sig->param_count) {
                         UValKind kind = peek_expr_kind(c);
-                        if (kind == VK_F32 || kind == VK_F64) { b->abort = true; b->depth--; return -1; }
+                        if (kind == VK_F32 || kind == VK_F64) { P0B_ABORT(b); b->depth--; return -1; }
                     }
                     /* @safe struct arguments: the direct path accepts more forms and reports errors */
                     if (b->fn->is_safe && user_fn && na < 16 && user_fn->param_struct[na][0] &&
                         !p0b_at_lone_struct_loc(b, user_fn->param_struct[na])) {
-                        b->abort = true; b->depth--; return -1;
+                        P0B_ABORT(b); b->depth--; return -1;
                     }
                     UValKind wanted = (user_fn && na < 16) ? user_fn->param_kinds[na] : VK_RAW;
                     call.call_args[na++] = p0b_expr_as_kind(b, wanted);
                     if (c->cur.kind == UTOK_COMMA) next_tok(c);
-                    else if (c->cur.kind != UTOK_RPAREN) b->abort = true; /* the direct path reports it */
+                    else if (c->cur.kind != UTOK_RPAREN) P0B_ABORT(b); /* the direct path reports it */
                 }
-                if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return -1; }
+                if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return -1; }
                 /* Let the direct path report the arity error */
                 if ((sig->has_sig && ((!sig->is_variadic && na != sig->param_count) ||
                                       (sig->is_variadic && na < sig->param_count))) ||
                     (user_fn && na != user_fn->param_count) ||
                     (sig->fused_kernel > 0 && na != c->fused_kernels[sig->fused_kernel - 1].nargs)) {
-                    b->abort = true; b->depth--; return -1;
+                    P0B_ABORT(b); b->depth--; return -1;
                 }
                 next_tok(c);
                 call.imm = na;
@@ -1187,22 +1241,22 @@ static int32_t p0b_primary(P0Build *b) {
                         cur_esz = c->globals[gidx].elem_size > 0 ? c->globals[gidx].elem_size : 8;
                         cur_alen = c->globals[gidx].arr_len;
                     } else {
-                        b->abort = true; b->depth--; return -1;
+                        P0B_ABORT(b); b->depth--; return -1;
                     }
                 }
             }
         }
     } else {
-        b->abort = true; b->depth--; return -1;
+        P0B_ABORT(b); b->depth--; return -1;
     }
 
     /* Postfix: ->field and [idx] */
     while (!b->abort && (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK)) {
         if (c->cur.kind == UTOK_ARROW) {
             next_tok(c);
-            if (cur_sidx < 0 || c->cur.kind != UTOK_IDENT) { b->abort = true; break; }
+            if (cur_sidx < 0 || c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); break; }
             int fidx = find_struct_field(&c->structs[cur_sidx], c->cur.text);
-            if (fidx < 0) { b->abort = true; break; }
+            if (fidx < 0) { P0B_ABORT(b); break; }
             const UStructField *sf = &c->structs[cur_sidx].fields[fidx];
             next_tok(c);
             if (sf->is_array) {
@@ -1224,10 +1278,10 @@ static int32_t p0b_primary(P0Build *b) {
         } else {
             next_tok(c);
             /* @safe needs a length to check against; the direct path reports the error */
-            if (b->fn->is_safe && cur_alen <= 0) { b->abort = true; break; }
-            if (literal_index_out_of_bounds(c, b->fn->is_safe, cur_alen)) { b->abort = true; break; }
+            if (b->fn->is_safe && cur_alen <= 0) { P0B_ABORT(b); break; }
+            if (literal_index_out_of_bounds(c, b->fn->is_safe, cur_alen)) { P0B_ABORT(b); break; }
             int32_t idx = p0b_expr(b);
-            if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
+            if (c->cur.kind != UTOK_RBRACK) { P0B_ABORT(b); break; }
             next_tok(c);
             if (b->fn->is_safe && cur_alen > 0) {
                 p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, cur_alen, 0));
@@ -1244,7 +1298,7 @@ static int32_t p0b_primary(P0Build *b) {
                 res = eptr;
                 cur_esz = 8; cur_alen = 0; cur_signed = false;
             } else {
-                if (cur_esz != 1 && cur_esz != 2 && cur_esz != 4 && cur_esz != 8) { b->abort = true; break; }
+                if (cur_esz != 1 && cur_esz != 2 && cur_esz != 4 && cur_esz != 8) { P0B_ABORT(b); break; }
                 int32_t out = p0_new_vreg(b->fn, false);
                 p0_emit(b->fn, p0_mk(P0_LOAD_IDX, out, res, idx, 0, cur_signed ? -cur_esz : cur_esz));
                 res = out;
@@ -1259,7 +1313,7 @@ static int32_t p0b_primary(P0Build *b) {
 
 static int32_t p0b_unary(P0Build *b) {
     UComp *c = b->c;
-    if (b->abort || ++b->depth > 128) { b->abort = true; return -1; }
+    if (b->abort || ++b->depth > 128) { P0B_ABORT(b); return -1; }
     int32_t res = -1;
     if (c->cur.kind == UTOK_MINUS) {
         next_tok(c);
@@ -1287,7 +1341,7 @@ static int32_t p0b_unary(P0Build *b) {
         res = p0_new_vreg(b->fn, false);
         p0_emit(b->fn, p0_mk(P0_LNOT, res, v, -1, 0, 0));
     } else if (c->cur.kind == UTOK_AMP) {
-        b->abort = true;
+        P0B_ABORT(b);
     } else {
         res = p0b_primary(b);
     }
@@ -1482,11 +1536,11 @@ static void p0b_cond_or(P0Build *b, int32_t l_true, int32_t l_false, bool fall_t
 
 static void p0b_cond_atom(P0Build *b, int32_t l_true, int32_t l_false, bool fall_true, bool stop_at_rparen) {
     UComp *c = b->c;
-    if (b->abort || ++b->depth > 128) { b->abort = true; return; }
+    if (b->abort || ++b->depth > 128) { P0B_ABORT(b); return; }
     if (p0b_can_unwrap_cond_paren(c, stop_at_rparen)) {
         next_tok(c); /* '(' */
         p0b_cond_or(b, l_true, l_false, fall_true, true);
-        if (c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
+        if (c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c); /* ')' */
         b->depth--;
         return;
@@ -1563,17 +1617,17 @@ static bool p0b_reserve_stack(P0Build *b, int64_t bytes) {
     if (b->fn->stack_buf_bytes & (align - 1)) {
         rounded += align - (b->fn->stack_buf_bytes & (align - 1));
     }
-    if (rounded > U_MAX_FRAME_BYTES - b->fn->stack_buf_bytes) { b->abort = true; return false; }
+    if (rounded > U_MAX_FRAME_BYTES - b->fn->stack_buf_bytes) { P0B_ABORT(b); return false; }
     b->fn->stack_buf_bytes += (int32_t)rounded;
     return true;
 }
 
 static void p0b_stmt_inner(P0Build *b) {
     UComp *c = b->c;
-    if (b->abort || ++b->depth > 128) { b->abort = true; return; }
+    if (b->abort || ++b->depth > 128) { P0B_ABORT(b); return; }
 
     if (accept_kw(c, "let")) {
-        if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return; }
         char name[64]; copy_str64(name, c->cur.text);
         size_t decl_pos = c->pos;
         next_tok(c);
@@ -1585,12 +1639,12 @@ static void p0b_stmt_inner(P0Build *b) {
                 /* Stack array: let arr: [N]T */
                 next_tok(c);
                 int64_t cnt = parse_const_size(c);
-                if (c->err || c->cur.kind != UTOK_RBRACK || cnt <= 0 || cnt > 65536) { b->abort = true; b->depth--; return; }
+                if (c->err || c->cur.kind != UTOK_RBRACK || cnt <= 0 || cnt > 65536) { P0B_ABORT(b); b->depth--; return; }
                 next_tok(c);
                 int esz = 8;
                 int elem_sidx = -1;
                 bool esigned = false;
-                if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+                if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return; }
                 if (strcmp(c->cur.text, "u8") == 0) esz = 1;
                 else if (strcmp(c->cur.text, "i8") == 0) { esz = 1; esigned = true; }
                 else if (strcmp(c->cur.text, "u16") == 0) esz = 2;
@@ -1602,7 +1656,7 @@ static void p0b_stmt_inner(P0Build *b) {
                          strcmp(c->cur.text, "f64") == 0 || strcmp(c->cur.text, "ptr") == 0) esz = 8;
                 else {
                     elem_sidx = find_struct(c, c->cur.text);
-                    if (elem_sidx < 0) { b->abort = true; b->depth--; return; }
+                    if (elem_sidx < 0) { P0B_ABORT(b); b->depth--; return; }
                     esz = c->structs[elem_sidx].total_size;
                 }
                 next_tok(c);
@@ -1617,7 +1671,7 @@ static void p0b_stmt_inner(P0Build *b) {
             }
             sidx = find_struct(c, c->cur.text);
             if (sidx < 0 && !scalar_annotation_kind(c->cur.text, &annotated_kind)) {
-                b->abort = true; b->depth--; return; /* the direct path reports it */
+                P0B_ABORT(b); b->depth--; return; /* the direct path reports it */
             }
             next_tok(c);
             if (c->cur.kind != UTOK_EQ && sidx >= 0) {
@@ -1631,9 +1685,9 @@ static void p0b_stmt_inner(P0Build *b) {
                 return;
             }
         }
-        if (c->cur.kind != UTOK_EQ) { b->abort = true; b->depth--; return; }
+        if (c->cur.kind != UTOK_EQ) { P0B_ABORT(b); b->depth--; return; }
         /* @safe limits what a struct pointer may be set to; the direct path checks it */
-        if (b->fn->is_safe && sidx >= 0) { b->abort = true; b->depth--; return; }
+        if (b->fn->is_safe && sidx >= 0) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c);
         int32_t val = p0b_expr_as_kind(b, annotated_kind);
         int lidx = p0b_add_loc(b, name, sidx, 8, 0);
@@ -1645,7 +1699,7 @@ static void p0b_stmt_inner(P0Build *b) {
 
     if (accept_kw(c, "return")) {
         int32_t val = -1;
-        if (c->fn_is_main && at_float_literal(c)) { b->abort = true; b->depth--; return; }
+        if (c->fn_is_main && at_float_literal(c)) { P0B_ABORT(b); b->depth--; return; }
         if (c->cur.kind != UTOK_RBRACE) val = p0b_expr(b);
         p0_emit(b->fn, p0_mk(P0_RET, -1, val, -1, 0, 0));
         b->depth--;
@@ -1672,13 +1726,13 @@ static void p0b_stmt_inner(P0Build *b) {
     }
 
     if (accept_loop_kw(c, "iterate")) {
-        if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
-        if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
+        if (!accept_kw(c, "in")) { P0B_ABORT(b); b->depth--; return; }
         int32_t lim = p0b_expr(b);
         if (b->abort) { b->depth--; return; }
-        if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; b->depth--; return; }
+        if (b->loc_cnt >= U_MAX_LOCALS) { P0B_ABORT(b); b->depth--; return; }
         int saved_loc_cnt = b->loc_cnt;
         int32_t iv = p0_new_vreg(b->fn, true);
         int lidx = b->loc_cnt++;
@@ -1709,13 +1763,13 @@ static void p0b_stmt_inner(P0Build *b) {
     }
 
     if (accept_loop_kw(c, "fix")) {
-        if (c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        if (c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
-        if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
+        if (!accept_kw(c, "in")) { P0B_ABORT(b); b->depth--; return; }
         int32_t lim = p0b_expr(b);
-        if (b->abort || !accept_kw(c, "until")) { b->abort = true; b->depth--; return; }
-        if (b->loc_cnt >= U_MAX_LOCALS) { b->abort = true; b->depth--; return; }
+        if (b->abort || !accept_kw(c, "until")) { P0B_ABORT(b); b->depth--; return; }
+        if (b->loc_cnt >= U_MAX_LOCALS) { P0B_ABORT(b); b->depth--; return; }
         int saved_loc_cnt = b->loc_cnt;
         int32_t iv = p0_new_vreg(b->fn, true);
         int lidx = b->loc_cnt++;
@@ -1750,30 +1804,30 @@ static void p0b_stmt_inner(P0Build *b) {
         /* Unboxed register-carried pure multi-value fold:
          *   fold i in N with (a = init_a, b = init_b, ...) [until cond] { ... next (na, nb, ...) }
          * Accumulators live in is_local vregs (GPR/XMM/YMM) and remain bound after the loop! */
-        if (b->fold_depth >= P0_MAX_FOLD_DEPTH || c->cur.kind != UTOK_IDENT) { b->abort = true; b->depth--; return; }
+        if (b->fold_depth >= P0_MAX_FOLD_DEPTH || c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); b->depth--; return; }
         char iname[64]; copy_str64(iname, c->cur.text);
         next_tok(c);
-        if (!accept_kw(c, "in")) { b->abort = true; b->depth--; return; }
+        if (!accept_kw(c, "in")) { P0B_ABORT(b); b->depth--; return; }
         int32_t lim = p0b_expr(b);
-        if (b->abort || !accept_kw(c, "with") || c->cur.kind != UTOK_LPAREN) { b->abort = true; b->depth--; return; }
+        if (b->abort || !accept_kw(c, "with") || c->cur.kind != UTOK_LPAREN) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c);
         char acc_names[P0_MAX_FOLD_ACCS][64];
         int32_t init_v[P0_MAX_FOLD_ACCS];
         int nacc = 0;
         while (!b->abort && c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
-            if (nacc >= P0_MAX_FOLD_ACCS || c->cur.kind != UTOK_IDENT) { b->abort = true; break; }
+            if (nacc >= P0_MAX_FOLD_ACCS || c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); break; }
             copy_str64(acc_names[nacc], c->cur.text);
             next_tok(c);
-            if (c->cur.kind != UTOK_EQ) { b->abort = true; break; }
+            if (c->cur.kind != UTOK_EQ) { P0B_ABORT(b); break; }
             next_tok(c);
             init_v[nacc] = p0b_expr(b);
             nacc++;
             if (c->cur.kind == UTOK_COMMA) next_tok(c);
             else break;
         }
-        if (b->abort || nacc == 0 || c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
+        if (b->abort || nacc == 0 || c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c);
-        if (b->loc_cnt + nacc + 1 > U_MAX_LOCALS) { b->abort = true; b->depth--; return; }
+        if (b->loc_cnt + nacc + 1 > U_MAX_LOCALS) { P0B_ABORT(b); b->depth--; return; }
 
         int fd = b->fold_depth++;
         b->fold_acc_cnt[fd] = nacc;
@@ -1833,12 +1887,12 @@ static void p0b_stmt_inner(P0Build *b) {
         int32_t tmp[P0_MAX_FOLD_ACCS];
         int n = 0;
         while (!b->abort && c->cur.kind != UTOK_RPAREN && c->cur.kind != UTOK_EOF) {
-            if (n >= P0_MAX_FOLD_ACCS) { b->abort = true; break; }
+            if (n >= P0_MAX_FOLD_ACCS) { P0B_ABORT(b); break; }
             tmp[n++] = p0b_expr(b);
             if (c->cur.kind == UTOK_COMMA) next_tok(c);
             else break;
         }
-        if (b->abort || n != nacc || c->cur.kind != UTOK_RPAREN) { b->abort = true; b->depth--; return; }
+        if (b->abort || n != nacc || c->cur.kind != UTOK_RPAREN) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c);
         /* `next` is a simultaneous update: every value is read before any accumulator is
          * written. p0b_expr on a bare accumulator name returns that accumulator's own vreg,
@@ -1859,7 +1913,7 @@ static void p0b_stmt_inner(P0Build *b) {
     }
 
     if (accept_kw(c, "while")) {
-        if (b->loop_depth >= 32) { b->abort = true; b->depth--; return; }
+        if (b->loop_depth >= 32) { P0B_ABORT(b); b->depth--; return; }
         int32_t l_top = p0_new_label(b->fn);
         int32_t l_body = p0_new_label(b->fn);
         int32_t l_exit = p0_new_label(b->fn);
@@ -1878,14 +1932,14 @@ static void p0b_stmt_inner(P0Build *b) {
     }
 
     if (accept_kw(c, "break")) {
-        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        if (b->loop_depth <= 0) { P0B_ABORT(b); b->depth--; return; }
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_brk[b->loop_depth - 1]));
         b->depth--;
         return;
     }
 
     if (accept_kw(c, "continue")) {
-        if (b->loop_depth <= 0) { b->abort = true; b->depth--; return; }
+        if (b->loop_depth <= 0) { P0B_ABORT(b); b->depth--; return; }
         p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, b->loop_cont[b->loop_depth - 1]));
         b->depth--;
         return;
@@ -1893,7 +1947,7 @@ static void p0b_stmt_inner(P0Build *b) {
 
     if (accept_kw(c, "switch")) {
         int32_t disc = p0b_expr(b);
-        if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; b->depth--; return; }
+        if (b->abort || c->cur.kind != UTOK_LBRACE) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c);
         int32_t l_end = p0_new_label(b->fn);
         bool has_default = false;
@@ -1904,21 +1958,21 @@ static void p0b_stmt_inner(P0Build *b) {
                 int64_t val = 0;
                 if (c->cur.kind == UTOK_IDENT) {
                     int cidx = find_const(c, c->cur.text);
-                    if (cidx < 0) { b->abort = true; break; }
+                    if (cidx < 0) { P0B_ABORT(b); break; }
                     val = c->consts[cidx].val;
                     next_tok(c);
                 } else {
                     bool neg = false;
                     if (c->cur.kind == UTOK_MINUS) { neg = true; next_tok(c); }
-                    if (c->cur.kind != UTOK_INT) { b->abort = true; break; }
+                    if (c->cur.kind != UTOK_INT) { P0B_ABORT(b); break; }
                     val = apply_literal_sign(c->cur.ival, neg);
                     next_tok(c);
                 }
-                if (c->cur.kind != UTOK_COLON || !case_set_add(&seen_cases, val)) { b->abort = true; break; }
+                if (c->cur.kind != UTOK_COLON || !case_set_add(&seen_cases, val)) { P0B_ABORT(b); break; }
                 next_tok(c);
                 int32_t l_next = p0_new_label(b->fn);
                 /* Fused compare+branch packs the label into 16 bits; fall back to the direct path rather than abort. */
-                if (!p0_cbr_label_fits(l_next)) { b->abort = true; break; }
+                if (!p0_cbr_label_fits(l_next)) { P0B_ABORT(b); break; }
                 if (val >= -2147483648LL && val <= 2147483647LL) {
                     p0_emit(b->fn, p0_mk(P0_CBR_CMP_IMM, -1, disc, -1, val,
                                          p0_cbr_aux(P0_CC_NE, l_next)));
@@ -1932,7 +1986,7 @@ static void p0b_stmt_inner(P0Build *b) {
                 p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
                 p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_next));
             } else if (accept_kw(c, "default")) {
-                if (c->cur.kind != UTOK_COLON || has_default) { b->abort = true; break; }
+                if (c->cur.kind != UTOK_COLON || has_default) { P0B_ABORT(b); break; }
                 next_tok(c);
                 int32_t l_after_def = p0_new_label(b->fn);
                 l_def = p0_new_label(b->fn);
@@ -1943,12 +1997,12 @@ static void p0b_stmt_inner(P0Build *b) {
                 p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_end));
                 p0_emit(b->fn, p0_mk(P0_LABEL, -1, -1, -1, 0, l_after_def));
             } else {
-                b->abort = true;
+                P0B_ABORT(b);
                 break;
             }
         }
         free(seen_cases.vals);
-        if (b->abort || c->cur.kind != UTOK_RBRACE) { b->abort = true; b->depth--; return; }
+        if (b->abort || c->cur.kind != UTOK_RBRACE) { P0B_ABORT(b); b->depth--; return; }
         next_tok(c);
         if (has_default) {
             p0_emit(b->fn, p0_mk(P0_BR, -1, -1, -1, 0, l_def));
@@ -1959,7 +2013,7 @@ static void p0b_stmt_inner(P0Build *b) {
     }
 
     if (c->cur.kind == UTOK_IDENT && strcmp(c->cur.text, "match") == 0 && p0b_find_loc(b, "match") < 0) {
-        b->abort = true; b->depth--; return;
+        P0B_ABORT(b); b->depth--; return;
     }
 
     /* Assignments: x = expr, arr[i] = expr, p->field = expr, p->arr[i]->field = expr */
@@ -1970,10 +2024,10 @@ static void p0b_stmt_inner(P0Build *b) {
         if (c->cur.kind == UTOK_EQ) {
             int lidx = p0b_find_loc(b, name);
             /* The direct path reports undefined names and whole-aggregate assignments */
-            if (lidx < 0 || b->locs[lidx].is_aggregate) { b->abort = true; b->depth--; return; }
+            if (lidx < 0 || b->locs[lidx].is_aggregate) { P0B_ABORT(b); b->depth--; return; }
             /* @safe limits reassigning struct pointers and arrays; the direct path checks it */
             bool typed_pointer = b->locs[lidx].struct_idx >= 0 || b->locs[lidx].arr_len > 0;
-            if (b->fn->is_safe && typed_pointer) { b->abort = true; b->depth--; return; }
+            if (b->fn->is_safe && typed_pointer) { P0B_ABORT(b); b->depth--; return; }
             next_tok(c);
             int32_t val = p0b_expr_as_kind(b, store_kind_of_var(find_var_info(c, name)));
             p0_emit(b->fn, p0_mk(P0_MOV, b->locs[lidx].vreg, val, -1, 0, 0));
@@ -2000,9 +2054,9 @@ static void p0b_stmt_inner(P0Build *b) {
                 while (!b->abort && (c->cur.kind == UTOK_ARROW || c->cur.kind == UTOK_LBRACK)) {
                     if (c->cur.kind == UTOK_ARROW) {
                         next_tok(c);
-                        if (sidx < 0 || c->cur.kind != UTOK_IDENT) { b->abort = true; break; }
+                        if (sidx < 0 || c->cur.kind != UTOK_IDENT) { P0B_ABORT(b); break; }
                         int fidx = find_struct_field(&c->structs[sidx], c->cur.text);
-                        if (fidx < 0) { b->abort = true; break; }
+                        if (fidx < 0) { P0B_ABORT(b); break; }
                         const UStructField *sf = &c->structs[sidx].fields[fidx];
                         next_tok(c);
                         elem_kind = VK_RAW;
@@ -2032,14 +2086,14 @@ static void p0b_stmt_inner(P0Build *b) {
                             sidx = sf->elem_struct;
                             esz = 8; alen = 0;
                         } else {
-                            b->abort = true; break;
+                            P0B_ABORT(b); break;
                         }
                     } else {
                         next_tok(c);
-                        if (b->fn->is_safe && alen <= 0) { b->abort = true; break; } /* as in p0b_primary */
-                        if (literal_index_out_of_bounds(c, b->fn->is_safe, alen)) { b->abort = true; break; }
+                        if (b->fn->is_safe && alen <= 0) { P0B_ABORT(b); break; } /* as in p0b_primary */
+                        if (literal_index_out_of_bounds(c, b->fn->is_safe, alen)) { P0B_ABORT(b); break; }
                         int32_t idx = p0b_expr(b);
-                        if (c->cur.kind != UTOK_RBRACK) { b->abort = true; break; }
+                        if (c->cur.kind != UTOK_RBRACK) { P0B_ABORT(b); break; }
                         next_tok(c);
                         if (b->fn->is_safe && alen > 0) {
                             p0_emit(b->fn, p0_mk(P0_BOUNDS_CHK, -1, idx, -1, alen, 0));
@@ -2063,13 +2117,13 @@ static void p0b_stmt_inner(P0Build *b) {
                             b->depth--;
                             return;
                         } else {
-                            b->abort = true; break;
+                            P0B_ABORT(b); break;
                         }
                     }
                 }
             }
             c->pos = sp; c->line = sl; c->cur = st;
-            b->abort = true; b->depth--; return;
+            P0B_ABORT(b); b->depth--; return;
         }
 
         c->pos = sp; c->line = sl; c->cur = st;
@@ -2097,7 +2151,7 @@ static void p0b_stmt(P0Build *b) {
 
 static void p0b_block(P0Build *b) {
     UComp *c = b->c;
-    if (b->abort || c->cur.kind != UTOK_LBRACE) { b->abort = true; return; }
+    if (b->abort || c->cur.kind != UTOK_LBRACE) { P0B_ABORT(b); return; }
     next_tok(c);
     int outer_loc_cnt = b->loc_cnt; /* block scope, as in parse_block */
     int outer_visible_count = c->visible_count;
@@ -2106,7 +2160,7 @@ static void p0b_block(P0Build *b) {
     }
     b->loc_cnt = outer_loc_cnt;
     c->visible_count = outer_visible_count;
-    if (c->cur.kind != UTOK_RBRACE) { b->abort = true; return; }
+    if (c->cur.kind != UTOK_RBRACE) { P0B_ABORT(b); return; }
     next_tok(c);
 }
 
@@ -2154,8 +2208,14 @@ static P0Func *try_lower_fn_to_p0(UComp *c, const char *name, int fidx, int decl
     reset_visible_vars(c, param_count);
 
     p0b_block(&b);
-    if (fn->label_count > P0_MAX_LOWERED_LABELS) b.abort = true;
+    if (fn->label_count > P0_MAX_LOWERED_LABELS) P0B_ABORT(&b);
     if (b.abort || c->err) {
+        static int trace = -1;
+        if (trace < 0) { const char *e = getenv("LAT_P0_TRACE"); trace = e && e[0] == '1'; }
+        if (trace) {
+            fprintf(stderr, "[p0] %s: direct path (%s at source line %d, p0_build.inc:%d)\n", name,
+                    b.abort ? "IR builder gave up" : "error", b.abort ? b.abort_src_line : c->line, b.abort_line);
+        }
         p0_func_free(fn);
         c->pos = sp; c->line = sl; c->cur = st;
         c->func_count = saved_fcnt;

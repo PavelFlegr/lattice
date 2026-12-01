@@ -3464,6 +3464,13 @@ static void parse_primary_operand(UComp *c) {
                 emit_b(c, 0xF3); emit_b(c, 0x90); /* pause */
                 return;
             }
+            /* (compiler_fence): no instruction. The direct path keeps every access as written;
+             * on the IR path it stops the optimizer caching, merging or moving memory accesses
+             * across it (e.g. the two sequence reads of a seqlock reader). */
+            if (strcmp(name, "compiler_fence") == 0) {
+                expect_tok(c, UTOK_RPAREN, "expected ')'");
+                return;
+            }
 
             if (strcmp(name, "gpu_launch") == 0) {
                 if (c->fn_is_safe) {
@@ -4758,7 +4765,7 @@ static bool is_pure_leaf_builtin(const char *name) {
            strcmp(name, "bswap16") == 0 || strcmp(name, "bswap32") == 0 || strcmp(name, "bswap64") == 0 ||
            strcmp(name, "clz64") == 0 || strcmp(name, "ctz64") == 0 || strcmp(name, "popcnt64") == 0 ||
            strcmp(name, "crc32q") == 0 || strcmp(name, "cas64") == 0 || strcmp(name, "prefetch") == 0 ||
-           strcmp(name, "mfence") == 0 || strcmp(name, "pause") == 0 ||
+           strcmp(name, "mfence") == 0 || strcmp(name, "pause") == 0 || strcmp(name, "compiler_fence") == 0 ||
            strcmp(name, "pext64") == 0 || strcmp(name, "bzhi64") == 0 ||
            strcmp(name, "f32_neg") == 0 ||
            strcmp(name, "f32_from_int") == 0 || strcmp(name, "f32_to_int") == 0 ||
@@ -6889,6 +6896,10 @@ bool lat_compile_unified_opts(const char *in_path, const char *out_path,
                 continue;
             }
             c->cpu_features |= p0_func_cpu_features(fn);
+            {
+                const char *d = getenv("LAT_P0_DUMP");
+                if (d && strcmp(d, fn->name) == 0) p0_dump(fn, "optimized");
+            }
             p0_regalloc(&c->p0_mod, fn);
             size_t foff = 0, fsz = 0;
             p0_emit_x64(fn, &tgt, &foff, &fsz);

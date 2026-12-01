@@ -354,6 +354,36 @@ bool    p0_op_is_pure(P0Op op);
 void    p0_mod_init(P0Module *m);
 void    p0_mod_add(P0Module *m, P0Func *fn);
 P0Func *p0_mod_find(const P0Module *m, int fidx);
+
+/* Hardware intrinsics on the IR path: a P0_CALL whose aux is a negative "function"
+ * index registered here. To the passes it is an ordinary call, so it is a memory
+ * barrier everywhere (nothing is cached, merged or moved across it) and it is never
+ * inlined (there is no P0Func); the register allocator gives it the exact clobber mask
+ * of the instructions p0_emit_x64 expands it to, inline, instead of a call. Arguments
+ * arrive in rdi, rsi, rdx; the result is in rax. */
+typedef enum {
+    P0_INTRIN_NONE = 0,
+    P0_INTRIN_XADD64,    /* atomic_add64(p, v): lock xadd [p], v; old value */
+    P0_INTRIN_XCHG64,    /* atomic_xchg64(p, v): xchg [p], v; old value */
+    P0_INTRIN_CAS64,     /* cas64 / atomic_cas64(p, expected, desired): lock cmpxchg; old value */
+    P0_INTRIN_XADD32,    /* atomic_add32 */
+    P0_INTRIN_XCHG32,    /* atomic_xchg32 */
+    P0_INTRIN_CAS32,     /* cas32 / atomic_cas32 */
+    P0_INTRIN_AND64,     /* atomic_and64(p, mask): cmpxchg loop; old value */
+    P0_INTRIN_OR64,      /* atomic_or64 */
+    P0_INTRIN_MFENCE,    /* mfence */
+    P0_INTRIN_PAUSE,     /* pause */
+    P0_INTRIN_PREFETCH,  /* prefetcht0 [p] */
+    P0_INTRIN_COMPILER_FENCE, /* no instruction: only stops the optimizer moving memory accesses */
+} P0Intrin;
+/* The (negative) function index that stands for intrinsic k */
+int p0_intrinsic_fidx(P0Intrin k);
+/* Prints fn's live instructions to stderr (debugging: LAT_P0_DUMP=<fn name>) */
+void p0_dump(const P0Func *fn, const char *when);
+/* The intrinsic a P0_CALL aux stands for, or P0_INTRIN_NONE */
+P0Intrin p0_intrinsic_of(int fidx);
+/* Caller-saved GPRs the expansion of k writes (besides its argument registers) */
+uint16_t p0_intrinsic_clobbers(P0Intrin k);
 void    p0_mod_free(P0Module *m);
 
 /* Optimization passes (p0_opt.c) */

@@ -288,7 +288,12 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
         if (!in->dead && in->op == P0_CALL) {
             call_pos[call_cnt] = i;
             const P0Func *cal = mod ? p0_mod_find(mod, in->aux) : NULL;
-            if (cal && cal->has_regalloc && !cal->has_calls) {
+            P0Intrin intrin = p0_intrinsic_of(in->aux);
+            if (intrin != P0_INTRIN_NONE) {
+                uint16_t cm = p0_intrinsic_clobbers(intrin);
+                for (int a = 0; a < (int)in->imm && a < 6; a++) cm |= (uint16_t)(1u << SYSV_ARGS[a]);
+                call_clobber[call_cnt] = cm;
+            } else if (cal && cal->has_regalloc && !cal->has_calls) {
                 uint16_t cm = cal->clobber_mask;
                 for (int a = 0; a < (int)in->imm && a < 6; a++) cm |= (uint16_t)(1u << SYSV_ARGS[a]);
                 call_clobber[call_cnt] = cm;
@@ -815,6 +820,16 @@ void p0_regalloc(const P0Module *mod, P0Func *fn) {
             int r = fn->vreg_reg[v];
             if (r >= 0 && r < 16 && !is_callee_saved(r)) cm |= (uint16_t)(1u << r);
         }
+        /* inline intrinsic expansions (the only calls a leaf can have) write their
+         * argument registers and scratch registers too */
+        for (int i = 0; i < fn->inst_count; i++) {
+            const P0Inst *in = &fn->insts[i];
+            if (in->dead || in->op != P0_CALL) continue;
+            P0Intrin k = p0_intrinsic_of(in->aux);
+            if (k == P0_INTRIN_NONE) continue;
+            cm |= p0_intrinsic_clobbers(k);
+            for (int a = 0; a < (int)in->imm && a < 6; a++) cm |= (uint16_t)(1u << SYSV_ARGS[a]);
+        }
         fn->clobber_mask = cm;
     } else {
         fn->clobber_mask = ALL_CALLER_MASK;
@@ -940,6 +955,62 @@ static int load_vreg(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t 
     eb(t, 0x8B);
     emodrm_base_disp(t, scratch, G_RBP, off);
     return scratch;
+}
+
+/* Moves a call's register arguments into rdi, rsi, rdx, rcx, r8, r9 as a parallel move:
+ * register sources first, ordered so no source is overwritten before it is read (cycles go
+ * through a free scratch register), then spilled sources straight into their argument
+ * register. Returns false (caller falls back to push/pop) for sources that are not plain GPRs. */
+static bool emit_call_arg_moves(P0EmitTarget *t, const P0Func *fn, int callee_cnt, const P0Inst *in, int reg_args) {
+    int src[6];
+    for (int a = 0; a < reg_args; a++) {
+        int32_t v = in->call_args[a];
+        if (v < 0) return false;
+        int r = fn->vreg_reg[v];
+        if (r >= 16 || r == -2 || (r == -1 && fn->vreg_spill[v] <= 0)) return false;
+        src[a] = r; /* -1: spilled */
+    }
+    /* scratch for cycles: a caller-saved register that is no source (destinations are argument registers) */
+    int scratch = -1;
+    const int cand[3] = { G_RAX, G_R11, G_R10 };
+    for (int c = 0; c < 3 && scratch < 0; c++) {
+        bool used = false;
+        for (int a = 0; a < reg_args; a++) if (src[a] == cand[c]) used = true;
+        if (!used) scratch = cand[c];
+    }
+    if (scratch < 0) return false;
+    bool done[6] = {false};
+    for (int a = 0; a < reg_args; a++) if (src[a] < 0 || src[a] == SYSV_ARGS[a]) done[a] = true;
+    for (;;) {
+        bool progress = false, pending = false;
+        for (int a = 0; a < reg_args; a++) {
+            if (done[a]) continue;
+            pending = true;
+            /* safe when no pending move still reads this argument's register */
+            bool blocked = false;
+            for (int b = 0; b < reg_args; b++) if (b != a && !done[b] && src[b] == SYSV_ARGS[a]) blocked = true;
+            if (blocked) continue;
+            emov_rr(t, SYSV_ARGS[a], src[a]);
+            done[a] = true;
+            progress = true;
+        }
+        if (!pending) break;
+        if (!progress) {
+            /* a cycle: park one destination's current value in the scratch register */
+            for (int a = 0; a < reg_args; a++) {
+                if (done[a]) continue;
+                int d = SYSV_ARGS[a];
+                emov_rr(t, scratch, d);
+                for (int b = 0; b < reg_args; b++) if (!done[b] && src[b] == d) src[b] = scratch;
+                break;
+            }
+        }
+    }
+    for (int a = 0; a < reg_args; a++) {
+        if (src[a] >= 0) continue;
+        load_vreg(t, fn, callee_cnt, in->call_args[a], SYSV_ARGS[a]);
+    }
+    return true;
 }
 
 static void store_vreg(P0EmitTarget *t, const P0Func *fn, int callee_cnt, int32_t v, int src) {
@@ -3317,7 +3388,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                         int r = load_vreg(t, fn, callee_cnt, in->call_args[a], SYSV_ARGS[a]);
                         emov_rr(t, SYSV_ARGS[a], r);
                     }
-                } else {
+                } else if (!emit_call_arg_moves(t, fn, callee_cnt, in, reg_args)) {
                     for (int a = 0; a < reg_args; a++) {
                         int r = load_vreg(t, fn, callee_cnt, in->call_args[a], G_RAX);
                         if (r >= 8) eb(t, 0x41);
@@ -3328,6 +3399,48 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                         if (dst >= 8) eb(t, 0x41);
                         eb(t, (uint8_t)(0x58 + (dst & 7)));
                     }
+                }
+                P0Intrin intrin = p0_intrinsic_of(in->aux);
+                if (intrin != P0_INTRIN_NONE) {
+                    /* inline expansion: arguments are in rdi, rsi, rdx; result in rax */
+                    switch (intrin) {
+                    case P0_INTRIN_XADD64: case P0_INTRIN_XCHG64:
+                        eb(t, 0x48); eb(t, 0x89); eb(t, 0xF0);               /* mov rax, rsi */
+                        if (intrin == P0_INTRIN_XADD64) { eb(t, 0xF0); eb(t, 0x48); eb(t, 0x0F); eb(t, 0xC1); eb(t, 0x07); } /* lock xadd [rdi], rax */
+                        else { eb(t, 0x48); eb(t, 0x87); eb(t, 0x07); }       /* xchg [rdi], rax */
+                        break;
+                    case P0_INTRIN_XADD32: case P0_INTRIN_XCHG32:
+                        eb(t, 0x89); eb(t, 0xF0);                            /* mov eax, esi */
+                        if (intrin == P0_INTRIN_XADD32) { eb(t, 0xF0); eb(t, 0x0F); eb(t, 0xC1); eb(t, 0x07); } /* lock xadd [rdi], eax */
+                        else { eb(t, 0x87); eb(t, 0x07); }                    /* xchg [rdi], eax */
+                        break;
+                    case P0_INTRIN_CAS64:
+                        eb(t, 0x48); eb(t, 0x89); eb(t, 0xF0);               /* mov rax, rsi (expected) */
+                        eb(t, 0xF0); eb(t, 0x48); eb(t, 0x0F); eb(t, 0xB1); eb(t, 0x17); /* lock cmpxchg [rdi], rdx */
+                        break;
+                    case P0_INTRIN_CAS32:
+                        eb(t, 0x89); eb(t, 0xF0);                            /* mov eax, esi */
+                        eb(t, 0xF0); eb(t, 0x0F); eb(t, 0xB1); eb(t, 0x17);  /* lock cmpxchg [rdi], edx */
+                        break;
+                    case P0_INTRIN_AND64: case P0_INTRIN_OR64: {
+                        eb(t, 0x48); eb(t, 0x8B); eb(t, 0x07);               /* mov rax, [rdi] */
+                        size_t loop = *t->text_len;
+                        eb(t, 0x48); eb(t, 0x89); eb(t, 0xC2);               /* mov rdx, rax */
+                        eb(t, 0x48); eb(t, intrin == P0_INTRIN_OR64 ? 0x09 : 0x21); eb(t, 0xF2); /* or/and rdx, rsi */
+                        eb(t, 0xF0); eb(t, 0x48); eb(t, 0x0F); eb(t, 0xB1); eb(t, 0x17); /* lock cmpxchg [rdi], rdx */
+                        eb(t, 0x75); eb(t, (uint8_t)(int8_t)((int64_t)loop - (int64_t)(*t->text_len + 1))); /* jne loop */
+                        break;
+                    }
+                    case P0_INTRIN_MFENCE: eb(t, 0x0F); eb(t, 0xAE); eb(t, 0xF0); break;
+                    case P0_INTRIN_PAUSE:  eb(t, 0xF3); eb(t, 0x90); break;
+                    case P0_INTRIN_PREFETCH: eb(t, 0x0F); eb(t, 0x18); eb(t, 0x0F); break; /* prefetcht0 [rdi] */
+                    case P0_INTRIN_COMPILER_FENCE: case P0_INTRIN_NONE: break;
+                    }
+                    if (stk_args * 8 + pad > 0) {
+                        eb(t, 0x48); eb(t, 0x81); eb(t, 0xC4); e32(t, (uint32_t)(stk_args * 8 + pad));
+                    }
+                    store_vreg(t, fn, callee_cnt, in->dst, G_RAX);
+                    break;
                 }
                 eb(t, 0x31); eb(t, 0xC0); /* xor eax, eax */
                 eb(t, 0xE8);
