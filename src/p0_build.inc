@@ -1212,6 +1212,7 @@ static int32_t p0b_primary(P0Build *b) {
                 }
                 next_tok(c);
                 call.imm = na;
+                call.call_fixed_args = user_fn != NULL || (sig->has_sig && !sig->is_variadic);
                 res = p0_new_vreg(b->fn, false);
                 call.dst = res;
                 p0_emit(b->fn, call);

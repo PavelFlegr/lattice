@@ -275,6 +275,9 @@ typedef struct {
     int32_t src_line;
     int32_t src_file;     /* index into the compiler's imported-file table (0 = main file) */
     bool    dead;
+    /* P0_CALL: the callee is known not to be C-variadic, so `al` (the vector register
+     * count variadic callees read) needn't be zeroed before the call */
+    bool    call_fixed_args;
 } P0Inst;
 
 typedef struct {

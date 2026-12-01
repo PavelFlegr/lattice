@@ -3442,7 +3442,7 @@ bool p0_emit_x64(P0Func *fn, P0EmitTarget *t, size_t *out_off, size_t *out_size)
                     store_vreg(t, fn, callee_cnt, in->dst, G_RAX);
                     break;
                 }
-                eb(t, 0x31); eb(t, 0xC0); /* xor eax, eax */
+                if (!in->call_fixed_args) { eb(t, 0x31); eb(t, 0xC0); } /* xor eax, eax: al = 0 vector args */
                 eb(t, 0xE8);
                 t->add_reloc(t->reloc_ctx, *t->text_len, in->aux, R_X86_64_PLT32, -4);
                 e32(t, 0);
