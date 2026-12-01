@@ -1,0 +1,65 @@
+; gpu_gemm_fp8_ex / _batched: the vectorized epilogue of full 128x128 tiles (v2.f32 C stores,
+; bf16x2 u32 stores, v2.f32 per-column scale loads) was taken without checking alignment, so an
+; odd N (C row stride N*4 or N*2 not a multiple of 8 or 4), an offset C pointer, or a batch whose
+; sB slice starts at b*N*4 faulted with CUDA error 716 (misaligned address). Such tiles must take
+; the scalar epilogue. All-ones e4m3 inputs with unit scales give C = K exactly.
+(extern calloc (n sz))
+(extern printf (fmt ...))
+(extern gpu_alloc (bytes))
+(extern gpu_h2d (dst src bytes))
+(extern gpu_d2h (dst src bytes))
+(extern gpu_sync ())
+(extern gpu_gemm_fp8_ex (dC dA dB dSA dSB m_n k_flags))
+(extern gpu_gemm_fp8_batched (dC dA dB dSA dSB m_n k_b flags))
+
+(fn ones_fp8 (bytes)
+    (let h (calloc bytes 1))
+    (fold (i bytes) ((z 0)) (put_u8 h i 0x38) (next z))  ; e4m3 1.0
+    (let d (gpu_alloc bytes))
+    (gpu_h2d d h bytes)
+    (return d))
+
+(fn ones_f32 (n)
+    (let h (calloc n 4))
+    (fold (i n) ((z 0)) (put_u32 h i 0x3F800000) (next z))
+    (let d (gpu_alloc (* n 4)))
+    (gpu_h2d d h (* n 4))
+    (return d))
+
+; B batches (B = 0: one gpu_gemm_fp8_ex call) of M x N x K with flags; C starts c_off bytes into
+; its allocation. Returns the number of wrong elements.
+(fn run (M N K B flags c_off)
+    (let nb (+ B (== B 0)))
+    (let dA (ones_fp8 (* (* nb M) K)))
+    (let dB (ones_fp8 (* (* nb N) K)))
+    (let dSA (ones_f32 (* nb M)))
+    (let dSB (ones_f32 (* nb N)))
+    (let bf16 (!= (& flags 4) 0))
+    (let es (- 4 (* 2 bf16)))
+    (let n_out (* (* nb M) N))
+    (let bytes (+ (* n_out es) c_off))
+    (let hC (calloc (+ (* n_out 4) c_off) 1))  ; room for the f32 view read below in either mode
+    (let dC (gpu_alloc bytes))
+    (gpu_h2d dC hC bytes)  ; zero, so accumulate (flag 8) also gives K
+    (if (== B 0)
+        (gpu_gemm_fp8_ex (+ dC c_off) dA dB dSA dSB (| (<< M 32) N) (| (<< flags 32) K))
+        (gpu_gemm_fp8_batched (+ dC c_off) dA dB dSA dSB (| (<< M 32) N) (| (<< K 32) B) flags))
+    (gpu_sync)
+    (gpu_d2h hC dC bytes)
+    (let out (+ hC c_off))
+    (fold (i n_out) ((bad 0))
+        (let v (select bf16 (& (load16 (+ out (* i 2))) 0xFFFF) (f32_to_int (at_f32 out i))))
+        (let want (select bf16 0x4280 K))  ; bf16 64.0 (every case has K = 64)
+        (next (+ bad (!= v want))))
+    (if (!= bad 0) (printf "fp8 gemm %dx%dx%d batches=%d flags=%d c_off=%d: %d wrong\n" M N K B flags c_off bad))
+    (return bad))
+
+(fn main ()
+    (if (!= (run 128 129 64 0 0 0) 0) (return 1))   ; f32 row stride 516
+    (if (!= (run 128 129 64 0 4 0) 0) (return 2))   ; bf16 row stride 258
+    (if (!= (run 128 129 64 0 24 0) 0) (return 3))  ; f32 accumulate, scalar scales
+    (if (!= (run 128 128 64 0 0 4) 0) (return 4))   ; C base 4 bytes off an 8-byte boundary
+    (if (!= (run 128 128 64 0 4 2) 0) (return 5))   ; bf16 C base 2 bytes off
+    (if (!= (run 128 129 64 2 0 0) 0) (return 6))   ; batch 1: C and sB at odd multiples of 4
+    (if (!= (run 128 128 64 0 0 0) 0) (return 7))   ; aligned fast path still right
+    (return 0))

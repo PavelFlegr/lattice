@@ -3815,6 +3815,13 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
             "    @%%p13 bra L_%s_EPI_SK;\n"
             "    add.u32 %%r36, %%r4, 128; setp.le.u32 %%p0, %%r36, %%r0;\n"
             "    add.u32 %%r36, %%r5, 128; setp.le.u32 %%p1, %%r36, %%r1; and.pred %%p0, %%p0, %%p1;\n"
+            /* The v2.f32 accesses below need 8-byte alignment of every C row (C base and the
+             * N * 4 row stride: an odd N, e.g. 129, puts row 1 at byte 516) and, with per-column
+             * scales, of sB (batch offsets b*N*4 can be odd multiples of 4). Otherwise a full
+             * tile faults with CUDA error 716 (misaligned address), so take the scalar path. */
+            "    cvt.u64.u32 %%rd5, %%r1; shl.b64 %%rd5, %%rd5, 2; or.b64 %%rd5, %%rd5, %%rd0;\n"
+            "    @!%%p12 or.b64 %%rd5, %%rd5, %%rd_sb;\n"
+            "    and.b64 %%rd5, %%rd5, 7; setp.eq.u64 %%p1, %%rd5, 0; and.pred %%p0, %%p0, %%p1;\n"
             "    @!%%p0 bra L_%s_EPI_GEN;\n",
             pfx, pfx
         );
@@ -3973,6 +3980,12 @@ static void emit_ptx_gemm_128x128_entry(FILE *f, const char *entry_name, bool is
                 "    @%%p11 bra L_%s_EPI_BF16_GEN;\n"
                 "    add.u32 %%r36, %%r4, 128; setp.le.u32 %%p0, %%r36, %%r0;\n"
                 "    add.u32 %%r36, %%r5, 128; setp.le.u32 %%p1, %%r36, %%r1; and.pred %%p0, %%p0, %%p1;\n"
+                /* As in the f32 fast path: the u32 (bf16x2) stores need every C row 4-byte
+                 * aligned (C base and the N * 2 row stride, so N even) and the v2.f32 loads of
+                 * per-column scales need sB 8-byte aligned, or they fault with error 716. */
+                "    cvt.u64.u32 %%rd5, %%r1; shl.b64 %%rd5, %%rd5, 1; or.b64 %%rd5, %%rd5, %%rd0;\n"
+                "    and.b64 %%rd5, %%rd5, 3; @!%%p12 and.b64 %%rd6, %%rd_sb, 7; @!%%p12 or.b64 %%rd5, %%rd5, %%rd6;\n"
+                "    setp.eq.u64 %%p1, %%rd5, 0; and.pred %%p0, %%p0, %%p1;\n"
                 "    @!%%p0 bra L_%s_EPI_BF16_GEN;\n",
                 pfx, pfx
             );

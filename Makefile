@@ -113,20 +113,13 @@ test: $(TARGET)
 # GPU examples (need a CUDA GPU; gemm_sm120_test.sh an RTX 50xx / sm_120; run by bench/gate.sh).
 # The epilogue-fusion test checks generated kernels against the hand-written ones and a
 # double-precision host reference (examples/gpu_epilogue_ref.c).
-# KNOWN BUG: examples/r7_gpu_suite.sh's C driver hits CUDA error 716 (misaligned address) in
-# its first gpu_gemm_fp8_ex call (first bad commit 3150309; tests/gpu/builtin_ops_vs_cpu is the
-# same), so that step is an XFAIL until it is fixed.
 test-gpu: $(TARGET)
 	set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	for t in $(GPU_EXAMPLES); do \
 	    echo "==> examples/$$t.lats"; \
 	    ./$(TARGET) compile "examples/$$t.lats" -o "$$dir/$$t"; timeout 120 "$$dir/$$t"; \
 	done; \
-	if timeout 600 bash examples/r7_gpu_suite.sh >"$$dir/r7_gpu.log" 2>&1; then \
-	    cat "$$dir/r7_gpu.log"; echo "XPASS examples/r7_gpu_suite.sh: the known bug is fixed, drop its KNOWN BUG step"; exit 1; \
-	elif grep -q "cuCtxSynchronize failed (716)" "$$dir/r7_gpu.log"; then \
-	    echo "XFAIL examples/r7_gpu_suite.sh (KNOWN BUG: CUDA error 716 in gpu_gemm_fp8_ex)"; \
-	else cat "$$dir/r7_gpu.log"; exit 1; fi; \
+	echo "==> examples/r7_gpu_suite.sh"; timeout 600 bash examples/r7_gpu_suite.sh; \
 	$(CC) -O2 -c examples/gpu_epilogue_ref.c -o "$$dir/epi_ref.o"; \
 	./$(TARGET) compile examples/gpu_epilogue_fusion_test.lats -o "$$dir/epi_fusion" --ldflags "$$dir/epi_ref.o -lm"; \
 	timeout 300 "$$dir/epi_fusion"; \
